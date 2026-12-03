@@ -84,6 +84,49 @@ const PLAIN: [u8; 256] = {
     t
 };
 
+/// True when any byte of `w` equals `b`. SWAR zero-byte detect; correct
+/// for every `u8`, which the parser tests against the scalar scan.
+#[inline(always)]
+fn contains_byte(w: u64, b: u8) -> bool {
+    let x = w ^ (b as u64 * 0x0101_0101_0101_0101);
+    (x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080) != 0
+}
+
+/// Eight source bytes, all of them plain markup text.
+#[inline(always)]
+fn chunk_all_plain(w: u64) -> bool {
+    if w & 0x8080_8080_8080_8080 != 0 {
+        return false;
+    }
+    // Any byte < 0x20. Space (0x20) stays plain. 0x7f is DEL, not plain,
+    // and it has no high bit so the mask above does not catch it.
+    let below = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+    if below != 0 || contains_byte(w, 0x7f) {
+        return false;
+    }
+    !(contains_byte(w, b'*')
+        || contains_byte(w, b'_')
+        || contains_byte(w, b'`')
+        || contains_byte(w, b'\\')
+        || contains_byte(w, b'#')
+        || contains_byte(w, b'$')
+        || contains_byte(w, b'<')
+        || contains_byte(w, b'@')
+        || contains_byte(w, b'/')
+        || contains_byte(w, b']'))
+}
+
+/// Eight bytes containing a newline, escape, raw, comment, `]`, or `m`.
+#[inline(always)]
+fn chunk_has_special(w: u64, m: u8) -> bool {
+    contains_byte(w, b'\n')
+        || contains_byte(w, b'\\')
+        || contains_byte(w, b'`')
+        || contains_byte(w, b'/')
+        || contains_byte(w, b']')
+        || contains_byte(w, m)
+}
+
 fn flush(out: &mut Vec<Node>, text: &mut String) {
     if !text.is_empty() {
         out.push(Node::Text(std::mem::take(text)));
@@ -514,19 +557,14 @@ impl<'a> P<'a> {
             if PLAIN[c as usize] != 0 {
                 let mut i = pos + 1;
                 let n = bytes.len();
-                // Eight loads, then a scalar tail. The class of a byte is
-                // one table load instead of the sigil match.
-                while i + 8 <= n
-                    && PLAIN[bytes[i] as usize]
-                        & PLAIN[bytes[i + 1] as usize]
-                        & PLAIN[bytes[i + 2] as usize]
-                        & PLAIN[bytes[i + 3] as usize]
-                        & PLAIN[bytes[i + 4] as usize]
-                        & PLAIN[bytes[i + 5] as usize]
-                        & PLAIN[bytes[i + 6] as usize]
-                        & PLAIN[bytes[i + 7] as usize]
-                        != 0
-                {
+                // Eight bytes per step, then a scalar tail. The class of a
+                // byte used to be a table load; a register check keeps the
+                // scan off the data cache.
+                while i + 8 <= n {
+                    let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+                    if !chunk_all_plain(w) {
+                        break;
+                    }
                     i += 8;
                 }
                 while i < n && PLAIN[bytes[i] as usize] != 0 {
@@ -639,6 +677,13 @@ impl<'a> P<'a> {
             let c = s[i];
             if INTERESTING[c as usize] == 0 && c != m {
                 i += 1;
+                while i + 8 <= limit {
+                    let w = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
+                    if chunk_has_special(w, m) {
+                        break;
+                    }
+                    i += 8;
+                }
                 while i < limit && INTERESTING[s[i] as usize] == 0 && s[i] != m {
                     i += 1;
                 }
@@ -1781,6 +1826,33 @@ mod tests {
 
     fn t(s: &str) -> Node {
         Node::Text(s.into())
+    }
+
+    #[test]
+    fn swar_matches_plain_table() {
+        for b in 0..=255u8 {
+            for pos in 0..8 {
+                let mut bytes = [b'a'; 8];
+                bytes[pos] = b;
+                let w = u64::from_le_bytes(bytes);
+                assert_eq!(
+                    contains_byte(w, b),
+                    bytes.contains(&b),
+                    "contains {b} at {pos}"
+                );
+                let expect = bytes.iter().all(|&c| PLAIN[c as usize] != 0);
+                assert_eq!(chunk_all_plain(w), expect, "plain {bytes:?}");
+            }
+        }
+        // Two varying bytes, the shape a real chunk has.
+        for a in (0..=255u8).step_by(3) {
+            for b in (0..=255u8).step_by(5) {
+                let bytes = [a, b, b' ', b'.', b'e', b',', b'z', b'0'];
+                let w = u64::from_le_bytes(bytes);
+                let expect = bytes.iter().all(|&c| PLAIN[c as usize] != 0);
+                assert_eq!(chunk_all_plain(w), expect, "pair {bytes:?}");
+            }
+        }
     }
 
     #[test]

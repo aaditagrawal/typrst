@@ -135,13 +135,26 @@ struct Ev<'e, 'a> {
     diags: &'e mut Vec<Diag>,
     blocks: Vec<Block>,
     env: &'e mut EvalEnv<'a>,
-    /// `FontId::Ext(i)` -> (family, bold, italic, mono) of resolved faces
-    /// (linear map; FontId has no Hash impl).
-    face_info: Vec<(FontId, (String, bool, bool, bool))>,
-    /// (family, bold, italic, mono) -> resolved face (None = fallback).
-    face_cache: HashMap<(String, bool, bool, bool), Option<FontId>>,
+    /// `FontId` -> (index into `fam_cache`, bold, italic, mono).
+    /// Linear; `FontId` has no `Hash` impl and a document uses a handful.
+    face_info: Vec<(FontId, u32, bool, bool, bool)>,
+    /// Resolved faces keyed by family. A slot is `None` until that style
+    /// is asked for, then `Some(registry result)` (`None` = base-14 fallback).
+    fam_cache: Vec<FamSlots>,
+    /// Index into `fam_cache` for `styles.font_family`, when one is set.
+    cur_fam: Option<usize>,
     /// Families already warned about (diag once each).
     font_warned: HashSet<String>,
+}
+
+/// One requested family and the eight bold/italic/mono combinations.
+struct FamSlots {
+    name: String,
+    slots: [Option<Option<FontId>>; 8],
+}
+
+fn style_bit(bold: bool, italic: bool, mono: bool) -> usize {
+    (bold as usize) | ((italic as usize) << 1) | ((mono as usize) << 2)
 }
 
 impl<'e, 'a> Ev<'e, 'a> {
@@ -153,16 +166,18 @@ impl<'e, 'a> Ev<'e, 'a> {
             blocks: Vec::new(),
             env,
             face_info: Vec::new(),
-            face_cache: HashMap::new(),
+            fam_cache: Vec::new(),
+            cur_fam: None,
             font_warned: HashSet::new(),
         }
     }
 
     /// Current text style: the family's regular face (or base-14 serif).
     fn cur(&mut self) -> TextStyle {
-        let font = match self.st.font_family.clone() {
-            Some(fam) => self.resolve_face(&fam, false, false, false),
-            None => FontId::Regular,
+        let font = if let Some(idx) = self.cur_fam {
+            self.resolve_idx(idx, false, false, false)
+        } else {
+            FontId::Regular
         };
         TextStyle {
             font,
@@ -198,31 +213,48 @@ impl<'e, 'a> Ev<'e, 'a> {
             FontId::Ext(_) => self
                 .face_info
                 .iter()
-                .find(|(id, _)| *id == f)
-                .map(|(_, t)| (t.1, t.2, t.3))
+                .find(|(id, ..)| *id == f)
+                .map(|(_, _, b, i, m)| (*b, *i, *m))
                 .unwrap_or_default(),
         }
     }
 
     /// Resolve `family` at a style combination through the registry,
     /// caching per combo and warning once per family on failure.
-    fn resolve_face(&mut self, family: &str, bold: bool, italic: bool, mono: bool) -> FontId {
-        let key = (family.to_string(), bold, italic, mono);
-        if let Some(&r) = self.face_cache.get(&key) {
+    fn fam_index(&mut self, family: &str) -> usize {
+        if let Some(i) = self.fam_cache.iter().position(|c| c.name == family) {
+            return i;
+        }
+        self.fam_cache.push(FamSlots {
+            name: family.to_string(),
+            slots: [None; 8],
+        });
+        self.fam_cache.len() - 1
+    }
+
+    /// Resolve a cached family. A hit is an array load — no string clone.
+    fn resolve_idx(&mut self, idx: usize, bold: bool, italic: bool, mono: bool) -> FontId {
+        let bit = style_bit(bold, italic, mono);
+        if let Some(r) = self.fam_cache[idx].slots[bit] {
             return r.unwrap_or_else(|| base14(bold, italic, mono));
         }
-        let r = self.env.registry.resolve(family, bold, italic, mono);
+        let name = self.fam_cache[idx].name.clone();
+        let r = self.env.registry.resolve(&name, bold, italic, mono);
         if let Some(id) = r {
-            self.face_info
-                .push((id, (key.0.clone(), bold, italic, mono)));
-        } else if self.font_warned.insert(key.0.clone()) {
+            self.face_info.push((id, idx as u32, bold, italic, mono));
+        } else if self.font_warned.insert(name.clone()) {
             self.diag(
                 Severity::Warning,
-                format!("font '{family}' not found; using base-14 fallback"),
+                format!("font '{name}' not found; using base-14 fallback"),
             );
         }
-        self.face_cache.insert(key, r);
+        self.fam_cache[idx].slots[bit] = Some(r);
         r.unwrap_or_else(|| base14(bold, italic, mono))
+    }
+
+    fn resolve_face(&mut self, family: &str, bold: bool, italic: bool, mono: bool) -> FontId {
+        let idx = self.fam_index(family);
+        self.resolve_idx(idx, bold, italic, mono)
     }
 
     /// `f` with some style flags changed (and optionally a different
@@ -241,19 +273,21 @@ impl<'e, 'a> Ev<'e, 'a> {
         if let Some(x) = italic {
             i = x;
         }
-        let fam = family
-            .map(str::to_string)
-            .or_else(|| {
-                self.face_info
-                    .iter()
-                    .find(|(id, _)| *id == f)
-                    .map(|(_, t)| t.0.clone())
-            })
-            .or_else(|| self.st.font_family.clone());
-        match fam {
-            Some(fam) => self.resolve_face(&fam, b, i, m),
-            None => base14(b, i, m),
+        if let Some(fam) = family {
+            return self.resolve_face(fam, b, i, m);
         }
+        if let Some(idx) = self
+            .face_info
+            .iter()
+            .find(|(id, ..)| *id == f)
+            .map(|(_, idx, ..)| *idx as usize)
+        {
+            return self.resolve_idx(idx, b, i, m);
+        }
+        if let Some(idx) = self.cur_fam {
+            return self.resolve_idx(idx, b, i, m);
+        }
+        base14(b, i, m)
     }
 
     // --------------------------- nodes ---------------------------
@@ -289,10 +323,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                 let mut c = Vec::new();
                 let st = self.cur();
                 self.eat_styled(body, st, &mut c);
-                self.blocks.push(Block::Heading {
-                    level,
-                    content: c,
-                });
+                self.blocks.push(Block::Heading { level, content: c });
             }
             Node::List { ordered, items } => {
                 self.flush(out);
@@ -334,13 +365,13 @@ impl<'e, 'a> Ev<'e, 'a> {
                     if block {
                         self.diag(Severity::NotImplemented, "raw block inside inline content");
                     }
-                out.push(Inline::Text {
-                    text,
-                    style: TextStyle {
-                        font: FontId::Mono,
-                        size: st.size,
-                    },
-                });
+                    out.push(Inline::Text {
+                        text,
+                        style: TextStyle {
+                            font: FontId::Mono,
+                            size: st.size,
+                        },
+                    });
                 }
                 Node::Parbreak => out.push(Inline::LineBreak),
                 Node::Heading { .. } | Node::List { .. } => self.diag(
@@ -876,7 +907,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                     self.diag(Severity::Error, "#lorem expects a positive word count");
                     return;
                 }
-                let mut s = String::new();
+                let mut s = String::with_capacity(n as usize * 8);
                 for i in 0..n as usize {
                     if i > 0 {
                         s.push(' ');
@@ -1171,9 +1202,14 @@ impl<'e, 'a> Ev<'e, 'a> {
                         self.st.font_family = Some(s.clone());
                         // Eager resolve of the regular face so a missing
                         // family warns immediately, not at first glyph.
-                        self.resolve_face(s, false, false, false);
+                        let idx = self.fam_index(s);
+                        self.cur_fam = Some(idx);
+                        self.resolve_idx(idx, false, false, false);
                     }
-                    Value::None => self.st.font_family = None,
+                    Value::None => {
+                        self.st.font_family = None;
+                        self.cur_fam = None;
+                    }
                     _ => self.diag(Severity::Warning, "text font expects a string"),
                 },
                 Some(other) => self.diag(

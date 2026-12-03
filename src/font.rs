@@ -160,11 +160,7 @@ const fn ascii_lut(table: &[u16; 224]) -> [u16; 128] {
     let q = table[b'?' as usize - 32];
     let mut i = 0;
     while i < 128 {
-        a[i] = if i >= 32 && i < 127 {
-            table[i - 32]
-        } else {
-            q
-        };
+        a[i] = if i >= 32 && i < 127 { table[i - 32] } else { q };
         i += 1;
     }
     a
@@ -174,6 +170,10 @@ const TIMES_ASCII: [u16; 128] = ascii_lut(&TIMES);
 const TIMES_BOLD_ASCII: [u16; 128] = ascii_lut(&TIMES_BOLD);
 const TIMES_ITALIC_ASCII: [u16; 128] = ascii_lut(&TIMES_ITALIC);
 const TIMES_BI_ASCII: [u16; 128] = ascii_lut(&TIMES_BOLD_ITALIC);
+/// Courier is 600 units wide for every byte, including the controls the
+/// line breaker never asks about. A real LUT lets mono share the integer
+/// word loop instead of counting chars per word.
+const MONO_ASCII: [u16; 128] = [600; 128];
 
 fn is_mono(font: FontId) -> bool {
     matches!(font, FontId::Mono | FontId::MonoBold)
@@ -238,12 +238,25 @@ impl FontMetrics for Afm {
     }
 
     #[inline(always)]
-    fn ascii_units(&self, font: FontId) -> Option<&'static [u16; 128]> {
+    fn ascii_units(&self, font: FontId) -> Option<&[u16; 128]> {
         if is_mono(font) {
-            None
+            Some(&MONO_ASCII)
         } else {
             Some(serif_ascii(font))
         }
+    }
+
+    #[inline(always)]
+    fn char_units(&self, font: FontId, c: char) -> u32 {
+        if is_mono(font) {
+            return 600;
+        }
+        let u = c as u32;
+        if u < 128 {
+            return serif_ascii(font)[u as usize] as u32;
+        }
+        let code = winansi_code(c).unwrap_or(b'?') as usize;
+        serif_table(font)[code - 32] as u32
     }
 
     #[inline(always)]
@@ -297,6 +310,12 @@ impl DbMetrics {
                 .collect(),
         }
     }
+
+    /// Faces loaded for layout, in `FontId::Ext` order. The PDF writer
+    /// embeds from these instead of parsing each font a second time.
+    pub fn into_faces(self) -> Vec<Option<FaceMetrics>> {
+        self.ext
+    }
 }
 
 impl FontMetrics for DbMetrics {
@@ -310,10 +329,36 @@ impl FontMetrics for DbMetrics {
         }
     }
 
-    fn ascii_units(&self, font: FontId) -> Option<&'static [u16; 128]> {
+    fn ascii_units(&self, font: FontId) -> Option<&[u16; 128]> {
         match font {
-            FontId::Ext(_) => None,
+            FontId::Ext(i) => self
+                .ext
+                .get(i as usize)
+                .and_then(|m| m.as_ref())
+                .map(|m| m.ascii_adv()),
             _ => self.base.ascii_units(font),
+        }
+    }
+
+    fn unit_div(&self, font: FontId) -> f64 {
+        match font {
+            FontId::Ext(i) => self
+                .ext
+                .get(i as usize)
+                .and_then(|m| m.as_ref())
+                .map(|m| m.upm.max(1) as f64)
+                .unwrap_or(1000.0),
+            _ => 1000.0,
+        }
+    }
+
+    fn char_units(&self, font: FontId, c: char) -> u32 {
+        match font {
+            FontId::Ext(i) => match self.ext.get(i as usize) {
+                Some(Some(m)) => m.advance_units(c) as u32,
+                _ => self.base.char_units(FontId::Regular, c),
+            },
+            _ => self.base.char_units(font, c),
         }
     }
 
@@ -321,7 +366,11 @@ impl FontMetrics for DbMetrics {
         match font {
             FontId::Ext(i) => match self.ext.get(i as usize) {
                 Some(Some(m)) => {
-                    s.chars().map(|c| m.char_width(c)).sum::<f64>() * size / 1000.0
+                    let mut units = 0u64;
+                    for c in s.chars() {
+                        units += m.advance_units(c) as u64;
+                    }
+                    units as f64 * size / m.upm.max(1) as f64
                 }
                 _ => self.base.str_width(FontId::Regular, size, s),
             },

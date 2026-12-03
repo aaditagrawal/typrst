@@ -483,51 +483,87 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         marker: &mut Option<(String, TextStyle, f64)>,
     ) {
         let bytes = text.as_bytes();
+        // Faces with a LUT sum integer advances (`unit_div` is 1000 for
+        // base-14, unitsPerEm for an embedded face). The font match and
+        // the scale sit outside the byte loop.
+        if let Some(lut) = self.m.ascii_units(style.font) {
+            let scale = style.size / self.m.unit_div(style.font);
+            let space_w = lut[b' ' as usize] as f64 * scale;
+            let mut i = 0;
+            let len = bytes.len();
+            while i < len {
+                let b = bytes[i];
+                // ASCII is the whole hot path: one compare, no helper call.
+                if b < 0x80 && byte_is_ws(b) {
+                    i += 1;
+                    while i < len && bytes[i] < 0x80 && byte_is_ws(bytes[i]) {
+                        i += 1;
+                    }
+                    while i < len && bytes[i] >= 0x80 && byte_is_ws_at(text, i) {
+                        i += text[i..].chars().next().unwrap().len_utf8();
+                    }
+                    note_space(cur, st, space_w);
+                    continue;
+                }
+                if b >= 0x80 && byte_is_ws_at(text, i) {
+                    skip_ws(text, &mut i);
+                    note_space(cur, st, space_w);
+                    continue;
+                }
+                let start = i;
+                let mut units = 0u64;
+                while i < len {
+                    let b = bytes[i];
+                    if b < 0x80 {
+                        if byte_is_ws(b) {
+                            break;
+                        }
+                        units += lut[b as usize] as u64;
+                        i += 1;
+                    } else {
+                        let c = text[i..].chars().next().unwrap();
+                        if c.is_whitespace() {
+                            break;
+                        }
+                        units += self.m.char_units(style.font, c) as u64;
+                        i += c.len_utf8();
+                    }
+                }
+                self.push_word(
+                    text,
+                    start as u32,
+                    i as u32,
+                    style,
+                    units as f64 * scale,
+                    cur,
+                    held,
+                    st,
+                    meta,
+                    g,
+                    marker,
+                );
+            }
+            return;
+        }
         let scale = style.size / 1000.0;
-        let lut = self.m.ascii_units(style.font);
-        let space_w = match lut {
-            Some(t) => t[b' ' as usize] as f64 * scale,
-            None => self.m.char_width(style.font, ' ') * scale,
-        };
+        let space_w = self.m.char_width(style.font, ' ') * scale;
         let mut i = 0;
         while i < bytes.len() {
-            let nws = ws_run(text, i);
-            if nws > 0 {
-                i += nws;
-                // A space before the first committed token stays in the line
-                // (it shifts x) but is not part of the line width. Spaces
-                // after a word stay pending until the next word fits.
-                if !st.has {
-                    if !matches!(cur.last(), Some(Atom::S(_))) {
-                        cur.push(Atom::S(space_w));
-                    }
-                } else if st.pend_n == 0 {
-                    st.pend_w = space_w;
-                    st.pend_n = 1;
-                }
+            if byte_is_ws_at(text, i) {
+                skip_ws(text, &mut i);
+                note_space(cur, st, space_w);
                 continue;
             }
             let start = i;
-            let mut units = 0u32;
-            let mut simple = lut.is_some();
-            while i < bytes.len() && ws_run(text, i) == 0 {
+            while i < bytes.len() && !byte_is_ws_at(text, i) {
                 let b = bytes[i];
                 if b < 0x80 {
-                    if let Some(t) = lut {
-                        units += t[b as usize] as u32;
-                    }
                     i += 1;
                 } else {
-                    let c = text[i..].chars().next().unwrap();
-                    simple = false;
-                    i += c.len_utf8();
+                    i += text[i..].chars().next().unwrap().len_utf8();
                 }
             }
-            let ww = if simple {
-                units as f64 * scale
-            } else {
-                self.m.str_width(style.font, style.size, &text[start..i])
-            };
+            let ww = self.m.str_width(style.font, style.size, &text[start..i]);
             self.push_word(
                 text,
                 start as u32,
@@ -769,29 +805,50 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
     }
 }
 
-/// Length of a whitespace run at `i`, or 0 when `i` is not whitespace.
+/// `text[i..]` starts with whitespace. One byte for ASCII, one scalar otherwise.
 #[inline(always)]
-fn ws_run(text: &str, i: usize) -> usize {
+fn byte_is_ws_at(text: &str, i: usize) -> bool {
     let bytes = text.as_bytes();
-    let mut j = i;
-    while j < bytes.len() {
-        let b = bytes[j];
-        if b < 0x80 {
-            if byte_is_ws(b) {
-                j += 1;
-            } else {
-                break;
-            }
+    if i >= bytes.len() {
+        return false;
+    }
+    let b = bytes[i];
+    if b < 0x80 {
+        byte_is_ws(b)
+    } else {
+        text[i..]
+            .chars()
+            .next()
+            .map(|c| c.is_whitespace())
+            .unwrap_or(false)
+    }
+}
+
+/// Consume one whitespace run. A run becomes a single break opportunity.
+#[inline(always)]
+fn skip_ws(text: &str, i: &mut usize) {
+    let bytes = text.as_bytes();
+    while *i < bytes.len() && byte_is_ws_at(text, *i) {
+        if bytes[*i] < 0x80 {
+            *i += 1;
         } else {
-            let c = text[j..].chars().next().unwrap();
-            if c.is_whitespace() {
-                j += c.len_utf8();
-            } else {
-                break;
-            }
+            *i += text[*i..].chars().next().unwrap().len_utf8();
         }
     }
-    j - i
+}
+
+/// Record one space. Leading spaces shift x but stay out of the line width;
+/// a space after a word waits until the next word is known to fit.
+#[inline(always)]
+fn note_space<'a>(cur: &mut Vec<Atom<'a>>, st: &mut St, space_w: f64) {
+    if !st.has {
+        if !matches!(cur.last(), Some(Atom::S(_))) {
+            cur.push(Atom::S(space_w));
+        }
+    } else if st.pend_n == 0 {
+        st.pend_w = space_w;
+        st.pend_n = 1;
+    }
 }
 
 /// Emit one line of atoms. Same-style words separated by a single source
@@ -976,7 +1033,7 @@ fn push_text_lut<'a, M: FontMetrics>(
     lut: &[u16; 128],
     m: &M,
 ) {
-    let scale = st.size / 1000.0;
+    let scale = st.size / m.unit_div(st.font);
     let space_w = lut[b' ' as usize] as f64 * scale;
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -996,32 +1053,26 @@ fn push_text_lut<'a, M: FontMetrics>(
             }
         }
         let start = i;
-        let mut units = 0u32;
-        let mut simple = true;
+        let mut units = 0u64;
         while i < bytes.len() {
             let b = bytes[i];
             if b < 0x80 {
                 if byte_is_ws(b) {
                     break;
                 }
-                units += lut[b as usize] as u32;
+                units += lut[b as usize] as u64;
                 i += 1;
             } else {
                 let c = text[i..].chars().next().unwrap();
                 if c.is_whitespace() {
                     break;
                 }
-                simple = false;
+                units += m.char_units(st.font, c) as u64;
                 i += c.len_utf8();
             }
         }
         let w = &text[start..i];
-        let width = if simple {
-            units as f64 * scale
-        } else {
-            m.str_width(st.font, st.size, w)
-        };
-        toks.push(Tok::W(w, st, width));
+        toks.push(Tok::W(w, st, units as f64 * scale));
     }
 }
 

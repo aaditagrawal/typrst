@@ -10,6 +10,8 @@
 //! embedding.
 use crate::ir::{FaceRegistry, FontId, FontUse};
 use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::{env, fs, thread};
@@ -365,12 +367,10 @@ fn scan(roots: &[PathBuf]) -> (Vec<FaceEntry>, Vec<DirFp>) {
                             }
                             drop(w);
                         } else if is_font_file(&p) {
-                            if let Ok(d) = fs::read(&p) {
-                                let mut v = Vec::new();
-                                parse_font(&p, &d, &mut v);
-                                if !v.is_empty() {
-                                    faces.lock().unwrap().extend(v);
-                                }
+                            let mut v = Vec::new();
+                            classify_path(&p, &mut v);
+                            if !v.is_empty() {
+                                faces.lock().unwrap().extend(v);
                             }
                         }
                     }
@@ -379,9 +379,133 @@ fn scan(roots: &[PathBuf]) -> (Vec<FaceEntry>, Vec<DirFp>) {
             });
         }
     });
-    let faces = faces.lock().unwrap().clone();
-    let fps = fps.lock().unwrap().clone();
+    let faces = Arc::try_unwrap(faces)
+        .unwrap_or_else(|_| unreachable!("scan threads have joined"))
+        .into_inner()
+        .unwrap_or_else(|_| unreachable!("faces lock poisoned"));
+    let fps = Arc::try_unwrap(fps)
+        .unwrap_or_else(|_| unreachable!("scan threads have joined"))
+        .into_inner()
+        .unwrap_or_else(|_| unreachable!("fps lock poisoned"));
     (faces, fps)
+}
+
+// ---------- sparse sfnt reads ----------
+
+const CLASSIFY_TAGS: &[&[u8; 4]] = &[b"name", b"OS/2", b"head", b"hhea", b"post"];
+const METRIC_TAGS: &[&[u8; 4]] = &[b"head", b"hhea", b"hmtx", b"maxp", b"post", b"cmap"];
+
+/// Byte offset of face `ttc_index`'s offset table. Table offsets inside a
+/// collection are still file-absolute; this is only where the directory lives.
+fn face_file_offset(file: &File, ttc_index: u32) -> Option<u64> {
+    let mut hdr = [0u8; 12];
+    file.read_exact_at(&mut hdr, 0).ok()?;
+    if &hdr[0..4] == b"ttcf" {
+        let n = u32::from_be_bytes(hdr[8..12].try_into().ok()?);
+        if ttc_index >= n {
+            return None;
+        }
+        let mut b = [0u8; 4];
+        file.read_exact_at(&mut b, 12 + 4 * ttc_index as u64).ok()?;
+        Some(u32::from_be_bytes(b) as u64)
+    } else if ttc_index == 0 {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// Repack `tags` of the face whose directory is at `base` into a standalone
+/// sfnt. Missing or unreadable tables are omitted; `parse_face` /
+/// `metrics_from_slice` then see the same bytes they would in a full read.
+fn subset_face(file: &File, base: u64, tags: &[&[u8; 4]]) -> Option<Vec<u8>> {
+    let mut hdr = [0u8; 12];
+    file.read_exact_at(&mut hdr, base).ok()?;
+    let version = u32::from_be_bytes(hdr[0..4].try_into().ok()?);
+    if !matches!(version, 0x00010000 | 0x74727565 | 0x4F54544F) {
+        return None;
+    }
+    let n = u16::from_be_bytes(hdr[4..6].try_into().ok()?) as usize;
+    if n == 0 || n > 512 {
+        return None;
+    }
+    let mut dir = vec![0u8; 16 * n];
+    file.read_exact_at(&mut dir, base + 12).ok()?;
+
+    struct Tab {
+        tag: [u8; 4],
+        data: Vec<u8>,
+    }
+    let mut found: Vec<Tab> = Vec::with_capacity(tags.len());
+    for i in 0..n {
+        let r = 16 * i;
+        let tag: [u8; 4] = dir[r..r + 4].try_into().ok()?;
+        if !tags.iter().any(|t| *t == &tag) {
+            continue;
+        }
+        let off = u32::from_be_bytes(dir[r + 8..r + 12].try_into().ok()?);
+        let len = u32::from_be_bytes(dir[r + 12..r + 16].try_into().ok()?) as usize;
+        // A single table larger than this is an outline or bitmap we did
+        // not ask for; skip it rather than failing the face.
+        if len > 32 * 1024 * 1024 {
+            continue;
+        }
+        let mut data = vec![0u8; len];
+        if len > 0 && file.read_exact_at(&mut data, off as u64).is_err() {
+            continue;
+        }
+        found.push(Tab { tag, data });
+    }
+    if found.is_empty() {
+        return None;
+    }
+    let nout = found.len();
+    let mut out =
+        Vec::with_capacity(12 + 16 * nout + found.iter().map(|t| t.data.len()).sum::<usize>());
+    out.extend(version.to_be_bytes());
+    out.extend((nout as u16).to_be_bytes());
+    out.extend([0u8; 6]); // searchRange / entrySelector / rangeShift: unused
+    let dir_at = out.len();
+    out.resize(dir_at + 16 * nout, 0);
+    for (i, tab) in found.iter().enumerate() {
+        let at = out.len() as u32;
+        let len = tab.data.len() as u32;
+        out.extend_from_slice(&tab.data);
+        let r = dir_at + 16 * i;
+        out[r..r + 4].copy_from_slice(&tab.tag);
+        out[r + 8..r + 12].copy_from_slice(&at.to_be_bytes());
+        out[r + 12..r + 16].copy_from_slice(&len.to_be_bytes());
+    }
+    Some(out)
+}
+
+/// Classify every face in `path` without reading glyph outlines.
+fn classify_path(path: &Path, out: &mut Vec<FaceEntry>) {
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    let mut hdr = [0u8; 12];
+    if file.read_exact_at(&mut hdr, 0).is_err() {
+        return;
+    }
+    if &hdr[0..4] == b"ttcf" {
+        let n = u32::from_be_bytes(hdr[8..12].try_into().unwrap_or([0; 4])).min(64);
+        for i in 0..n {
+            let Some(off) = face_file_offset(&file, i) else {
+                continue;
+            };
+            let Some(buf) = subset_face(&file, off, CLASSIFY_TAGS) else {
+                continue;
+            };
+            if let Some(e) = parse_face(&buf, 0, path, i) {
+                out.push(e);
+            }
+        }
+    } else if let Some(buf) = subset_face(&file, 0, CLASSIFY_TAGS) {
+        if let Some(e) = parse_face(&buf, 0, path, 0) {
+            out.push(e);
+        }
+    }
 }
 
 // ---------- disk cache ----------
@@ -744,6 +868,7 @@ impl FaceRegistry for Registry<'_> {
 
 /// Glyph mapping and advances for one discovered face, used for layout
 /// (`DbMetrics`) and for the PDF `/Widths` array.
+#[derive(Clone)]
 pub struct FaceMetrics {
     pub upm: u16,
     pub ascent: i16,  // hhea ascent, font units
@@ -751,6 +876,10 @@ pub struct FaceMetrics {
     pub bbox: [i16; 4],
     pub italic_angle: i32, // post.italicAngle, 16.16 fixed
     widths: Vec<u16>,      // hmtx advances, numGlyphs entries
+    /// Raw hmtx advance for U+0000..U+007F, with the same `.notdef`/`?`
+    /// fallback as [`char_width`](Self::char_width). Layout sums these
+    /// and divides by `upm` once per word.
+    ascii_adv: [u16; 128],
     cmap4: Option<Vec<u8>>,
     cmap12: Option<Vec<u8>>,
 }
@@ -773,20 +902,38 @@ impl FaceMetrics {
         0
     }
 
-    /// Advance of `c` in 1/1000 em. Unmapped chars use '?' like the
-    /// base-14 tables; a missing '?' falls back to .notdef, then 500.
-    pub fn char_width(&self, c: char) -> f64 {
+    /// hmtx advance of `c` in font units. Unmapped chars use '?'; a
+    /// missing '?' falls back to .notdef, then 500.
+    fn advance_of(&self, c: char) -> u16 {
         let mut g = self.glyph(c);
         if g == 0 && c != '?' {
             g = self.glyph('?');
         }
-        let w = self
-            .widths
+        self.widths
             .get(g as usize)
             .or(self.widths.first())
             .copied()
-            .unwrap_or(500);
-        w as f64 * 1000.0 / self.upm.max(1) as f64
+            .unwrap_or(500)
+    }
+
+    /// Advance in font units. ASCII hits the table filled at load time.
+    pub(crate) fn advance_units(&self, c: char) -> u16 {
+        let u = c as u32;
+        if u < 128 {
+            self.ascii_adv[u as usize]
+        } else {
+            self.advance_of(c)
+        }
+    }
+
+    pub(crate) fn ascii_adv(&self) -> &[u16; 128] {
+        &self.ascii_adv
+    }
+
+    /// Advance of `c` in 1/1000 em. Unmapped chars use '?' like the
+    /// base-14 tables; a missing '?' falls back to .notdef, then 500.
+    pub fn char_width(&self, c: char) -> f64 {
+        self.advance_units(c) as f64 * 1000.0 / self.upm.max(1) as f64
     }
 
     /// Typographic ascent in 1/1000 em.
@@ -873,10 +1020,24 @@ fn cmap12_lookup(t: &[u8], c: u32) -> u32 {
 }
 
 /// Parse cmap (fmt 4 + 12), hmtx, hhea, head, maxp, post for one face.
+/// The file is not slurped: only those tables are read. Glyph outlines
+/// stay on disk, which is most of a CJK or emoji font.
 pub fn load_metrics(path: &Path, ttc_index: u32) -> Option<FaceMetrics> {
-    let d = fs::read(path).ok()?;
-    let base = face_base(&d, ttc_index)?;
-    if !is_sfnt(&d, base) {
+    let file = File::open(path).ok()?;
+    let base_off = face_file_offset(&file, ttc_index)?;
+    let d = subset_face(&file, base_off, METRIC_TAGS)?;
+    metrics_from_slice(&d, 0)
+}
+
+/// Metrics from an sfnt (or ttc) already in memory. The PDF writer uses
+/// this so embedding does not read the file a second time.
+pub(crate) fn metrics_of(d: &[u8], ttc_index: u32) -> Option<FaceMetrics> {
+    let base = face_base(d, ttc_index)?;
+    metrics_from_slice(d, base)
+}
+
+fn metrics_from_slice(d: &[u8], base: usize) -> Option<FaceMetrics> {
+    if !is_sfnt(d, base) {
         return None;
     }
     let head = table(&d, base, b"head")?;
@@ -940,16 +1101,21 @@ pub fn load_metrics(path: &Path, ttc_index: u32) -> Option<FaceMetrics> {
             }
         }
     }
-    Some(FaceMetrics {
+    let mut face = FaceMetrics {
         upm,
         ascent: i16be(hhea, 4)?,
         descent: i16be(hhea, 6)?,
         bbox,
         italic_angle,
         widths,
+        ascii_adv: [0; 128],
         cmap4: c4,
         cmap12: c12,
-    })
+    };
+    for i in 0..128 {
+        face.ascii_adv[i] = face.advance_of(char::from_u32(i as u32).unwrap());
+    }
+    Some(face)
 }
 
 // ---------- tests ----------
@@ -1255,6 +1421,75 @@ mod tests {
         fs::write(&cp, b"garbage").unwrap();
         assert!(read_cache(&cp, &roots).is_none());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn subset_matches_full_read() {
+        let dir = env::temp_dir().join(format!("typrst-subset-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("synth.ttf");
+        let bytes = ttf("Test Family", "Bold", "TestFam-Bold", 700, false, true);
+        fs::write(&p, &bytes).unwrap();
+        let mut full = Vec::new();
+        parse_font(&p, &bytes, &mut full);
+        let mut sparse = Vec::new();
+        classify_path(&p, &mut sparse);
+        assert_eq!(full.len(), sparse.len());
+        assert_eq!(full[0].family, sparse[0].family);
+        assert_eq!(full[0].subfamily, sparse[0].subfamily);
+        assert_eq!(full[0].postscript_name, sparse[0].postscript_name);
+        assert_eq!(full[0].weight, sparse[0].weight);
+        assert_eq!(full[0].italic, sparse[0].italic);
+        assert_eq!(full[0].monospace, sparse[0].monospace);
+        assert_eq!(full[0].upm, sparse[0].upm);
+        assert_eq!(
+            (full[0].ascent, full[0].descent),
+            (sparse[0].ascent, sparse[0].descent)
+        );
+        let m = load_metrics(&p, 0).unwrap();
+        let m2 = metrics_from_slice(&bytes, 0).unwrap();
+        assert_eq!(m.char_width('A'), m2.char_width('A'));
+        assert_eq!(m.char_width('?'), m2.char_width('?'));
+        assert_eq!(m.ascii_adv(), m2.ascii_adv());
+        assert_eq!(m.glyph('A'), 1);
+        fs::remove_dir_all(&dir).ok();
+
+        // A real face, when the system has one: sparse classify agrees
+        // with a full-file parse, and metrics agree on a few scalars.
+        let real = Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+        if real.exists() {
+            let d = fs::read(real).unwrap();
+            let mut a = Vec::new();
+            parse_font(real, &d, &mut a);
+            let mut b = Vec::new();
+            classify_path(real, &mut b);
+            assert_eq!(a.len(), b.len());
+            assert_eq!(a[0].family, b[0].family);
+            assert_eq!(a[0].postscript_name, b[0].postscript_name);
+            assert_eq!(a[0].weight, b[0].weight);
+            assert_eq!(a[0].italic, b[0].italic);
+            let mf = metrics_from_slice(&d, 0).unwrap();
+            let ms = load_metrics(real, 0).unwrap();
+            for c in [' ', 'A', 'e', 'é', '—'] {
+                assert_eq!(mf.char_width(c), ms.char_width(c), "{c}");
+            }
+            assert_eq!(mf.upm, ms.upm);
+        }
+        let ttc = Path::new("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc");
+        if ttc.exists() {
+            let d = fs::read(ttc).unwrap();
+            let mut a = Vec::new();
+            parse_font(ttc, &d, &mut a);
+            let mut b = Vec::new();
+            classify_path(ttc, &mut b);
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert_eq!(x.family, y.family);
+                assert_eq!(x.postscript_name, y.postscript_name);
+                assert_eq!(x.ttc_index, y.ttc_index);
+                assert_eq!(x.weight, y.weight);
+            }
+        }
     }
 
     #[test]
