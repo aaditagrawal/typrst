@@ -93,12 +93,27 @@ parallel index + disk cache makes the same work ~1 ms warm, deferred
 entirely when a document only uses base-14 fonts, so its wall clock is
 nearly all exec + I/O overhead: the ~1.5–2 ms macOS process floor.
 
+**Big documents.** `python3 scripts/bench.py --big` prints the same
+in-process stages for inputs past `fixtures/large.typ`, and times a cold
+and warm `typrst fonts` against a private cache directory:
+
+- `big-prose.typ` — `large.typ` repeated to about 1.2 MB (parse, line
+  breaking, and PDF text ops at that size)
+- `big-lorem.typ` — a 20-iteration `#for` of `#lorem(4000)` plus a list,
+  a raw block, and a table, so the source is tiny and the laid-out
+  document is not
+- `big-font.typ` — the prose document at about 0.6 MB with
+  `#set text(font: "DejaVu Sans")`, when that file is installed. Layout
+  then uses the face's cmap and hmtx, and the PDF embeds the font. The
+  file is skipped when DejaVu Sans is not on the machine.
+
 <details>
 <summary>Exact commands</summary>
 
 ```sh
 cargo build --release
 python3 scripts/bench.py 20            # wall-clock table (typst must be on PATH)
+python3 scripts/bench.py --big         # big-document stages + font index
 ./target/release/typrst bench fixtures/large.typ -n 50   # in-process stages
 ./target/release/typrst build fixtures/small.typ -o /tmp/s.pdf --timing
 ./target/release/typrst fonts -v       # the parallel font index

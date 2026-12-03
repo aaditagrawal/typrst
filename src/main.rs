@@ -123,11 +123,15 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let t_eval = t.elapsed();
 
     let t = Instant::now();
-    let pages = layout_doc(&doc);
+    let (pages, faces) = layout_doc(&doc);
     let t_layout = t.elapsed();
 
     let t = Instant::now();
-    let pdf_bytes = pdf::write_pdf(&pages, &doc.fonts);
+    let pdf_bytes = if faces.is_empty() {
+        pdf::write_pdf(&pages, &doc.fonts)
+    } else {
+        pdf::write_pdf_faces(&pages, &doc.fonts, &faces)
+    };
     let t_pdf = t.elapsed();
 
     let t = Instant::now();
@@ -172,12 +176,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
 
 /// Base-14 documents skip `DbMetrics` so the line breaker monomorphizes
 /// straight onto the AFM tables. Embedded faces still go through the db.
-fn layout_doc(doc: &ir::Document) -> Vec<ir::Page> {
+fn layout_doc(doc: &ir::Document) -> (Vec<ir::Page>, Vec<Option<fontdb::FaceMetrics>>) {
     if doc.fonts.is_empty() {
-        layout::layout(doc, &font::Afm)
+        (layout::layout(doc, &font::Afm), Vec::new())
     } else {
         let metrics = font::DbMetrics::new(&doc.fonts);
-        layout::layout(doc, &metrics)
+        let pages = layout::layout(doc, &metrics);
+        (pages, metrics.into_faces())
     }
 }
 
@@ -222,10 +227,14 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         doc.fonts = fonts;
         eval_ts.push(t.elapsed());
         let t = Instant::now();
-        let pages = layout_doc(&doc);
+        let (pages, faces) = layout_doc(&doc);
         layout_ts.push(t.elapsed());
         let t = Instant::now();
-        let bytes = pdf::write_pdf(&pages, &doc.fonts);
+        let bytes = if faces.is_empty() {
+            pdf::write_pdf(&pages, &doc.fonts)
+        } else {
+            pdf::write_pdf_faces(&pages, &doc.fonts, &faces)
+        };
         pdf_ts.push(t.elapsed());
         std::hint::black_box(bytes);
     }

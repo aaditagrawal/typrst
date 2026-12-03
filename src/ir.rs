@@ -384,8 +384,8 @@ pub struct Document {
 // ------------------- Display list (layout output) -------------------
 
 /// Short runs (a styled word, a list marker) stay inside the draw item.
-/// Longer lines spill to one heap string. Avoids a malloc per word, which
-/// is where line placement was spending its time.
+/// A wrapped line is longer than this and spills to one heap string, which
+/// is cheaper than carrying a hundred-byte buffer in every draw item.
 const INLINE_CAP: usize = 23;
 
 #[derive(Clone)]
@@ -538,12 +538,24 @@ pub trait FontMetrics {
     /// Width of a Unicode scalar in 1/1000 em for `font`.
     fn char_width(&self, font: FontId, c: char) -> f64;
 
-    /// Byte LUT of AFM units for `0..128`, if this face has one.
-    /// The line breaker uses it to turn a word's width into a few adds
-    /// with the font match hoisted out of the byte loop. `None` falls
-    /// back to [`char_width`](Self::char_width).
-    fn ascii_units(&self, _font: FontId) -> Option<&'static [u16; 128]> {
+    /// Byte LUT of width units for `0..128`, if this face has one.
+    /// The line breaker sums the table and scales by `size / unit_div`.
+    /// `None` falls back to [`char_width`](Self::char_width).
+    fn ascii_units(&self, _font: FontId) -> Option<&[u16; 128]> {
         None
+    }
+
+    /// Divisor for [`ascii_units`](Self::ascii_units) and
+    /// [`char_units`](Self::char_units). Width in pt is
+    /// `units * size / unit_div`. Base-14 tables are 1/1000 em;
+    /// an embedded face uses its `unitsPerEm` so the sum stays exact.
+    fn unit_div(&self, _font: FontId) -> f64 {
+        1000.0
+    }
+
+    /// Width of one scalar in the same units as [`ascii_units`](Self::ascii_units).
+    fn char_units(&self, font: FontId, c: char) -> u32 {
+        self.char_width(font, c) as u32
     }
 
     /// Width of a string rendered at `size` pt, in points.

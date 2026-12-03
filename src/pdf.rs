@@ -9,6 +9,22 @@ use crate::ir::{DrawItem, FontId, FontUse, Page};
 use std::io::Write;
 use std::path::Path;
 
+/// One xref row: 10-digit offset, ` 00000 n \n`. Wider than 10 digits
+/// (a multi-gigabyte file) falls back to formatting.
+fn push_xref_entry(out: &mut Vec<u8>, off: usize) {
+    let mut buf = *b"0000000000 00000 n \n";
+    let mut n = off;
+    for i in (0..10).rev() {
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if n == 0 {
+        out.extend_from_slice(&buf);
+    } else {
+        writeln!(out, "{off:010} 00000 n ").unwrap();
+    }
+}
+
 fn push_uint(out: &mut Vec<u8>, mut n: u64) {
     let mut buf = [0u8; 20];
     let mut i = buf.len();
@@ -345,23 +361,6 @@ pub fn extract_ttc_face(path: &Path, idx: u32) -> Option<Vec<u8>> {
     extract_ttc(&std::fs::read(path).ok()?, idx)
 }
 
-/// Raw embeddable font bytes for a `FontUse` (repacks ttc members).
-/// CFF/'OTTO' faces are rejected — they need /FontFile3 we don't emit.
-fn font_data(fu: &FontUse) -> Option<Vec<u8>> {
-    let d = std::fs::read(&fu.path).ok()?;
-    let out = if d.get(0..4) == Some(b"ttcf") {
-        extract_ttc(&d, fu.ttc_index)?
-    } else if fu.ttc_index == 0 {
-        d
-    } else {
-        return None;
-    };
-    if out.get(0..4) == Some(b"OTTO") {
-        return None;
-    }
-    Some(out)
-}
-
 /// How each used face reaches the PDF.
 enum Plan {
     /// Base-14 reference — also the graceful fallback for failed embeds.
@@ -374,17 +373,52 @@ enum Plan {
     },
 }
 
-fn plan_for(font: FontId, fonts: &[FontUse]) -> Plan {
+fn plan_for(font: FontId, fonts: &[FontUse], faces: Option<&[Option<FaceMetrics>]>) -> Plan {
     let FontId::Ext(i) = font else {
         return Plan::Base(base14_name(font));
     };
     let Some(fu) = fonts.get(i as usize) else {
         return Plan::Base("Times-Roman");
     };
-    let (Some(data), Some(m)) = (font_data(fu), fontdb::load_metrics(&fu.path, fu.ttc_index))
-    else {
+    // When layout passed its metrics, a None slot means that load failed
+    // and the page was measured with Times. Reparsing the file here can
+    // succeed and embed a face with different widths. Parse only when the
+    // caller did not supply metrics at all.
+    let supplied = if let Some(fs) = faces {
+        match fs.get(i as usize) {
+            Some(Some(m)) => Some(m.clone()),
+            _ => return Plan::Base("Times-Roman"),
+        }
+    } else {
+        None
+    };
+    // Embedding still needs the bytes. CFF/'OTTO' faces need /FontFile3,
+    // which we don't emit.
+    let Some(raw) = std::fs::read(&fu.path).ok() else {
         return Plan::Base("Times-Roman");
     };
+    let m = match supplied {
+        Some(m) => m,
+        None => {
+            let Some(m) = fontdb::metrics_of(&raw, fu.ttc_index) else {
+                return Plan::Base("Times-Roman");
+            };
+            m
+        }
+    };
+    let data = if raw.get(0..4) == Some(b"ttcf") {
+        let Some(d) = extract_ttc(&raw, fu.ttc_index) else {
+            return Plan::Base("Times-Roman");
+        };
+        d
+    } else if fu.ttc_index == 0 {
+        raw
+    } else {
+        return Plan::Base("Times-Roman");
+    };
+    if data.get(0..4) == Some(b"OTTO") {
+        return Plan::Base("Times-Roman");
+    }
     Plan::Ext {
         name: ps_name(&fu.postscript_name),
         data,
@@ -458,9 +492,26 @@ fn fnum(map: &FMap, f: FontId) -> u64 {
 }
 
 pub fn write_pdf(pages: &[Page], fonts: &[FontUse]) -> Vec<u8> {
+    write_pdf_inner(pages, fonts, None)
+}
+
+/// `faces[i]` is the metrics layout already loaded for `FontId::Ext(i)`.
+pub(crate) fn write_pdf_faces(
+    pages: &[Page],
+    fonts: &[FontUse],
+    faces: &[Option<FaceMetrics>],
+) -> Vec<u8> {
+    write_pdf_inner(pages, fonts, Some(faces))
+}
+
+fn write_pdf_inner(
+    pages: &[Page],
+    fonts: &[FontUse],
+    faces: Option<&[Option<FaceMetrics>]>,
+) -> Vec<u8> {
     let used = used_fonts(pages);
     let fmap = font_map(&used);
-    let plans: Vec<Plan> = used.iter().map(|f| plan_for(*f, fonts)).collect();
+    let plans: Vec<Plan> = used.iter().map(|f| plan_for(*f, fonts, faces)).collect();
 
     // Object ids: base faces take 1 object; embedded faces take 3
     // (font dict, descriptor, font file stream).
@@ -488,7 +539,8 @@ pub fn write_pdf(pages: &[Page], fonts: &[FontUse]) -> Vec<u8> {
     begin(&mut out, 2);
     write!(out, "<< /Type /Pages /Count {} /Kids [", pages.len()).unwrap();
     for i in 0..pages.len() {
-        write!(out, "{} 0 R ", 3 + 2 * i).unwrap();
+        push_uint(&mut out, (3 + 2 * i) as u64);
+        out.extend_from_slice(b" 0 R ");
     }
     out.extend_from_slice(b"] >>\nendobj\n");
 
@@ -614,7 +666,7 @@ pub fn write_pdf(pages: &[Page], fonts: &[FontUse]) -> Vec<u8> {
     writeln!(out, "xref\n0 {}", nobj + 1).unwrap();
     out.extend_from_slice(b"0000000000 65535 f \n");
     for n in 1..=nobj {
-        writeln!(out, "{:010} 00000 n ", offsets[n]).unwrap();
+        push_xref_entry(&mut out, offsets[n]);
     }
     writeln!(
         out,
@@ -835,6 +887,50 @@ mod tests {
         let pdf = write_pdf(&pages, &fonts);
         assert!(has(&pdf, b"/BaseFont /Times-Roman "));
         assert!(!has(&pdf, b"/FontFile2"));
+    }
+
+    #[test]
+    fn layout_metric_miss_is_not_reparsed() {
+        let dir = std::env::temp_dir().join(format!("typrst-pdf-miss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("synth.ttf");
+        std::fs::write(
+            &p,
+            synth_ttf(&synth_tables(
+                "Test Family",
+                "Bold",
+                "TestFam-Bold",
+                700,
+                false,
+                true,
+            )),
+        )
+        .unwrap();
+        let fonts = vec![FontUse {
+            postscript_name: "TestFam-Bold".into(),
+            family: "Test Family".into(),
+            path: p,
+            ttc_index: 0,
+        }];
+        let pages = vec![Page {
+            width: 100.0,
+            height: 200.0,
+            items: vec![DrawItem::Text {
+                x: 10.0,
+                y: 20.0,
+                font: FontId::Ext(0),
+                size: 12.0,
+                text: "A".into(),
+            }],
+        }];
+        // Layout already fell back. The file is a valid TrueType face;
+        // reparsing it would embed different widths than the page used.
+        let pdf = write_pdf_faces(&pages, &fonts, &[None]);
+        assert!(has(&pdf, b"/BaseFont /Times-Roman "));
+        assert!(!has(&pdf, b"/FontFile2"));
+        let embedded = write_pdf(&pages, &fonts);
+        assert!(has(&embedded, b"/FontFile2"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
