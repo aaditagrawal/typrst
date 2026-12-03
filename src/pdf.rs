@@ -380,17 +380,31 @@ fn plan_for(font: FontId, fonts: &[FontUse], faces: Option<&[Option<FaceMetrics>
     let Some(fu) = fonts.get(i as usize) else {
         return Plan::Base("Times-Roman");
     };
-    // Layout already parsed cmap/hmtx. Embedding still needs the bytes.
-    // CFF/'OTTO' faces need /FontFile3, which we don't emit.
+    // When layout passed its metrics, a None slot means that load failed
+    // and the page was measured with Times. Reparsing the file here can
+    // succeed and embed a face with different widths. Parse only when the
+    // caller did not supply metrics at all.
+    let supplied = if let Some(fs) = faces {
+        match fs.get(i as usize) {
+            Some(Some(m)) => Some(m.clone()),
+            _ => return Plan::Base("Times-Roman"),
+        }
+    } else {
+        None
+    };
+    // Embedding still needs the bytes. CFF/'OTTO' faces need /FontFile3,
+    // which we don't emit.
     let Some(raw) = std::fs::read(&fu.path).ok() else {
         return Plan::Base("Times-Roman");
     };
-    let Some(m) = faces
-        .and_then(|fs| fs.get(i as usize))
-        .and_then(|m| m.clone())
-        .or_else(|| fontdb::metrics_of(&raw, fu.ttc_index))
-    else {
-        return Plan::Base("Times-Roman");
+    let m = match supplied {
+        Some(m) => m,
+        None => {
+            let Some(m) = fontdb::metrics_of(&raw, fu.ttc_index) else {
+                return Plan::Base("Times-Roman");
+            };
+            m
+        }
     };
     let data = if raw.get(0..4) == Some(b"ttcf") {
         let Some(d) = extract_ttc(&raw, fu.ttc_index) else {
@@ -873,6 +887,50 @@ mod tests {
         let pdf = write_pdf(&pages, &fonts);
         assert!(has(&pdf, b"/BaseFont /Times-Roman "));
         assert!(!has(&pdf, b"/FontFile2"));
+    }
+
+    #[test]
+    fn layout_metric_miss_is_not_reparsed() {
+        let dir = std::env::temp_dir().join(format!("typrst-pdf-miss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("synth.ttf");
+        std::fs::write(
+            &p,
+            synth_ttf(&synth_tables(
+                "Test Family",
+                "Bold",
+                "TestFam-Bold",
+                700,
+                false,
+                true,
+            )),
+        )
+        .unwrap();
+        let fonts = vec![FontUse {
+            postscript_name: "TestFam-Bold".into(),
+            family: "Test Family".into(),
+            path: p,
+            ttc_index: 0,
+        }];
+        let pages = vec![Page {
+            width: 100.0,
+            height: 200.0,
+            items: vec![DrawItem::Text {
+                x: 10.0,
+                y: 20.0,
+                font: FontId::Ext(0),
+                size: 12.0,
+                text: "A".into(),
+            }],
+        }];
+        // Layout already fell back. The file is a valid TrueType face;
+        // reparsing it would embed different widths than the page used.
+        let pdf = write_pdf_faces(&pages, &fonts, &[None]);
+        assert!(has(&pdf, b"/BaseFont /Times-Roman "));
+        assert!(!has(&pdf, b"/FontFile2"));
+        let embedded = write_pdf(&pages, &fonts);
+        assert!(has(&embedded, b"/FontFile2"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -395,6 +395,12 @@ fn scan(roots: &[PathBuf]) -> (Vec<FaceEntry>, Vec<DirFp>) {
 const CLASSIFY_TAGS: &[&[u8; 4]] = &[b"name", b"OS/2", b"head", b"hhea", b"post"];
 const METRIC_TAGS: &[&[u8; 4]] = &[b"head", b"hhea", b"hmtx", b"maxp", b"post", b"cmap"];
 
+/// A table larger than this is not copied. Glyph outlines are never
+/// requested; a `cmap` this large fails the load instead of being
+/// omitted, because the metrics parser treats a missing cmap as
+/// “every character is .notdef”.
+const MAX_TABLE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Byte offset of face `ttc_index`'s offset table. Table offsets inside a
 /// collection are still file-absolute; this is only where the directory lives.
 fn face_file_offset(file: &File, ttc_index: u32) -> Option<u64> {
@@ -416,8 +422,12 @@ fn face_file_offset(file: &File, ttc_index: u32) -> Option<u64> {
 }
 
 /// Repack `tags` of the face whose directory is at `base` into a standalone
-/// sfnt. Missing or unreadable tables are omitted; `parse_face` /
-/// `metrics_from_slice` then see the same bytes they would in a full read.
+/// sfnt. The first record of each tag wins, matching `table`. Later copies
+/// are ignored before their bytes are read. A missing tag is omitted. A
+/// `cmap` that is present but too large or unreadable fails the subset:
+/// dropping it would publish `.notdef` advances for a file that still has
+/// the map. Other refused tags are omitted; `head`/`hhea`/`hmtx`/`maxp`
+/// are required by the metrics parser, so omitting one fails the load.
 fn subset_face(file: &File, base: u64, tags: &[&[u8; 4]]) -> Option<Vec<u8>> {
     let mut hdr = [0u8; 12];
     file.read_exact_at(&mut hdr, base).ok()?;
@@ -443,15 +453,22 @@ fn subset_face(file: &File, base: u64, tags: &[&[u8; 4]]) -> Option<Vec<u8>> {
         if !tags.iter().any(|t| *t == &tag) {
             continue;
         }
+        if found.iter().any(|t| t.tag == tag) {
+            continue;
+        }
         let off = u32::from_be_bytes(dir[r + 8..r + 12].try_into().ok()?);
         let len = u32::from_be_bytes(dir[r + 12..r + 16].try_into().ok()?) as usize;
-        // A single table larger than this is an outline or bitmap we did
-        // not ask for; skip it rather than failing the face.
-        if len > 32 * 1024 * 1024 {
+        if len > MAX_TABLE_BYTES {
+            if &tag == b"cmap" {
+                return None;
+            }
             continue;
         }
         let mut data = vec![0u8; len];
         if len > 0 && file.read_exact_at(&mut data, off as u64).is_err() {
+            if &tag == b"cmap" {
+                return None;
+            }
             continue;
         }
         found.push(Tab { tag, data });
@@ -1420,6 +1437,61 @@ mod tests {
         // Corrupt -> invalid.
         fs::write(&cp, b"garbage").unwrap();
         assert!(read_cache(&cp, &roots).is_none());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Set the length of the `nth` directory record with `tag`.
+    fn patch_nth_len(buf: &mut [u8], tag: &[u8; 4], nth: usize, len: u32) -> bool {
+        let n = u16::from_be_bytes(buf[4..6].try_into().unwrap()) as usize;
+        let mut seen = 0;
+        for i in 0..n {
+            let r = 12 + 16 * i;
+            if buf.get(r..r + 4) == Some(&tag[..]) {
+                if seen == nth {
+                    buf[r + 12..r + 16].copy_from_slice(&len.to_be_bytes());
+                    return true;
+                }
+                seen += 1;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn subset_keeps_first_tag_and_rejects_a_huge_cmap() {
+        let dir = env::temp_dir().join(format!("typrst-subset-dup-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // The second cmap claims 32 MiB + 1. It is ignored before that
+        // buffer is allocated; 'A' still comes from the first cmap.
+        let mut tables = synth_tables("Dup", "Regular", "Dup-Regular", 400, false, false);
+        tables.push((b"cmap", vec![0]));
+        let mut dup = synth_ttf(&tables);
+        assert!(patch_nth_len(
+            &mut dup,
+            b"cmap",
+            1,
+            (MAX_TABLE_BYTES as u32).saturating_add(1)
+        ));
+        let dup_path = dir.join("dup.ttf");
+        fs::write(&dup_path, &dup).unwrap();
+        let m = load_metrics(&dup_path, 0).unwrap();
+        assert_eq!(m.glyph('A'), 1);
+        assert_eq!(m.advance_units('A'), 600);
+
+        // The only cmap claims to be huge. Omitting it would report
+        // .notdef advances, so the load fails closed.
+        let mut huge = ttf("Huge", "Regular", "Huge-Regular", 400, false, false);
+        assert!(patch_nth_len(
+            &mut huge,
+            b"cmap",
+            0,
+            (MAX_TABLE_BYTES as u32).saturating_add(1)
+        ));
+        let huge_path = dir.join("huge.ttf");
+        fs::write(&huge_path, &huge).unwrap();
+        assert!(load_metrics(&huge_path, 0).is_none());
+
         fs::remove_dir_all(&dir).ok();
     }
 

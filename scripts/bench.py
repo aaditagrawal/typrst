@@ -132,11 +132,15 @@ def main():
             sys.exit("usage: scripts/bench.py --big")
         big()
         return
-    n = int(args[0]) if args and args[0].isdigit() else 15
-    fixtures = [a for a in args if not a.isdigit()] or [
-        "fixtures/small.typ",
-        "fixtures/large.typ",
-    ]
+    # Only the leading argument is a run count. Later numeric names
+    # (`python3 scripts/bench.py 1 123`) are fixture paths.
+    n = 15
+    fixtures = args
+    if args and args[0].isdigit():
+        n = int(args[0])
+        fixtures = args[1:]
+    if not fixtures:
+        fixtures = ["fixtures/small.typ", "fixtures/large.typ"]
     wall(n, fixtures)
 
 
