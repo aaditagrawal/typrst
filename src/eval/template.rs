@@ -25,6 +25,15 @@ fn arg(value: Value) -> Arg {
     Arg { name: None, value }
 }
 
+pub(super) fn rgb(s: &str) -> Option<[u8; 3]> {
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
+}
+
 pub(super) fn constant(name: &str) -> Option<Value> {
     let s = match name {
         "left" => return Some(Value::Alignment(Some(HAlign::Left), None)),
@@ -128,7 +137,7 @@ impl Ev<'_, '_> {
             Value::Content(ns) => self.run_body(ns, inline, out),
             Value::Element(e) => self.render(&e.body, inline, out),
             Value::None => (),
-            Value::Function(_) | Value::Expr(_) | Value::Alignment(..) => {
+            Value::Function(_) | Value::Expr(_) | Value::Alignment(..) | Value::Stroke(..) => {
                 self.diag(Severity::Error, "expected displayable content")
             }
             _ => out.push(Inline::Text {
@@ -171,7 +180,7 @@ impl Ev<'_, '_> {
                     return None;
                 }
             };
-            self.scope.insert(key.clone(), value);
+            Rc::make_mut(&mut self.scope).insert(key.clone(), value);
         }
         if let Some(key) = sink {
             let v = if rest.iter().all(|a| a.name.is_none()) {
@@ -186,7 +195,7 @@ impl Ev<'_, '_> {
                 self.diag(Severity::NotImplemented, "mixed argument sink");
                 return None;
             };
-            self.scope.insert(key.clone(), v);
+            Rc::make_mut(&mut self.scope).insert(key.clone(), v);
         } else if !rest.is_empty() {
             self.diag(Severity::Error, "unexpected function argument");
             return None;
@@ -290,7 +299,8 @@ impl Ev<'_, '_> {
             }
             (
                 "upper" | "lower" | "text" | "emph" | "strong" | "link" | "underline" | "smallcaps"
-                | "block" | "line" | "place" | "align" | "pad" | "grid" | "table" | "h" | "v",
+                | "block" | "line" | "place" | "align" | "pad" | "grid" | "table" | "stack"
+                | "list" | "h" | "v",
                 _,
             ) => {
                 return Some(self.capture(&[Node::Expr(Expr::Func {
@@ -561,11 +571,8 @@ impl Ev<'_, '_> {
 
     pub(super) fn fill(&mut self, st: &mut TextStyle, fill: &Value) {
         if let Value::Str(s) = fill {
-            let hex = s.trim_start_matches('#');
-            if let (6, Ok(rgb)) = (hex.len(), u32::from_str_radix(hex, 16)) {
-                self.paint(st, |p| {
-                    p.fill = [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]
-                });
+            if let Some(color) = rgb(s) {
+                self.paint(st, |p| p.fill = color);
                 return;
             }
         }
@@ -576,9 +583,10 @@ impl Ev<'_, '_> {
         &mut self,
         name: &str,
         args: &[Arg],
-        mut st: TextStyle,
+        inline: Option<TextStyle>,
         out: &mut Vec<Inline>,
     ) {
+        let mut st = inline.unwrap_or(self.text);
         let mut body = args
             .iter()
             .rev()
@@ -635,11 +643,34 @@ impl Ev<'_, '_> {
             }
             _ => unreachable!(),
         }
-        if let Some(body) = body {
-            self.render(body, Some(st), out);
-        } else {
+        let Some(body) = body else {
             self.diag(Severity::Error, format!("#{name} needs content"));
+            return;
+        };
+        if name == "text" && inline.is_none() {
+            // A text wrapper can style a whole list, including its markers.
+            let saved = std::mem::replace(&mut self.text, st);
+            self.render(body, None, out);
+            self.text = saved;
+        } else {
+            self.render(body, Some(st), out);
         }
+    }
+
+    pub(super) fn blocks_for(&mut self, value: &Value) -> Vec<Block> {
+        let outer = std::mem::take(&mut self.blocks);
+        let initial = self.initial.take();
+        let mut content = Vec::new();
+        self.render(value, None, &mut content);
+        self.flush(&mut content);
+        // A local set rule before the first child belongs to this frame,
+        // not to the beginning of the surrounding document.
+        if let Some(local) = std::mem::replace(&mut self.initial, initial) {
+            if local != self.st {
+                self.blocks.insert(0, Block::Style(Box::new(local)));
+            }
+        }
+        std::mem::replace(&mut self.blocks, outer)
     }
 
     pub(super) fn container(&mut self, name: &str, args: &[Arg], out: &mut Vec<Inline>) {
@@ -656,6 +687,9 @@ impl Ev<'_, '_> {
         };
         for a in args {
             if let Some(key) = a.name.as_deref() {
+                if name == "block" && key == "width" && a.value == Value::Percent(1.) {
+                    continue;
+                }
                 if !supported.contains(&key) {
                     self.diag(
                         Severity::NotImplemented,
@@ -674,13 +708,21 @@ impl Ev<'_, '_> {
                     return;
                 }
             };
-            if named(args, "stroke").is_some() && length("stroke").is_none() {
+            let style = match named(args, "stroke") {
+                None => Some((1., [0; 3])),
+                Some(Value::Length(l)) => Some((l.pt(em), [0; 3])),
+                Some(Value::Stroke(l, color)) => Some((l.pt(em), *color)),
+                Some(Value::Str(s)) => rgb(s).map(|color| (1., color)),
+                _ => None,
+            };
+            let Some((stroke, color)) = style else {
                 self.diag(Severity::NotImplemented, "unsupported line stroke");
                 return;
-            }
+            };
             self.blocks.push(Block::Line {
                 length: width,
-                stroke: length("stroke").unwrap_or(1.),
+                stroke,
+                color,
             });
             return;
         }
@@ -701,7 +743,6 @@ impl Ev<'_, '_> {
             }
             _ => (HAlign::Left, None),
         };
-        let mut content = Vec::new();
         if name == "heading" {
             let level = match named(args, "level") {
                 Some(Value::Int(n)) => (*n).clamp(1, 6) as u8,
@@ -716,17 +757,16 @@ impl Ev<'_, '_> {
             );
             return;
         }
-        let outer = std::mem::take(&mut self.blocks);
-        self.render(value, None, &mut content);
-        self.flush(&mut content);
-        let mut body = std::mem::replace(&mut self.blocks, outer);
+        let mut body = self.blocks_for(value);
         match name {
             "align" => {
                 for b in &mut body {
-                    if let Block::Paragraph { align: a, .. } | Block::Heading { align: a, .. } = b {
-                        *a = align;
-                    } else {
-                        self.diag(Severity::NotImplemented, "unsupported block alignment");
+                    match b {
+                        Block::Paragraph { align: a, .. }
+                        | Block::Heading { align: a, .. }
+                        | Block::Grid { align: a, .. } => *a = align,
+                        Block::VSpace(_) | Block::WeakSpace(_) | Block::Style(_) => (),
+                        _ => self.diag(Severity::NotImplemented, "unsupported block alignment"),
                     }
                 }
                 if matches!(vertical, Some(VAlign::Bottom | VAlign::Horizon)) {

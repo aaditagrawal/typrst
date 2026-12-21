@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod compat;
 mod eval;
 mod font;
 mod fontdb;
@@ -25,7 +27,7 @@ USAGE:
     typrst supported
     typrst --help
 
-    --compat   Allow a separate typst compile for unsupported input (requires Typst).
+    --compat   Allow fallback to Typst for unsupported input (requires Typst).
 ";
 
 fn main() -> ExitCode {
@@ -109,16 +111,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let compat = args.iter().any(|a| a == "--compat");
     let build = match compile(path, &src, &OnceCell::new(), svg_path.is_some()) {
         Ok(build) => build,
-        Err(diags) if compat => {
-            eprintln!("compat: using typst compile ({})", diags[0].message);
-            match reference(path, svg_path.is_some()) {
-                Ok(build) => build,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
+        Err(diags) if compat => match reference(path, svg_path.is_some(), &diags[0].message) {
+            Ok(build) => build,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
             }
-        }
+        },
         Err(diags) => {
             report_diags(path, &src, &diags);
             eprintln!("no output written; use --compat to allow compilation with Typst");
@@ -160,8 +159,21 @@ struct Build {
 }
 
 /// Capture output so a failed reference build cannot truncate an existing document.
-fn reference(path: &str, svg: bool) -> Result<Build, String> {
+fn reference(path: &str, svg: bool, reason: &str) -> Result<Build, String> {
+    let socket = std::env::var_os("TYPRST_COMPAT_SOCKET");
+    let engine = if socket.is_some() {
+        "Typst worker"
+    } else {
+        "typst compile"
+    };
+    eprintln!("compat: using {engine} ({reason})");
     let render = |format: &str| {
+        if let Some(socket) = &socket {
+            #[cfg(unix)]
+            return compat::render(socket, path, format);
+            #[cfg(not(unix))]
+            return Err(format!("Typst worker {socket:?} requires Unix"));
+        }
         let mut cmd = Command::new(std::env::var_os("TYPST").unwrap_or_else(|| "typst".into()));
         cmd.args(["compile", "--format", format]);
         if let Some(paths) = std::env::var_os("TYPRST_FONT_PATHS") {

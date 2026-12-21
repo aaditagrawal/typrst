@@ -55,11 +55,6 @@ fn family<'a>(font: FontId, fonts: &'a [FontUse]) -> (Cow<'a, str>, bool, bool) 
     }
 }
 
-fn gray_hex(g: f64) -> String {
-    let v = (g * 255.0).round().clamp(0.0, 255.0) as u8;
-    format!("#{v:02x}{v:02x}{v:02x}")
-}
-
 pub fn render(pages: &[Page], fonts: &[FontUse], paints: &[Paint]) -> String {
     let w = pages.iter().map(|p| p.width).fold(0.0, f64::max);
     let h =
@@ -143,15 +138,15 @@ pub fn render(pages: &[Page], fonts: &[FontUse], paints: &[Paint]) -> String {
                         s.push_str("</a>\n");
                     }
                 }
-                DrawItem::Rule { x, y, w, h, gray } => {
+                DrawItem::Rule { x, y, w, h, color } => {
+                    let [r, g, b] = color;
                     writeln!(
                         s,
-                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{}\"/>",
+                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"#{r:02x}{g:02x}{b:02x}\"/>",
                         num(*x),
                         num(top + *y),
                         num(*w),
-                        num(*h),
-                        gray_hex(*gray)
+                        num(*h)
                     )
                     .unwrap();
                 }
@@ -195,7 +190,7 @@ mod tests {
                         y: 110.0,
                         w: 200.0,
                         h: 0.5,
-                        gray: 0.5,
+                        color: [128, 32, 32],
                     },
                 ],
             },
@@ -231,9 +226,9 @@ mod tests {
         assert!(s.contains("font-family=\"Times New Roman, serif\""));
         assert!(s.contains("font-weight=\"bold\" font-style=\"italic\""));
         assert!(s.contains("font-family=\"Courier New, monospace\""));
-        // rule -> rect, 0.5 gray -> #808080
+        // rule -> rect, preserving all three channels
         assert!(s.contains(
-            "<rect x=\"70.87\" y=\"110\" width=\"200\" height=\"0.5\" fill=\"#808080\"/>"
+            "<rect x=\"70.87\" y=\"110\" width=\"200\" height=\"0.5\" fill=\"#802020\"/>"
         ));
         // escaping
         assert!(s.contains(">a&lt;b&gt;&amp;&quot;&apos;</text>"));

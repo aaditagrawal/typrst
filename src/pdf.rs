@@ -456,6 +456,17 @@ fn write_link(out: &mut Vec<u8>, uri: &str, rect: [f64; 4]) {
     out.extend_from_slice(b") >> >>\nendobj\n");
 }
 
+fn push_rgb(content: &mut Vec<u8>, rgb: [u8; 3]) {
+    for channel in rgb {
+        match channel {
+            0 => content.extend_from_slice(b"0 "),
+            255 => content.extend_from_slice(b"1 "),
+            c => write!(content, "{:.5} ", c as f64 / 255.0).unwrap(),
+        }
+    }
+    content.extend_from_slice(b"rg\n");
+}
+
 /// `faces[i]` is the metrics layout already loaded for `FontId::Ext(i)`.
 pub fn write_pdf(
     pages: &[Page],
@@ -551,7 +562,7 @@ pub fn write_pdf(
         content.clear();
         content.reserve(page.items.len() * 96 + 16);
         let first_link = obj;
-        let mut fill = Some([0; 3]);
+        let mut fill = [0; 3];
         for item in &page.items {
             match item {
                 DrawItem::Text {
@@ -573,7 +584,7 @@ pub fn write_pdf(
                     } else {
                         None
                     };
-                    if *paint != 0 || fill != Some([0; 3]) {
+                    if *paint != 0 || fill != [0; 3] {
                         let (rgb, link, underline) = if *paint == 0 {
                             ([0; 3], None, false)
                         } else {
@@ -582,16 +593,9 @@ pub fn write_pdf(
                                 .ok_or_else(|| format!("unknown text paint {paint}"))?;
                             (p.fill, p.link.as_deref(), p.underline)
                         };
-                        if fill != Some(rgb) {
-                            for channel in rgb {
-                                match channel {
-                                    0 => content.extend_from_slice(b"0 "),
-                                    255 => content.extend_from_slice(b"1 "),
-                                    c => write!(content, "{:.5} ", c as f64 / 255.0).unwrap(),
-                                }
-                            }
-                            content.extend_from_slice(b"rg\n");
-                            fill = Some(rgb);
+                        if fill != rgb {
+                            push_rgb(&mut content, rgb);
+                            fill = rgb;
                         }
                         if link.is_some() || underline {
                             let (width, asc, desc) = if let Some(e) = &face {
@@ -626,10 +630,13 @@ pub fn write_pdf(
                     }
                     write_text_op(&mut content, num, *size, *x, y, text, face)?;
                 }
-                DrawItem::Rule { x, y, w, h, gray } => {
-                    fill = (*gray == 0.0).then_some([0; 3]);
-                    push_num(&mut content, *gray);
-                    content.extend_from_slice(b" g ");
+                DrawItem::Rule { x, y, w, h, color } => {
+                    fill = *color;
+                    if fill == [0; 3] {
+                        content.extend_from_slice(b"0 g ");
+                    } else {
+                        push_rgb(&mut content, fill);
+                    }
                     push_num(&mut content, *x);
                     content.push(b' ');
                     push_num(&mut content, page.height - y - h);
@@ -857,22 +864,24 @@ mod tests {
     }
 
     #[test]
-    fn rule_rect_and_gray() {
-        let pages = vec![Page {
-            width: 100.0,
-            height: 200.0,
-            bookmarks: vec![],
-            items: vec![DrawItem::Rule {
-                x: 10.0,
-                y: 20.0,
-                w: 50.0,
-                h: 2.5,
-                gray: 0.5,
-            }],
-        }];
-        let pdf = write_pdf(&pages, &[], &[], &[]).unwrap();
+    fn black_and_rgb_rules_restore_text_fill() {
+        let rule = |color| DrawItem::Rule {
+            x: 10.0,
+            y: 20.0,
+            w: 50.0,
+            h: 2.5,
+            color,
+        };
+        let mut page = run(FontId::Regular, "plain", 0);
+        page.items.insert(0, rule([128, 32, 32]));
+        page.items.push(rule([0; 3]));
+        let pdf = write_pdf(&[page], &[], &[], &[]).unwrap();
         // y flipped: 200 - 20 - 2.5 = 177.5
-        assert!(has(&pdf, b"0.5 g 10 177.5 50 2.5 re f"));
+        assert!(has(
+            &pdf,
+            b"0.50196 0.12549 0.12549 rg\n10 177.5 50 2.5 re f\n0 0 0 rg\nBT"
+        ));
+        assert!(has(&pdf, b"0 g 10 177.5 50 2.5 re f"));
     }
 
     fn run(font: FontId, text: &str, paint: u32) -> Page {

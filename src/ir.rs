@@ -115,6 +115,7 @@ pub enum Expr {
     /// `*` wildcard; neither means the module binds under its file stem.
     Import {
         path: String,
+        alias: Option<Box<str>>,
         items: Vec<(String, String)>,
         all: bool,
     },
@@ -212,6 +213,7 @@ pub enum Value {
     Int(i64),
     Float(f64),
     Length(Length),
+    Stroke(Length, [u8; 3]),
     Fraction(f64),
     Percent(f64),
     Alignment(Option<HAlign>, Option<VAlign>),
@@ -230,7 +232,9 @@ pub enum Value {
     Dict(Vec<(String, Value)>),
 }
 
-pub type Scope = std::collections::HashMap<String, Value>;
+/// Function and content captures share bindings until a local definition
+/// changes them. A CV's contact and experience arrays can be large.
+pub type Scope = std::rc::Rc<std::collections::HashMap<String, Value>>;
 
 #[derive(Debug, PartialEq)]
 pub struct Element {
@@ -285,9 +289,10 @@ pub struct Styles {
     pub margin_bottom: f64,
     pub margin_left: f64,
     pub margin_right: f64,
-    pub font_size: f64,   // pt
-    pub line_height: f64, // pt, baseline to baseline
-    pub par_spacing: f64, // pt of vertical space between paragraphs
+    pub font_size: f64,          // pt
+    pub line_height: f64,        // pt, baseline to baseline
+    pub leading: Option<Length>, // Resolve em against the line's text size.
+    pub par_spacing: f64,        // pt of vertical space between paragraphs
     pub justify: bool,
     /// Requested font family from `#set text(font: "..")`. `None` means
     /// the built-in base-14 serif stack (Times). A `Some` is resolved
@@ -308,7 +313,8 @@ impl Default for Styles {
             margin_right: 70.866,
             font_size: 11.0,
             line_height: 14.39, // measured baseline-to-baseline in typst output
-            par_spacing: 6.05,  // measured block gap in typst output
+            leading: None,
+            par_spacing: 6.05, // measured block gap in typst output
             justify: false,
             font_family: None,
         }
@@ -338,6 +344,13 @@ pub struct ListItem {
     pub depth: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ListLayout {
+    pub indent: Option<Length>,
+    pub body_indent: Option<Length>,
+    pub spacing: Option<Length>,
+}
+
 /// Block-level evaluated content, ready for layout.
 #[derive(Debug, Clone)]
 pub enum Block {
@@ -358,6 +371,7 @@ pub enum Block {
     },
     List {
         items: Vec<ListItem>,
+        layout: ListLayout,
     },
     /// Fenced code block; text is the verbatim content.
     RawBlock {
@@ -365,11 +379,13 @@ pub enum Block {
     },
     /// Explicit vertical space, in pt (`#v(..)`).
     VSpace(f64),
+    WeakSpace(f64),
     VFraction(f64),
     Style(Box<Styles>),
     Line {
         length: ColSpec,
         stroke: f64,
+        color: [u8; 3],
     },
     Place {
         align: HAlign,
@@ -387,6 +403,13 @@ pub enum Block {
     },
     /// Forced page break (`#pagebreak()`).
     PageBreak,
+    /// Unpadded cells with their own flow, including lists and rules.
+    Grid {
+        columns: Vec<ColSpec>,
+        cells: Vec<Vec<Block>>,
+        gutter: [f64; 2],
+        align: HAlign,
+    },
     /// `#table(..)` / `#grid(..)` evaluated to rows of cells.
     /// Cells are row-major inline content; `columns` describes each
     /// column's width spec. Row/col spans are out of scope for now.
@@ -653,13 +676,13 @@ pub enum DrawItem {
         text: InlineStr,
     },
     /// A filled rectangle at (x, y) with size (w, h) — used for table
-    /// borders and rules. `gray` is 0.0 black .. 1.0 white.
+    /// borders and rules.
     Rule {
         x: f64,
         y: f64,
         w: f64,
         h: f64,
-        gray: f64,
+        color: [u8; 3],
     },
 }
 

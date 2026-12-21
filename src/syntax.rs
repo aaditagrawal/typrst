@@ -333,6 +333,15 @@ impl<'a> P<'a> {
         let mut first = true;
         loop {
             let nls = self.gap();
+            // A horizontal space inside a content literal can separate two
+            // inline values, e.g. `contacts.join([ #sym.dot.c ])`.
+            if first
+                && in_bracket
+                && nls == 0
+                && matches!(self.bytes.get(bstart + 1), Some(b' ' | b'\t'))
+            {
+                text.push(' ');
+            }
             if in_bracket && self.peek() == Some(b']') {
                 self.pos += 1;
                 break;
@@ -637,7 +646,12 @@ impl<'a> P<'a> {
                 b'`' => self.raw_inline(out, text),
                 b'\\' => self.escape(out, text),
                 b'#' => self.hash(out, text),
-                b'$' => self.math(),
+                b'$' => {
+                    if let Some(symbol) = self.math_symbol() {
+                        flush(out, text);
+                        out.push(symbol);
+                    }
+                }
                 b'"' | b'\'' => self.smart_quote(c, out, text),
                 b'~' => {
                     text.push('\u{a0}');
@@ -1011,10 +1025,19 @@ impl<'a> P<'a> {
         char::REPLACEMENT_CHARACTER
     }
 
-    /// `$...$` math: recognized, not implemented.
-    fn math(&mut self) {
+    /// A standalone dotted symbol uses the same lookup as `#sym.dash.em`.
+    /// Never interpret a larger equation as plain text.
+    fn math_symbol(&mut self) -> Option<Node> {
         let a = self.pos;
         self.pos += 1;
+        if let Some(name) = self.dotted() {
+            if name.contains('.') && self.peek() == Some(b'$') {
+                self.pos += 1;
+                return Some(Node::Expr(Expr::Var {
+                    name: format!("sym.{name}"),
+                }));
+            }
+        }
         while let Some(c) = self.peek() {
             if c == b'$' {
                 self.pos += 1;
@@ -1026,6 +1049,7 @@ impl<'a> P<'a> {
             self.adv();
         }
         self.diag(Severity::NotImplemented, a, "math is not implemented");
+        None
     }
 
     /// `<name>` label.
@@ -1234,6 +1258,17 @@ impl<'a> P<'a> {
         }
         let path = self.string(self.pos);
         self.skip_hspace();
+        let alias = if self.keyword("as") {
+            self.skip_hspace();
+            let Some(name) = self.ident() else {
+                self.diag(Severity::Error, a, "expected a module name after `as`");
+                return None;
+            };
+            self.skip_hspace();
+            Some(name.into())
+        } else {
+            None
+        };
         let mut items = Vec::new();
         let mut all = false;
         if self.peek() == Some(b':') {
@@ -1243,8 +1278,16 @@ impl<'a> P<'a> {
                 self.pos += 1;
                 all = true;
             } else {
+                let grouped = self.peek() == Some(b'(');
+                if grouped {
+                    self.pos += 1;
+                }
                 loop {
-                    self.skip_hspace();
+                    if grouped {
+                        self.skip_ws()
+                    } else {
+                        self.skip_hspace()
+                    }
                     let Some(original) = self.ident() else { break };
                     self.skip_hspace();
                     let local = if self.keyword("as") {
@@ -1269,9 +1312,22 @@ impl<'a> P<'a> {
                     self.diag(Severity::Error, a, "expected import names or `*`");
                     return None;
                 }
+                if grouped {
+                    self.skip_ws();
+                    if self.peek() != Some(b')') {
+                        self.diag(Severity::Error, a, "expected `)` after import names");
+                        return None;
+                    }
+                    self.pos += 1;
+                }
             }
         }
-        Some(Expr::Import { path, items, all })
+        Some(Expr::Import {
+            path,
+            alias,
+            items,
+            all,
+        })
     }
 
     /// `#include "path"` — emits `#include("path")` with no parens in source.
@@ -1519,6 +1575,7 @@ impl<'a> P<'a> {
     fn rhs_term(&mut self) -> Option<Rhs> {
         let value = match self.peek()? {
             b'(' => self.paren_value(),
+            b'$' => Some(Rhs::Lit(Value::Content(vec![self.math_symbol()?]))),
             b'"' => Some(Rhs::Lit(Value::Str(self.string(self.pos)))),
             b'[' => Some(Rhs::Lit(Value::Content(self.content()))),
             b'{' => Some(Rhs::Code(self.code())),
@@ -1535,6 +1592,17 @@ impl<'a> P<'a> {
                 let name = self.dotted()?;
                 Some(match name {
                     "and" | "or" | "not" => return None,
+                    "if" => {
+                        let start = self.pos - name.len();
+                        if self.depth >= MAX_DEPTH {
+                            self.diag(Severity::Error, start, "condition nested too deeply");
+                            return None;
+                        }
+                        self.depth += 1;
+                        let branch = self.parse_if(start);
+                        self.depth -= 1;
+                        Rhs::Code(vec![Node::Expr(branch?)])
+                    }
                     _ if matches!(self.peek(), Some(b'(' | b'[')) => Rhs::Call {
                         name: name.into(),
                         args: self.call_args(false).0,
@@ -2462,9 +2530,19 @@ mod tests {
     #[test]
     fn import_include() {
         assert_eq!(
+            nodes("#import \"lib.typ\" as cv"),
+            vec![Node::Expr(Expr::Import {
+                path: "lib.typ".into(),
+                alias: Some("cv".into()),
+                items: vec![],
+                all: false,
+            })]
+        );
+        assert_eq!(
             nodes("#import \"lib.typ\""),
             vec![Node::Expr(Expr::Import {
                 path: "lib.typ".into(),
+                alias: None,
                 items: vec![],
                 all: false,
             })]
@@ -2473,6 +2551,7 @@ mod tests {
             nodes("#import \"lib.typ\": a as alpha, b, c as delta"),
             vec![Node::Expr(Expr::Import {
                 path: "lib.typ".into(),
+                alias: None,
                 items: vec![
                     ("a".into(), "alpha".into()),
                     ("b".into(), "b".into()),
@@ -2485,6 +2564,7 @@ mod tests {
             nodes("#import \"lib.typ\": *"),
             vec![Node::Expr(Expr::Import {
                 path: "lib.typ".into(),
+                alias: None,
                 items: vec![],
                 all: true,
             })]
@@ -2493,6 +2573,7 @@ mod tests {
             nodes("#import \"@preview/cetz:0.3.1\": canvas"),
             vec![Node::Expr(Expr::Import {
                 path: "@preview/cetz:0.3.1".into(),
+                alias: None,
                 items: vec![("canvas".into(), "canvas".into())],
                 all: false,
             })]
@@ -2917,7 +2998,7 @@ mod tests {
                 "#show heading.where(level: 2, other: true): upper",
                 "multiple filters",
             ),
-            ("#import \"x.typ\" as mod", "module alias"),
+            ("$dash.em + 1$", "compound math"),
         ] {
             let (n, d) = parse(src);
             assert!(n.is_empty(), "{src}: {n:?}");
@@ -2936,6 +3017,8 @@ mod tests {
             "#show heading.where(level: 0): upper",
             "#show heading.where(level: 256): upper",
             "#import \"x.typ\": a as",
+            "#import \"x.typ\" as",
+            "#import \"x.typ\": (a, b",
         ] {
             let (n, d) = parse(src);
             assert!(n.is_empty() && !d.is_empty(), "{src}: {n:?} {d:?}");

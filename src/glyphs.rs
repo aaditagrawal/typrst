@@ -37,7 +37,12 @@ impl Fonts<'_> {
                         self.runs(cell)?;
                     }
                 }
-                Block::List { items } => {
+                Block::Grid { cells, .. } => {
+                    for cell in cells {
+                        self.blocks(cell)?;
+                    }
+                }
+                Block::List { items, .. } => {
                     for item in items {
                         if !item.marker.is_ascii() {
                             item.style.font =

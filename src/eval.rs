@@ -1,7 +1,7 @@
 //! Evaluator: Vec<Node> -> Document (styles + blocks).
 use crate::ir::*;
 use crate::package;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -147,7 +147,7 @@ struct Ev<'e, 'a> {
     text: TextStyle,
     align: HAlign,
     list_marker: Option<String>,
-    leading: Option<Length>,
+    list_layout: ListLayout,
     spacing: Option<Length>,
     paints: Vec<Paint>,
     scope: Scope,
@@ -187,7 +187,7 @@ impl<'e, 'a> Ev<'e, 'a> {
             metadata: Metadata::default(),
             align: HAlign::Left,
             list_marker: None,
-            leading: None,
+            list_layout: ListLayout::default(),
             spacing: None,
             text: TextStyle {
                 font: FontId::Regular,
@@ -195,7 +195,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                 paint: 0,
             },
             paints: Vec::new(),
-            scope: HashMap::new(),
+            scope: Scope::default(),
             rules: Vec::new(),
             calls: 0,
             dir: env.base_dir.to_path_buf(),
@@ -507,7 +507,15 @@ impl<'e, 'a> Ev<'e, 'a> {
                 self.flush(out);
                 let mut dest = Vec::with_capacity(items.len());
                 self.list_items(*ordered, items, 0, &mut dest);
-                self.blocks.push(Block::List { items: dest });
+                let layout = if *ordered {
+                    ListLayout::default()
+                } else {
+                    self.list_layout
+                };
+                self.blocks.push(Block::List {
+                    items: dest,
+                    layout,
+                });
             }
             Node::Raw { text, block: true } => {
                 self.flush(out);
@@ -525,7 +533,8 @@ impl<'e, 'a> Ev<'e, 'a> {
         let text = self.text;
         let align = self.align;
         let marker = self.list_marker.clone();
-        let par = (self.leading, self.spacing);
+        let layout = self.list_layout;
+        let spacing = self.spacing;
         let family = self.cur_fam;
         let rules = self.rules.len();
         match st {
@@ -552,7 +561,8 @@ impl<'e, 'a> Ev<'e, 'a> {
             self.align = align;
         }
         self.list_marker = marker;
-        (self.leading, self.spacing) = par;
+        self.list_layout = layout;
+        self.spacing = spacing;
         self.text = text;
         self.cur_fam = family;
         if self.st != styles {
@@ -589,7 +599,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                     scope: self.scope.clone(),
                     dir: self.dir.clone(),
                 };
-                self.scope
+                Rc::make_mut(&mut self.scope)
                     .insert(name.clone(), Value::Function(Rc::new(function)));
             }
             Expr::Show {
@@ -605,14 +615,19 @@ impl<'e, 'a> Ev<'e, 'a> {
             ),
             Expr::Let { name, value } => {
                 if let Some(v) = self.rhs_val(value) {
-                    self.scope.insert(name.clone(), v);
+                    Rc::make_mut(&mut self.scope).insert(name.clone(), v);
                 }
             }
             Expr::Var { name } => match self.resolve_var(name) {
                 Some(v) => self.render(&v, inline, out),
                 None => self.diag(Severity::Warning, format!("undefined variable '#{name}'")),
             },
-            Expr::Import { path, items, all } => self.do_import(path, items, *all),
+            Expr::Import {
+                path,
+                alias,
+                items,
+                all,
+            } => self.do_import(path, alias.as_deref(), items, *all),
             Expr::If { arms, els } => self.do_if(arms, els.as_deref(), inline, out),
             Expr::For { vars, iter, body } => self.do_for(vars, iter, body, inline, out),
             Expr::Bin { lhs, op, rhs } => {
@@ -706,10 +721,29 @@ impl<'e, 'a> Ev<'e, 'a> {
         self.arith(&l, op, &r)
     }
 
-    /// `+ - * /` on ints/floats/lengths; `+` concatenates strings.
+    /// `+ - * /` on ints/floats/lengths; `+` concatenates strings and content.
     fn arith(&mut self, l: &Value, op: ArithOp, r: &Value) -> Option<Value> {
         let em = self.st.font_size;
         match (l, r) {
+            (Value::Length(width), Value::Str(color))
+            | (Value::Str(color), Value::Length(width))
+                if op == ArithOp::Add =>
+            {
+                let Some(rgb) = template::rgb(color) else {
+                    self.diag(Severity::NotImplemented, "unsupported stroke color");
+                    return None;
+                };
+                Some(Value::Stroke(*width, rgb))
+            }
+            (Value::Bound(_), Value::Bound(_) | Value::Str(_))
+            | (Value::Str(_), Value::Bound(_))
+                if op == ArithOp::Add =>
+            {
+                Some(self.capture(&[
+                    Node::Expr(Expr::Lit(l.clone())),
+                    Node::Expr(Expr::Lit(r.clone())),
+                ]))
+            }
             (Value::Alignment(Some(h), None), Value::Alignment(None, Some(v)))
             | (Value::Alignment(None, Some(v)), Value::Alignment(Some(h), None))
                 if op == ArithOp::Add =>
@@ -922,29 +956,21 @@ impl<'e, 'a> Ev<'e, 'a> {
         if vars.len() > 2 {
             self.diag(Severity::Warning, "#for accepts at most two variables");
         }
-        let saved: Vec<Option<Value>> = vars.iter().map(|v| self.scope.get(v).cloned()).collect();
+        let saved = self.scope.clone();
         for item in items {
+            let bindings = Rc::make_mut(&mut self.scope);
             match item {
                 It::One(v) => {
-                    self.scope.insert(vars[0].clone(), v);
+                    bindings.insert(vars[0].clone(), v);
                 }
                 It::Two(k, v) => {
-                    self.scope.insert(vars[0].clone(), k);
-                    self.scope.insert(vars[1].clone(), v);
+                    bindings.insert(vars[0].clone(), k);
+                    bindings.insert(vars[1].clone(), v);
                 }
             }
             self.run_body(body, st, out);
         }
-        for (v, s) in vars.iter().zip(saved) {
-            match s {
-                Some(x) => {
-                    self.scope.insert(v.clone(), x);
-                }
-                None => {
-                    self.scope.remove(v);
-                }
-            }
-        }
+        self.scope = saved;
     }
 
     /// Resolve a spec, check the recursion guards, load + parse the file.
@@ -993,11 +1019,17 @@ impl<'e, 'a> Ev<'e, 'a> {
 
     /// `#import` — evaluate the file in a fresh scope, expose the bound
     /// names as a dict, then bind per items/all/stem.
-    fn do_import(&mut self, spec: &str, items: &[(String, String)], all: bool) {
+    fn do_import(
+        &mut self,
+        spec: &str,
+        alias: Option<&str>,
+        items: &[(String, String)],
+        all: bool,
+    ) {
         let Some((nodes, canon)) = self.enter_file(spec) else {
             return;
         };
-        let dict = {
+        let entries = {
             let base = canon.parent().unwrap_or(self.env.base_dir);
             let mut subenv = EvalEnv {
                 base_dir: base,
@@ -1014,21 +1046,25 @@ impl<'e, 'a> Ev<'e, 'a> {
                 sub.node(n, &mut o);
             }
             sub.flush(&mut o);
-            let mut entries: Vec<(String, Value)> = sub.scope.into_iter().collect();
+            let mut entries: Vec<_> = Rc::unwrap_or_clone(sub.scope).into_iter().collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0));
-            Value::Dict(entries)
+            entries
         };
         self.env.loaded.remove(&canon);
-        let Value::Dict(entries) = dict else { return };
-        if all {
-            for (k, v) in entries {
-                self.scope.insert(k, v);
+        if let Some(name) = alias {
+            if !all && items.is_empty() {
+                Rc::make_mut(&mut self.scope).insert(name.into(), Value::Dict(entries));
+                return;
             }
+            Rc::make_mut(&mut self.scope).insert(name.into(), Value::Dict(entries.clone()));
+        }
+        if all {
+            Rc::make_mut(&mut self.scope).extend(entries);
         } else if !items.is_empty() {
             for (it, local) in items {
                 match entries.iter().find(|(k, _)| k == it) {
                     Some((_, v)) => {
-                        self.scope.insert(local.clone(), v.clone());
+                        Rc::make_mut(&mut self.scope).insert(local.clone(), v.clone());
                     }
                     None => self.diag(
                         Severity::Warning,
@@ -1037,7 +1073,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                 }
             }
         } else {
-            self.scope.insert(module_stem(spec), Value::Dict(entries));
+            Rc::make_mut(&mut self.scope).insert(module_stem(spec), Value::Dict(entries));
         }
     }
 
@@ -1072,6 +1108,8 @@ impl<'e, 'a> Ev<'e, 'a> {
                     | "v"
                     | "table"
                     | "grid"
+                    | "stack"
+                    | "list"
                     | "align"
                     | "block"
                     | "line"
@@ -1133,8 +1171,12 @@ impl<'e, 'a> Ev<'e, 'a> {
                     } else {
                         self.diag(Severity::Error, "#v expects a positive fraction");
                     }
-                } else if let Some(p) = arg_len(args, self.st.font_size) {
-                    self.blocks.push(Block::VSpace(p));
+                } else if let Some(p) = arg_len(args, self.text.size) {
+                    match template::named(args, "weak") {
+                        Some(Value::Bool(true)) => self.blocks.push(Block::WeakSpace(p)),
+                        None | Some(Value::Bool(false)) => self.blocks.push(Block::VSpace(p)),
+                        _ => self.diag(Severity::Error, "#v weak expects a boolean"),
+                    }
                 } else {
                     self.diag(Severity::Error, "#v expects a length or fraction");
                 }
@@ -1169,7 +1211,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                 }
             }
             "strong" | "emph" | "text" | "link" | "underline" | "smallcaps" => {
-                self.styled(name, args, st, out)
+                self.styled(name, args, inline, out)
             }
             "block" | "line" | "place" | "pad" | "align" | "heading" => {
                 self.container(name, args, out)
@@ -1191,7 +1233,27 @@ impl<'e, 'a> Ev<'e, 'a> {
                     None => self.diag(Severity::Error, "#include expects a string path"),
                 }
             }
-            "table" | "grid" => self.table(name, args, out),
+            "list" => {
+                self.flush(out);
+                let saved = (self.list_marker.clone(), self.list_layout);
+                let mut items = Vec::new();
+                for a in args {
+                    if a.name.is_some() {
+                        self.set_list(a);
+                    } else {
+                        items.push(vec![Node::Expr(Expr::Lit(a.value.clone()))]);
+                    }
+                }
+                self.node(
+                    &Node::List {
+                        ordered: false,
+                        items,
+                    },
+                    out,
+                );
+                (self.list_marker, self.list_layout) = saved;
+            }
+            "table" | "grid" | "stack" => self.table(name, args, out),
             _ => {
                 if let Some(v) = self.call_value(name, args) {
                     self.render(&v, inline, out);
@@ -1200,17 +1262,35 @@ impl<'e, 'a> Ev<'e, 'a> {
         }
     }
 
-    /// `#table(..)` / `#grid(..)` -> `Block::Table`.
+    /// Tables have inline cells. Unbordered grids and vertical stacks can
+    /// contain whole blocks, including lists and horizontal rules.
     fn table(&mut self, name: &str, args: &[Arg], out: &mut Vec<Inline>) {
         self.flush(out);
         let mut columns = None;
         let mut stroke = name == "table";
         let mut gutter = [0.; 2];
-        let mut cells = Vec::new();
+        let mut align = self.align;
         for a in args {
             match a.name.as_deref() {
-                Some("columns") => columns = self.col_specs(&a.value),
-                Some("stroke") => match &a.value {
+                Some("columns") if name != "stack" => columns = self.col_specs(&a.value),
+                Some("align") if name == "grid" => match a.value {
+                    Value::Alignment(Some(h), None) => align = h,
+                    _ => self.diag(
+                        Severity::NotImplemented,
+                        "expected horizontal grid alignment",
+                    ),
+                },
+                Some("spacing") if name == "stack" => {
+                    if let Value::Length(l) = a.value {
+                        gutter[1] = l.pt(self.text.size);
+                    } else {
+                        self.diag(
+                            Severity::NotImplemented,
+                            "expected a length for stack spacing",
+                        );
+                    }
+                }
+                Some("stroke") if name != "stack" => match &a.value {
                     Value::Bool(b) => stroke = *b,
                     Value::None => stroke = false,
                     _ => self.diag(Severity::Warning, "stroke expects a boolean"),
@@ -1231,15 +1311,33 @@ impl<'e, 'a> Ev<'e, 'a> {
                     Severity::Warning,
                     format!("{name} argument '{other}' ignored"),
                 ),
-                None => {
-                    let st = self.cur();
-                    let mut c = Vec::new();
-                    self.render(&a.value, Some(st), &mut c);
-                    cells.push(c);
-                }
+                None => (),
             }
         }
-        let columns = columns.unwrap_or_else(|| vec![ColSpec::Auto]);
+        let columns = columns.unwrap_or_else(|| {
+            vec![if name == "stack" {
+                ColSpec::Fr(1.)
+            } else {
+                ColSpec::Auto
+            }]
+        });
+        let values = args.iter().filter(|a| a.name.is_none());
+        if name != "table" && !stroke {
+            let cells = values.map(|a| self.blocks_for(&a.value)).collect();
+            self.blocks.push(Block::Grid {
+                columns,
+                cells,
+                gutter,
+                align,
+            });
+            return;
+        }
+        let mut cells = Vec::new();
+        for a in values {
+            let mut c = Vec::new();
+            self.render(&a.value, Some(self.text), &mut c);
+            cells.push(c);
+        }
         self.blocks.push(Block::Table {
             columns,
             cells,
@@ -1302,6 +1400,29 @@ impl<'e, 'a> Ev<'e, 'a> {
         self.st = next;
     }
 
+    fn set_list(&mut self, arg: &Arg) {
+        match (arg.name.as_deref(), &arg.value) {
+            (Some("indent"), Value::Length(l)) => self.list_layout.indent = Some(*l),
+            (Some("body-indent"), Value::Length(l)) => self.list_layout.body_indent = Some(*l),
+            (Some("spacing"), Value::Length(l)) => self.list_layout.spacing = Some(*l),
+            (Some("marker"), value) => {
+                let mut content = Vec::new();
+                self.render(value, Some(self.text), &mut content);
+                if let [Inline::Text { text, style }] = content.as_slice() {
+                    if text.chars().count() == 1 && *style == self.text {
+                        self.list_marker = Some(text.clone());
+                        return;
+                    }
+                }
+                self.diag(
+                    Severity::NotImplemented,
+                    "expected a single list marker character",
+                );
+            }
+            _ => self.diag(Severity::NotImplemented, "unsupported list argument"),
+        }
+    }
+
     fn do_set(&mut self, target: &str, args: &[Arg], out: &mut Vec<Inline>) {
         let prev = self.st.clone();
         match target {
@@ -1317,20 +1438,7 @@ impl<'e, 'a> Ev<'e, 'a> {
             },
             "list" => {
                 for a in args {
-                    if a.name.as_deref() == Some("marker") {
-                        let mut content = Vec::new();
-                        self.render(&a.value, Some(self.text), &mut content);
-                        if let [Inline::Text { text, style }] = content.as_slice() {
-                            if text.chars().count() == 1 && *style == self.text {
-                                self.list_marker = Some(text.clone());
-                                continue;
-                            }
-                        }
-                    }
-                    self.diag(
-                        Severity::NotImplemented,
-                        "expected a single list marker character",
-                    );
+                    self.set_list(a);
                 }
             }
             "document" => {
@@ -1380,6 +1488,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                     _ => self.diag(Severity::Warning, "flipped expects a boolean"),
                 },
                 Some("margin") => self.set_margin(&a.value),
+                Some("header" | "footer") if a.value == Value::None => (),
                 Some(key @ ("width" | "height")) => match val_pt(&a.value, self.st.font_size) {
                     Some(p) if p.is_finite() && p > 0. => {
                         if key == "width" {
@@ -1484,7 +1593,7 @@ impl<'e, 'a> Ev<'e, 'a> {
         // Embedded lines measure the cap height separately. Base-14's
         // baseline advance already includes that height and default leading.
         let embedded = matches!(self.text.font, FontId::Ext(_));
-        self.st.line_height = if let Some(l) = self.leading {
+        self.st.line_height = if let Some(l) = self.st.leading {
             let leading = l.pt(size);
             if embedded || leading < size {
                 size + leading
@@ -1516,7 +1625,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                         continue;
                     };
                     if key == "leading" {
-                        self.leading = Some(len);
+                        self.st.leading = Some(len);
                     } else {
                         self.spacing = Some(len);
                     }
@@ -1607,6 +1716,7 @@ fn kind(v: &Value) -> &'static str {
         Value::Int(_) => "int",
         Value::Float(_) => "float",
         Value::Length(_) => "length",
+        Value::Stroke(..) => "stroke",
         Value::Percent(_) => "ratio",
         Value::Fraction(_) => "fraction",
         Value::Alignment(..) => "alignment",
@@ -1758,6 +1868,7 @@ fn value_str(v: &Value) -> String {
         Value::Fraction(f) => format!("{f}fr"),
         Value::Percent(p) => format!("{}%", p * 100.),
         Value::Function(_)
+        | Value::Stroke(..)
         | Value::Expr(_)
         | Value::Bound(_)
         | Value::Element(_)
@@ -1837,7 +1948,7 @@ mod tests {
                 Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                     walk(content, &mut s)
                 }
-                Block::List { items } => items.iter().for_each(|i| walk(&i.content, &mut s)),
+                Block::List { items, .. } => items.iter().for_each(|i| walk(&i.content, &mut s)),
                 Block::Table { cells, .. } => cells.iter().for_each(|c| walk(c, &mut s)),
                 _ => {}
             }
@@ -1915,7 +2026,7 @@ mod tests {
         assert_eq!(doc.blocks.len(), 5);
         assert!(matches!(doc.blocks[0], Block::Paragraph { .. }));
         assert!(matches!(doc.blocks[1], Block::Heading { level: 2, .. }));
-        assert!(matches!(&doc.blocks[2], Block::List { items } if items[0].marker == "1."));
+        assert!(matches!(&doc.blocks[2], Block::List { items, .. } if items[0].marker == "1."));
         assert!(matches!(doc.blocks[3], Block::RawBlock { .. }));
         // trailing inline raw becomes its own paragraph in Mono.
         let Block::Paragraph { content, .. } = &doc.blocks[4] else {
@@ -2173,7 +2284,7 @@ mod tests {
         let tables: Vec<&Block> = doc
             .blocks
             .iter()
-            .filter(|b| matches!(b, Block::Table { .. }))
+            .filter(|b| matches!(b, Block::Table { .. } | Block::Grid { .. }))
             .collect();
         assert_eq!(tables.len(), 2);
         let Block::Table {
@@ -2188,18 +2299,11 @@ mod tests {
         assert_eq!(columns.len(), 2);
         assert_eq!(cells.len(), 4);
         assert!(*stroke);
-        let Block::Table {
-            columns,
-            cells,
-            stroke,
-            ..
-        } = tables[1]
-        else {
+        let Block::Grid { columns, cells, .. } = tables[1] else {
             panic!()
         };
         assert_eq!(columns, &[ColSpec::Fr(1.0), ColSpec::Auto]);
         assert_eq!(cells.len(), 1);
-        assert!(!*stroke);
     }
 
     #[test]

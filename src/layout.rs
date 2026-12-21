@@ -68,12 +68,42 @@ struct Extents {
     embedded: bool,
 }
 
+struct Marker<'a> {
+    item: &'a ListItem,
+    x: f64,
+    spacing: Option<f64>,
+}
+
+/// Marker and body offsets for layout and auto column measurement. Nested
+/// markers start at the parent's text; flat lists never allocate a stack.
+fn list_positions<'a, M: FontMetrics>(
+    items: &'a [ListItem],
+    layout: ListLayout,
+    metrics: &'a M,
+) -> impl Iterator<Item = (&'a ListItem, f64, f64)> {
+    let mut parents = Vec::new();
+    let mut indent = 0.0;
+    items.iter().map(move |item| {
+        if item.depth > parents.len() {
+            parents.push(indent);
+        } else {
+            parents.truncate(item.depth);
+        }
+        let style = item.style;
+        let start = parents.last().copied().unwrap_or(0.0)
+            + layout.indent.map_or(0.0, |l| l.pt(style.size));
+        let marker_w = metrics.str_width(style.font, style.size, &item.marker);
+        indent = start + marker_w + layout.body_indent.unwrap_or(Length::Em(0.5)).pt(style.size);
+        (item, start, indent)
+    })
+}
+
 struct Geom<'a> {
     x0: f64,
     width: f64,
     align: HAlign,
     justify: bool,
-    marker: Option<(&'a ListItem, f64)>,
+    marker: Option<&'a Marker<'a>>,
 }
 
 /// A laid-out line: token range plus precomputed natural width.
@@ -106,12 +136,65 @@ fn ident(s: TextStyle) -> TextStyle {
     s
 }
 
+fn offset(align: HAlign, slack: f64) -> f64 {
+    match align {
+        HAlign::Left => 0.0,
+        HAlign::Center => slack.max(0.0) / 2.0,
+        HAlign::Right => slack.max(0.0),
+    }
+}
+
 fn translate(items: &mut [DrawItem], dx: f64, dy: f64) {
     for item in items {
         let (DrawItem::Text { x, y, .. } | DrawItem::Rule { x, y, .. }) = item;
         *x += dx;
         *y += dy;
     }
+}
+
+/// Reserve gutters and fixed tracks first. Tables measure a word plus
+/// padding, whereas grids measure the whole natural width of each cell.
+fn column_widths<T>(
+    columns: &[ColSpec],
+    cells: &[T],
+    width: f64,
+    gap: f64,
+    inset: f64,
+    measure: impl Fn(&T) -> f64,
+) -> Vec<f64> {
+    let n = columns.len().max(1);
+    let mut available = width - (n - 1) as f64 * gap;
+    let mut widths = vec![0.0; n];
+    let mut auto = 0.0;
+    let mut fr = 0.0;
+    for (c, w) in widths.iter_mut().enumerate() {
+        match columns.get(c).copied().unwrap_or(ColSpec::Auto) {
+            ColSpec::Fixed(p) => {
+                *w = p.max(0.0);
+                available -= *w;
+            }
+            ColSpec::Fr(f) => fr += f,
+            ColSpec::Auto => {
+                *w = cells
+                    .iter()
+                    .skip(c)
+                    .step_by(n)
+                    .map(&measure)
+                    .fold(0.0, f64::max)
+                    + 2.0 * inset;
+                auto += *w;
+            }
+        }
+    }
+    let remaining = (available - auto).max(0.0);
+    for (spec, w) in columns.iter().zip(&mut widths) {
+        match spec {
+            ColSpec::Fr(f) if fr > 0.0 => *w = remaining * f / fr,
+            ColSpec::Auto if auto > available && auto > 0.0 => *w *= available.max(0.0) / auto,
+            _ => {}
+        }
+    }
+    widths
 }
 
 pub fn layout<M: FontMetrics>(doc: &Document, metrics: &M) -> Vec<Page> {
@@ -132,12 +215,13 @@ struct Lx<'a, M: FontMetrics> {
     heading: Option<(u8, String)>,
     // First draw item, first bookmark, and weight of each flexible space.
     vertical: Vec<(usize, usize, f64)>,
-    y: f64,           // baseline of the previous line (margin_top when fresh)
-    pending_gap: f64, // inter-block spacing applied to the next line's delta
-    after: f64,       // trailing spacing of the previous block
-    fresh: bool,      // no in-flow content yet (top spacing collapses)
-    placed: bool,     // an out-of-flow body cannot paginate its parent
-    embedded: bool,   // previous line used embedded font metrics
+    y: f64,                      // baseline of the previous line (margin_top when fresh)
+    pending_gap: f64,            // inter-block spacing applied to the next line's delta
+    after: f64,                  // trailing spacing of the previous block
+    fresh: bool,                 // no in-flow content yet (top spacing collapses)
+    placed: bool,                // placements and grid cells cannot paginate their parent
+    cell: Option<(f64, HAlign)>, // local width and default alignment, independent of page styles
+    embedded: bool,              // previous line used embedded font metrics
     // First placement and top inset that travel with the next in-flow line.
     anchor: Option<(usize, f64)>,
     /// Current line, and the previous line held back so justification
@@ -161,6 +245,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
             after: 0.0,
             fresh: true,
             placed: false,
+            cell: None,
             embedded: false,
             anchor: None,
             cur: Vec::new(),
@@ -260,6 +345,15 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         }
     }
 
+    /// A text wrapper can change the em size of an entire list or paragraph.
+    fn leading(&self, size: f64) -> f64 {
+        match self.st.leading {
+            Some(length) => length.pt(size),
+            None => self.lh(size) - size,
+        }
+        .max(0.0)
+    }
+
     /// On an embedded line only the cap height lies above the baseline.
     /// Paragraph spacing replaces leading; descent only affects page fit.
     fn advance(&self, line: &Extents, first: bool) -> f64 {
@@ -268,7 +362,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         } else if first {
             line.asc
         } else {
-            line.asc + (self.st.line_height - self.st.font_size).max(0.0)
+            line.asc + self.leading(line.size)
         }
     }
 
@@ -286,8 +380,24 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
     }
 
     fn block(&mut self, b: &'a Block, inset: [f64; 2]) {
-        let ml = self.st.margin_left + inset[0];
-        let width = (self.st.page_width - ml - self.st.margin_right - inset[1]).max(0.0);
+        let (ml, width, default_align) = if let Some((width, align)) = self.cell {
+            (inset[0], width - inset[0] - inset[1], align)
+        } else {
+            let ml = self.st.margin_left + inset[0];
+            (
+                ml,
+                self.st.page_width - ml - self.st.margin_right - inset[1],
+                HAlign::Left,
+            )
+        };
+        let width = width.max(0.0);
+        let cell_align = |align| {
+            if align == HAlign::Left {
+                default_align
+            } else {
+                align
+            }
+        };
         match b {
             Block::Style(st) => self.set_style(st),
             Block::Frame {
@@ -304,9 +414,9 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 self.y += top;
                 self.blocks(body, [inset[0] + left, inset[1] + right]);
                 self.y += bottom;
-                if let Some(space) = below {
-                    self.after = *space;
-                }
+                // A local size change (e.g. a title and rule in a stack)
+                // must not change the spacing outside the frame.
+                self.after = below.unwrap_or(outer.par_spacing);
                 self.set_style(outer);
             }
             Block::Place {
@@ -320,6 +430,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 // Explicit vertical alignment uses the page's text area.
                 let mut inner = Self::new(self.st, self.m);
                 inner.placed = true;
+                inner.cell = self.cell;
                 if vertical.is_none() {
                     inner.embedded = self.embedded;
                     inner.y = self.y;
@@ -366,7 +477,11 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 translate(&mut inner.items, shift, y);
                 self.items.append(&mut inner.items);
             }
-            Block::Line { length, stroke } => {
+            Block::Line {
+                length,
+                stroke,
+                color,
+            } => {
                 let w = match length {
                     ColSpec::Fixed(w) => *w,
                     ColSpec::Fr(ratio) => width * ratio,
@@ -377,13 +492,15 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                     let y = self.next_y(0.0, 0.0, *stroke);
                     // In cap-height flow a horizontal line has zero logical
                     // height: center the ink, then resume paragraph spacing.
-                    let centered = self.embedded || (self.fresh && self.st.font_family.is_some());
+                    let centered = self.cell.is_some()
+                        || self.embedded
+                        || (self.fresh && self.st.font_family.is_some());
                     self.items.push(DrawItem::Rule {
-                        x: ml,
+                        x: ml + offset(default_align, width - w),
                         y: if centered { y - stroke / 2.0 } else { y },
                         w,
                         h: *stroke,
-                        gray: 0.0,
+                        color: *color,
                     });
                     self.y = if centered { y } else { y + stroke };
                     if centered {
@@ -396,8 +513,9 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 // Paragraphs contribute below-spacing only (6.05pt), matching
                 // typst: heading->para gets no extra gap.
                 self.gap(0.0);
-                let justify = self.st.justify && *align == HAlign::Left;
-                self.flow(content, ml, width, *align, justify, None, &ident);
+                let align = cell_align(*align);
+                let justify = self.st.justify && align == HAlign::Left;
+                self.flow(content, ml, width, align, justify, None, &ident);
                 self.after = self.st.par_spacing;
             }
             Block::Bookmark { level, title } => self.heading = Some((*level, title.clone())),
@@ -430,7 +548,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                     content,
                     ml,
                     width,
-                    *align,
+                    cell_align(*align),
                     false,
                     None,
                     &move |s: TextStyle| TextStyle {
@@ -442,38 +560,32 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 self.heading = None;
                 self.after = 1.1;
             }
-            Block::List { items } => {
-                // Nested markers start at the parent's text, even when the
-                // marker widths differ. Flat lists never allocate a stack.
-                let mut parents = Vec::new();
-                let mut indent = 0.0;
-                for (i, item) in items.iter().enumerate() {
-                    if item.depth > parents.len() {
-                        parents.push(indent);
-                    } else {
-                        parents.truncate(item.depth);
-                    }
-                    let start = parents.last().copied().unwrap_or(0.0);
+            Block::List { items, layout } => {
+                for (i, (item, start, indent)) in list_positions(items, *layout, self.m).enumerate()
+                {
                     let style = item.style;
-                    if matches!(style.font, FontId::Ext(_)) {
+                    let spacing = layout.spacing.filter(|_| i > 0).map(|l| l.pt(style.size));
+                    if spacing.is_none() && matches!(style.font, FontId::Ext(_)) {
                         // Tight lists follow the preceding paragraph and each
                         // other by one line of leading, just like a wrap.
                         if self.embedded && self.after == self.st.par_spacing {
                             self.after = 0.0;
                         }
-                        self.gap(self.st.line_height - self.st.font_size);
+                        self.gap(self.leading(style.size));
                     } else if i == 0 {
                         self.gap(1.1);
                     }
-                    let marker_w = self.m.str_width(style.font, style.size, &item.marker);
-                    indent = start + marker_w + 0.5 * style.size;
                     self.flow(
                         &item.content,
                         ml + indent,
                         (width - indent).max(0.0),
                         HAlign::Left,
                         self.st.justify,
-                        Some((item, ml + start)),
+                        Some(&Marker {
+                            item,
+                            x: ml + start,
+                            spacing,
+                        }),
                         &ident,
                     );
                 }
@@ -504,6 +616,57 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 }
                 self.after = self.st.par_spacing;
             }
+            Block::Grid {
+                columns,
+                cells,
+                gutter: [col_gap, row_gap],
+                align,
+            } => {
+                if cells.is_empty() {
+                    return;
+                }
+                self.gap(0.0);
+                let widths = column_widths(columns, cells, width, *col_gap, 0.0, |cell| {
+                    self.grid_cell_width(cell, width)
+                });
+                let grid_w = widths.iter().sum::<f64>() + (widths.len() - 1) as f64 * col_gap;
+                let left = ml + offset(*align, width - grid_w);
+                let mut row = Vec::with_capacity(widths.len());
+                for (r, chunk) in cells.chunks(widths.len()).enumerate() {
+                    let mut x = left;
+                    let mut height = 0.0f64;
+                    for (cell, &w) in chunk.iter().zip(&widths) {
+                        // Each cell starts fresh at its own origin. Keep its
+                        // output until the tallest cell determines the page.
+                        let mut inner = Self::new(self.st, self.m);
+                        inner.cell = Some((w, *align));
+                        inner.placed = true;
+                        inner.y = 0.0;
+                        inner.heading = self.heading.take();
+                        inner.blocks(cell, [0.0; 2]);
+                        self.heading = inner.heading;
+                        if !inner.fresh {
+                            self.embedded = inner.embedded;
+                        }
+                        height = height.max(inner.y);
+                        row.push((x, inner.items, inner.bookmarks));
+                        x += w + col_gap;
+                    }
+                    let gap = if r == 0 { 0.0 } else { *row_gap };
+                    let top = self.next_y(0.0, gap, height);
+                    for (x, mut items, mut marks) in row.drain(..) {
+                        translate(&mut items, x, top);
+                        for mark in &mut marks {
+                            mark.y += top;
+                        }
+                        self.items.append(&mut items);
+                        self.bookmarks.append(&mut marks);
+                    }
+                    self.y = top + height;
+                    self.fresh = false;
+                }
+                self.after = self.st.par_spacing;
+            }
             Block::Table {
                 columns,
                 cells,
@@ -517,39 +680,10 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 if cells.is_empty() {
                     return;
                 }
-                // Empty/absent column specs degrade to a single auto column;
-                // specs beyond `columns.len()` are treated as Auto.
-                let ncols = columns.len().max(1);
-                let total = width - (ncols - 1) as f64 * col_gap;
-                let mut widths = vec![0.0; ncols];
-                let mut used = 0.0;
-                let mut frsum = 0.0;
-                for c in 0..ncols {
-                    match columns.get(c).copied().unwrap_or(ColSpec::Auto) {
-                        ColSpec::Fixed(p) => widths[c] = p.max(0.0),
-                        ColSpec::Fr(f) => frsum += f,
-                        ColSpec::Auto => {
-                            // Sized to the widest single word + insets; cells
-                            // wrap, so multi-word text isn't measured whole.
-                            let mut w = 0.0f64;
-                            let mut i = c;
-                            while i < cells.len() {
-                                w = w.max(self.cell_word_w(&cells[i]));
-                                i += ncols;
-                            }
-                            widths[c] = w + 2.0 * ix;
-                        }
-                    }
-                    used += widths[c];
-                }
-                if frsum > 0.0 {
-                    let rem = (total - used).max(0.0);
-                    for (c, w) in widths.iter_mut().enumerate() {
-                        if let Some(ColSpec::Fr(f)) = columns.get(c).copied() {
-                            *w = rem * f / frsum;
-                        }
-                    }
-                }
+                let widths = column_widths(columns, cells, width, *col_gap, ix, |cell| {
+                    self.cell_word_w(cell)
+                });
+                let ncols = widths.len();
                 let table_w: f64 = widths.iter().sum();
                 let nrows = cells.len().div_ceil(ncols);
                 for r in 0..nrows {
@@ -579,7 +713,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                                 y,
                                 w,
                                 h,
-                                gray: 0.0,
+                                color: [0; 3],
                             });
                         };
                         let draw_top = self.fresh || r == 0 || *row_gap != 0.0;
@@ -646,6 +780,8 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 self.pending_gap += self.after + v;
                 self.after = 0.0;
             }
+            // An explicit weak spacer replaces implicit paragraph spacing.
+            Block::WeakSpace(v) => self.after = *v,
             Block::VFraction(f) => {
                 self.vertical
                     .push((self.items.len(), self.bookmarks.len(), *f));
@@ -669,7 +805,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         width: f64,
         align: HAlign,
         justify: bool,
-        marker: Option<(&ListItem, f64)>,
+        marker: Option<&Marker>,
         xf: &F,
     ) {
         let mut cur = std::mem::take(&mut self.cur);
@@ -969,9 +1105,21 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
             Atom::W(_, _, _, st, _) => Some(*st),
             _ => None,
         });
-        let line = self.extents(runs.chain(mk.map(|(item, _)| item.style)));
+        let line = self.extents(runs.chain(mk.map(|m| m.item.style)));
         self.embedded = line.embedded;
-        let baseline = self.next_y(line.asc, self.advance(&line, meta.first), line.desc);
+        // Explicit list spacing replaces leading only between items. A
+        // continuation line and the first item retain their usual advance.
+        let delta = match mk.and_then(|m| m.spacing) {
+            Some(gap) => line.asc + gap,
+            None => self.advance(&line, meta.first),
+        };
+        let baseline = self.next_y(line.asc, delta, line.desc);
+        // A markup newline before the first run isn't part of the measured
+        // width. Don't shift a centered header or pad an unpadded cell.
+        let atoms = match atoms {
+            [Atom::S(_), rest @ ..] if line.embedded || self.cell.is_some() => rest,
+            _ => atoms,
+        };
         if self.heading.is_some()
             && (mk.is_some() || atoms.iter().any(|a| matches!(a, Atom::W(..))))
         {
@@ -987,16 +1135,10 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 extra = e;
             }
         }
-        let slack = (g.width - meta.w).max(0.0);
-        let x = g.x0
-            + match g.align {
-                HAlign::Center => slack / 2.0,
-                HAlign::Right => slack,
-                HAlign::Left => 0.0,
-            };
-        if let Some((item, mx)) = mk {
+        let x = g.x0 + offset(g.align, g.width - meta.w);
+        if let Some(&Marker { item, x, .. }) = mk {
             self.items.push(DrawItem::Text {
-                x: mx,
+                x,
                 y: baseline,
                 font: item.style.font,
                 size: item.style.size,
@@ -1047,7 +1189,50 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         (toks, lines)
     }
 
-    /// Widest single word in a cell — the `Auto` column measure.
+    /// Unlike a table, an auto grid track fits an entire line (including
+    /// spaces between runs). Width-dependent blocks use the available area.
+    fn grid_cell_width(&self, cell: &'a [Block], width: f64) -> f64 {
+        let line_width = |content, available| {
+            self.cell_lines(content, available)
+                .1
+                .iter()
+                .map(|line| line.w)
+                .fold(0.0, f64::max)
+        };
+        let mut natural = 0.0f64;
+        for block in cell {
+            match block {
+                Block::Paragraph { content, .. } => {
+                    natural = natural.max(line_width(content, width));
+                }
+                Block::List { items, layout } => {
+                    for (item, _, indent) in list_positions(items, *layout, self.m) {
+                        natural = natural
+                            .max(indent + line_width(&item.content, (width - indent).max(0.0)));
+                    }
+                }
+                Block::Frame { inset, body, .. } => {
+                    let pad = inset[1] + inset[3];
+                    natural = natural.max(pad + self.grid_cell_width(body, (width - pad).max(0.0)));
+                }
+                Block::Line {
+                    length: ColSpec::Fixed(w),
+                    ..
+                } => natural = natural.max(*w),
+                Block::Style(_)
+                | Block::Bookmark { .. }
+                | Block::VSpace(_)
+                | Block::WeakSpace(_)
+                | Block::VFraction(_)
+                | Block::Place { .. }
+                | Block::PageBreak => {}
+                _ => return width,
+            }
+        }
+        natural.min(width)
+    }
+
+    /// Widest single word in a table cell — the `Auto` column measure.
     fn cell_word_w(&self, cell: &[Inline]) -> f64 {
         let mut w = 0.0f64;
         for i in cell {
@@ -1470,7 +1655,9 @@ fn break_lines(toks: &[Tok], width: f64, lines: &mut Vec<Line>) {
         if let Tok::G(gap) = tok {
             fr += gap.fr;
         }
-        w += pend_w + advance;
+        // Match the addition order in push_word, so reflow at exactly the
+        // measured auto width doesn't wrap the last word by a rounding error.
+        w = w + pend_w + advance;
         end = i + 1;
         pend_w = 0.0;
     }
@@ -1533,11 +1720,11 @@ mod tests {
             .collect()
     }
 
-    fn rules(p: &Page) -> Vec<(f64, f64, f64, f64, f64)> {
+    fn rules(p: &Page) -> Vec<(f64, f64, f64, f64, [u8; 3])> {
         p.items
             .iter()
             .filter_map(|i| match i {
-                DrawItem::Rule { x, y, w, h, gray } => Some((*x, *y, *w, *h, *gray)),
+                DrawItem::Rule { x, y, w, h, color } => Some((*x, *y, *w, *h, *color)),
                 _ => None,
             })
             .collect()
@@ -1621,6 +1808,7 @@ mod tests {
                 content: cell("Title"),
             },
             Block::List {
+                layout: ListLayout::default(),
                 items: vec![list_item(0, "1.", "first"), list_item(0, "2.", "second")],
             },
         ]);
@@ -1655,6 +1843,7 @@ mod tests {
             paint: 1,
         };
         let mut doc = tdoc(vec![Block::List {
+            layout: ListLayout::default(),
             items: vec![
                 list_item(0, "10.", "root"),
                 child,
@@ -1708,6 +1897,7 @@ mod tests {
                 align: HAlign::Left,
             },
             Block::List {
+                layout: ListLayout::default(),
                 items: vec![item.clone(), item],
             },
         ]);
@@ -1728,6 +1918,58 @@ mod tests {
     }
 
     #[test]
+    fn styled_list_spacing_replaces_leading_only_between_items() {
+        let style = TextStyle {
+            font: FontId::Ext(0),
+            size: 10.0,
+            paint: 0,
+        };
+        let run = |s: &str| {
+            vec![Inline::Text {
+                text: s.into(),
+                style,
+            }]
+        };
+        let item = ListItem {
+            marker: "•".into(),
+            style,
+            depth: 0,
+            content: run("aaaa bbbb"),
+        };
+        let mut doc = tdoc(vec![
+            Block::Paragraph {
+                content: run("lead"),
+                align: HAlign::Left,
+            },
+            Block::List {
+                layout: ListLayout {
+                    indent: Some(Length::Em(1.15)),
+                    body_indent: Some(Length::Pt(3.0)),
+                    spacing: Some(Length::Em(0.9)),
+                },
+                items: vec![item.clone(), item],
+            },
+        ]);
+        // A 10pt text wrapper within an 11pt document.
+        doc.styles.leading = Some(Length::Em(0.6));
+        doc.styles.page_width = doc.styles.margin_left + 50.0 + doc.styles.margin_right;
+        let pages = layout(&doc, &Fake);
+        let runs = texts(&pages[0]);
+        assert_eq!(runs.len(), 7);
+        for (i, dx) in [0., 11.5, 19.5, 19.5, 11.5, 19.5, 19.5]
+            .into_iter()
+            .enumerate()
+        {
+            assert!((runs[i].0 - doc.styles.margin_left - dx).abs() < 1e-6);
+        }
+        // Cap height is 6.8pt. The first item and both wraps get 6pt of
+        // leading; only the second marker gets the requested 9pt gap.
+        for (a, b, gap) in [(0, 1, 6.), (2, 3, 6.), (3, 4, 9.), (5, 6, 6.)] {
+            assert!((runs[b].1 - runs[a].1 - 6.8 - gap).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn justified_embedded_list_can_tighten_word_spaces_without_overlapping() {
         let style = TextStyle {
             font: FontId::Ext(0),
@@ -1735,6 +1977,7 @@ mod tests {
             paint: 0,
         };
         let mut doc = tdoc(vec![Block::List {
+            layout: ListLayout::default(),
             items: vec![ListItem {
                 marker: "•".into(),
                 style,
@@ -1778,6 +2021,7 @@ mod tests {
             Block::Line {
                 length: ColSpec::Auto,
                 stroke: 1.0,
+                color: [0; 3],
             },
         ]);
         doc.styles.page_height = doc.styles.margin_top + doc.styles.margin_bottom + 22.0;
@@ -1805,6 +2049,7 @@ mod tests {
             Block::Line {
                 length: ColSpec::Auto,
                 stroke: 1.0,
+                color: [0; 3],
             },
             Block::VFraction(1.0),
             Block::RawBlock {
@@ -1919,6 +2164,7 @@ mod tests {
             Block::Line {
                 length: ColSpec::Auto,
                 stroke: 0.4,
+                color: [0; 3],
             },
             Block::Paragraph {
                 content: vec![run(0, 10.0)],
@@ -2088,6 +2334,7 @@ mod tests {
                         body: vec![Block::Line {
                             length: ColSpec::Fr(0.5),
                             stroke: 0.4,
+                            color: [0; 3],
                         }],
                     },
                 ],
@@ -2095,6 +2342,7 @@ mod tests {
             Block::Line {
                 length: ColSpec::Auto,
                 stroke: 1.0,
+                color: [0; 3],
             },
         ]);
         let pages = layout(&doc, &Fake);
@@ -2130,11 +2378,13 @@ mod tests {
                         body: vec![Block::Line {
                             length: ColSpec::Fixed(50.0),
                             stroke: 1.0,
+                            color: [0; 3],
                         }],
                     },
                     Block::Line {
                         length: ColSpec::Auto,
                         stroke: 12.0,
+                        color: [0; 3],
                     },
                 ],
             },
@@ -2221,6 +2471,96 @@ mod tests {
             })
             .collect();
         assert_eq!(runs, [("a", 0), ("linklink", 1), ("b", 0)].repeat(2));
+    }
+
+    #[test]
+    fn block_grid_fits_dates_and_moves_wrapped_rows_with_their_bookmarks() {
+        let mut doc = tdoc(vec![Block::Grid {
+            columns: vec![ColSpec::Fr(1.0), ColSpec::Auto],
+            gutter: [6.0, 5.0],
+            align: HAlign::Left,
+            cells: vec![
+                vec![para(1)],
+                vec![Block::Paragraph {
+                    content: cell("Jun 2023"),
+                    align: HAlign::Left,
+                }],
+                vec![
+                    Block::Bookmark {
+                        level: 1,
+                        title: "Skills".into(),
+                    },
+                    Block::List {
+                        items: vec![list_item(0, "•", "aaaa bbbb")],
+                        layout: ListLayout::default(),
+                    },
+                ],
+                vec![Block::List {
+                    items: vec![list_item(0, "•", "cccc")],
+                    layout: ListLayout::default(),
+                }],
+            ],
+        }]);
+        let s = &mut doc.styles;
+        s.page_width = s.margin_left + 100.0 + s.margin_right;
+        s.page_height = s.margin_top + 30.0 + s.margin_bottom;
+        let pages = layout(&doc, &Fake);
+        assert_eq!(pages.len(), 2);
+        let first = texts(&pages[0]);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[1].2, "Jun 2023");
+        assert!((first[1].0 - first[0].0 - 56.0).abs() < 1e-6);
+        let second = texts(&pages[1]);
+        assert_eq!(second.len(), 5);
+        assert_eq!(second[2].2, "bbbb");
+        assert!(second[2].1 > second[1].1);
+        assert_eq!(second[3].0, first[1].0);
+        assert_eq!(second[3].1, second[1].1);
+        assert_eq!(second[3].1, first[1].1); // no row gutter at page top
+        assert!(pages[0].bookmarks.is_empty());
+        assert_eq!(pages[1].bookmarks[0].y, doc.styles.margin_top);
+    }
+
+    #[test]
+    fn centered_stack_uses_caps_and_zero_height_colored_rules() {
+        let row = |s: &str| {
+            vec![Block::Paragraph {
+                content: vec![Inline::Text {
+                    text: s.into(),
+                    style: TextStyle {
+                        font: FontId::Ext(0),
+                        size: 10.0,
+                        paint: 0,
+                    },
+                }],
+                align: HAlign::Left,
+            }]
+        };
+        let doc = tdoc(vec![Block::Grid {
+            columns: vec![ColSpec::Auto],
+            gutter: [0.0, 2.0],
+            align: HAlign::Center,
+            cells: vec![
+                row(" AA BB"),
+                vec![Block::Line {
+                    length: ColSpec::Fixed(20.0),
+                    stroke: 0.6,
+                    color: [68; 3],
+                }],
+                row("C"),
+            ],
+        }]);
+        let pages = layout(&doc, &Fake);
+        let runs = texts(&pages[0]);
+        let r = rules(&pages[0])[0];
+        let center = doc.styles.page_width / 2.0;
+        for (x, w) in [(runs[0].0, 25.0), (r.0, r.2), (runs[1].0, 5.0)] {
+            assert!((x + w / 2.0 - center).abs() < 1e-6);
+        }
+        assert_eq!(r.4, [68; 3]);
+        assert!((runs[0].1 - doc.styles.margin_top - 6.8).abs() < 1e-6);
+        assert!((r.1 + r.3 / 2.0 - runs[0].1 - 2.0).abs() < 1e-6);
+        assert!((runs[1].1 - runs[0].1 - 4.0 - 6.8).abs() < 1e-6);
     }
 
     #[test]
@@ -2353,7 +2693,7 @@ mod tests {
         let rs = rules(&pages[0]);
         // per row: 1 horizontal top edge + 3 column edges; +1 bottom edge.
         assert_eq!(rs.len(), 9);
-        assert!(rs.iter().all(|r| r.4 == 0.0));
+        assert!(rs.iter().all(|r| r.4 == [0; 3]));
         // table top edge spans the full 300pt
         assert!(rs.iter().any(|r| (r.0 - 70.866).abs() < 1e-6
             && (r.1 - 70.866).abs() < 1e-6

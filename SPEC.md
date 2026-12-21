@@ -8,8 +8,12 @@ does not guarantee identical text, line breaks or pagination to Typst.
 `typrst build input.typ --compat` tries the native engine first. On a
 diagnostic it reports the reason and runs an installed `typst compile` on
 the original source. Set `TYPST` to the executable if it isn't on `PATH`.
-The slower fallback passes `TYPRST_FONT_PATHS` to Typst. PDF and SVG use
-separate invocations. Typst's single-file SVG export requires one page.
+The fallback passes `TYPRST_FONT_PATHS` to Typst. PDF and SVG use separate
+invocations. Typst's single-file SVG export requires one page. On Unix,
+`TYPRST_COMPAT_SOCKET` directs fallback to a running `scripts/compat.py`
+worker instead. The worker requires the same source path and font paths
+on each request. If the worker is unavailable or rejects a build, typrst
+returns an error and preserves previous exports. See README for setup.
 
 ## Markup
 
@@ -24,7 +28,9 @@ separate invocations. Typst's single-file SVG export requires one page.
   other ASCII punctuation emits that punctuation literally; `\` at
   end-of-line (or anywhere inline) is a hard line break (`Node::LineBreak`)
 - Lists: `- item` bullets, `+ item` enumerations, indented sublists at the
-  end of an item and single-character `#set list(marker: [!])`.
+  end of an item and `#list([first], [second])`. `#set list(marker: [!],
+  indent: L, body-indent: L, spacing: L)` sets a single-character marker,
+  marker indent, gap to the body and spacing between items.
 - Smart quotes, common dashes and ellipses, nonbreaking spaces, Unicode
   escapes and bare HTTP(S) links.
 
@@ -41,11 +47,12 @@ and fractions (`1fr`) in the layout contexts below.
   database: base-14 aliases (`times`, `courier`, `serif`, `mono`, `sans`,
   …) map to the built-in Times/Courier faces; any other family is looked
   up in the discovered fonts. A missing family produces a diagnostic.
-- `#set par(justify: bool, leading: L, spacing: L)` — `leading` sets
-  baseline-to-baseline = `size + leading` if < size else `leading`
+- `#set par(justify: bool, leading: L, spacing: L)` — embedded fonts add
+  leading to the next line's cap height. Base-14 uses `size + leading`
+  when leading is less than the font size, otherwise `leading`.
 - `#let name = <expr>` — literal, variable, `mod.field`, or binary
   arithmetic (`+ - * /` on numbers/lengths; `+` also concatenates
-  strings). Later `#name` substitutes the value.
+  strings and content). Later `#name` substitutes the value.
 - `#var` — bound variable; arrays/dicts render as `1, 2` / `(k: v)`.
 - `#a.b` — field access on dictionaries, show elements and imported modules.
 - `#let row(role, year: "") = [*#role*#h(1fr)#year]` defines a lexical
@@ -57,7 +64,8 @@ and fractions (`1fr`) in the layout contexts below.
   text(fill: blue)` style links. Markup `heading`, `heading.where(level: 2)`,
   `strong` and `emph` support text styles and single-argument transforms,
   for example `#show heading: it => upper(it.body)`.
-- Simple conditional set rules, e.g. `#set text(size: 10pt) if compact`.
+- Simple conditional set rules, e.g. `#set text(size: 10pt) if compact`,
+  and conditional values such as `fill: if active { blue } else { black }`.
 - `#if <cmp> [..] else if <cmp> [..] else [..]` — comparisons
   `== != < <= > >=` on values, `not`, `and` and `or`; bare `#if x`
   tests truthiness (`x != none`, non-false, non-zero).
@@ -65,26 +73,32 @@ and fractions (`1fr`) in the layout contexts below.
   `#for (k, v) in <dict> [..]` (key+value) — body evaluated per item.
 - `range`, `str`, `calc.min`, `calc.max`, array `len`, `join`, `map` and
   `filter` with simple closures such as `items.filter(x => x != none)`.
-- `#import "spec" [: a, b | : *]` and `: a as b` — see Packages below.
+- `#import "spec" [: a, b | : *]`, `: a as b` and grouped imports
+  with a module alias such as `#import "lib.typ" as cv: (a, b as c)`.
 - `#include "file.typ"` — parses and evaluates the file inline.
 - `#lorem(n)` emits n placeholder words. The sequence differs from Typst's.
 - `#pagebreak(weak: bool)`, `#v(length | fraction)`, `#h(length | percentage | fraction)`, `#linebreak()`.
   Positive fractions divide leftover space proportionally on a line or page.
-- `#block(above: L, below: L, spacing: L, inset: L | (left: L, ...))[..]`,
+  `#v(length, weak: true)` replaces implicit paragraph spacing.
+- `#block(width: 100%, above: L, below: L, spacing: L, inset: L | (left: L, ...))[..]`,
   `#pad(left: L, right: L, top: L, bottom: L)[..]` and out-of-flow
   `#place(right + top, dx: L, dy: L)[..]`. Without a vertical alignment,
   placement is relative to the next line.
-- `#line(length: 100%, stroke: 0.5pt)` draws a horizontal rule.
+- `#line(length: 100%, stroke: 0.5pt + rgb("802020"))` draws a horizontal
+  rule. The color defaults to black.
 - `#link("https://example.org")[..]`, `http:`, `mailto:` and `tel:` links,
   `#underline`, `#upper`, `#lower`, `#smallcaps` and common symbols such as
-  `#sym.arrow.r`, `#sym.dash.em` and `#sym.bullet`.
+  `#sym.arrow.r`, `#sym.dash.em` and `#sym.bullet`. A single supported
+  dotted symbol such as `$dash.em$` also works in inline math delimiters.
 - `#strong[..]`, `#emph[..]`, `#text(size: L, weight: "bold"|int,
   font: "..")[..]`
 - `#set align(left | center | right)` and `#align(center + horizon)[..]`.
 - `#table(columns: n | (spec, ..), stroke: bool, ..cells)`,
   `#grid(columns: .., ..cells)` — column spec `auto`, length, or `Nfr`;
   cells are row-major positional or trailing content arguments. `gutter`,
-  `column-gutter` and `row-gutter` take lengths.
+  `column-gutter` and `row-gutter` take lengths. Unstroked grids support
+  block cells and a single horizontal alignment. `#stack(spacing: L, ..cells)`
+  lays out a vertical sequence of blocks. Rows stay together across pages.
 
 ## Packages
 
@@ -150,7 +164,7 @@ and fractions (`1fr`) in the layout contexts below.
 
 ## Outside the native subset
 
-Use `--compat` for math, images, figures, footnotes, term lists, columns,
+Use `--compat` for equations, images, figures, footnotes, term lists, columns,
 headers and footers, row or column spans, arbitrary selectors, context,
 queries, counters, state, labels and references. Native text has no general
 shaping, kerning or bidirectional layout. CID-keyed CFF, CFF2, variable and

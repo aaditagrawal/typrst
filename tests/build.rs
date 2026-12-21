@@ -16,6 +16,7 @@ impl Project {
         Command::new(env!("CARGO_BIN_EXE_typrst"))
             .current_dir(&self.0)
             .env("TYPST", self.0.join("no-such-compiler"))
+            .env_remove("TYPRST_COMPAT_SOCKET")
             .args(args)
             .output()
             .unwrap()
@@ -108,6 +109,89 @@ fn template_filters_optional_contacts_and_replaces_only_matching_headings() {
     ] {
         assert!(pdf.contains(expected), "{expected}");
     }
+}
+
+#[test]
+fn imported_rows_combine_conditional_paint_styled_content_and_dates() {
+    let project = Project::new(
+        "rows",
+        r#"
+#import "lib.typ" as cv: (
+  period as dates,
+)
+#let label = "caller"
+#show link: set text(fill: if false { missing } else { rgb("1234ab") })
+#(cv.role("Engineer") + " | " + link("https://example.org")[Portfolio])
+#h(1fr)#dates("2021", "2025")
+"#,
+    );
+    fs::write(
+        project.0.join("lib.typ"),
+        r#"
+#let label = "Studio"
+#let role(name) = strong(label) + ": " + emph(name)
+#let period(start, end) = start + " " + $dash.em$ + " " + end
+"#,
+    )
+    .unwrap();
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    for (text, attr) in [
+        ("Studio", "font-weight=\"bold\""),
+        ("Engineer", "font-style=\"italic\""),
+        ("Portfolio", "fill=\"#1234ab\""),
+    ] {
+        assert!(
+            svg.lines().any(|s| s.contains(text) && s.contains(attr)),
+            "{svg}"
+        );
+    }
+    assert!(svg.contains("2021 — 2025"), "{svg}");
+}
+
+#[test]
+fn cv_grid_keeps_colored_rules_and_scoped_list_indents() {
+    let project = Project::new(
+        "grid",
+        r#"
+#set page(width: 270pt, height: 300pt, margin: 20pt)
+#block(width: 100%)[
+  #stack(spacing: 2pt, strong("Work"), line(length: 100%, stroke: 0.6pt + rgb("802020")))
+  #set list(indent: 8pt, body-indent: 3pt, marker: [!])
+  #let items = ([Alpha], [Beta])
+  #grid(columns: (1fr, 1fr), column-gutter: 10pt, list(..items), [#text(size: 9pt)[- Gamma]])
+]
+- Delta
+"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    assert!(
+        svg.contains("width=\"230\" height=\"0.6\" fill=\"#802020\""),
+        "{svg}"
+    );
+    let markers: Vec<_> = svg.lines().filter(|s| s.contains(">!<")).collect();
+    assert_eq!(markers.len(), 3, "{svg}");
+    assert!(markers[..2].iter().all(|s| s.contains("x=\"28\"")), "{svg}");
+    assert!(
+        markers[2].contains("x=\"148\"") && markers[2].contains("font-size=\"9\""),
+        "{svg}"
+    );
+    assert!(
+        svg.lines()
+            .any(|s| s.contains("x=\"20\"") && s.contains(">•<")),
+        "{svg}"
+    );
 }
 
 #[test]
@@ -207,5 +291,46 @@ fn unsupported_input_preserves_previous_exports_and_cannot_be_benchmarked() {
         for file in ["main.pdf", "out.svg"] {
             assert_eq!(fs::read_to_string(project.0.join(file)).unwrap(), "keep");
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn truncated_worker_svg_does_not_replace_either_export() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let project = Project::new("worker", "$a^2$");
+    for file in ["main.pdf", "out.svg"] {
+        fs::write(project.0.join(file), "keep").unwrap();
+    }
+    let socket = project.0.join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let worker = std::thread::spawn(move || {
+        for (format, data) in [("pdf", "%PDF-1.7\n%%EOF"), ("svg", "<svg ")] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).unwrap();
+            assert!(request.starts_with(format.as_bytes()));
+            let len = data.len() as u32 + u32::from(format == "svg");
+            stream.write_all(&0u32.to_le_bytes()).unwrap();
+            stream.write_all(&len.to_le_bytes()).unwrap();
+            stream.write_all(data.as_bytes()).unwrap();
+        }
+    });
+    let result = Command::new(env!("CARGO_BIN_EXE_typrst"))
+        .current_dir(&project.0)
+        .env_remove("TYPRST_FONT_PATHS")
+        .env_remove("TYPST_FONT_PATHS")
+        .env("TYPRST_COMPAT_SOCKET", socket)
+        .args(["build", "main.typ", "--compat", "--svg", "out.svg"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(err.contains("wrong response length"), "{err}");
+    worker.join().unwrap();
+    for file in ["main.pdf", "out.svg"] {
+        assert_eq!(fs::read_to_string(project.0.join(file)).unwrap(), "keep");
     }
 }

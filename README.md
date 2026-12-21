@@ -18,8 +18,8 @@ reports a diagnostic, typrst exits with an error and leaves existing exports
 alone. For documents that need more of Typst, pass **`--compat`**. On a
 native diagnostic, typrst reports why it switched and runs `typst compile`
 on the original file. Install Typst on `PATH` or set `TYPST` to its executable.
-This path takes a separate compiler invocation per format and does not have
-native build speed. `--compat` does not compare or replace successful renders.
+This starts a separate compiler per format unless you run the optional
+worker below. `--compat` does not compare or replace successful renders.
 
 ## Try a résumé
 
@@ -37,6 +37,30 @@ typrst build fixtures/resume.typ -o resume.pdf --timing
 typrst also passes those directories to Typst on fallback. Typst's own
 bundled fonts aren't installed system fonts. To use them natively, provide
 the corresponding files separately.
+
+## Rebuild a CV with a warm Typst compiler
+
+For repeated edits to a file that needs fallback, keep one Typst compiler
+running on Unix. In a Python virtual environment, start the worker from
+this checkout with the same font paths you use for builds:
+
+```sh
+python -m pip install typst==0.15.2
+python scripts/compat.py main.typ
+```
+
+In a second shell, run the `export TYPRST_COMPAT_SOCKET=...` command it
+prints, then run `typrst build main.typ --compat` after each edit. The
+worker reads changes to the source and its imports. It serves just that
+document and rejects different font paths. Restart it after changing fonts
+or the compiler environment. Stop it with Ctrl-C and run
+`unset TYPRST_COMPAT_SOCKET` to switch back to the CLI.
+
+Successful native builds never contact the worker. The first fallback still
+pays startup costs. Across 85 name edits to 17 public résumé templates on
+Linux, median wall time fell from 154 ms with a new `typst compile` process
+to 12 ms with the worker already running. Both timings include the native
+attempt and PDF export.
 
 ## Features
 
@@ -173,6 +197,29 @@ cargo build --release
 
 Fixture documents live in `fixtures/` and are valid input to both `typst`
 and `typrst`, which is what makes the benchmark comparison honest.
+
+### Check public CVs against Typst
+
+With Typst 0.15.1 on `PATH`, install PyMuPDF in a virtual environment and
+point `TYPRST_FONT_PATHS` at New Computer Modern, Libertinus Serif and
+static Inter faces. Run the four native examples or compare the full
+[pinned corpus](scripts/cvs.tsv) with CLI fallback enabled:
+
+```sh
+python -m pip install pymupdf
+python scripts/check-cvs.py basic-resume ats-friendly-resume signal-resume modern-jakarta-cv
+python scripts/check-cvs.py --compat
+```
+
+The script runs `typst init` for missing starters under `target/cvs` and
+reuses those sources on later runs. It compares normalized text, page
+count and sizes, link targets per page, title, outline and long horizontal
+rules. It does not check exact line breaks or pixels.
+
+Of 56 starters, 53 compiled in Typst: 4 matched natively and 49 matched
+using fallback. `chuli-cv`, `fantastic-cv` and `vantage-cv` failed in Typst
+itself. The script reports these separately and exits nonzero on any
+failure or mismatch.
 
 ## License
 
