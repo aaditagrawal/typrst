@@ -1,11 +1,15 @@
 # typrst — supported Typst subset
 
-typrst implements a growing subset of Typst, flash-tex style:
-recognized-but-unimplemented constructs produce a `not implemented`
-diagnostic with a recovery note — they are never silently dropped.
-Unrecognized constructs produce `error`/`warning` diagnostics and the
-parser recovers to the next paragraph boundary. Diagnostics from
-`#import`/`#include` files are prefixed with the imported file's path.
+`typrst build input.typ` uses the native engine. Any compiler diagnostic
+stops the build before it writes the PDF or optional SVG. `bench` measures
+only successful native builds. Support below is partial: the native engine
+does not guarantee identical text, line breaks or pagination to Typst.
+
+`typrst build input.typ --compat` tries the native engine first. On a
+diagnostic it reports the reason and runs an installed `typst compile` on
+the original source. Set `TYPST` to the executable if it isn't on `PATH`.
+The slower fallback passes `TYPRST_FONT_PATHS` to Typst. PDF and SVG use
+separate invocations. Typst's single-file SVG export requires one page.
 
 ## Markup
 
@@ -19,53 +23,68 @@ parser recovers to the next paragraph boundary. Diagnostics from
   `\[`, `\]`, `\(`, `\)`, `\~`, `\$`, `\"` — backslash followed by any
   other ASCII punctuation emits that punctuation literally; `\` at
   end-of-line (or anywhere inline) is a hard line break (`Node::LineBreak`)
-- Lists: `- item` bullet, `+ item` enumeration. Consecutive items group
-  into one `Node::List`. An item's body runs until the next item marker,
-  a blank line, a heading, or a fence. Nested lists are NOT supported —
-  an indented marker inside an item is literal text.
-- Term lists `/ term: desc`, `$..$` math, `#image`, `#figure`,
-  `#footnote`, `#stack`, `#box`, `#block`, `#show`, `#context`,
-  numbering patterns, labels `<x>`, references `@x`, `#while`,
-  `#let f(x) = ...` function definitions → `not implemented` diagnostics.
+- Lists: `- item` bullets, `+ item` enumerations, indented sublists at the
+  end of an item and single-character `#set list(marker: [!])`.
+- Smart quotes, common dashes and ellipses, nonbreaking spaces, Unicode
+  escapes and bare HTTP(S) links.
 
 ## Expressions (`#expr`)
 
 Literals: integers, floats, strings `"..."`, lengths (`pt`, `mm`, `cm`,
 `in`, `em`), `true`, `false`, `none`, arrays `(1, 2pt, "x")` (trailing
-comma required for 1-element), dictionaries `(a: 1, b: "x")`, column
-fractions `1fr` (table context only).
+comma required for 1-element), dictionaries `(a: 1, b: "x")`, percentages
+and fractions (`1fr`) in the layout contexts below.
 
-- `#set page(paper: "a4" | "a5" | "us-letter", margin: L | (x: L, y: L) | (top: .., right: .., bottom: .., left: ..) | (rest: L), flipped: bool)`
-- `#set text(size: L, font: "..")` — `font` resolves through the font
+- `#set document(title: "..", author: "..")` sets PDF metadata.
+- `#set page(paper: "a4" | "a5" | "us-letter", width: L, height: L, margin: L | (x: L, y: L) | (top: .., right: .., bottom: .., left: ..) | (rest: L), flipped: bool)`
+- `#set text(size: L, font: "..", weight: "bold" | int, style: "italic", fill: rgb("#26428b"))` — `font` resolves through the font
   database: base-14 aliases (`times`, `courier`, `serif`, `mono`, `sans`,
   …) map to the built-in Times/Courier faces; any other family is looked
-  up in the discovered system fonts and embedded in the PDF as a real
-  TrueType face (`FontId::Ext`). Unknown families warn and fall back.
+  up in the discovered fonts. A missing family produces a diagnostic.
 - `#set par(justify: bool, leading: L, spacing: L)` — `leading` sets
   baseline-to-baseline = `size + leading` if < size else `leading`
 - `#let name = <expr>` — literal, variable, `mod.field`, or binary
   arithmetic (`+ - * /` on numbers/lengths; `+` also concatenates
   strings). Later `#name` substitutes the value.
 - `#var` — bound variable; arrays/dicts render as `1, 2` / `(k: v)`.
-- `#a.b` — field access on dictionaries / imported modules.
+- `#a.b` — field access on dictionaries, show elements and imported modules.
+- `#let row(role, year: "") = [*#role*#h(1fr)#year]` defines a lexical
+  function. Calls accept positional arguments, named defaults and trailing
+  content. `..args` collects or spreads positional or named arguments.
+  Functions can return values or content, including from code blocks.
+- `#show: wrap`, `#show: wrap.with(year: 2026)` and `#show: body => [#body]`
+  wrap the remaining content. `#show link: underline` and `#show link: set
+  text(fill: blue)` style links. Markup `heading`, `heading.where(level: 2)`,
+  `strong` and `emph` support text styles and single-argument transforms,
+  for example `#show heading: it => upper(it.body)`.
+- Simple conditional set rules, e.g. `#set text(size: 10pt) if compact`.
 - `#if <cmp> [..] else if <cmp> [..] else [..]` — comparisons
-  `== != < <= > >=` on values, optional `not` prefix; bare `#if x`
+  `== != < <= > >=` on values, `not`, `and` and `or`; bare `#if x`
   tests truthiness (`x != none`, non-false, non-zero).
 - `#for x in <array> [..]`, `#for (i, x) in <array> [..]` (index+elem),
   `#for (k, v) in <dict> [..]` (key+value) — body evaluated per item.
-- `#import "spec" [: a, b | : *]` — see Packages below.
+- `range`, `str`, `calc.min`, `calc.max`, array `len`, `join`, `map` and
+  `filter` with simple closures such as `items.filter(x => x != none)`.
+- `#import "spec" [: a, b | : *]` and `: a as b` — see Packages below.
 - `#include "file.typ"` — parses and evaluates the file inline.
-- `#lorem(n)` — n words of lorem ipsum text
-- `#pagebreak()`, `#v(len)`, `#h(len)`, `#linebreak()`
+- `#lorem(n)` emits n placeholder words. The sequence differs from Typst's.
+- `#pagebreak(weak: bool)`, `#v(length | fraction)`, `#h(length | percentage | fraction)`, `#linebreak()`.
+  Positive fractions divide leftover space proportionally on a line or page.
+- `#block(above: L, below: L, spacing: L, inset: L | (left: L, ...))[..]`,
+  `#pad(left: L, right: L, top: L, bottom: L)[..]` and out-of-flow
+  `#place(right + top, dx: L, dy: L)[..]`. Without a vertical alignment,
+  placement is relative to the next line.
+- `#line(length: 100%, stroke: 0.5pt)` draws a horizontal rule.
+- `#link("https://example.org")[..]`, `http:`, `mailto:` and `tel:` links,
+  `#underline`, `#upper`, `#lower`, `#smallcaps` and common symbols such as
+  `#sym.arrow.r`, `#sym.dash.em` and `#sym.bullet`.
 - `#strong[..]`, `#emph[..]`, `#text(size: L, weight: "bold"|int,
   font: "..")[..]`
-- `#align(center|right|left)[..]` — horizontal alignment of the block
+- `#set align(left | center | right)` and `#align(center + horizon)[..]`.
 - `#table(columns: n | (spec, ..), stroke: bool, ..cells)`,
   `#grid(columns: .., ..cells)` — column spec `auto`, length, or `Nfr`;
-  cells are row-major positional args. Row/column spans are not
-  supported.
-- Unknown `#foo` → `not implemented` diagnostic, recover at end of the
-  expression.
+  cells are row-major positional or trailing content arguments. `gutter`,
+  `column-gutter` and `row-gutter` take lengths.
 
 ## Packages
 
@@ -82,8 +101,7 @@ fractions `1fr` (table context only).
 - Imported modules evaluate to a dictionary of their `#let` bindings:
   `#import "lib.typ": a, b` binds names, `: *` binds all, bare
   `#import "lib.typ"` binds `lib` to the dict.
-- Cyclic imports and depth > 64 are `error` diagnostics; the cycle is
-  cut and compilation continues.
+- Cyclic imports and nesting beyond 64 levels stop native compilation.
 
 ## Fonts
 
@@ -96,15 +114,19 @@ fractions `1fr` (table context only).
   sharing a directory work-queue.
 - Parses sfnt headers (`ttf`/`otf`/`ttc`): `name` (family/subfamily/
   PostScript name), `OS/2` (weight, italic), `head`, `hhea`, `post`
-  (monospace). Classifies ~800+ faces per scan.
+  (monospace).
 - Caches the index in `~/.cache/typrst/fontdb-v1.bin`, validated against
   every scanned directory's mtime — a warm load is a single file read
   (~1 ms).
-- Discovery is lazy: documents that only use base-14 aliases never scan.
-- `#set text(font: "..")` on a discovered family registers a
-  `FontId::Ext` face: layout uses real cmap+hmtx metrics; the PDF writer
-  embeds the font as `/TrueType` + `/FontFile2` (TTC faces are extracted
-  to standalone sfnts first). CFF/OTTO faces fall back to base-14.
+- Discovery is lazy. Ordinary WinAnsi text with base-14 aliases needs no scan.
+- Layout and PDF share glyph selection and font metrics. For non-WinAnsi
+  text, typrst looks for missing glyphs in installed fallback families.
+  `#smallcaps` requires Latin OpenType `smcp` single substitutions; the
+  default serif stack uses installed Libertinus Serif for small caps.
+- PDF embeds whole TrueType faces (including faces from collections) and
+  name-keyed OpenType CFF1 (`OTTO`) programs with ToUnicode maps. The
+  simple CFF encoding allows up to 255 distinct characters per face.
+  Restricted and bitmap-only embedding permissions are rejected.
 
 ## Layout model
 
@@ -126,8 +148,11 @@ fractions `1fr` (table context only).
 - Greedy line breaking at spaces; `justify` distributes slack across
   space widths.
 
-## Encodings
+## Outside the native subset
 
-Output text is encoded WinAnsi (PDF base-14 and embedded simple TrueType
-alike). Unmappable characters → `?` plus a warning diagnostic (one per
-document, not per char).
+Use `--compat` for math, images, figures, footnotes, term lists, columns,
+headers and footers, row or column spans, arbitrary selectors, context,
+queries, counters, state, labels and references. Native text has no general
+shaping, kerning or bidirectional layout. CID-keyed CFF, CFF2, variable and
+color fonts require another renderer. Use Typst directly for exact reference
+output or features that typrst approximates.

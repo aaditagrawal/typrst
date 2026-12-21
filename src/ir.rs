@@ -84,10 +84,24 @@ pub enum Node {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     /// `#set page(...)`, `#set text(...)`, `#set par(...)`, ...
-    Set { target: String, args: Vec<Arg> },
+    Set {
+        target: String,
+        args: Vec<Arg>,
+        condition: Option<Box<Cmp>>,
+    },
     /// `#let name = value` where value is a literal, a variable
     /// reference, or a simple binary expression.
     Let { name: String, value: Rhs },
+    Function {
+        name: String,
+        params: Vec<Arg>,
+        body: Box<Rhs>,
+    },
+    Show {
+        selector: Option<String>,
+        level: Option<u8>,
+        transform: Box<Expr>,
+    },
     /// `#name` — a bound variable reference.
     Var { name: String },
     /// `#func(args)` with optional trailing `[content]`.
@@ -97,11 +111,11 @@ pub enum Expr {
         content: Option<Vec<Node>>,
     },
     /// `#import "path"` / `#import "@preview/pkg:1.0.0": a, b` /
-    /// `#import "x.typ": *`. `items` lists named bindings; `all` is the
+    /// `#import "x.typ": *`. `items` lists (source, local) names; `all` is the
     /// `*` wildcard; neither means the module binds under its file stem.
     Import {
         path: String,
-        items: Vec<String>,
+        items: Vec<(String, String)>,
         all: bool,
     },
     /// `#if cond [..] else if cond [..] else [..]`.
@@ -112,13 +126,17 @@ pub enum Expr {
     /// `#for x in expr [..]` — `vars` is 1 name, or 2 for `(k, v)` pairs.
     For {
         vars: Vec<String>,
-        iter: Rhs,
+        iter: Box<Rhs>,
         body: Vec<Node>,
     },
     /// A bare literal in markup: `#"str"`, `#12pt`, ...
     Lit(Value),
-    /// A simple binary expression in markup: `#a + b`, `#x * 2`.
-    Bin { lhs: Rhs, op: ArithOp, rhs: Rhs },
+    /// Keep the parsed operands boxed so prose nodes stay compact.
+    Bin {
+        lhs: Box<Rhs>,
+        op: ArithOp,
+        rhs: Box<Rhs>,
+    },
 }
 
 /// Right-hand side of a binding, condition, or iteration.
@@ -126,10 +144,20 @@ pub enum Expr {
 pub enum Rhs {
     Lit(Value),
     Var(String),
-    /// Field access on a module/dict: `mod.name`.
-    Field {
-        base: Box<Rhs>,
+    Call {
         name: String,
+        args: Vec<Arg>,
+    },
+    Code(Vec<Node>),
+    Condition(Box<Cmp>),
+    Lambda {
+        param: String,
+        body: Box<Rhs>,
+    },
+    Method {
+        receiver: Box<Rhs>,
+        name: String,
+        args: Vec<Arg>,
     },
     /// Binary operation: `a + b`, `n * 2`, ...
     Bin {
@@ -151,6 +179,9 @@ pub struct Cmp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmpOp {
+    Truthy,
+    And,
+    Or,
     Eq,
     Ne,
     Lt,
@@ -181,6 +212,14 @@ pub enum Value {
     Int(i64),
     Float(f64),
     Length(Length),
+    Fraction(f64),
+    Percent(f64),
+    Alignment(Option<HAlign>, Option<VAlign>),
+    Expr(Box<Rhs>),
+    Function(std::rc::Rc<Function>),
+    Bound(std::rc::Rc<Content>),
+    /// A show rule can render the element itself or inspect its fields.
+    Element(std::rc::Rc<Element>),
     /// String literal.
     Str(String),
     /// `[...]` markup passed as an argument.
@@ -189,6 +228,31 @@ pub enum Value {
     Array(Vec<Value>),
     /// `(a: 1, b: 2)` dictionary literal.
     Dict(Vec<(String, Value)>),
+}
+
+pub type Scope = std::collections::HashMap<String, Value>;
+
+#[derive(Debug, PartialEq)]
+pub struct Element {
+    pub body: Value,
+    pub level: Option<Value>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Function {
+    pub params: Vec<Arg>,
+    pub body: Rhs,
+    pub scope: Scope,
+    pub dir: std::path::PathBuf,
+}
+
+/// Caller bindings travel with content passed to a template, while styles
+/// are inherited from the point where the template inserts it.
+#[derive(Debug, PartialEq)]
+pub struct Content {
+    pub nodes: Vec<Node>,
+    pub scope: Scope,
+    pub dir: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -213,7 +277,7 @@ impl Length {
 // ------------------- Evaluated document (eval output) -------------------
 
 /// Resolved page and text configuration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Styles {
     pub page_width: f64,  // pt
     pub page_height: f64, // pt
@@ -259,6 +323,21 @@ pub enum HAlign {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VAlign {
+    Top,
+    Horizon,
+    Bottom,
+}
+
+#[derive(Debug, Clone)]
+pub struct ListItem {
+    pub content: Vec<Inline>,
+    pub marker: String,
+    pub style: TextStyle,
+    pub depth: usize,
+}
+
 /// Block-level evaluated content, ready for layout.
 #[derive(Debug, Clone)]
 pub enum Block {
@@ -269,10 +348,16 @@ pub enum Block {
     Heading {
         level: u8,
         content: Vec<Inline>,
+        align: HAlign,
+        /// Plain title before a show rule changes its appearance.
+        title: Option<String>,
+    },
+    Bookmark {
+        level: u8,
+        title: String,
     },
     List {
-        ordered: bool,
-        items: Vec<Vec<Inline>>,
+        items: Vec<ListItem>,
     },
     /// Fenced code block; text is the verbatim content.
     RawBlock {
@@ -280,6 +365,26 @@ pub enum Block {
     },
     /// Explicit vertical space, in pt (`#v(..)`).
     VSpace(f64),
+    VFraction(f64),
+    Style(Box<Styles>),
+    Line {
+        length: ColSpec,
+        stroke: f64,
+    },
+    Place {
+        align: HAlign,
+        vertical: Option<VAlign>,
+        dx: f64,
+        dy: f64,
+        body: Vec<Block>,
+    },
+    Frame {
+        /// Top, right, bottom, left, in points.
+        inset: [f64; 4],
+        above: Option<f64>,
+        below: Option<f64>,
+        body: Vec<Block>,
+    },
     /// Forced page break (`#pagebreak()`).
     PageBreak,
     /// `#table(..)` / `#grid(..)` evaluated to rows of cells.
@@ -288,6 +393,8 @@ pub enum Block {
     Table {
         columns: Vec<ColSpec>,
         cells: Vec<Vec<Inline>>,
+        gutter: [f64; 2],
+        grid: bool,
         /// Draw cell borders (`#table` true, `#grid` false).
         stroke: bool,
     },
@@ -314,6 +421,8 @@ pub enum Inline {
     LineBreak,
     /// Explicit horizontal space in pt (`#h(..)`).
     HSpace(f64),
+    Fraction(f64),
+    Percent(f64),
 }
 
 /// Font identities. The six base variants map to PDF base-14 faces;
@@ -346,10 +455,20 @@ impl FontId {
 pub struct TextStyle {
     pub font: FontId,
     pub size: f64, // pt
+    /// Zero for ordinary text, otherwise a one-based index into Document::paints.
+    pub paint: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Paint {
+    pub fill: [u8; 3],
+    pub link: Option<String>,
+    pub underline: bool,
+    pub smallcaps: bool,
 }
 
 /// A discovered font face registered during evaluation. `FontId::Ext(i)`
-/// refers to `fonts[i]`; exporters embed the file's TrueType data.
+/// refers to `fonts[i]`; exporters embed the face's outline program.
 #[derive(Debug, Clone)]
 pub struct FontUse {
     /// PostScript name from the font's name table (PDF BaseFont).
@@ -371,12 +490,19 @@ pub trait FaceRegistry {
     fn resolve(&mut self, family: &str, bold: bool, italic: bool, mono: bool) -> Option<FontId>;
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct Metadata {
+    pub title: Option<String>,
+    pub author: Option<String>,
+}
+
 /// The evaluated document.
 #[derive(Debug, Clone)]
 pub struct Document {
     pub styles: Styles,
     pub blocks: Vec<Block>,
-    pub diags: Vec<Diag>,
+    pub metadata: Metadata,
+    pub paints: Vec<Paint>,
     /// Dynamic fonts referenced by `FontId::Ext`, in registration order.
     pub fonts: Vec<FontUse>,
 }
@@ -505,17 +631,25 @@ pub struct Page {
     pub width: f64,
     pub height: f64,
     pub items: Vec<DrawItem>,
+    pub bookmarks: Vec<Bookmark>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Bookmark {
+    pub level: u8,
+    pub title: String,
+    pub y: f64,
 }
 
 #[derive(Debug, Clone)]
 pub enum DrawItem {
-    /// Text with baseline origin at (x, y). `text` is Unicode; exporters
-    /// encode to WinAnsi, replacing unmappable characters with '?'.
+    /// Unicode text with baseline origin at (x, y).
     Text {
         x: f64,
         y: f64,
         font: FontId,
         size: f64,
+        paint: u32,
         text: InlineStr,
     },
     /// A filled rectangle at (x, y) with size (w, h) — used for table
@@ -566,6 +700,9 @@ pub trait FontMetrics {
     /// Typographic ascent in 1/1000 em.
     fn ascent(&self, _font: FontId) -> f64 {
         718.0
+    }
+    fn cap_height(&self, font: FontId) -> f64 {
+        self.ascent(font)
     }
     /// Typographic descent in 1/1000 em (positive number).
     fn descent(&self, _font: FontId) -> f64 {

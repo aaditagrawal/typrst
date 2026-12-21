@@ -1,11 +1,13 @@
-//! Minimal PDF writer: display list -> PDF bytes. Base-14 faces are
-//! referenced by name; `FontId::Ext` faces are embedded as simple
-//! TrueType fonts (WinAnsiEncoding, `/FontFile2`), with `.ttc` members
-//! repacked into standalone sfnts. Faces that fail to load or extract
-//! (including CFF/`OTTO` outlines) degrade to a Times-Roman reference.
-use crate::font::{base14_name, winansi_code, winansi_inverse};
+//! PDF writer: WinAnsi base-14 references or searchable embedded fonts.
+//! Never substitute a different glyph or font after layout.
+mod cff;
+mod embed;
+mod outline;
+
+use crate::font::{base14_name, winansi_code, Afm};
 use crate::fontdb::{self, u16be, u32be, FaceMetrics};
-use crate::ir::{DrawItem, FontId, FontUse, Page};
+use crate::ir::{DrawItem, FontId, FontMetrics, FontUse, Metadata, Page, Paint};
+use embed::Embedded;
 use std::io::Write;
 use std::path::Path;
 
@@ -25,18 +27,15 @@ fn push_xref_entry(out: &mut Vec<u8>, off: usize) {
     }
 }
 
-fn push_uint(out: &mut Vec<u8>, mut n: u64) {
+fn push_uint(out: &mut Vec<u8>, n: u64) {
     let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    out.extend_from_slice(&buf[i..]);
+    let len = write_uint(&mut buf, 0, n).unwrap();
+    out.extend_from_slice(&buf[..len]);
+}
+
+fn reference(out: &mut Vec<u8>, id: usize) {
+    push_uint(out, id as u64);
+    out.extend_from_slice(b" 0 R");
 }
 
 fn push_int(out: &mut Vec<u8>, v: i64) {
@@ -84,7 +83,22 @@ fn write_num(buf: &mut [u8], mut i: usize, v: f64) -> Option<usize> {
     Some(i)
 }
 
-fn write_uint(buf: &mut [u8], i: usize, mut n: u64) -> Option<usize> {
+fn write_uint(buf: &mut [u8], mut i: usize, mut n: u64) -> Option<usize> {
+    // Almost every coordinate on a normal page is below 1,000 pt.
+    // Emit those digits directly instead of reversing into a temporary.
+    if n < 1000 {
+        let n = n as u16;
+        if n >= 100 {
+            *buf.get_mut(i)? = b'0' + (n / 100) as u8;
+            i += 1;
+        }
+        if n >= 10 {
+            *buf.get_mut(i)? = b'0' + (n / 10 % 10) as u8;
+            i += 1;
+        }
+        *buf.get_mut(i)? = b'0' + (n % 10) as u8;
+        return Some(i + 1);
+    }
     let mut tmp = [0u8; 20];
     let mut k = tmp.len();
     loop {
@@ -109,7 +123,17 @@ fn write_slice(buf: &mut [u8], i: usize, s: &[u8]) -> Option<usize> {
 
 #[inline(always)]
 fn lit_plain(b: u8) -> bool {
-    b >= 0x20 && b < 0x7f && b != b'(' && b != b')' && b != b'\\'
+    // One lookup per byte in the hot loop over unescaped ASCII runs.
+    const PLAIN: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut c = 0x20u8;
+        while c < 0x7f {
+            table[c as usize] = !matches!(c, b'(' | b')' | b'\\');
+            c += 1;
+        }
+        table
+    };
+    PLAIN[b as usize]
 }
 
 fn push_escaped(out: &mut Vec<u8>, b: u8) {
@@ -127,40 +151,36 @@ fn push_escaped(out: &mut Vec<u8>, b: u8) {
     }
 }
 
-/// WinAnsi-encode `s` as an escaped PDF literal string, `(…)` included.
-fn push_lit(out: &mut Vec<u8>, s: &str) {
+/// Slow path for long or unencodable base-14 strings.
+fn push_lit(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
     out.push(b'(');
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if lit_plain(b) {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && lit_plain(bytes[i]) {
-                i += 1;
-            }
-            out.extend_from_slice(&bytes[start..i]);
-        } else if b < 0x80 {
-            push_escaped(out, winansi_code(b as char).unwrap_or(b'?'));
-            i += 1;
-        } else {
-            let c = s[i..].chars().next().unwrap();
-            push_escaped(out, winansi_code(c).unwrap_or(b'?'));
-            i += c.len_utf8();
-        }
+    for c in s.chars() {
+        let code = winansi_code(c)
+            .ok_or_else(|| format!("base-14 WinAnsi cannot encode U+{:04X} ({c:?})", c as u32))?;
+        push_escaped(out, code);
     }
     out.push(b')');
+    Ok(())
 }
 
 /// One text-showing operator, written in a stack buffer so the page stream
 /// grows by a single copy. Falls back to the streaming writer when the
 /// literal does not fit (a long escaped string).
-fn write_text_op(out: &mut Vec<u8>, font: u64, size: f64, x: f64, y: f64, text: &str) {
-    let mut buf = [0u8; 256];
-    if let Some(n) = fill_text_op(&mut buf, font, size, x, y, text) {
-        out.extend_from_slice(&buf[..n]);
-        return;
+fn write_text_op(
+    out: &mut Vec<u8>,
+    font: u64,
+    size: f64,
+    x: f64,
+    y: f64,
+    text: &str,
+    embedded: Option<&mut Embedded>,
+) -> Result<(), String> {
+    if embedded.is_none() {
+        let mut buf = [0u8; 256];
+        if let Some(n) = fill_text_op(&mut buf, font, size, x, y, text) {
+            out.extend_from_slice(&buf[..n]);
+            return Ok(());
+        }
     }
     out.extend_from_slice(b"BT /F");
     push_uint(out, font);
@@ -171,8 +191,13 @@ fn write_text_op(out: &mut Vec<u8>, font: u64, size: f64, x: f64, y: f64, text: 
     out.push(b' ');
     push_num(out, y);
     out.extend_from_slice(b" Tm ");
-    push_lit(out, text);
+    if let Some(face) = embedded {
+        face.show(out, text)?;
+    } else {
+        push_lit(out, text)?;
+    }
     out.extend_from_slice(b" Tj ET\n");
+    Ok(())
 }
 
 fn fill_text_op(buf: &mut [u8], font: u64, size: f64, x: f64, y: f64, text: &str) -> Option<usize> {
@@ -225,11 +250,11 @@ fn write_lit(buf: &mut [u8], mut i: usize, s: &str) -> Option<usize> {
             }
             i = write_slice(buf, i, &bytes[start..j])?;
         } else if b < 0x80 {
-            i = write_escaped(buf, i, winansi_code(b as char).unwrap_or(b'?'))?;
+            i = write_escaped(buf, i, winansi_code(b as char)?)?;
             j += 1;
         } else {
             let c = s[j..].chars().next().unwrap();
-            i = write_escaped(buf, i, winansi_code(c).unwrap_or(b'?'))?;
+            i = write_escaped(buf, i, winansi_code(c)?)?;
             j += c.len_utf8();
         }
     }
@@ -260,24 +285,6 @@ fn write_escaped(buf: &mut [u8], i: usize, b: u8) -> Option<usize> {
     }
 }
 
-/// PostScript names must be bare PDF names: keep a safe alphabet.
-fn ps_name(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
-        o.push(
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+') {
-                c
-            } else {
-                '-'
-            },
-        );
-    }
-    if o.is_empty() {
-        o.push('F');
-    }
-    o
-}
-
 /// sfnt table checksum: big-endian u32 sum, zero-padded to a multiple of 4.
 fn checksum(d: &[u8]) -> u32 {
     let mut s = 0u32;
@@ -295,7 +302,7 @@ fn checksum(d: &[u8]) -> u32 {
 fn extract_ttc(d: &[u8], idx: u32) -> Option<Vec<u8>> {
     let base = fontdb::face_base(d, idx)?;
     let n = u16be(d, base + 4)? as usize;
-    if n == 0 {
+    if n == 0 || n > 512 {
         return None;
     }
     let version = u32be(d, base)?;
@@ -361,71 +368,6 @@ pub fn extract_ttc_face(path: &Path, idx: u32) -> Option<Vec<u8>> {
     extract_ttc(&std::fs::read(path).ok()?, idx)
 }
 
-/// How each used face reaches the PDF.
-enum Plan {
-    /// Base-14 reference — also the graceful fallback for failed embeds.
-    Base(&'static str),
-    /// Embedded TrueType face.
-    Ext {
-        name: String,
-        data: Vec<u8>,
-        m: FaceMetrics,
-    },
-}
-
-fn plan_for(font: FontId, fonts: &[FontUse], faces: Option<&[Option<FaceMetrics>]>) -> Plan {
-    let FontId::Ext(i) = font else {
-        return Plan::Base(base14_name(font));
-    };
-    let Some(fu) = fonts.get(i as usize) else {
-        return Plan::Base("Times-Roman");
-    };
-    // When layout passed its metrics, a None slot means that load failed
-    // and the page was measured with Times. Reparsing the file here can
-    // succeed and embed a face with different widths. Parse only when the
-    // caller did not supply metrics at all.
-    let supplied = if let Some(fs) = faces {
-        match fs.get(i as usize) {
-            Some(Some(m)) => Some(m.clone()),
-            _ => return Plan::Base("Times-Roman"),
-        }
-    } else {
-        None
-    };
-    // Embedding still needs the bytes. CFF/'OTTO' faces need /FontFile3,
-    // which we don't emit.
-    let Some(raw) = std::fs::read(&fu.path).ok() else {
-        return Plan::Base("Times-Roman");
-    };
-    let m = match supplied {
-        Some(m) => m,
-        None => {
-            let Some(m) = fontdb::metrics_of(&raw, fu.ttc_index) else {
-                return Plan::Base("Times-Roman");
-            };
-            m
-        }
-    };
-    let data = if raw.get(0..4) == Some(b"ttcf") {
-        let Some(d) = extract_ttc(&raw, fu.ttc_index) else {
-            return Plan::Base("Times-Roman");
-        };
-        d
-    } else if fu.ttc_index == 0 {
-        raw
-    } else {
-        return Plan::Base("Times-Roman");
-    };
-    if data.get(0..4) == Some(b"OTTO") {
-        return Plan::Base("Times-Roman");
-    }
-    Plan::Ext {
-        name: ps_name(&fu.postscript_name),
-        data,
-        m,
-    }
-}
-
 /// All faces referenced by the display list: base-14 first (in
 /// `FontId::ALL` order), then Ext indices ascending.
 fn used_fonts(pages: &[Page]) -> Vec<FontId> {
@@ -433,9 +375,13 @@ fn used_fonts(pages: &[Page]) -> Vec<FontId> {
     let mut exts: Vec<u16> = Vec::new();
     for p in pages {
         for i in &p.items {
-            if let DrawItem::Text { font, .. } = i {
+            if let DrawItem::Text { font, text, .. } = i {
                 match font {
-                    FontId::Ext(e) => exts.push(*e),
+                    FontId::Ext(e) => {
+                        if !text.is_empty() {
+                            exts.push(*e);
+                        }
+                    }
                     f => {
                         if let Some(k) = FontId::ALL.iter().position(|x| x == f) {
                             base[k] = true;
@@ -487,60 +433,98 @@ fn fnum(map: &FMap, f: FontId) -> u64 {
         FontId::BoldItalic => map.base[3],
         FontId::Mono => map.base[4],
         FontId::MonoBold => map.base[5],
-        FontId::Ext(e) => map.ext.iter().find(|p| p.0 == e).map(|p| p.1).unwrap_or(1),
+        FontId::Ext(e) => map.ext.iter().find(|p| p.0 == e).unwrap().1,
     }
 }
 
-pub fn write_pdf(pages: &[Page], fonts: &[FontUse]) -> Vec<u8> {
-    write_pdf_inner(pages, fonts, None)
+fn write_link(out: &mut Vec<u8>, uri: &str, rect: [f64; 4]) {
+    out.extend_from_slice(b"<< /Type /Annot /Subtype /Link /Border [0 0 0] /Rect [");
+    for v in rect {
+        push_num(out, v);
+        out.push(b' ');
+    }
+    out.extend_from_slice(b"] /A << /S /URI /URI (");
+    // Preserve spaces in formatted phone numbers, as in Typst's tel: links.
+    // Escape literal parentheses and backslashes, and encode non-ASCII bytes.
+    for b in uri.bytes() {
+        if b.is_ascii_graphic() || (b == b' ' && uri.starts_with("tel:")) {
+            push_escaped(out, b);
+        } else {
+            write!(out, "%{b:02X}").unwrap();
+        }
+    }
+    out.extend_from_slice(b") >> >>\nendobj\n");
 }
 
 /// `faces[i]` is the metrics layout already loaded for `FontId::Ext(i)`.
-pub(crate) fn write_pdf_faces(
+pub fn write_pdf(
     pages: &[Page],
     fonts: &[FontUse],
     faces: &[Option<FaceMetrics>],
-) -> Vec<u8> {
-    write_pdf_inner(pages, fonts, Some(faces))
-}
-
-fn write_pdf_inner(
-    pages: &[Page],
-    fonts: &[FontUse],
-    faces: Option<&[Option<FaceMetrics>]>,
-) -> Vec<u8> {
+    paints: &[Paint],
+    metadata: &Metadata,
+) -> Result<Vec<u8>, String> {
     let used = used_fonts(pages);
     let fmap = font_map(&used);
-    let plans: Vec<Plan> = used.iter().map(|f| plan_for(*f, fonts, faces)).collect();
-
-    // Object ids: base faces take 1 object; embedded faces take 3
-    // (font dict, descriptor, font file stream).
-    let font_base = 3 + 2 * pages.len();
-    let mut obj = font_base;
-    let mut ids = Vec::with_capacity(plans.len());
-    for p in &plans {
-        ids.push((obj, obj + 1, obj + 2));
-        obj += if matches!(p, Plan::Ext { .. }) { 3 } else { 1 };
+    let mut obj = 3 + 2 * pages.len();
+    let mut ids = Vec::with_capacity(used.len());
+    let mut embedded = Vec::with_capacity(fmap.ext.len());
+    let mut capacity = 512 + pages.iter().map(|p| p.items.len() * 96).sum::<usize>();
+    for font in &used {
+        ids.push(obj);
+        if let FontId::Ext(i) = *font {
+            let f = fonts
+                .get(i as usize)
+                .ok_or_else(|| format!("unknown font index {i}"))?;
+            let metrics = faces
+                .get(i as usize)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| format!("missing layout metrics for font {}", f.postscript_name))?;
+            let face = Embedded::load(f, metrics, &embedded, obj)?;
+            capacity += face.program_size(obj) + 4096;
+            obj += face.object_count(obj);
+            embedded.push(face);
+        } else {
+            obj += 1;
+        }
     }
-    let nobj = obj - 1;
-
-    let mut out = Vec::with_capacity(512 + pages.iter().map(|p| p.items.len() * 96).sum::<usize>());
-    let mut offsets = vec![0usize; nobj + 1];
+    let first_ext = used.len() - embedded.len();
+    let mut out = Vec::with_capacity(capacity);
+    let info = (metadata.title.is_some() || metadata.author.is_some()).then_some(obj);
+    obj += usize::from(info.is_some());
+    let marks = pages.iter().map(|p| p.bookmarks.len()).sum::<usize>();
+    let outline = (marks > 0).then_some(obj);
+    if outline.is_some() {
+        obj += 1 + marks;
+    }
+    let mut offsets = vec![0usize; obj];
     let mut begin = |out: &mut Vec<u8>, n: usize| {
-        offsets[n] = out.len();
-        writeln!(out, "{n} 0 obj").unwrap();
+        if n == offsets.len() {
+            offsets.push(out.len()); // link annotations, allocated on demand
+        } else {
+            offsets[n] = out.len();
+        }
+        push_uint(out, n as u64);
+        out.extend_from_slice(b" 0 obj\n");
     };
 
     out.extend_from_slice(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n");
 
     begin(&mut out, 1);
-    out.extend_from_slice(b"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    out.extend_from_slice(b"<< /Type /Catalog /Pages 2 0 R");
+    if let Some(id) = outline {
+        out.extend_from_slice(b" /Outlines ");
+        reference(&mut out, id);
+    }
+    out.extend_from_slice(b" >>\nendobj\n");
 
     begin(&mut out, 2);
-    write!(out, "<< /Type /Pages /Count {} /Kids [", pages.len()).unwrap();
+    out.extend_from_slice(b"<< /Type /Pages /Count ");
+    push_uint(&mut out, pages.len() as u64);
+    out.extend_from_slice(b" /Kids [");
     for i in 0..pages.len() {
-        push_uint(&mut out, (3 + 2 * i) as u64);
-        out.extend_from_slice(b" 0 R ");
+        reference(&mut out, 3 + 2 * i);
+        out.push(b' ');
     }
     out.extend_from_slice(b"] >>\nendobj\n");
 
@@ -549,15 +533,25 @@ fn write_pdf_inner(
     res.extend_from_slice(b"/Resources << ");
     if !used.is_empty() {
         res.extend_from_slice(b"/Font << ");
-        for (j, (fo, _, _)) in ids.iter().enumerate() {
-            write!(res, "/F{} {} 0 R ", j + 1, fo).unwrap();
+        for (j, fo) in ids.iter().enumerate() {
+            res.extend_from_slice(b"/F");
+            push_uint(&mut res, (j + 1) as u64);
+            res.push(b' ');
+            reference(&mut res, *fo);
+            res.push(b' ');
         }
         res.extend_from_slice(b">> ");
     }
     res.extend_from_slice(b">>");
 
+    // Keep a single stream buffer across pages. The extra space covers
+    // the text matrices and avoids a reallocation on typical prose pages.
+    let mut content = Vec::new();
     for (i, page) in pages.iter().enumerate() {
-        let mut content = Vec::with_capacity(page.items.len() * 64 + 16);
+        content.clear();
+        content.reserve(page.items.len() * 96 + 16);
+        let first_link = obj;
+        let mut fill = Some([0; 3]);
         for item in &page.items {
             match item {
                 DrawItem::Text {
@@ -565,18 +559,75 @@ fn write_pdf_inner(
                     y,
                     font,
                     size,
+                    paint,
                     text,
                 } => {
-                    write_text_op(
-                        &mut content,
-                        fnum(&fmap, *font),
-                        *size,
-                        *x,
-                        page.height - y,
-                        text,
-                    );
+                    let text = text.as_str();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let y = page.height - y;
+                    let num = fnum(&fmap, *font);
+                    let face = if matches!(font, FontId::Ext(_)) {
+                        Some(&mut embedded[num as usize - 1 - first_ext])
+                    } else {
+                        None
+                    };
+                    if *paint != 0 || fill != Some([0; 3]) {
+                        let (rgb, link, underline) = if *paint == 0 {
+                            ([0; 3], None, false)
+                        } else {
+                            let p = paints
+                                .get(*paint as usize - 1)
+                                .ok_or_else(|| format!("unknown text paint {paint}"))?;
+                            (p.fill, p.link.as_deref(), p.underline)
+                        };
+                        if fill != Some(rgb) {
+                            for channel in rgb {
+                                match channel {
+                                    0 => content.extend_from_slice(b"0 "),
+                                    255 => content.extend_from_slice(b"1 "),
+                                    c => write!(content, "{:.5} ", c as f64 / 255.0).unwrap(),
+                                }
+                            }
+                            content.extend_from_slice(b"rg\n");
+                            fill = Some(rgb);
+                        }
+                        if link.is_some() || underline {
+                            let (width, asc, desc) = if let Some(e) = &face {
+                                let m = e.metrics;
+                                (m.str_width(*size, text), m.ascent(), m.descent())
+                            } else {
+                                (
+                                    Afm.str_width(*font, *size, text),
+                                    Afm.ascent(*font),
+                                    Afm.descent(*font),
+                                )
+                            };
+                            if underline {
+                                for v in [*x, y - 0.1 * size, width, 0.04 * size] {
+                                    push_num(&mut content, v);
+                                    content.push(b' ');
+                                }
+                                content.extend_from_slice(b"re f\n");
+                            }
+                            if let Some(uri) = link {
+                                begin(&mut out, obj);
+                                let rect = [
+                                    *x,
+                                    y - desc * size / 1000.0,
+                                    x + width,
+                                    y + asc * size / 1000.0,
+                                ];
+                                write_link(&mut out, uri, rect);
+                                obj += 1;
+                            }
+                        }
+                    }
+                    write_text_op(&mut content, num, *size, *x, y, text, face)?;
                 }
                 DrawItem::Rule { x, y, w, h, gray } => {
+                    fill = (*gray == 0.0).then_some([0; 3]);
                     push_num(&mut content, *gray);
                     content.extend_from_slice(b" g ");
                     push_num(&mut content, *x);
@@ -597,85 +648,65 @@ fn write_pdf_inner(
         push_num(&mut out, page.height);
         out.push(b']');
         out.extend_from_slice(&res);
-        writeln!(out, " /Contents {} 0 R >>", 4 + 2 * i).unwrap();
-        out.extend_from_slice(b"endobj\n");
+        if obj != first_link {
+            out.extend_from_slice(b" /Annots [");
+            for link in first_link..obj {
+                reference(&mut out, link);
+                out.push(b' ');
+            }
+            out.push(b']');
+        }
+        out.extend_from_slice(b" /Contents ");
+        reference(&mut out, 4 + 2 * i);
+        out.extend_from_slice(b" >>\nendobj\n");
 
         begin(&mut out, 4 + 2 * i);
-        writeln!(out, "<< /Length {} >>", content.len()).unwrap();
-        out.extend_from_slice(b"stream\n");
+        out.extend_from_slice(b"<< /Length ");
+        push_uint(&mut out, content.len() as u64);
+        out.extend_from_slice(b" >>\nstream\n");
         out.extend_from_slice(&content);
         out.extend_from_slice(b"endstream\nendobj\n");
     }
 
-    let winansi = winansi_inverse();
-    for (j, p) in plans.iter().enumerate() {
-        let (fo, d, s) = ids[j];
-        begin(&mut out, fo);
-        match p {
-            Plan::Base(name) => {
-                writeln!(
-                    out,
-                    "<< /Type /Font /Subtype /Type1 /BaseFont /{name} /Encoding /WinAnsiEncoding >>\nendobj"
-                )
-                .unwrap();
-            }
-            Plan::Ext { name, data, m } => {
-                write!(
-                    out,
-                    "<< /Type /Font /Subtype /TrueType /BaseFont /{name} /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 255 /Widths ["
-                )
-                .unwrap();
-                for code in 32..=255usize {
-                    let c = char::from_u32(winansi[code]).unwrap_or('?');
-                    push_uint(&mut out, m.char_width(c).round().max(0.0) as u64);
-                    out.push(b' ');
-                }
-                writeln!(out, "] /FontDescriptor {d} 0 R >>\nendobj").unwrap();
-
-                begin(&mut out, d);
-                let flags = 32 + if m.italic_angle != 0 { 64 } else { 0 };
-                write!(
-                    out,
-                    "<< /Type /FontDescriptor /FontName /{name} /Flags {flags} /FontBBox ["
-                )
-                .unwrap();
-                for v in m.bbox_1000() {
-                    push_int(&mut out, v);
-                    out.push(b' ');
-                }
-                out.extend_from_slice(b"] /ItalicAngle ");
-                push_num(&mut out, m.italic_angle as f64 / 65536.0);
-                out.extend_from_slice(b" /Ascent ");
-                push_num(&mut out, m.ascent());
-                out.extend_from_slice(b" /Descent -");
-                push_num(&mut out, m.descent());
-                out.extend_from_slice(b" /CapHeight ");
-                push_num(&mut out, m.ascent() * 0.7);
-                writeln!(out, " /StemV 80 /FontFile2 {s} 0 R >>\nendobj").unwrap();
-
-                begin(&mut out, s);
-                writeln!(out, "<< /Length {} /Length1 {} >>", data.len(), data.len()).unwrap();
-                out.extend_from_slice(b"stream\n");
-                out.extend_from_slice(data);
-                out.extend_from_slice(b"\nendstream\nendobj\n");
-            }
+    for (j, &id) in ids.iter().enumerate() {
+        if j < first_ext {
+            begin(&mut out, id);
+            let name = base14_name(used[j]);
+            out.extend_from_slice(b"<< /Type /Font /Subtype /Type1 /BaseFont /");
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b" /Encoding /WinAnsiEncoding >>\nendobj\n");
+        } else {
+            embedded[j - first_ext].write(&mut out, id, &mut begin)?;
         }
     }
 
+    if let Some(id) = outline {
+        outline::write(pages, &mut out, id, &mut begin);
+    }
+    if let Some(id) = info {
+        begin(&mut out, id);
+        out.extend_from_slice(b"<<");
+        for (key, value) in [("Title", &metadata.title), ("Author", &metadata.author)] {
+            if let Some(s) = value {
+                write!(out, " /{key} ").unwrap();
+                outline::text(&mut out, s);
+            }
+        }
+        out.extend_from_slice(b" >>\nendobj\n");
+    }
+    let nobj = offsets.len() - 1;
     let xref_pos = out.len();
     writeln!(out, "xref\n0 {}", nobj + 1).unwrap();
     out.extend_from_slice(b"0000000000 65535 f \n");
     for n in 1..=nobj {
         push_xref_entry(&mut out, offsets[n]);
     }
-    writeln!(
-        out,
-        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF",
-        nobj + 1,
-        xref_pos
-    )
-    .unwrap();
-    out
+    write!(out, "trailer\n<< /Size {} /Root 1 0 R", nobj + 1).unwrap();
+    if let Some(id) = info {
+        write!(out, " /Info {id} 0 R").unwrap();
+    }
+    writeln!(out, " >>\nstartxref\n{xref_pos}\n%%EOF").unwrap();
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -683,16 +714,27 @@ mod tests {
     use super::*;
     use crate::fontdb::{synth_tables, synth_ttc, synth_ttf};
 
+    fn write_pdf(
+        pages: &[Page],
+        fonts: &[FontUse],
+        faces: &[Option<FaceMetrics>],
+        paints: &[Paint],
+    ) -> Result<Vec<u8>, String> {
+        super::write_pdf(pages, fonts, faces, paints, &Metadata::default())
+    }
+
     fn sample_pages() -> Vec<Page> {
         vec![Page {
             width: 595.276,
             height: 841.89,
+            bookmarks: vec![],
             items: vec![
                 DrawItem::Text {
                     x: 70.866,
                     y: 85.0,
                     font: FontId::Regular,
                     size: 11.0,
+                    paint: 0,
                     text: "Hello, “world” — é (test) \\ done".into(),
                 },
                 DrawItem::Text {
@@ -700,6 +742,7 @@ mod tests {
                     y: 99.3,
                     font: FontId::Mono,
                     size: 10.0,
+                    paint: 0,
                     text: "code".into(),
                 },
             ],
@@ -712,7 +755,7 @@ mod tests {
 
     #[test]
     fn structure_and_winansi_encoding() {
-        let pdf = write_pdf(&sample_pages(), &[]);
+        let pdf = write_pdf(&sample_pages(), &[], &[], &[]).unwrap();
         assert!(pdf.starts_with(b"%PDF-1.4"));
         assert!(pdf.ends_with(b"%%EOF\n"));
         assert!(has(&pdf, b"/Type /Catalog"));
@@ -740,7 +783,11 @@ mod tests {
 
     #[test]
     fn xref_offsets_point_at_objects() {
-        let pdf = write_pdf(&sample_pages(), &[]);
+        let pdf = write_pdf(&sample_pages(), &[], &[], &[]).unwrap();
+        check_xref(&pdf);
+    }
+
+    fn check_xref(pdf: &[u8]) {
         let sx = pdf.windows(9).rposition(|w| w == b"startxref").unwrap();
         let tail = std::str::from_utf8(&pdf[sx + 9..]).unwrap();
         let xoff: usize = tail
@@ -776,7 +823,7 @@ mod tests {
 
     #[test]
     fn empty_and_multi_page() {
-        let pdf = write_pdf(&[], &[]);
+        let pdf = write_pdf(&[], &[], &[], &[]).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
         assert!(pdf.ends_with(b"%%EOF\n"));
         assert!(has(&pdf, b"/Count 0 /Kids []"));
@@ -785,21 +832,24 @@ mod tests {
             Page {
                 width: 100.0,
                 height: 200.0,
+                bookmarks: vec![],
                 items: vec![],
             },
             Page {
                 width: 100.0,
                 height: 200.0,
+                bookmarks: vec![],
                 items: vec![DrawItem::Text {
                     x: 10.0,
                     y: 20.0,
                     font: FontId::BoldItalic,
                     size: 12.5,
+                    paint: 0,
                     text: "x".into(),
                 }],
             },
         ];
-        let pdf = write_pdf(&pages, &[]);
+        let pdf = write_pdf(&pages, &[], &[], &[]).unwrap();
         assert!(has(&pdf, b"/Count 2"));
         assert!(has(&pdf, b"/BaseFont /Times-BoldItalic "));
         assert!(has(&pdf, b"BT /F1 12.5 Tf 1 0 0 1 10 180 Tm (x) Tj ET"));
@@ -811,6 +861,7 @@ mod tests {
         let pages = vec![Page {
             width: 100.0,
             height: 200.0,
+            bookmarks: vec![],
             items: vec![DrawItem::Rule {
                 x: 10.0,
                 y: 20.0,
@@ -819,118 +870,176 @@ mod tests {
                 gray: 0.5,
             }],
         }];
-        let pdf = write_pdf(&pages, &[]);
+        let pdf = write_pdf(&pages, &[], &[], &[]).unwrap();
         // y flipped: 200 - 20 - 2.5 = 177.5
         assert!(has(&pdf, b"0.5 g 10 177.5 50 2.5 re f"));
     }
 
-    #[test]
-    fn ext_font_embeds_truetype() {
-        let dir = std::env::temp_dir().join(format!("typrst-pdf-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("synth.ttf");
-        let bytes = synth_ttf(&synth_tables(
-            "Test Family",
-            "Bold",
-            "TestFam-Bold",
-            700,
-            false,
-            true,
-        ));
-        std::fs::write(&p, &bytes).unwrap();
-        let fonts = vec![FontUse {
-            postscript_name: "TestFam-Bold".into(),
-            family: "Test Family".into(),
-            path: p.clone(),
-            ttc_index: 0,
-        }];
-        let pages = vec![Page {
+    fn run(font: FontId, text: &str, paint: u32) -> Page {
+        Page {
             width: 100.0,
             height: 200.0,
+            bookmarks: vec![],
             items: vec![DrawItem::Text {
                 x: 10.0,
                 y: 20.0,
-                font: FontId::Ext(0),
+                font,
                 size: 12.0,
-                text: "A".into(),
+                paint,
+                text: text.into(),
             }],
-        }];
-        let pdf = write_pdf(&pages, &fonts);
-        assert!(has(&pdf, b"/Subtype /TrueType"));
-        assert!(has(&pdf, b"/BaseFont /TestFam-Bold "));
-        assert!(has(&pdf, b"/FontDescriptor"));
-        assert!(has(&pdf, b"/FontFile2"));
-        assert!(has(&pdf, b"/FirstChar 32 /LastChar 255 /Widths ["));
-        assert!(has(&pdf, b"BT /F1 12 Tf "));
-        std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[test]
-    fn missing_ext_falls_back_to_times() {
-        let fonts = vec![FontUse {
+    fn link_and_rgb_are_local_to_the_run() {
+        let mut page = run(FontId::Mono, "AB", 1);
+        page.items.extend(run(FontId::Regular, "plain", 0).items);
+        let paints = [Paint {
+            fill: [0, 128, 255],
+            underline: false,
+            smallcaps: false,
+            link: Some("https://example.org/é(a)\\b".into()),
+        }];
+        let pdf = write_pdf(&[page], &[], &[], &paints).unwrap();
+        check_xref(&pdf);
+        assert!(has(&pdf, b"/Annots [7 0 R ]"));
+        assert!(has(&pdf, b"/Subtype /Link"));
+        assert!(has(&pdf, b"/Rect [10 178.12 24.4 187.55 "));
+        assert!(has(&pdf, br"/URI (https://example.org/%C3%A9\(a\)\\b)"));
+        assert!(has(&pdf, b"0 0.50196 1 rg\nBT /F2"));
+        assert!(has(&pdf, b"0 0 0 rg\nBT /F1"));
+    }
+
+    fn embedded_pdf(bytes: &[u8], text: &str) -> Result<Vec<u8>, String> {
+        encoded_pdf(bytes, &[text])
+    }
+
+    fn encoded_pdf(bytes: &[u8], texts: &[&str]) -> Result<Vec<u8>, String> {
+        let path = std::env::temp_dir().join(format!(
+            "typrst-pdf-{}-{:?}.otf",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        let faces = vec![fontdb::load_metrics(&path, 0); texts.len()];
+        let fonts = vec![
+            FontUse {
+                postscript_name: "F".into(),
+                family: "F".into(),
+                path: path.clone(),
+                ttc_index: 0,
+            };
+            texts.len()
+        ];
+        let pages: Vec<_> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| run(FontId::Ext(i as u16), t, 1))
+            .collect();
+        let paints = [Paint {
+            fill: [0; 3],
+            underline: false,
+            smallcaps: false,
+            link: Some("mailto:test@example.org".into()),
+        }];
+        let result = write_pdf(&pages, &fonts, &faces, &paints);
+        std::fs::remove_file(path).unwrap();
+        result
+    }
+
+    #[test]
+    fn truetype_keeps_distinct_unicode_for_shared_glyphs() {
+        let mut tables = synth_tables("F", "Regular", "F", 400, false, false);
+        // cmap format 12: three scalars, only two distinct glyphs.
+        let mut cmap = vec![0, 0, 0, 1, 0, 3, 0, 10, 0, 0, 0, 12];
+        cmap.extend([0x000c0000u32, 52, 0, 3].map(u32::to_be_bytes).concat());
+        for (c, gid) in [('Ω', 2), ('→', 1), ('😀', 2)] {
+            cmap.extend([c as u32, c as u32, gid].map(u32::to_be_bytes).concat());
+        }
+        tables.iter_mut().find(|t| t.0 == b"cmap").unwrap().1 = cmap;
+        tables.push((b"loca", vec![0, 0, 0, 0, 0, 6, 0, 12]));
+        tables.push((b"glyf", vec![0; 24]));
+        let font = synth_ttf(&tables);
+        let pdf = embedded_pdf(&font, "Ω→😀Ω").unwrap();
+        check_xref(&pdf);
+        assert!(has(&pdf, b"/Subtype /CIDFontType2"));
+        assert!(has(&pdf, b"/FontFile2"));
+        assert!(has(&pdf, b"/W [1 [700 600 700 "));
+        assert!(has(&pdf, b"/Rect [10 177.6 42.4 189.6 "));
+        assert!(has(&pdf, b"<0001000200030001> Tj"));
+        assert!(has(&pdf, b"stream\n\0\0\0\x02\0\x01\0\x02\nendstream"));
+        assert!(has(
+            &pdf,
+            b"<0001> <03A9>\n<0002> <2192>\n<0003> <D83DDE00>"
+        ));
+        assert!(embedded_pdf(&font, "Ж").unwrap_err().contains("U+0416"));
+    }
+
+    #[test]
+    fn cff_uses_charset_names_and_rejects_cid_and_truncation() {
+        let mut tables = synth_tables("F", "Regular", "F", 400, false, false);
+        let mut cff = vec![
+            1, 0, 4, 1, // header
+            0, 1, 1, 1, 2, b'F', // Name INDEX
+            0, 1, 1, 1, 5, 162, 15, 167, 17, // Top DICT: charset 23, CharStrings 28
+            0, 0, 0, 0, // empty String and Global Subr INDEXes
+            0, 0, 34, 0, 32, // charset: A, question
+            0, 3, 1, 1, 2, 3, 4, 14, 14, 14, // CharStrings
+        ];
+        tables.push((b"CFF ", cff.clone()));
+        let mut otf = synth_ttf(&tables);
+        otf[..4].copy_from_slice(b"OTTO");
+        let pdf = embedded_pdf(&otf, "?A").unwrap();
+        check_xref(&pdf);
+        assert!(has(&pdf, b"/Subtype /Type1C"));
+        assert!(has(&pdf, b"/FontFile3"));
+        assert!(has(&pdf, b"/Differences [1 /question /A]"));
+        assert!(has(&pdf, b"<01> <003F>\n<02> <0041>"));
+        assert!(has(&pdf, &cff));
+        let shared = encoded_pdf(&otf, &["A?", "?A"]).unwrap();
+        check_xref(&shared);
+        assert_eq!(shared.windows(cff.len()).filter(|w| *w == cff).count(), 1);
+        assert!(has(&shared, b"/Differences [1 /A /question]"));
+        assert!(has(&shared, b"/Differences [1 /question /A]"));
+        for len in 0..cff.len() {
+            assert!(cff::glyph_names(&cff[..len], "F", 3).is_err());
+        }
+        cff[15..17].copy_from_slice(&[12, 30]); // ROS operator
+        assert!(cff::glyph_names(&cff, "F", 3).unwrap_err().contains("CID"));
+    }
+
+    #[test]
+    fn restricted_and_bitmap_only_fonts_cannot_be_embedded() {
+        let mut tables = synth_tables("F", "Regular", "F", 400, false, false);
+        for rights in [2u16, 0x200] {
+            let os2 = &mut tables.iter_mut().find(|t| t.0 == b"OS/2").unwrap().1;
+            os2[8..10].copy_from_slice(&rights.to_be_bytes());
+            assert!(embedded_pdf(&synth_ttf(&tables), "A")
+                .unwrap_err()
+                .contains("fsType"));
+        }
+    }
+
+    #[test]
+    fn missing_fonts_and_unencodable_runs_are_errors() {
+        let fonts = [FontUse {
             postscript_name: "Nope".into(),
             family: "Nope".into(),
             path: Path::new("/nonexistent/font.ttf").into(),
             ttc_index: 0,
         }];
-        let pages = vec![Page {
-            width: 100.0,
-            height: 200.0,
-            items: vec![DrawItem::Text {
-                x: 10.0,
-                y: 20.0,
-                font: FontId::Ext(0),
-                size: 12.0,
-                text: "x".into(),
-            }],
-        }];
-        let pdf = write_pdf(&pages, &fonts);
-        assert!(has(&pdf, b"/BaseFont /Times-Roman "));
-        assert!(!has(&pdf, b"/FontFile2"));
-    }
-
-    #[test]
-    fn layout_metric_miss_is_not_reparsed() {
-        let dir = std::env::temp_dir().join(format!("typrst-pdf-miss-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("synth.ttf");
-        std::fs::write(
-            &p,
-            synth_ttf(&synth_tables(
-                "Test Family",
-                "Bold",
-                "TestFam-Bold",
-                700,
-                false,
-                true,
-            )),
-        )
-        .unwrap();
-        let fonts = vec![FontUse {
-            postscript_name: "TestFam-Bold".into(),
-            family: "Test Family".into(),
-            path: p,
-            ttc_index: 0,
-        }];
-        let pages = vec![Page {
-            width: 100.0,
-            height: 200.0,
-            items: vec![DrawItem::Text {
-                x: 10.0,
-                y: 20.0,
-                font: FontId::Ext(0),
-                size: 12.0,
-                text: "A".into(),
-            }],
-        }];
-        // Layout already fell back. The file is a valid TrueType face;
-        // reparsing it would embed different widths than the page used.
-        let pdf = write_pdf_faces(&pages, &fonts, &[None]);
-        assert!(has(&pdf, b"/BaseFont /Times-Roman "));
-        assert!(!has(&pdf, b"/FontFile2"));
-        let embedded = write_pdf(&pages, &fonts);
-        assert!(has(&embedded, b"/FontFile2"));
-        std::fs::remove_dir_all(&dir).ok();
+        let pages = [run(FontId::Ext(0), "A", 0)];
+        assert!(write_pdf(&pages, &[], &[], &[]).is_err());
+        assert!(write_pdf(&pages, &fonts, &[None], &[])
+            .unwrap_err()
+            .contains("Nope"));
+        for text in ["→".to_owned(), format!("{}→", "A".repeat(300))] {
+            let page = run(FontId::Regular, &text, 0);
+            assert!(write_pdf(&[page], &[], &[], &[])
+                .unwrap_err()
+                .contains("U+2192"));
+        }
     }
 
     #[test]
@@ -969,6 +1078,8 @@ mod tests {
             (70.866, "70.87"),
             (0.0, "0"),
             (1.999, "2"),
+            (999.99, "999.99"),
+            (1000.0, "1000"),
         ] {
             v.clear();
             push_num(&mut v, x);

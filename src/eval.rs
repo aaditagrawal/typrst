@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+mod template;
+
 const LOREM: &[&str] = &[
     "lorem",
     "ipsum",
@@ -87,24 +89,33 @@ pub struct EvalEnv<'a> {
     pub loaded: &'a mut HashSet<PathBuf>,
 }
 
-/// Evaluate parsed nodes into a Document. `diags` receives all
-/// diagnostics; `Document::diags` stays empty and `Document::fonts` is
-/// filled by the caller from `env.fonts`.
+/// Evaluate parsed nodes into a Document. The caller supplies the registered fonts.
 pub fn eval(nodes: Vec<Node>, diags: &mut Vec<Diag>, env: &mut EvalEnv) -> Document {
     let mut ev = Ev::new(diags, env);
     let mut pending = Vec::new();
     // Own the tree so paragraph strings move into the document instead of
     // being cloned. Imports and `#for` bodies stay on the borrowing path
     // (`node`) because those trees are shared or evaluated more than once.
-    for n in nodes {
+    let mut nodes = nodes.into_iter();
+    while let Some(n) = nodes.next() {
+        if let Node::Expr(Expr::Show {
+            selector: None,
+            transform,
+            ..
+        }) = &n
+        {
+            ev.show_document(transform, nodes.as_slice(), None, &mut pending);
+            break;
+        }
         ev.eat(n, &mut pending);
     }
     ev.flush(&mut pending);
     Document {
-        styles: ev.st,
+        styles: ev.initial.unwrap_or(ev.st),
         blocks: ev.blocks,
-        diags: Vec::new(),
+        metadata: ev.metadata,
         fonts: Vec::new(),
+        paints: ev.paints,
     }
 }
 
@@ -131,7 +142,18 @@ pub fn eval_plain(nodes: Vec<Node>, diags: &mut Vec<Diag>, base_dir: &Path) -> D
 
 struct Ev<'e, 'a> {
     st: Styles,
-    scope: HashMap<String, Value>,
+    initial: Option<Styles>,
+    metadata: Metadata,
+    text: TextStyle,
+    align: HAlign,
+    list_marker: Option<String>,
+    leading: Option<Length>,
+    spacing: Option<Length>,
+    paints: Vec<Paint>,
+    scope: Scope,
+    rules: Vec<template::Rule>,
+    calls: usize,
+    dir: PathBuf,
     diags: &'e mut Vec<Diag>,
     blocks: Vec<Block>,
     env: &'e mut EvalEnv<'a>,
@@ -161,7 +183,22 @@ impl<'e, 'a> Ev<'e, 'a> {
     fn new(diags: &'e mut Vec<Diag>, env: &'e mut EvalEnv<'a>) -> Self {
         Self {
             st: Styles::default(),
+            initial: None,
+            metadata: Metadata::default(),
+            align: HAlign::Left,
+            list_marker: None,
+            leading: None,
+            spacing: None,
+            text: TextStyle {
+                font: FontId::Regular,
+                size: 11.,
+                paint: 0,
+            },
+            paints: Vec::new(),
             scope: HashMap::new(),
+            rules: Vec::new(),
+            calls: 0,
+            dir: env.base_dir.to_path_buf(),
             diags,
             blocks: Vec::new(),
             env,
@@ -172,17 +209,8 @@ impl<'e, 'a> Ev<'e, 'a> {
         }
     }
 
-    /// Current text style: the family's regular face (or base-14 serif).
-    fn cur(&mut self) -> TextStyle {
-        let font = if let Some(idx) = self.cur_fam {
-            self.resolve_idx(idx, false, false, false)
-        } else {
-            FontId::Regular
-        };
-        TextStyle {
-            font,
-            size: self.st.font_size,
-        }
+    fn cur(&self) -> TextStyle {
+        self.text
     }
 
     fn diag(&mut self, sev: Severity, msg: impl Into<String>) {
@@ -190,10 +218,17 @@ impl<'e, 'a> Ev<'e, 'a> {
     }
 
     fn flush(&mut self, out: &mut Vec<Inline>) {
+        if !out.is_empty()
+            && out
+                .iter()
+                .all(|i| matches!(i, Inline::Text {text, ..} if text.trim().is_empty()))
+        {
+            out.clear();
+        }
         if !out.is_empty() {
             self.blocks.push(Block::Paragraph {
                 content: std::mem::take(out),
-                align: HAlign::Left,
+                align: self.align,
             });
         }
     }
@@ -292,8 +327,65 @@ impl<'e, 'a> Ev<'e, 'a> {
 
     // --------------------------- nodes ---------------------------
 
+    fn heading(&mut self, level: u8, mut content: Vec<Inline>, title: Option<String>) {
+        for run in &mut content {
+            if let Inline::Text { style, .. } = run {
+                if matches!(style.font, FontId::Ext(_)) {
+                    style.font = self.vary(style.font, Some(true), None, None);
+                }
+            }
+        }
+        self.blocks.push(Block::Heading {
+            level,
+            content,
+            title,
+            align: self.align,
+        });
+    }
+
+    fn list_items(
+        &mut self,
+        ordered: bool,
+        items: &[Vec<Node>],
+        depth: usize,
+        dest: &mut Vec<ListItem>,
+    ) {
+        for (i, item) in items.iter().enumerate() {
+            let end = item
+                .iter()
+                .position(|n| matches!(n, Node::List { .. }))
+                .unwrap_or(item.len());
+            let mut content = Vec::new();
+            let style = self.cur();
+            inlines(&item[..end], style, &mut content, self);
+            let marker = if ordered {
+                format!("{}.", i + 1)
+            } else {
+                self.list_marker
+                    .clone()
+                    .unwrap_or_else(|| ["•", "‣", "–"][depth % 3].into())
+            };
+            dest.push(ListItem {
+                marker,
+                content,
+                style,
+                depth,
+            });
+            for child in &item[end..] {
+                if let Node::List { ordered, items } = child {
+                    self.list_items(*ordered, items, depth + 1, dest);
+                } else {
+                    self.diag(Severity::NotImplemented, "content following a nested list");
+                }
+            }
+        }
+    }
+
     /// Consuming walk used for the root tree. Moves `Node::Text` buffers.
     fn eat(&mut self, n: Node, out: &mut Vec<Inline>) {
+        if !self.rules.is_empty() && self.transform(&n, None, out) {
+            return;
+        }
         match n {
             Node::Text(s) => {
                 let st = self.cur();
@@ -314,7 +406,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                 text,
                 style: TextStyle {
                     font: FontId::Mono,
-                    size: self.st.font_size,
+                    ..self.text
                 },
             }),
             Node::Parbreak => self.flush(out),
@@ -323,32 +415,22 @@ impl<'e, 'a> Ev<'e, 'a> {
                 let mut c = Vec::new();
                 let st = self.cur();
                 self.eat_styled(body, st, &mut c);
-                self.blocks.push(Block::Heading { level, content: c });
+                self.heading(level, c, None);
             }
-            Node::List { ordered, items } => {
-                self.flush(out);
-                let st = self.cur();
-                let mut out_items = Vec::with_capacity(items.len());
-                for it in items {
-                    let mut c = Vec::new();
-                    self.eat_styled(it, st, &mut c);
-                    out_items.push(c);
-                }
-                self.blocks.push(Block::List {
-                    ordered,
-                    items: out_items,
-                });
-            }
+            Node::List { .. } => self.node(&n, out),
             Node::Raw { text, block: true } => {
                 self.flush(out);
                 self.blocks.push(Block::RawBlock { text });
             }
-            Node::Expr(e) => self.expr(&e, out),
+            Node::Expr(e) => self.expr(&e, None, out),
         }
     }
 
     /// Owned inline walk. Same rules as `inlines`, but text buffers move.
     fn eat_styled(&mut self, nodes: Vec<Node>, st: TextStyle, out: &mut Vec<Inline>) {
+        if !self.rules.is_empty() {
+            return inlines(&nodes, st, out, self);
+        }
         for n in nodes {
             match n {
                 Node::Text(s) => out.push(Inline::Text { text: s, style: st }),
@@ -369,7 +451,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                         text,
                         style: TextStyle {
                             font: FontId::Mono,
-                            size: st.size,
+                            ..st
                         },
                     });
                 }
@@ -378,12 +460,15 @@ impl<'e, 'a> Ev<'e, 'a> {
                     Severity::NotImplemented,
                     "block-level construct inside inline content",
                 ),
-                Node::Expr(e) => inline_expr(&e, st, out, self),
+                Node::Expr(e) => self.expr(&e, Some(st), out),
             }
         }
     }
 
     fn node(&mut self, n: &Node, out: &mut Vec<Inline>) {
+        if !self.rules.is_empty() && self.transform(n, None, out) {
+            return;
+        }
         match n {
             Node::Text(s) => {
                 let st = self.cur();
@@ -407,7 +492,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                 text: text.clone(),
                 style: TextStyle {
                     font: FontId::Mono,
-                    size: self.st.font_size,
+                    ..self.text
                 },
             }),
             Node::Parbreak => self.flush(out),
@@ -416,107 +501,175 @@ impl<'e, 'a> Ev<'e, 'a> {
                 let mut c = Vec::new();
                 let st = self.cur();
                 inlines(body, st, &mut c, self);
-                self.blocks.push(Block::Heading {
-                    level: *level,
-                    content: c,
-                });
+                self.heading(*level, c, None);
             }
             Node::List { ordered, items } => {
                 self.flush(out);
-                let st = self.cur();
-                let items = items
-                    .iter()
-                    .map(|it| {
-                        let mut c = Vec::new();
-                        inlines(it, st, &mut c, self);
-                        c
-                    })
-                    .collect();
-                self.blocks.push(Block::List {
-                    ordered: *ordered,
-                    items,
-                });
+                let mut dest = Vec::with_capacity(items.len());
+                self.list_items(*ordered, items, 0, &mut dest);
+                self.blocks.push(Block::List { items: dest });
             }
             Node::Raw { text, block: true } => {
                 self.flush(out);
                 self.blocks.push(Block::RawBlock { text: text.clone() });
             }
-            Node::Expr(e) => self.expr(e, out),
+            Node::Expr(e) => self.expr(e, None, out),
         }
     }
 
     /// Evaluate a run of nodes either block-level (`st: None`, via
     /// `self.node`) or inline (`st: Some`, via `inlines`).
     fn run_body(&mut self, body: &[Node], st: Option<TextStyle>, out: &mut Vec<Inline>) {
+        let scope = self.scope.clone();
+        let styles = self.st.clone();
+        let text = self.text;
+        let align = self.align;
+        let marker = self.list_marker.clone();
+        let par = (self.leading, self.spacing);
+        let family = self.cur_fam;
+        let rules = self.rules.len();
         match st {
             Some(st) => inlines(body, st, out, self),
             None => {
-                for n in body {
+                for (i, n) in body.iter().enumerate() {
+                    if let Node::Expr(Expr::Show {
+                        selector: None,
+                        transform,
+                        ..
+                    }) = n
+                    {
+                        self.show_document(transform, &body[i + 1..], None, out);
+                        break;
+                    }
                     self.node(n, out);
                 }
             }
         }
+        self.scope = scope;
+        self.rules.truncate(rules);
+        if self.align != align {
+            self.flush(out);
+            self.align = align;
+        }
+        self.list_marker = marker;
+        (self.leading, self.spacing) = par;
+        self.text = text;
+        self.cur_fam = family;
+        if self.st != styles {
+            self.change_style(styles, out);
+        }
     }
 
-    fn expr(&mut self, e: &Expr, out: &mut Vec<Inline>) {
+    fn expr(&mut self, e: &Expr, inline: Option<TextStyle>, out: &mut Vec<Inline>) {
         match e {
-            Expr::Set { target, args } => self.do_set(target, args),
+            Expr::Set {
+                target,
+                args,
+                condition,
+            } => {
+                if condition.as_ref().is_some_and(|c| !self.cmp_val(c)) {
+                    return;
+                }
+                if args.iter().all(|a| {
+                    a.name.as_deref() != Some("..")
+                        && !matches!(
+                            a.value,
+                            Value::Expr(_) | Value::Array(_) | Value::Dict(_) | Value::Content(_)
+                        )
+                }) {
+                    self.do_set(target, args, out);
+                } else if let Some(args) = self.arguments(args) {
+                    self.do_set(target, &args, out);
+                }
+            }
+            Expr::Function { name, params, body } => {
+                let function = Function {
+                    params: params.clone(),
+                    body: *body.clone(),
+                    scope: self.scope.clone(),
+                    dir: self.dir.clone(),
+                };
+                self.scope
+                    .insert(name.clone(), Value::Function(Rc::new(function)));
+            }
+            Expr::Show {
+                selector: Some(selector),
+                level,
+                transform,
+            } => {
+                self.add_rule(selector, *level, transform);
+            }
+            Expr::Show { selector: None, .. } => self.diag(
+                Severity::NotImplemented,
+                "document show rule inside inline content",
+            ),
             Expr::Let { name, value } => {
                 if let Some(v) = self.rhs_val(value) {
                     self.scope.insert(name.clone(), v);
                 }
             }
             Expr::Var { name } => match self.resolve_var(name) {
-                Some(v) => {
-                    let st = self.cur();
-                    value_inline(&v, st, out, self);
-                }
+                Some(v) => self.render(&v, inline, out),
                 None => self.diag(Severity::Warning, format!("undefined variable '#{name}'")),
             },
             Expr::Import { path, items, all } => self.do_import(path, items, *all),
-            Expr::If { arms, els } => self.do_if(arms, els.as_deref(), None, out),
-            Expr::For { vars, iter, body } => self.do_for(vars, iter, body, None, out),
+            Expr::If { arms, els } => self.do_if(arms, els.as_deref(), inline, out),
+            Expr::For { vars, iter, body } => self.do_for(vars, iter, body, inline, out),
             Expr::Bin { lhs, op, rhs } => {
                 if let Some(v) = self.bin_val(lhs, *op, rhs) {
-                    let st = self.cur();
-                    value_inline(&v, st, out, self);
+                    self.render(&v, inline, out);
                 }
             }
             Expr::Lit(v) => {
-                let st = self.cur();
-                value_inline(v, st, out, self);
+                if let Some(v) = self.value(v) {
+                    self.render(&v, inline, out);
+                }
             }
             Expr::Func {
                 name,
                 args,
                 content,
-            } => self.func(name, args, content.as_deref(), out),
+            } => {
+                if let Some(mut args) = self.arguments(args) {
+                    if let Some(c) = content {
+                        args.push(Arg {
+                            name: None,
+                            value: self.capture(c),
+                        });
+                    }
+                    self.call(name, &args, inline, out);
+                }
+            }
         }
     }
 
     // --------------------- rhs / conditions ---------------------
 
-    /// Resolve a variable name, walking `.field` segments through dicts.
-    fn resolve_var(&mut self, name: &str) -> Option<Value> {
-        if let Some(v) = self.scope.get(name) {
-            return Some(v.clone());
-        }
+    /// Dotted names use the same lookup in markup, calls, and code.
+    fn resolve_var(&self, name: &str) -> Option<Value> {
         let mut parts = name.split('.');
-        let mut v = self.scope.get(parts.next()?)?.clone();
+        let Some(mut v) = self.scope.get(parts.next()?) else {
+            return template::constant(name);
+        };
         for p in parts {
-            match v {
-                Value::Dict(ps) => {
-                    v = ps.iter().find(|(k, _)| k == p)?.1.clone();
-                }
+            v = match v {
+                Value::Dict(ps) => &ps.iter().find(|(k, _)| k == p)?.1,
+                Value::Element(e) if p == "body" => &e.body,
+                Value::Element(e) if p == "level" => e.level.as_ref()?,
                 _ => return None,
-            }
+            };
         }
-        Some(v)
+        Some(v.clone())
     }
 
     fn rhs_val(&mut self, r: &Rhs) -> Option<Value> {
         match r {
-            Rhs::Lit(v) => Some(v.clone()),
+            Rhs::Lit(v) => self.value(v),
+            Rhs::Call { name, args } => {
+                let args = self.arguments(args)?;
+                self.call_value(name, &args)
+            }
+            Rhs::Code(nodes) => self.code(nodes),
             Rhs::Var(n) => match self.resolve_var(n) {
                 Some(v) => Some(v),
                 None => {
@@ -524,24 +677,24 @@ impl<'e, 'a> Ev<'e, 'a> {
                     None
                 }
             },
-            Rhs::Field { base, name } => {
-                let b = self.rhs_val(base)?;
-                match b {
-                    Value::Dict(ps) => match ps.iter().find(|(k, _)| k == name) {
-                        Some((_, v)) => Some(v.clone()),
-                        None => {
-                            self.diag(Severity::Warning, format!("no field '{name}' in dict"));
-                            None
-                        }
-                    },
-                    _ => {
-                        self.diag(
-                            Severity::Warning,
-                            format!("cannot access field '{name}' of {}", kind(&b)),
-                        );
-                        None
-                    }
-                }
+            Rhs::Condition(c) => Some(Value::Bool(self.cmp_val(c))),
+            Rhs::Lambda { param, body } => Some(Value::Function(Rc::new(Function {
+                params: vec![Arg {
+                    name: None,
+                    value: Value::Str(param.clone()),
+                }],
+                body: *body.clone(),
+                scope: self.scope.clone(),
+                dir: self.dir.clone(),
+            }))),
+            Rhs::Method {
+                receiver,
+                name,
+                args,
+            } => {
+                let value = self.rhs_val(receiver)?;
+                let args = self.arguments(args)?;
+                self.method(value, name, &args)
             }
             Rhs::Bin { lhs, op, rhs } => self.bin_val(lhs, *op, rhs),
         }
@@ -557,6 +710,15 @@ impl<'e, 'a> Ev<'e, 'a> {
     fn arith(&mut self, l: &Value, op: ArithOp, r: &Value) -> Option<Value> {
         let em = self.st.font_size;
         match (l, r) {
+            (Value::Alignment(Some(h), None), Value::Alignment(None, Some(v)))
+            | (Value::Alignment(None, Some(v)), Value::Alignment(Some(h), None))
+                if op == ArithOp::Add =>
+            {
+                Some(Value::Alignment(Some(*h), Some(*v)))
+            }
+            (Value::Int(a), Value::Int(b)) if op == ArithOp::Div && *b != 0 => {
+                Some(Value::Float(*a as f64 / *b as f64))
+            }
             (Value::Int(a), Value::Int(b)) => {
                 let v = match op {
                     ArithOp::Add => a.checked_add(*b),
@@ -644,23 +806,18 @@ impl<'e, 'a> Ev<'e, 'a> {
         let Some(l) = self.rhs_val(&c.lhs) else {
             return false;
         };
-        let Some(r) = self.rhs_val(&c.rhs) else {
-            return false;
+        let res = match c.op {
+            CmpOp::Truthy => truthy(&l),
+            CmpOp::And => truthy(&l) && self.rhs_val(&c.rhs).as_ref().is_some_and(truthy),
+            CmpOp::Or => truthy(&l) || self.rhs_val(&c.rhs).as_ref().is_some_and(truthy),
+            _ => {
+                let Some(r) = self.rhs_val(&c.rhs) else {
+                    return false;
+                };
+                self.compare(c.op, &l, &r)
+            }
         };
-        // `x != none` / `x == none` are truthiness tests — this also
-        // covers the bare `#if x` desugar.
-        let res = match (&l, &r, c.op) {
-            (_, Value::None, CmpOp::Ne) => truthy(&l),
-            (Value::None, _, CmpOp::Ne) => truthy(&r),
-            (_, Value::None, CmpOp::Eq) => !truthy(&l),
-            (Value::None, _, CmpOp::Eq) => !truthy(&r),
-            _ => self.compare(c.op, &l, &r),
-        };
-        if c.negated {
-            !res
-        } else {
-            res
-        }
+        res != c.negated
     }
 
     fn compare(&mut self, op: CmpOp, l: &Value, r: &Value) -> bool {
@@ -683,6 +840,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                 CmpOp::Le => o != Greater,
                 CmpOp::Gt => o == Greater,
                 CmpOp::Ge => o != Less,
+                CmpOp::Truthy | CmpOp::And | CmpOp::Or => unreachable!(),
             },
             None => match op {
                 CmpOp::Eq => l == r,
@@ -739,7 +897,10 @@ impl<'e, 'a> Ev<'e, 'a> {
             Value::Array(vs) if vars.len() == 2 => vs
                 .into_iter()
                 .enumerate()
-                .map(|(i, v)| It::Two(Value::Int(i as i64), v))
+                .map(|(i, v)| match v {
+                    Value::Array(mut a) if a.len() == 2 => It::Two(a.remove(0), a.remove(0)),
+                    _ => It::Two(Value::Int(i as i64), v),
+                })
                 .collect(),
             Value::Array(vs) => vs.into_iter().map(It::One).collect(),
             Value::Dict(ps) if vars.len() == 2 => ps
@@ -789,7 +950,7 @@ impl<'e, 'a> Ev<'e, 'a> {
     /// Resolve a spec, check the recursion guards, load + parse the file.
     /// On success the path is in `env.loaded`; caller removes it after.
     fn enter_file(&mut self, spec: &str) -> Option<(Rc<Vec<Node>>, PathBuf)> {
-        let path = match package::resolve(spec, self.env.base_dir) {
+        let path = match package::resolve(spec, &self.dir) {
             Ok(p) => p,
             Err(e) => {
                 self.diag(Severity::Error, e);
@@ -832,7 +993,7 @@ impl<'e, 'a> Ev<'e, 'a> {
 
     /// `#import` — evaluate the file in a fresh scope, expose the bound
     /// names as a dict, then bind per items/all/stem.
-    fn do_import(&mut self, spec: &str, items: &[String], all: bool) {
+    fn do_import(&mut self, spec: &str, items: &[(String, String)], all: bool) {
         let Some((nodes, canon)) = self.enter_file(spec) else {
             return;
         };
@@ -847,6 +1008,9 @@ impl<'e, 'a> Ev<'e, 'a> {
             let mut sub = Ev::new(self.diags, &mut subenv);
             let mut o = Vec::new();
             for n in nodes.iter() {
+                if !sub.diags.is_empty() {
+                    break;
+                }
                 sub.node(n, &mut o);
             }
             sub.flush(&mut o);
@@ -861,10 +1025,10 @@ impl<'e, 'a> Ev<'e, 'a> {
                 self.scope.insert(k, v);
             }
         } else if !items.is_empty() {
-            for it in items {
+            for (it, local) in items {
                 match entries.iter().find(|(k, _)| k == it) {
                     Some((_, v)) => {
-                        self.scope.insert(it.clone(), v.clone());
+                        self.scope.insert(local.clone(), v.clone());
                     }
                     None => self.diag(
                         Severity::Warning,
@@ -884,14 +1048,42 @@ impl<'e, 'a> Ev<'e, 'a> {
             return;
         };
         self.env.depth += 1;
+        let prev = std::mem::replace(&mut self.dir, canon.parent().unwrap().to_owned());
         self.run_body(&nodes, st, out);
+        self.dir = prev;
         self.env.depth -= 1;
         self.env.loaded.remove(&canon);
     }
 
     // ------------------------- functions -------------------------
 
-    fn func(&mut self, name: &str, args: &[Arg], content: Option<&[Node]>, out: &mut Vec<Inline>) {
+    fn call(&mut self, name: &str, args: &[Arg], inline: Option<TextStyle>, out: &mut Vec<Inline>) {
+        let st = inline.unwrap_or(self.text);
+        if let Some(Value::Function(f)) = self.resolve_var(name) {
+            if let Some(v) = self.invoke(&f, args) {
+                self.render(&v, inline, out);
+            }
+            return;
+        }
+        if inline.is_some()
+            && matches!(
+                name,
+                "pagebreak"
+                    | "v"
+                    | "table"
+                    | "grid"
+                    | "align"
+                    | "block"
+                    | "line"
+                    | "place"
+                    | "pad"
+                    | "heading"
+                    | "lorem"
+            )
+        {
+            self.diag(Severity::NotImplemented, format!("nested block #{name}"));
+            return;
+        }
         match name {
             "lorem" => {
                 self.flush(out);
@@ -903,8 +1095,11 @@ impl<'e, 'a> Ev<'e, 'a> {
                         _ => None,
                     })
                     .unwrap_or(0);
-                if n <= 0 {
-                    self.diag(Severity::Error, "#lorem expects a positive word count");
+                if n == 0 {
+                    return;
+                }
+                if !(1..=1_000_000).contains(&n) {
+                    self.diag(Severity::Error, "invalid #lorem word count");
                     return;
                 }
                 let mut s = String::with_capacity(n as usize * 8);
@@ -924,78 +1119,60 @@ impl<'e, 'a> Ev<'e, 'a> {
             }
             "pagebreak" => {
                 self.flush(out);
-                self.blocks.push(Block::PageBreak);
+                if !matches!(template::named(args, "weak"), Some(Value::Bool(true)))
+                    || !matches!(self.blocks.last(), None | Some(Block::PageBreak))
+                {
+                    self.blocks.push(Block::PageBreak);
+                }
             }
             "v" => {
                 self.flush(out);
-                match arg_len(args, self.st.font_size) {
-                    Some(p) => self.blocks.push(Block::VSpace(p)),
-                    None => self.diag(Severity::Error, "#v expects a length"),
+                if let Some(Value::Fraction(f)) = template::pos(args, 0) {
+                    if f.is_finite() && *f > 0. {
+                        self.blocks.push(Block::VFraction(*f));
+                    } else {
+                        self.diag(Severity::Error, "#v expects a positive fraction");
+                    }
+                } else if let Some(p) = arg_len(args, self.st.font_size) {
+                    self.blocks.push(Block::VSpace(p));
+                } else {
+                    self.diag(Severity::Error, "#v expects a length or fraction");
                 }
             }
-            "h" => match arg_len(args, self.st.font_size) {
-                Some(p) => out.push(Inline::HSpace(p)),
-                None => self.diag(Severity::Error, "#h expects a length"),
+            "h" => match template::pos(args, 0) {
+                Some(Value::Fraction(f)) if *f > 0. && f.is_finite() => {
+                    out.push(Inline::Fraction(*f))
+                }
+                Some(Value::Percent(p)) => out.push(Inline::Percent(*p)),
+                Some(Value::Length(l)) => out.push(Inline::HSpace(l.pt(st.size))),
+                _ => self.diag(
+                    Severity::Error,
+                    "#h expects a length, percentage or positive fraction",
+                ),
             },
             "linebreak" => out.push(Inline::LineBreak),
-            "strong" => {
-                if let Some(c) = content {
-                    let st = self.cur();
-                    let f = self.vary(st.font, Some(true), None, None);
-                    inlines(c, with_font(st, f), out, self);
-                }
-            }
-            "emph" => {
-                if let Some(c) = content {
-                    let st = self.cur();
-                    let f = self.vary(st.font, None, Some(true), None);
-                    inlines(c, with_font(st, f), out, self);
-                }
-            }
-            "text" => {
-                let st = self.cur();
-                let st = text_style(args, st, self);
-                if let Some(c) = content {
-                    inlines(c, st, out, self);
-                }
-            }
-            "align" => {
-                let kw = args.iter().find_map(|a| {
-                    if let Some(k) = a.name.as_deref() {
-                        return Some(k.to_string());
-                    }
-                    match &a.value {
-                        Value::Str(s) => Some(s.clone()),
-                        Value::Content(ns) => ns.iter().find_map(|n| {
-                            if let Node::Text(t) = n {
-                                Some(t.trim().to_string())
-                            } else {
-                                None
-                            }
-                        }),
-                        _ => None,
-                    }
-                });
-                let al = match kw.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
-                    Some(ref k) if k == "center" || k == "centre" => HAlign::Center,
-                    Some(ref k) if k == "right" => HAlign::Right,
-                    Some(ref k) if k == "left" => HAlign::Left,
-                    None => HAlign::Left,
-                    Some(k) => {
-                        self.diag(Severity::Warning, format!("unknown alignment '{k}'"));
-                        HAlign::Left
-                    }
+            "upper" | "lower" => {
+                let Some(v) = template::pos(args, 0) else {
+                    self.diag(Severity::Error, format!("#{name} expects content"));
+                    return;
                 };
-                self.flush(out);
-                if let Some(c) = content {
-                    let mut v = Vec::new();
-                    let st = self.cur();
-                    inlines(c, st, &mut v, self);
-                    self.blocks.push(Block::Paragraph {
-                        content: v,
-                        align: al,
-                    });
+                let start = out.len();
+                self.render(v, Some(st), out);
+                for item in &mut out[start..] {
+                    if let Inline::Text { text, .. } = item {
+                        *text = if name == "upper" {
+                            text.to_uppercase()
+                        } else {
+                            text.to_lowercase()
+                        };
+                    }
                 }
+            }
+            "strong" | "emph" | "text" | "link" | "underline" | "smallcaps" => {
+                self.styled(name, args, st, out)
+            }
+            "block" | "line" | "place" | "pad" | "align" | "heading" => {
+                self.container(name, args, out)
             }
             "include" => {
                 let spec = args.iter().find_map(|a| {
@@ -1010,15 +1187,16 @@ impl<'e, 'a> Ev<'e, 'a> {
                     }
                 });
                 match spec {
-                    Some(s) => self.do_include(&s, out, None),
+                    Some(s) => self.do_include(&s, out, inline),
                     None => self.diag(Severity::Error, "#include expects a string path"),
                 }
             }
             "table" | "grid" => self.table(name, args, out),
-            _ => self.diag(
-                Severity::NotImplemented,
-                format!("function '#{name}' is not implemented"),
-            ),
+            _ => {
+                if let Some(v) = self.call_value(name, args) {
+                    self.render(&v, inline, out);
+                }
+            }
         }
     }
 
@@ -1027,14 +1205,28 @@ impl<'e, 'a> Ev<'e, 'a> {
         self.flush(out);
         let mut columns = None;
         let mut stroke = name == "table";
+        let mut gutter = [0.; 2];
         let mut cells = Vec::new();
         for a in args {
             match a.name.as_deref() {
                 Some("columns") => columns = self.col_specs(&a.value),
                 Some("stroke") => match &a.value {
                     Value::Bool(b) => stroke = *b,
+                    Value::None => stroke = false,
                     _ => self.diag(Severity::Warning, "stroke expects a boolean"),
                 },
+                Some(key @ ("gutter" | "column-gutter" | "row-gutter")) => {
+                    if let Some(gap) = val_pt(&a.value, self.st.font_size) {
+                        if key != "row-gutter" {
+                            gutter[0] = gap;
+                        }
+                        if key != "column-gutter" {
+                            gutter[1] = gap;
+                        }
+                    } else {
+                        self.diag(Severity::NotImplemented, "non-length gutter");
+                    }
+                }
                 Some(other) => self.diag(
                     Severity::Warning,
                     format!("{name} argument '{other}' ignored"),
@@ -1042,7 +1234,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                 None => {
                     let st = self.cur();
                     let mut c = Vec::new();
-                    value_inline(&a.value, st, &mut c, self);
+                    self.render(&a.value, Some(st), &mut c);
                     cells.push(c);
                 }
             }
@@ -1052,6 +1244,8 @@ impl<'e, 'a> Ev<'e, 'a> {
             columns,
             cells,
             stroke,
+            gutter,
+            grid: name == "grid",
         });
     }
 
@@ -1091,15 +1285,71 @@ impl<'e, 'a> Ev<'e, 'a> {
 
     // ----------------------------- set ----------------------------
 
-    fn do_set(&mut self, target: &str, args: &[Arg]) {
+    fn change_style(&mut self, next: Styles, out: &mut Vec<Inline>) {
+        if self.st.page_width != next.page_width
+            || self.st.page_height != next.page_height
+            || self.st.margin_top != next.margin_top
+            || self.st.margin_left != next.margin_left
+            || self.st.margin_right != next.margin_right
+            || self.st.margin_bottom != next.margin_bottom
+        {
+            self.flush(out);
+        }
+        if !self.blocks.is_empty() {
+            self.initial.get_or_insert_with(|| self.st.clone());
+            self.blocks.push(Block::Style(Box::new(next.clone())));
+        }
+        self.st = next;
+    }
+
+    fn do_set(&mut self, target: &str, args: &[Arg], out: &mut Vec<Inline>) {
+        let prev = self.st.clone();
         match target {
             "page" => self.set_page(args),
             "text" => self.set_text(args),
             "par" => self.set_par(args),
+            "align" => match template::pos(args, 0) {
+                Some(Value::Alignment(Some(h), None)) if args.len() == 1 => {
+                    self.flush(out);
+                    self.align = *h;
+                }
+                _ => self.diag(Severity::NotImplemented, "expected horizontal alignment"),
+            },
+            "list" => {
+                for a in args {
+                    if a.name.as_deref() == Some("marker") {
+                        let mut content = Vec::new();
+                        self.render(&a.value, Some(self.text), &mut content);
+                        if let [Inline::Text { text, style }] = content.as_slice() {
+                            if text.chars().count() == 1 && *style == self.text {
+                                self.list_marker = Some(text.clone());
+                                continue;
+                            }
+                        }
+                    }
+                    self.diag(
+                        Severity::NotImplemented,
+                        "expected a single list marker character",
+                    );
+                }
+            }
+            "document" => {
+                for arg in args {
+                    match (arg.name.as_deref(), &arg.value) {
+                        (Some("title"), Value::Str(s)) => self.metadata.title = Some(s.clone()),
+                        (Some("author"), Value::Str(s)) => self.metadata.author = Some(s.clone()),
+                        _ => self.diag(Severity::NotImplemented, "unsupported document metadata"),
+                    }
+                }
+            }
             _ => self.diag(
                 Severity::NotImplemented,
                 format!("set {target} is not implemented"),
             ),
+        }
+        if self.st != prev {
+            let next = std::mem::replace(&mut self.st, prev);
+            self.change_style(next, out);
         }
     }
 
@@ -1130,6 +1380,16 @@ impl<'e, 'a> Ev<'e, 'a> {
                     _ => self.diag(Severity::Warning, "flipped expects a boolean"),
                 },
                 Some("margin") => self.set_margin(&a.value),
+                Some(key @ ("width" | "height")) => match val_pt(&a.value, self.st.font_size) {
+                    Some(p) if p.is_finite() && p > 0. => {
+                        if key == "width" {
+                            self.st.page_width = p;
+                        } else {
+                            self.st.page_height = p;
+                        }
+                    }
+                    _ => self.diag(Severity::NotImplemented, "unsupported page dimension"),
+                },
                 Some(other) => self.diag(
                     Severity::Warning,
                     format!("page argument '{other}' ignored"),
@@ -1154,7 +1414,15 @@ impl<'e, 'a> Ev<'e, 'a> {
             }
             Value::Dict(ps) => {
                 let mut any = false;
-                for (k, vv) in ps {
+                for (k, vv) in ps
+                    .iter()
+                    .filter(|(k, _)| k == "rest")
+                    .chain(ps.iter().filter(|(k, _)| matches!(k.as_str(), "x" | "y")))
+                    .chain(
+                        ps.iter()
+                            .filter(|(k, _)| !matches!(k.as_str(), "x" | "y" | "rest")),
+                    )
+                {
                     let Some(p) = val_pt(vv, em) else { continue };
                     any = true;
                     match k.as_str() {
@@ -1188,36 +1456,51 @@ impl<'e, 'a> Ev<'e, 'a> {
     }
 
     fn set_text(&mut self, args: &[Arg]) {
+        self.text = text_style(args, self.text, self);
         for a in args {
             match a.name.as_deref() {
-                Some("size") | None => match val_pt(&a.value, self.st.font_size) {
-                    Some(p) => {
-                        self.st.font_size = p;
-                        self.st.line_height = 1.3082 * p;
-                    }
-                    None => self.diag(Severity::Warning, "text size expects a length"),
-                },
+                Some("size") | None => {
+                    self.st.font_size = self.text.size;
+                }
                 Some("font") => match &a.value {
                     Value::Str(s) => {
                         self.st.font_family = Some(s.clone());
-                        // Eager resolve of the regular face so a missing
-                        // family warns immediately, not at first glyph.
-                        let idx = self.fam_index(s);
-                        self.cur_fam = Some(idx);
-                        self.resolve_idx(idx, false, false, false);
+                        self.cur_fam = Some(self.fam_index(s));
                     }
                     Value::None => {
                         self.st.font_family = None;
                         self.cur_fam = None;
                     }
-                    _ => self.diag(Severity::Warning, "text font expects a string"),
+                    _ => {}
                 },
-                Some(other) => self.diag(
-                    Severity::Warning,
-                    format!("text argument '{other}' ignored"),
-                ),
+                _ => {}
             }
         }
+        self.par_metrics();
+    }
+
+    fn par_metrics(&mut self) {
+        let size = self.st.font_size;
+        // Embedded lines measure the cap height separately. Base-14's
+        // baseline advance already includes that height and default leading.
+        let embedded = matches!(self.text.font, FontId::Ext(_));
+        self.st.line_height = if let Some(l) = self.leading {
+            let leading = l.pt(size);
+            if embedded || leading < size {
+                size + leading
+            } else {
+                leading
+            }
+        } else if embedded {
+            size * 1.65
+        } else {
+            size * 1.3082
+        };
+        self.st.par_spacing = match self.spacing {
+            Some(l) => l.pt(size),
+            None if embedded => size * 1.2,
+            None => size * 0.55,
+        };
     }
 
     fn set_par(&mut self, args: &[Arg]) {
@@ -1227,17 +1510,18 @@ impl<'e, 'a> Ev<'e, 'a> {
                     Value::Bool(b) => self.st.justify = *b,
                     _ => self.diag(Severity::Warning, "justify expects a boolean"),
                 },
-                Some("leading") => match val_pt(&a.value, self.st.font_size) {
-                    Some(p) => {
-                        let s = self.st.font_size;
-                        self.st.line_height = if p < s { s + p } else { p };
+                Some(key @ ("leading" | "spacing")) => {
+                    let Value::Length(len) = a.value else {
+                        self.diag(Severity::Warning, format!("{key} expects a length"));
+                        continue;
+                    };
+                    if key == "leading" {
+                        self.leading = Some(len);
+                    } else {
+                        self.spacing = Some(len);
                     }
-                    None => self.diag(Severity::Warning, "leading expects a length"),
-                },
-                Some("spacing") => match val_pt(&a.value, self.st.font_size) {
-                    Some(p) => self.st.par_spacing = p,
-                    None => self.diag(Severity::Warning, "spacing expects a length"),
-                },
+                    self.par_metrics();
+                }
                 Some(other) => {
                     self.diag(Severity::Warning, format!("par argument '{other}' ignored"))
                 }
@@ -1323,8 +1607,13 @@ fn kind(v: &Value) -> &'static str {
         Value::Int(_) => "int",
         Value::Float(_) => "float",
         Value::Length(_) => "length",
+        Value::Percent(_) => "ratio",
+        Value::Fraction(_) => "fraction",
+        Value::Alignment(..) => "alignment",
+        Value::Expr(_) => "expression",
+        Value::Function(_) => "function",
         Value::Str(_) => "string",
-        Value::Content(_) => "content",
+        Value::Content(_) | Value::Bound(_) | Value::Element(_) => "content",
         Value::Array(_) => "array",
         Value::Dict(_) => "dict",
     }
@@ -1335,9 +1624,7 @@ fn col_spec(v: &Value, em: f64) -> Option<ColSpec> {
     match v {
         Value::None => Some(ColSpec::Auto),
         Value::Str(s) if s.trim() == "auto" => Some(ColSpec::Auto),
-        Value::Str(s) if s.ends_with("fr") => {
-            s[..s.len() - 2].trim().parse::<f64>().ok().map(ColSpec::Fr)
-        }
+        Value::Fraction(f) if f.is_finite() && *f > 0. => Some(ColSpec::Fr(*f)),
         Value::Length(l) => Some(ColSpec::Fixed(l.pt(em))),
         Value::Int(i) => Some(ColSpec::Fr(*i as f64)),
         Value::Float(f) => Some(ColSpec::Fr(*f)),
@@ -1378,10 +1665,11 @@ fn text_style(args: &[Arg], mut st: TextStyle, cx: &mut Ev) -> TextStyle {
                     Value::Float(f) => *f >= 600.0,
                     _ => false,
                 };
-                if b {
-                    st.font = cx.vary(st.font, Some(true), None, None);
-                }
+                st.font = cx.vary(st.font, Some(b), None, None);
             }
+            Some("fill") => cx.fill(&mut st, &a.value),
+            Some("lang") if matches!(&a.value, Value::Str(lang) if lang == "en") => (),
+            Some("ligatures") if a.value == Value::Bool(false) => (),
             Some("font") => match &a.value {
                 Value::Str(f) => {
                     st.font = cx.vary(st.font, None, None, Some(f));
@@ -1404,8 +1692,11 @@ fn text_style(args: &[Arg], mut st: TextStyle, cx: &mut Ev) -> TextStyle {
 }
 
 /// Convert a run of nodes to inline content under a base style.
-fn inlines(nodes: &[Node], st: TextStyle, out: &mut Vec<Inline>, cx: &mut Ev) {
+fn inlines(nodes: &[Node], mut st: TextStyle, out: &mut Vec<Inline>, cx: &mut Ev) {
     for n in nodes {
+        if !cx.rules.is_empty() && cx.transform(n, Some(st), out) {
+            continue;
+        }
         match n {
             Node::Text(s) => out.push(Inline::Text {
                 text: s.clone(),
@@ -1428,7 +1719,7 @@ fn inlines(nodes: &[Node], st: TextStyle, out: &mut Vec<Inline>, cx: &mut Ev) {
                     text: text.clone(),
                     style: TextStyle {
                         font: FontId::Mono,
-                        size: st.size,
+                        ..st
                     },
                 });
             }
@@ -1437,106 +1728,20 @@ fn inlines(nodes: &[Node], st: TextStyle, out: &mut Vec<Inline>, cx: &mut Ev) {
                 Severity::NotImplemented,
                 "block-level construct inside inline content",
             ),
-            Node::Expr(e) => inline_expr(e, st, out, cx),
-        }
-    }
-}
-
-/// Expressions legal in inline (nested) context.
-fn inline_expr(e: &Expr, st: TextStyle, out: &mut Vec<Inline>, cx: &mut Ev) {
-    match e {
-        Expr::Set { target, args } => cx.do_set(target, args),
-        Expr::Let { name, value } => {
-            if let Some(v) = cx.rhs_val(value) {
-                cx.scope.insert(name.clone(), v);
-            }
-        }
-        Expr::Var { name } => match cx.resolve_var(name) {
-            Some(v) => value_inline(&v, st, out, cx),
-            None => cx.diag(Severity::Warning, format!("undefined variable '#{name}'")),
-        },
-        Expr::Lit(v) => value_inline(v, st, out, cx),
-        Expr::Bin { lhs, op, rhs } => {
-            if let Some(v) = cx.bin_val(lhs, *op, rhs) {
-                value_inline(&v, st, out, cx);
-            }
-        }
-        Expr::Import { path, items, all } => cx.do_import(path, items, *all),
-        Expr::If { arms, els } => cx.do_if(arms, els.as_deref(), Some(st), out),
-        Expr::For { vars, iter, body } => cx.do_for(vars, iter, body, Some(st), out),
-        Expr::Func {
-            name,
-            args,
-            content,
-        } => match name.as_str() {
-            "h" => match arg_len(args, st.size) {
-                Some(p) => out.push(Inline::HSpace(p)),
-                None => cx.diag(Severity::Error, "#h expects a length"),
-            },
-            "linebreak" => out.push(Inline::LineBreak),
-            "strong" => {
-                if let Some(c) = content {
-                    let f = cx.vary(st.font, Some(true), None, None);
-                    inlines(c, with_font(st, f), out, cx);
+            Node::Expr(Expr::Set {
+                target,
+                args,
+                condition,
+            }) if target == "text" => {
+                if condition.as_ref().is_some_and(|c| !cx.cmp_val(c)) {
+                    continue;
+                }
+                if let Some(args) = cx.arguments(args) {
+                    st = text_style(&args, st, cx);
                 }
             }
-            "emph" => {
-                if let Some(c) = content {
-                    let f = cx.vary(st.font, None, Some(true), None);
-                    inlines(c, with_font(st, f), out, cx);
-                }
-            }
-            "text" => {
-                let st2 = text_style(args, st, cx);
-                if let Some(c) = content {
-                    inlines(c, st2, out, cx);
-                }
-            }
-            "include" => {
-                let spec = args.iter().find_map(|a| {
-                    if a.name.is_none() {
-                        if let Value::Str(s) = &a.value {
-                            Some(s.clone())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                });
-                match spec {
-                    Some(s) => cx.do_include(&s, out, Some(st)),
-                    None => cx.diag(Severity::Error, "#include expects a string path"),
-                }
-            }
-            "lorem" | "pagebreak" | "v" | "align" | "table" | "grid" => cx.diag(
-                Severity::NotImplemented,
-                format!("'#{name}' is block-level; ignored inside inline content"),
-            ),
-            _ => cx.diag(
-                Severity::NotImplemented,
-                format!("function '#{name}' is not implemented"),
-            ),
-        },
-    }
-}
-
-/// Render a Value as inline content (var substitution / literal).
-fn value_inline(v: &Value, st: TextStyle, out: &mut Vec<Inline>, cx: &mut Ev) {
-    match v {
-        Value::Str(_)
-        | Value::Int(_)
-        | Value::Float(_)
-        | Value::Length(_)
-        | Value::Array(_)
-        | Value::Dict(_) => {
-            out.push(Inline::Text {
-                text: value_str(v),
-                style: st,
-            });
+            Node::Expr(e) => cx.expr(e, Some(st), out),
         }
-        Value::Content(ns) => inlines(ns, st, out, cx),
-        Value::Bool(_) | Value::None => {}
     }
 }
 
@@ -1550,6 +1755,13 @@ fn value_str(v: &Value) -> String {
         Value::Bool(b) => format!("{b}"),
         Value::Length(Length::Pt(p)) => format!("{p}pt"),
         Value::Length(Length::Em(e)) => format!("{e}em"),
+        Value::Fraction(f) => format!("{f}fr"),
+        Value::Percent(p) => format!("{}%", p * 100.),
+        Value::Function(_)
+        | Value::Expr(_)
+        | Value::Bound(_)
+        | Value::Element(_)
+        | Value::Alignment(..) => kind(v).to_owned(),
         Value::Array(vs) => vs.iter().map(value_str).collect::<Vec<_>>().join(", "),
         Value::Dict(ps) => format!(
             "({})",
@@ -1625,7 +1837,7 @@ mod tests {
                 Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                     walk(content, &mut s)
                 }
-                Block::List { items, .. } => items.iter().for_each(|i| walk(i, &mut s)),
+                Block::List { items } => items.iter().for_each(|i| walk(&i.content, &mut s)),
                 Block::Table { cells, .. } => cells.iter().for_each(|c| walk(c, &mut s)),
                 _ => {}
             }
@@ -1703,7 +1915,7 @@ mod tests {
         assert_eq!(doc.blocks.len(), 5);
         assert!(matches!(doc.blocks[0], Block::Paragraph { .. }));
         assert!(matches!(doc.blocks[1], Block::Heading { level: 2, .. }));
-        assert!(matches!(doc.blocks[2], Block::List { ordered: true, .. }));
+        assert!(matches!(&doc.blocks[2], Block::List { items } if items[0].marker == "1."));
         assert!(matches!(doc.blocks[3], Block::RawBlock { .. }));
         // trailing inline raw becomes its own paragraph in Mono.
         let Block::Paragraph { content, .. } = &doc.blocks[4] else {
@@ -1719,6 +1931,7 @@ mod tests {
     fn eval_set_page_text_par() {
         let (doc, d) = run(vec![
             Node::Expr(Expr::Set {
+                condition: None,
                 target: "page".into(),
                 args: vec![
                     named("paper", Value::Str("us-letter".into())),
@@ -1727,10 +1940,12 @@ mod tests {
                 ],
             }),
             Node::Expr(Expr::Set {
+                condition: None,
                 target: "text".into(),
                 args: vec![named("size", Value::Length(Length::Pt(14.0)))],
             }),
             Node::Expr(Expr::Set {
+                condition: None,
                 target: "par".into(),
                 args: vec![
                     named("justify", Value::Bool(true)),
@@ -1754,6 +1969,7 @@ mod tests {
     #[test]
     fn eval_set_margin_dict() {
         let (doc, _) = run(vec![Node::Expr(Expr::Set {
+            condition: None,
             target: "page".into(),
             args: vec![named(
                 "margin",
@@ -1870,7 +2086,7 @@ mod tests {
             Node::Parbreak,
             Node::Expr(Expr::Func {
                 name: "align".into(),
-                args: vec![pos(Value::Str("center".into()))],
+                args: vec![pos(Value::Alignment(Some(HAlign::Center), None))],
                 content: Some(vec![Node::Text("mid".into())]),
             }),
         ]);
@@ -1892,10 +2108,12 @@ mod tests {
     fn eval_unknown_set_and_font() {
         let (_doc, d) = run(vec![
             Node::Expr(Expr::Set {
+                condition: None,
                 target: "grid".into(),
                 args: vec![],
             }),
             Node::Expr(Expr::Set {
+                condition: None,
                 target: "text".into(),
                 args: vec![named("font", Value::Str("Comic Sans".into()))],
             }),
@@ -1921,7 +2139,7 @@ mod tests {
     fn eval_bin_in_markup() {
         let (doc, d) = run_src("#let a = 20\na + 1 = #a + 1", Path::new("."));
         assert!(d.is_empty(), "{d:?}");
-        assert_eq!(all_text(&doc).trim(), "a + 1 = 21");
+        assert_eq!(all_text(&doc).trim(), "a + 1 = 20 + 1");
     }
 
     #[test]
@@ -1941,7 +2159,8 @@ mod tests {
             Path::new("."),
         );
         assert!(d.is_empty(), "{d:?}");
-        assert_eq!(all_text(&doc), "123 0:a;1:b; z");
+        // An unescaped semicolon terminates the preceding markup expression.
+        assert_eq!(all_text(&doc), "123 0:a1:b z");
     }
 
     #[test]
@@ -1961,6 +2180,7 @@ mod tests {
             columns,
             cells,
             stroke,
+            ..
         } = tables[0]
         else {
             panic!()
@@ -1972,6 +2192,7 @@ mod tests {
             columns,
             cells,
             stroke,
+            ..
         } = tables[1]
         else {
             panic!()

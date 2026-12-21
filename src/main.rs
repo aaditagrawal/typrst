@@ -1,6 +1,7 @@
 mod eval;
 mod font;
 mod fontdb;
+mod glyphs;
 mod ir;
 mod layout;
 mod package;
@@ -8,20 +9,23 @@ mod pdf;
 mod svg;
 mod syntax;
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::path::Path;
-use std::process::ExitCode;
-use std::time::Instant;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
 typrst — a fast, self-contained Typst-subset engine
 
 USAGE:
-    typrst build <input.typ> [-o <out.pdf>] [--svg <out.svg>] [--timing]
+    typrst build <input.typ> [-o <out.pdf>] [--svg <out.svg>] [--timing] [--compat]
     typrst bench <input.typ> [-n <iters>]
     typrst fonts [--verbose]
     typrst supported
     typrst --help
+
+    --compat   Allow a separate typst compile for unsupported input (requires Typst).
 ";
 
 fn main() -> ExitCode {
@@ -64,12 +68,8 @@ fn positional(args: &[String]) -> Option<&str> {
         .map(|(_, a)| a.as_str())
 }
 
-fn report_diags(path: &str, src: &str, diags: &[ir::Diag]) -> bool {
-    let mut has_error = false;
+fn report_diags(path: &str, src: &str, diags: &[ir::Diag]) {
     for d in diags {
-        if d.severity == ir::Severity::Error {
-            has_error = true;
-        }
         match d.span {
             Some(sp) => {
                 let (line, col) = ir::line_col(src, sp.start);
@@ -78,7 +78,6 @@ fn report_diags(path: &str, src: &str, diags: &[ir::Diag]) -> bool {
             None => eprintln!("{path}: {}: {}", d.severity.label(), d.message),
         }
     }
-    has_error
 }
 
 fn cmd_build(args: &[String]) -> ExitCode {
@@ -87,9 +86,17 @@ fn cmd_build(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let timing = args.iter().any(|a| a == "--timing");
-    let out = flag_value(args, "-o")
-        .map(String::from)
-        .unwrap_or_else(|| path.replace(".typ", ".pdf"));
+    let out = flag_value(args, "-o").map(String::from).unwrap_or_else(|| {
+        Path::new(path)
+            .with_extension("pdf")
+            .to_string_lossy()
+            .into_owned()
+    });
+    let svg_path = flag_value(args, "--svg");
+    if out == path || svg_path == Some(path) || svg_path == Some(&out) {
+        eprintln!("error: input and output paths must be distinct");
+        return ExitCode::FAILURE;
+    }
     let t0 = Instant::now();
     let src = match std::fs::read_to_string(path) {
         Ok(s) => s,
@@ -99,18 +106,108 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
     };
     let t_read = t0.elapsed();
+    let compat = args.iter().any(|a| a == "--compat");
+    let build = match compile(path, &src, &OnceCell::new(), svg_path.is_some()) {
+        Ok(build) => build,
+        Err(diags) if compat => {
+            eprintln!("compat: using typst compile ({})", diags[0].message);
+            match reference(path, svg_path.is_some()) {
+                Ok(build) => build,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        Err(diags) => {
+            report_diags(path, &src, &diags);
+            eprintln!("no output written; use --compat to allow compilation with Typst");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let t = Instant::now();
-    let (nodes, mut diags) = syntax::parse(&src);
+    if let (Some(dst), Some(svg)) = (svg_path, build.svg) {
+        if let Err(e) = std::fs::write(dst, svg) {
+            eprintln!("error: cannot write {dst}: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(e) = std::fs::write(&out, build.pdf) {
+        eprintln!("error: cannot write {out}: {e}");
+        return ExitCode::FAILURE;
+    }
+    if timing {
+        if let Some([parse, eval, layout, pdf]) = build.times {
+            eprintln!("timing: read {t_read:?} | parse {parse:?} | eval {eval:?} | layout {layout:?} | pdf {pdf:?} | write {:?} | total {:?} | pages {}", t.elapsed(), t0.elapsed(), build.pages);
+        } else {
+            eprintln!(
+                "timing: typst compatibility build | total {:?}",
+                t0.elapsed()
+            );
+        }
+    } else {
+        eprintln!("rendered in {:?} -> {out}", t0.elapsed());
+    }
+    ExitCode::SUCCESS
+}
+
+struct Build {
+    pdf: Vec<u8>,
+    svg: Option<Vec<u8>>,
+    times: Option<[Duration; 4]>,
+    pages: usize,
+}
+
+/// Capture output so a failed reference build cannot truncate an existing document.
+fn reference(path: &str, svg: bool) -> Result<Build, String> {
+    let render = |format: &str| {
+        let mut cmd = Command::new(std::env::var_os("TYPST").unwrap_or_else(|| "typst".into()));
+        cmd.args(["compile", "--format", format]);
+        if let Some(paths) = std::env::var_os("TYPRST_FONT_PATHS") {
+            for dir in std::env::split_paths(&paths) {
+                if !dir.as_os_str().is_empty() {
+                    cmd.arg("--font-path").arg(dir);
+                }
+            }
+        }
+        let result = cmd
+            .args(["--", path, "-"])
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(|e| format!("cannot run typst compile: {e}; install Typst or set TYPST"))?;
+        if !result.status.success() || result.stdout.is_empty() {
+            return Err(format!("Typst {format} export failed"));
+        }
+        Ok(result.stdout)
+    };
+    Ok(Build {
+        pdf: render("pdf")?,
+        svg: svg.then(|| render("svg")).transpose()?,
+        times: None,
+        pages: 0,
+    })
+}
+
+fn compile(
+    path: &str,
+    src: &str,
+    db_cell: &OnceCell<fontdb::FontDb>,
+    svg: bool,
+) -> Result<Build, Vec<ir::Diag>> {
+    let t = Instant::now();
+    let (nodes, mut diags) = syntax::parse(src);
+    if !diags.is_empty() {
+        return Err(diags);
+    }
     let t_parse = t.elapsed();
 
     let t = Instant::now();
     let base_dir = Path::new(path).parent().unwrap_or(Path::new("."));
     let mut fonts: Vec<ir::FontUse> = Vec::new();
     let mut loaded = HashSet::new();
-    let db_cell = std::cell::OnceCell::new();
     let mut doc = {
-        let mut reg = fontdb::Registry::lazy(&db_cell, &mut fonts);
+        let mut reg = fontdb::Registry::lazy(db_cell, &mut fonts);
         let mut env = eval::EvalEnv {
             base_dir,
             registry: &mut reg,
@@ -120,70 +217,33 @@ fn cmd_build(args: &[String]) -> ExitCode {
         eval::eval(nodes, &mut diags, &mut env)
     };
     doc.fonts = fonts;
+    if !diags.is_empty() {
+        return Err(diags);
+    }
     let t_eval = t.elapsed();
 
     let t = Instant::now();
-    let (pages, faces) = layout_doc(&doc);
+    let unsupported = |e: String| vec![ir::Diag::new(ir::Severity::NotImplemented, None, e)];
+    let metrics = glyphs::resolve(&mut doc, db_cell).map_err(unsupported)?;
+    // Specialize ordinary layout on the built-in width tables. Embedded faces
+    // share their metrics across glyph selection, layout and PDF export.
+    let pages = if doc.fonts.is_empty() {
+        layout::layout(&doc, &font::Afm)
+    } else {
+        layout::layout(&doc, &metrics)
+    };
     let t_layout = t.elapsed();
 
     let t = Instant::now();
-    let pdf_bytes = if faces.is_empty() {
-        pdf::write_pdf(&pages, &doc.fonts)
-    } else {
-        pdf::write_pdf_faces(&pages, &doc.fonts, &faces)
-    };
+    let pdf = pdf::write_pdf(&pages, &doc.fonts, &metrics.ext, &doc.paints, &doc.metadata)
+        .map_err(unsupported)?;
     let t_pdf = t.elapsed();
-
-    let t = Instant::now();
-    let mut io_err = false;
-    if let Err(e) = std::fs::write(&out, &pdf_bytes) {
-        eprintln!("error: cannot write {out}: {e}");
-        io_err = true;
-    }
-    if let Some(svg_path) = flag_value(args, "--svg") {
-        let svg = svg::render(&pages, &doc.fonts);
-        if let Err(e) = std::fs::write(svg_path, svg) {
-            eprintln!("error: cannot write {svg_path}: {e}");
-            io_err = true;
-        }
-    }
-    let t_write = t.elapsed();
-
-    diags.extend(doc.diags.iter().cloned());
-    let has_error = report_diags(path, &src, &diags);
-
-    if timing {
-        eprintln!(
-            "timing: read {:?} | parse {:?} | eval {:?} | layout {:?} | pdf {:?} | write {:?} | total {:?} | pages {}",
-            t_read,
-            t_parse,
-            t_eval,
-            t_layout,
-            t_pdf,
-            t_write,
-            t0.elapsed(),
-            pages.len()
-        );
-    } else {
-        eprintln!("rendered in {:?} -> {out}", t0.elapsed());
-    }
-    if io_err || has_error {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
-}
-
-/// Base-14 documents skip `DbMetrics` so the line breaker monomorphizes
-/// straight onto the AFM tables. Embedded faces still go through the db.
-fn layout_doc(doc: &ir::Document) -> (Vec<ir::Page>, Vec<Option<fontdb::FaceMetrics>>) {
-    if doc.fonts.is_empty() {
-        (layout::layout(doc, &font::Afm), Vec::new())
-    } else {
-        let metrics = font::DbMetrics::new(&doc.fonts);
-        let pages = layout::layout(doc, &metrics);
-        (pages, metrics.into_faces())
-    }
+    Ok(Build {
+        pdf,
+        svg: svg.then(|| svg::render(&pages, &doc.fonts, &doc.paints).into_bytes()),
+        times: Some([t_parse, t_eval, t_layout, t_pdf]),
+        pages: pages.len(),
+    })
 }
 
 fn cmd_bench(args: &[String]) -> ExitCode {
@@ -194,6 +254,10 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     let n: usize = flag_value(args, "-n")
         .and_then(|s| s.parse().ok())
         .unwrap_or(50);
+    if n == 0 || args.iter().any(|a| a == "--compat") {
+        eprintln!("error: bench needs a positive iteration count and native compilation");
+        return ExitCode::FAILURE;
+    }
     let src = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
@@ -205,38 +269,21 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     let mut eval_ts = Vec::new();
     let mut layout_ts = Vec::new();
     let mut pdf_ts = Vec::new();
-    let base_dir = Path::new(path).parent().unwrap_or(Path::new("."));
-    let db_cell = std::cell::OnceCell::new();
+    let db_cell = OnceCell::new();
     for _ in 0..n {
-        let t = Instant::now();
-        let (nodes, mut diags) = syntax::parse(&src);
-        parse_ts.push(t.elapsed());
-        let t = Instant::now();
-        let mut fonts: Vec<ir::FontUse> = Vec::new();
-        let mut loaded = HashSet::new();
-        let mut doc = {
-            let mut reg = fontdb::Registry::lazy(&db_cell, &mut fonts);
-            let mut env = eval::EvalEnv {
-                base_dir,
-                registry: &mut reg,
-                depth: 0,
-                loaded: &mut loaded,
-            };
-            eval::eval(nodes, &mut diags, &mut env)
+        let build = match compile(path, &src, &db_cell, false) {
+            Ok(build) => build,
+            Err(diags) => {
+                report_diags(path, &src, &diags);
+                return ExitCode::FAILURE;
+            }
         };
-        doc.fonts = fonts;
-        eval_ts.push(t.elapsed());
-        let t = Instant::now();
-        let (pages, faces) = layout_doc(&doc);
-        layout_ts.push(t.elapsed());
-        let t = Instant::now();
-        let bytes = if faces.is_empty() {
-            pdf::write_pdf(&pages, &doc.fonts)
-        } else {
-            pdf::write_pdf_faces(&pages, &doc.fonts, &faces)
-        };
-        pdf_ts.push(t.elapsed());
-        std::hint::black_box(bytes);
+        let [parse, eval, layout, pdf] = build.times.unwrap();
+        parse_ts.push(parse);
+        eval_ts.push(eval);
+        layout_ts.push(layout);
+        pdf_ts.push(pdf);
+        std::hint::black_box(build.pdf);
     }
     let stats = |v: &mut Vec<std::time::Duration>| {
         v.sort();

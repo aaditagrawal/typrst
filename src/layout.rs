@@ -1,14 +1,36 @@
 //! Layout engine: Document + FontMetrics -> display list of Pages.
 use crate::ir::*;
 
+/// Percentages are fixed when wrapping starts. Fractions have no natural
+/// width, and share the remaining space once the line break is known.
+#[derive(Clone, Copy)]
+struct Gap {
+    w: f64,
+    fr: f64,
+}
+
+fn horizontal_gap(inline: &Inline, width: f64) -> Gap {
+    match inline {
+        Inline::HSpace(w) => Gap { w: *w, fr: 0.0 },
+        Inline::Percent(p) => Gap {
+            w: p * width,
+            fr: 0.0,
+        },
+        Inline::Fraction(f) => Gap {
+            w: 0.0,
+            fr: f.max(0.0),
+        },
+        _ => unreachable!(),
+    }
+}
+
 /// A paragraph token. Words borrow their text from the document.
 enum Tok<'a> {
     /// Word text, resolved style, width in pt.
     W(&'a str, TextStyle, f64),
     /// Inter-word space: natural width in pt (stretchable under justify).
     S(f64),
-    /// `#h(..)` gap: fixed width, breakable, never stretched.
-    G(f64),
+    G(Gap),
     /// Forced line break.
     B,
 }
@@ -18,11 +40,12 @@ enum Tok<'a> {
 enum Atom<'a> {
     W(&'a str, u32, u32, TextStyle, f64),
     S(f64),
-    G(f64),
+    G(Gap),
 }
 
 struct St {
     w: f64,
+    fr: f64,
     spaces: u32,
     has: bool,
     pend_w: f64,
@@ -34,13 +57,23 @@ struct Meta {
     w: f64,
     spaces: u32,
     hard: bool,
+    first: bool,
 }
 
-struct Geom {
+#[derive(Default)]
+struct Extents {
+    size: f64,
+    asc: f64,
+    desc: f64,
+    embedded: bool,
+}
+
+struct Geom<'a> {
     x0: f64,
     width: f64,
     align: HAlign,
     justify: bool,
+    marker: Option<(&'a ListItem, f64)>,
 }
 
 /// A laid-out line: token range plus precomputed natural width.
@@ -48,14 +81,8 @@ struct Geom {
 struct Line {
     start: usize,
     end: usize,
-    // Table cells place token ranges directly; width and break kind stay
-    // on the line so `break_lines` keeps one definition of a break.
-    #[allow(dead_code)]
     w: f64,
-    #[allow(dead_code)]
-    spaces: u32,
-    #[allow(dead_code)]
-    hard: bool,
+    fr: f64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -79,22 +106,17 @@ fn ident(s: TextStyle) -> TextStyle {
     s
 }
 
-pub fn layout<M: FontMetrics>(doc: &Document, metrics: &M) -> Vec<Page> {
-    let mut lx = Lx {
-        m: metrics,
-        st: &doc.styles,
-        pages: Vec::new(),
-        items: Vec::new(),
-        y: doc.styles.margin_top,
-        pending_gap: 0.0,
-        after: 0.0,
-        fresh: true,
-        cur: Vec::new(),
-        held: Vec::new(),
-    };
-    for b in &doc.blocks {
-        lx.block(b);
+fn translate(items: &mut [DrawItem], dx: f64, dy: f64) {
+    for item in items {
+        let (DrawItem::Text { x, y, .. } | DrawItem::Rule { x, y, .. }) = item;
+        *x += dx;
+        *y += dy;
     }
+}
+
+pub fn layout<M: FontMetrics>(doc: &Document, metrics: &M) -> Vec<Page> {
+    let mut lx = Lx::new(&doc.styles, metrics);
+    lx.blocks(&doc.blocks, [0.0; 2]);
     if !lx.items.is_empty() || lx.pages.is_empty() {
         lx.finish_page();
     }
@@ -106,10 +128,18 @@ struct Lx<'a, M: FontMetrics> {
     st: &'a Styles,
     pages: Vec<Page>,
     items: Vec<DrawItem>,
+    bookmarks: Vec<Bookmark>,
+    heading: Option<(u8, String)>,
+    // First draw item, first bookmark, and weight of each flexible space.
+    vertical: Vec<(usize, usize, f64)>,
     y: f64,           // baseline of the previous line (margin_top when fresh)
     pending_gap: f64, // inter-block spacing applied to the next line's delta
     after: f64,       // trailing spacing of the previous block
-    fresh: bool,      // nothing drawn on this page yet (top spacing collapses)
+    fresh: bool,      // no in-flow content yet (top spacing collapses)
+    placed: bool,     // an out-of-flow body cannot paginate its parent
+    embedded: bool,   // previous line used embedded font metrics
+    // First placement and top inset that travel with the next in-flow line.
+    anchor: Option<(usize, f64)>,
     /// Current line, and the previous line held back so justification
     /// sees whether a line is the last one. Reused across blocks.
     cur: Vec<Atom<'a>>,
@@ -117,21 +147,99 @@ struct Lx<'a, M: FontMetrics> {
 }
 
 impl<'a, M: FontMetrics> Lx<'a, M> {
-    fn text_w(&self) -> f64 {
-        self.st.page_width - self.st.margin_left - self.st.margin_right
+    fn new(st: &'a Styles, m: &'a M) -> Self {
+        Self {
+            m,
+            st,
+            pages: Vec::new(),
+            items: Vec::new(),
+            bookmarks: Vec::new(),
+            heading: None,
+            vertical: Vec::new(),
+            y: st.margin_top,
+            pending_gap: 0.0,
+            after: 0.0,
+            fresh: true,
+            placed: false,
+            embedded: false,
+            anchor: None,
+            cur: Vec::new(),
+            held: Vec::new(),
+        }
     }
 
     fn finish_page(&mut self) {
+        if !self.vertical.is_empty() {
+            let total = self.vertical.iter().map(|v| v.2).sum::<f64>();
+            let unit = (self.st.page_height - self.st.margin_bottom - self.y).max(0.0) / total;
+            let mut end = self.items.len();
+            let mut last = self.bookmarks.len();
+            let mut shift = unit * total;
+            for (start, first, weight) in self.vertical.drain(..).rev() {
+                translate(&mut self.items[start..end], 0., shift);
+                for mark in &mut self.bookmarks[first..last] {
+                    mark.y += shift;
+                }
+                end = start;
+                last = first;
+                shift -= unit * weight;
+            }
+        }
         let items = std::mem::take(&mut self.items);
         self.pages.push(Page {
             width: self.st.page_width,
             height: self.st.page_height,
             items,
+            bookmarks: std::mem::take(&mut self.bookmarks),
         });
         self.y = self.st.margin_top;
         self.fresh = true;
         self.after = 0.0;
         self.pending_gap = 0.0;
+        self.anchor = None;
+    }
+
+    fn set_style(&mut self, st: &'a Styles) {
+        let old = self.st;
+        if !self.placed
+            && (old.page_width != st.page_width
+                || old.page_height != st.page_height
+                || old.margin_left != st.margin_left
+                || old.margin_right != st.margin_right
+                || old.margin_top != st.margin_top
+                || old.margin_bottom != st.margin_bottom)
+        {
+            if !self.items.is_empty() {
+                self.finish_page();
+            }
+            self.y = st.margin_top;
+        }
+        self.st = st;
+    }
+
+    /// Obtain the next baseline (or row/rule top), breaking before the
+    /// content if necessary. A hanging marker travels with its first line.
+    fn next_y(&mut self, first: f64, delta: f64, extent: f64) -> f64 {
+        let y = if self.fresh {
+            self.y + first
+        } else {
+            self.y + delta + self.pending_gap
+        };
+        self.pending_gap = 0.0;
+        if !self.fresh && !self.placed && y + extent > self.st.page_height - self.st.margin_bottom {
+            let anchor = self.anchor.take();
+            let moved = anchor.map(|(start, _)| self.items.split_off(start));
+            self.finish_page();
+            let top = self.y + first + anchor.map_or(0.0, |(_, pad)| pad);
+            if let Some(mut items) = moved {
+                translate(&mut items, 0.0, top - y);
+                self.items = items;
+            }
+            top
+        } else {
+            self.anchor = None;
+            y
+        }
     }
 
     /// Inter-block spacing: collapses to max(prev_below, next_above),
@@ -152,64 +260,220 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         }
     }
 
-    fn block(&mut self, b: &'a Block) {
-        let ml = self.st.margin_left;
+    /// On an embedded line only the cap height lies above the baseline.
+    /// Paragraph spacing replaces leading; descent only affects page fit.
+    fn advance(&self, line: &Extents, first: bool) -> f64 {
+        if !line.embedded {
+            self.lh(line.size)
+        } else if first {
+            line.asc
+        } else {
+            line.asc + (self.st.line_height - self.st.font_size).max(0.0)
+        }
+    }
+
+    /// Attach a heading to its first rendered line, after pagination.
+    fn bookmark(&mut self, y: f64) {
+        if let Some((level, title)) = self.heading.take() {
+            self.bookmarks.push(Bookmark { level, title, y });
+        }
+    }
+
+    fn blocks(&mut self, body: &'a [Block], inset: [f64; 2]) {
+        for block in body {
+            self.block(block, inset);
+        }
+    }
+
+    fn block(&mut self, b: &'a Block, inset: [f64; 2]) {
+        let ml = self.st.margin_left + inset[0];
+        let width = (self.st.page_width - ml - self.st.margin_right - inset[1]).max(0.0);
         match b {
+            Block::Style(st) => self.set_style(st),
+            Block::Frame {
+                inset: [top, right, bottom, left],
+                above,
+                below,
+                body,
+            } => {
+                let outer = self.st;
+                self.gap(above.unwrap_or(0.0));
+                if *top != 0.0 {
+                    self.anchor.get_or_insert((self.items.len(), 0.0)).1 += top;
+                }
+                self.y += top;
+                self.blocks(body, [inset[0] + left, inset[1] + right]);
+                self.y += bottom;
+                if let Some(space) = below {
+                    self.after = *space;
+                }
+                self.set_style(outer);
+            }
+            Block::Place {
+                align,
+                vertical,
+                dx,
+                dy,
+                body,
+            } => {
+                // Without a vertical axis, place relative to the next line.
+                // Explicit vertical alignment uses the page's text area.
+                let mut inner = Self::new(self.st, self.m);
+                inner.placed = true;
+                if vertical.is_none() {
+                    inner.embedded = self.embedded;
+                    inner.y = self.y;
+                    inner.fresh = self.fresh;
+                    inner.after = self.after;
+                    inner.pending_gap = self.pending_gap;
+                }
+                inner.blocks(body, inset);
+                let mut shift = *dx;
+                if *align != HAlign::Left && !inner.items.is_empty() {
+                    let mut start = f64::INFINITY;
+                    let mut end = f64::NEG_INFINITY;
+                    for item in &inner.items {
+                        let (x, w) = match item {
+                            DrawItem::Text {
+                                x,
+                                font,
+                                size,
+                                text,
+                                ..
+                            } => (*x, self.m.str_width(*font, *size, text)),
+                            DrawItem::Rule { x, w, .. } => (*x, *w),
+                        };
+                        start = start.min(x);
+                        end = end.max(x + w);
+                    }
+                    shift += if *align == HAlign::Center {
+                        ml + (width - start - end) / 2.0
+                    } else {
+                        ml + width - end
+                    };
+                }
+                let slack = self.st.page_height - self.st.margin_bottom - inner.y;
+                let y = dy
+                    + match vertical {
+                        Some(VAlign::Horizon) => slack / 2.,
+                        Some(VAlign::Bottom) => slack,
+                        Some(VAlign::Top) => 0.,
+                        None => {
+                            self.anchor.get_or_insert((self.items.len(), 0.0));
+                            0.
+                        }
+                    };
+                translate(&mut inner.items, shift, y);
+                self.items.append(&mut inner.items);
+            }
+            Block::Line { length, stroke } => {
+                let w = match length {
+                    ColSpec::Fixed(w) => *w,
+                    ColSpec::Fr(ratio) => width * ratio,
+                    ColSpec::Auto => width,
+                };
+                if w > 0.0 && *stroke > 0.0 {
+                    self.gap(0.0);
+                    let y = self.next_y(0.0, 0.0, *stroke);
+                    // In cap-height flow a horizontal line has zero logical
+                    // height: center the ink, then resume paragraph spacing.
+                    let centered = self.embedded || (self.fresh && self.st.font_family.is_some());
+                    self.items.push(DrawItem::Rule {
+                        x: ml,
+                        y: if centered { y - stroke / 2.0 } else { y },
+                        w,
+                        h: *stroke,
+                        gray: 0.0,
+                    });
+                    self.y = if centered { y } else { y + stroke };
+                    if centered {
+                        self.after = self.st.par_spacing;
+                    }
+                    self.fresh = false;
+                }
+            }
             Block::Paragraph { content, align } => {
                 // Paragraphs contribute below-spacing only (6.05pt), matching
                 // typst: heading->para gets no extra gap.
                 self.gap(0.0);
                 let justify = self.st.justify && *align == HAlign::Left;
-                self.flow(content, ml, self.text_w(), *align, justify, None, &ident);
+                self.flow(content, ml, width, *align, justify, None, &ident);
                 self.after = self.st.par_spacing;
             }
-            Block::Heading { level, content } => {
+            Block::Bookmark { level, title } => self.heading = Some((*level, title.clone())),
+            Block::Heading {
+                level,
+                content,
+                align,
+                title,
+            } => {
+                let title = title.clone().unwrap_or_else(|| {
+                    content
+                        .iter()
+                        .map(|i| match i {
+                            Inline::Text { text, .. } => text.as_str(),
+                            _ => " ",
+                        })
+                        .collect()
+                });
+                self.heading = Some((*level, title));
                 let f = match level {
                     1 => 1.4,
                     2 => 1.2,
                     3 => 1.05,
                     _ => 1.0,
                 };
-                let size = self.st.font_size * f;
+                let base = self.st.font_size;
+                let size = base * f;
                 self.gap(0.536 * size); // measured: 7.08pt before an h2
                 self.flow(
                     content,
                     ml,
-                    self.text_w(),
-                    HAlign::Left,
+                    width,
+                    *align,
                     false,
                     None,
                     &move |s: TextStyle| TextStyle {
                         font: bolden(s.font),
-                        size,
+                        size: if s.size == base { size } else { s.size },
+                        ..s
                     },
                 );
+                self.heading = None;
                 self.after = 1.1;
             }
-            Block::List { ordered, items } => {
-                // Small before-gap; collapses to the previous block's
-                // trailing gap when larger.
-                self.gap(1.1);
-                for (i, it) in items.iter().enumerate() {
-                    let mk = if *ordered {
-                        format!("{}.", i + 1)
+            Block::List { items } => {
+                // Nested markers start at the parent's text, even when the
+                // marker widths differ. Flat lists never allocate a stack.
+                let mut parents = Vec::new();
+                let mut indent = 0.0;
+                for (i, item) in items.iter().enumerate() {
+                    if item.depth > parents.len() {
+                        parents.push(indent);
                     } else {
-                        "\u{2022}".to_string()
-                    };
-                    let mst = TextStyle {
-                        font: FontId::Regular,
-                        size: self.st.font_size,
-                    };
-                    // typst hangs the marker at the margin; item text starts
-                    // after the marker + a 0.5em gap, continuations aligned.
-                    let ind = self.m.str_width(mst.font, mst.size, &mk) + 0.5 * mst.size;
+                        parents.truncate(item.depth);
+                    }
+                    let start = parents.last().copied().unwrap_or(0.0);
+                    let style = item.style;
+                    if matches!(style.font, FontId::Ext(_)) {
+                        // Tight lists follow the preceding paragraph and each
+                        // other by one line of leading, just like a wrap.
+                        if self.embedded && self.after == self.st.par_spacing {
+                            self.after = 0.0;
+                        }
+                        self.gap(self.st.line_height - self.st.font_size);
+                    } else if i == 0 {
+                        self.gap(1.1);
+                    }
+                    let marker_w = self.m.str_width(style.font, style.size, &item.marker);
+                    indent = start + marker_w + 0.5 * style.size;
                     self.flow(
-                        it,
-                        ml + ind,
-                        self.text_w() - ind,
+                        &item.content,
+                        ml + indent,
+                        (width - indent).max(0.0),
                         HAlign::Left,
-                        false,
-                        Some((mk, mst, ml)),
+                        self.st.justify,
+                        Some((item, ml + start)),
                         &ident,
                     );
                 }
@@ -217,27 +481,22 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
             }
             Block::RawBlock { text } => {
                 self.gap(0.0);
+                self.embedded = false;
                 let size = self.st.font_size * 0.9;
                 let lh = self.lh(size);
                 let asc = self.m.ascent(FontId::Mono) * size / 1000.0;
                 let desc = self.m.descent(FontId::Mono) * size / 1000.0;
-                let limit = self.st.page_height - self.st.margin_bottom;
                 for line in text.split('\n') {
-                    let mut baseline = if self.fresh {
-                        self.st.margin_top + asc
-                    } else {
-                        self.y + lh + self.pending_gap
-                    };
-                    self.pending_gap = 0.0;
-                    if !self.items.is_empty() && baseline + desc > limit {
-                        self.finish_page();
-                        baseline = self.st.margin_top + asc;
+                    let baseline = self.next_y(asc, lh, desc);
+                    if !line.is_empty() {
+                        self.bookmark(baseline - asc);
                     }
                     self.items.push(DrawItem::Text {
                         x: ml,
                         y: baseline,
                         font: FontId::Mono,
                         size,
+                        paint: 0,
                         text: InlineStr::from(line),
                     });
                     self.y = baseline;
@@ -248,20 +507,20 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
             Block::Table {
                 columns,
                 cells,
+                gutter: [col_gap, row_gap],
+                grid,
                 stroke,
             } => {
-                const IX: f64 = 5.0; // cell inset, horizontal
-                const IY: f64 = 4.0; // cell inset, vertical
+                let (ix, iy) = if *grid { (0.0, 0.0) } else { (5.0, 4.0) };
                 const W: f64 = 0.5; // stroke weight
                 self.gap(0.0);
-                self.after = self.st.par_spacing;
                 if cells.is_empty() {
                     return;
                 }
                 // Empty/absent column specs degrade to a single auto column;
                 // specs beyond `columns.len()` are treated as Auto.
                 let ncols = columns.len().max(1);
-                let total = self.text_w();
+                let total = width - (ncols - 1) as f64 * col_gap;
                 let mut widths = vec![0.0; ncols];
                 let mut used = 0.0;
                 let mut frsum = 0.0;
@@ -278,7 +537,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                                 w = w.max(self.cell_word_w(&cells[i]));
                                 i += ncols;
                             }
-                            widths[c] = w + 2.0 * IX;
+                            widths[c] = w + 2.0 * ix;
                         }
                     }
                     used += widths[c];
@@ -292,60 +551,57 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                     }
                 }
                 let table_w: f64 = widths.iter().sum();
-                let limit = self.st.page_height - self.st.margin_bottom;
-                // Top edge of the next row: margin on a fresh page, else the
-                // previous baseline plus the collapsed inter-block gap.
-                let mut top = if self.fresh {
-                    self.st.margin_top
-                } else {
-                    self.y + self.pending_gap
-                };
-                self.pending_gap = 0.0;
                 let nrows = cells.len().div_ceil(ncols);
                 for r in 0..nrows {
                     // Measure pass: row height = tallest cell.
-                    let mut row_h = 2.0 * IY;
+                    let mut row_h = 2.0 * iy;
                     for c in 0..ncols {
                         let i = r * ncols + c;
                         if i >= cells.len() {
                             break;
                         }
                         let (toks, lines) =
-                            self.cell_lines(&cells[i], (widths[c] - 2.0 * IX).max(0.0));
-                        let mut h = 2.0 * IY;
-                        for l in &lines {
-                            h += self.lh(self.extents(&toks, *l, None).0);
+                            self.cell_lines(&cells[i], (widths[c] - 2.0 * ix).max(0.0));
+                        let mut h = 2.0 * iy;
+                        for (k, l) in lines.iter().enumerate() {
+                            h += self.advance(&self.cell_extents(&toks, *l), k == 0);
                         }
                         row_h = row_h.max(h);
                     }
                     // Rows are atomic; an oversized row just overflows.
-                    if !self.items.is_empty() && top + row_h > limit {
-                        self.finish_page();
-                        top = self.st.margin_top;
-                    }
+                    let gap = if r == 0 { 0.0 } else { *row_gap };
+                    let top = self.next_y(0.0, gap, row_h);
                     if *stroke {
-                        // Grid lines once per row: the top edge here, the
-                        // shared bottom edge after the last row (no doubled
-                        // lines), column edges spanning this row's height.
-                        self.items.push(DrawItem::Rule {
-                            x: ml,
-                            y: top,
-                            w: table_w,
-                            h: W,
-                            gray: 0.0,
-                        });
-                        let mut cx = ml;
-                        for c in 0..=ncols {
+                        // Share edges where cells touch, but leave gutters open.
+                        let mut rule = |x, y, w, h| {
                             self.items.push(DrawItem::Rule {
-                                x: cx,
-                                y: top,
-                                w: W,
-                                h: row_h,
+                                x,
+                                y,
+                                w,
+                                h,
                                 gray: 0.0,
                             });
-                            if c < ncols {
-                                cx += widths[c];
+                        };
+                        let draw_top = self.fresh || r == 0 || *row_gap != 0.0;
+                        if *col_gap == 0.0 {
+                            if draw_top {
+                                rule(ml, top, table_w, W);
                             }
+                            rule(ml, top + row_h, table_w, W);
+                        }
+                        let mut cx = ml;
+                        for (c, &w) in widths.iter().enumerate() {
+                            if *col_gap != 0.0 {
+                                if draw_top {
+                                    rule(cx, top, w, W);
+                                }
+                                rule(cx, top + row_h, w, W);
+                            }
+                            rule(cx, top, W, row_h);
+                            if c + 1 == ncols || *col_gap != 0.0 {
+                                rule(cx + w, top, W, row_h);
+                            }
+                            cx += w + col_gap;
                         }
                     }
                     // Emit pass: cell text, left aligned, body line height.
@@ -353,36 +609,54 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                     for c in 0..ncols {
                         let i = r * ncols + c;
                         if i < cells.len() {
-                            let (toks, lines) =
-                                self.cell_lines(&cells[i], (widths[c] - 2.0 * IX).max(0.0));
-                            let mut base = top + IY;
+                            let cell_w = (widths[c] - 2.0 * ix).max(0.0);
+                            let (toks, lines) = self.cell_lines(&cells[i], cell_w);
+                            let mut base = top + iy;
                             for (k, l) in lines.iter().enumerate() {
-                                let (size, asc, _) = self.extents(&toks, *l, None);
-                                base += if k == 0 { asc } else { self.lh(size) };
-                                emit_line(&mut self.items, &toks, *l, cx + IX, base, 0.0, size);
+                                let line = self.cell_extents(&toks, *l);
+                                self.embedded = line.embedded;
+                                base += if k == 0 {
+                                    line.asc
+                                } else {
+                                    self.advance(&line, false)
+                                };
+                                let start = self.items.len();
+                                emit_line(
+                                    &mut self.items,
+                                    &toks,
+                                    *l,
+                                    cx + ix,
+                                    base,
+                                    cell_w,
+                                    line.size,
+                                );
+                                if self.items.len() > start {
+                                    self.bookmark(base - line.asc);
+                                }
                             }
                         }
-                        cx += widths[c];
+                        cx += widths[c] + col_gap;
                     }
-                    top += row_h;
+                    self.y = top + row_h;
+                    self.fresh = false;
                 }
-                if *stroke {
-                    self.items.push(DrawItem::Rule {
-                        x: ml,
-                        y: top,
-                        w: table_w,
-                        h: W,
-                        gray: 0.0,
-                    });
-                }
-                self.y = top;
-                self.fresh = false;
+                self.after = self.st.par_spacing;
             }
             Block::VSpace(v) => {
                 self.pending_gap += self.after + v;
                 self.after = 0.0;
             }
-            Block::PageBreak => self.finish_page(),
+            Block::VFraction(f) => {
+                self.vertical
+                    .push((self.items.len(), self.bookmarks.len(), *f));
+                self.anchor = None;
+                self.after = 0.0;
+            }
+            Block::PageBreak => {
+                if !self.placed {
+                    self.finish_page();
+                }
+            }
         }
     }
 
@@ -395,7 +669,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         width: f64,
         align: HAlign,
         justify: bool,
-        mut marker: Option<(String, TextStyle, f64)>,
+        marker: Option<(&ListItem, f64)>,
         xf: &F,
     ) {
         let mut cur = std::mem::take(&mut self.cur);
@@ -407,9 +681,11 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
             width,
             align,
             justify,
+            marker,
         };
         let mut st = St {
             w: 0.0,
+            fr: 0.0,
             spaces: 0,
             has: false,
             pend_w: 0.0,
@@ -420,6 +696,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
             w: 0.0,
             spaces: 0,
             hard: false,
+            first: true,
         };
         for inl in content {
             match inl {
@@ -432,40 +709,24 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                         &mut st,
                         &mut meta,
                         &g,
-                        &mut marker,
                     );
                 }
                 Inline::LineBreak => {
-                    self.park(
-                        true,
-                        &mut cur,
-                        &mut held,
-                        &mut st,
-                        &mut meta,
-                        &g,
-                        &mut marker,
-                    );
+                    self.park(true, &mut cur, &mut held, &mut st, &mut meta, &g);
                 }
-                Inline::HSpace(w) => {
-                    self.push_gap(*w, &mut cur, &mut held, &mut st, &mut meta, &g, &mut marker);
+                Inline::HSpace(_) | Inline::Fraction(_) | Inline::Percent(_) => {
+                    let gap = horizontal_gap(inl, width);
+                    self.push_gap(gap, &mut cur, &mut held, &mut st, &mut meta, &g);
                 }
             }
         }
         if st.has {
-            self.park(
-                false,
-                &mut cur,
-                &mut held,
-                &mut st,
-                &mut meta,
-                &g,
-                &mut marker,
-            );
+            self.park(false, &mut cur, &mut held, &mut st, &mut meta, &g);
         }
         if meta.on {
-            self.place_atoms(&held, meta.w, meta.spaces, meta.hard, &g, true, &mut marker);
+            self.place_atoms(&held, &meta, &g, true);
         } else if marker.is_some() {
-            self.place_atoms(&[], 0.0, 0, false, &g, true, &mut marker);
+            self.place_atoms(&[], &meta, &g, true);
         }
         self.cur = cur;
         self.held = held;
@@ -480,7 +741,6 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         st: &mut St,
         meta: &mut Meta,
         g: &Geom,
-        marker: &mut Option<(String, TextStyle, f64)>,
     ) {
         let bytes = text.as_bytes();
         // Faces with a LUT sum integer advances (`unit_div` is 1000 for
@@ -540,7 +800,6 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                     st,
                     meta,
                     g,
-                    marker,
                 );
             }
             return;
@@ -575,7 +834,6 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 st,
                 meta,
                 g,
-                marker,
             );
         }
     }
@@ -592,12 +850,25 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         st: &mut St,
         meta: &mut Meta,
         g: &Geom,
-        marker: &mut Option<(String, TextStyle, f64)>,
     ) {
-        if st.has && st.w + st.pend_w + ww > g.width {
-            st.pend_w = 0.0;
-            st.pend_n = 0;
-            self.park(false, cur, held, st, meta, g, marker);
+        let width = st.w + st.pend_w + ww;
+        if st.has && width > g.width {
+            // Justified embedded text can tighten its spaces by up to a
+            // third. Only inspect the other gaps when a word would wrap.
+            let fits = g.justify && matches!(style.font, FontId::Ext(_)) && st.fr == 0.0 && {
+                let count = st.spaces + st.pend_n;
+                let shrink = (width - g.width) / f64::from(count.max(1));
+                count > 0
+                    && (st.pend_n == 0 || shrink <= st.pend_w / 3.0)
+                    && cur
+                        .iter()
+                        .all(|t| !matches!(t, Atom::S(w) if shrink > *w / 3.0))
+            };
+            if !fits {
+                st.pend_w = 0.0;
+                st.pend_n = 0;
+                self.park(false, cur, held, st, meta, g);
+            }
         }
         if st.has && st.pend_n > 0 {
             cur.push(Atom::S(st.pend_w));
@@ -613,18 +884,17 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
 
     fn push_gap(
         &mut self,
-        gw: f64,
+        gap: Gap,
         cur: &mut Vec<Atom<'a>>,
         held: &mut Vec<Atom<'a>>,
         st: &mut St,
         meta: &mut Meta,
         g: &Geom,
-        marker: &mut Option<(String, TextStyle, f64)>,
     ) {
-        if st.has && st.w + st.pend_w + gw > g.width {
+        if st.has && st.w + st.pend_w + gap.w > g.width {
             st.pend_w = 0.0;
             st.pend_n = 0;
-            self.park(false, cur, held, st, meta, g, marker);
+            self.park(false, cur, held, st, meta, g);
             return;
         }
         if st.has && st.pend_n > 0 {
@@ -632,8 +902,9 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
             st.w += st.pend_w;
             st.spaces += 1;
         }
-        cur.push(Atom::G(gw));
-        st.w += gw;
+        cur.push(Atom::G(gap));
+        st.w += gap.w;
+        st.fr += gap.fr;
         st.has = true;
         st.pend_w = 0.0;
         st.pend_n = 0;
@@ -648,7 +919,6 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         st: &mut St,
         meta: &mut Meta,
         g: &Geom,
-        marker: &mut Option<(String, TextStyle, f64)>,
     ) {
         if !hard && !st.has {
             st.pend_w = 0.0;
@@ -660,7 +930,25 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
             cur.clear();
         }
         if meta.on {
-            self.place_atoms(held, meta.w, meta.spaces, meta.hard, g, false, marker);
+            self.place_atoms(held, meta, g, false);
+            meta.first = false;
+        }
+        // Only flexible lines need a second pass. Each gets its own pool of
+        // slack, before alignment or justification can consume any of it.
+        if st.fr > 0.0 {
+            // A newline after a block can leave an initial markup space.
+            // It isn't part of the line width and must not shift either edge.
+            if let Some(Atom::S(leading)) = cur.first_mut() {
+                *leading = 0.0;
+            }
+            let unit = (g.width - st.w).max(0.0) / st.fr;
+            for a in cur.iter_mut() {
+                if let Atom::G(gap) = a {
+                    gap.w += unit * gap.fr;
+                }
+            }
+            st.w = st.w.max(g.width);
+            st.fr = 0.0;
         }
         std::mem::swap(cur, held);
         cur.clear();
@@ -675,50 +963,45 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         st.pend_n = 0;
     }
 
-    fn place_atoms(
-        &mut self,
-        atoms: &[Atom],
-        line_w: f64,
-        spaces: u32,
-        hard: bool,
-        g: &Geom,
-        last: bool,
-        marker: &mut Option<(String, TextStyle, f64)>,
-    ) {
-        let mk = marker.take();
-        let (size, asc, desc) = self.atom_extents(atoms, mk.as_ref().map(|m| m.1));
-        let mut baseline = if self.fresh {
-            self.st.margin_top + asc
-        } else {
-            self.y + self.lh(size) + self.pending_gap
-        };
-        self.pending_gap = 0.0;
-        let limit = self.st.page_height - self.st.margin_bottom;
-        if !self.items.is_empty() && baseline + desc > limit {
-            self.finish_page();
-            baseline = self.st.margin_top + asc;
+    fn place_atoms(&mut self, atoms: &[Atom], meta: &Meta, g: &Geom, last: bool) {
+        let mk = if meta.first { g.marker } else { None };
+        let runs = atoms.iter().filter_map(|atom| match atom {
+            Atom::W(_, _, _, st, _) => Some(*st),
+            _ => None,
+        });
+        let line = self.extents(runs.chain(mk.map(|(item, _)| item.style)));
+        self.embedded = line.embedded;
+        let baseline = self.next_y(line.asc, self.advance(&line, meta.first), line.desc);
+        if self.heading.is_some()
+            && (mk.is_some() || atoms.iter().any(|a| matches!(a, Atom::W(..))))
+        {
+            self.bookmark(baseline - line.asc);
         }
         let mut extra = 0.0;
-        if g.justify && !last && !hard && spaces > 0 && line_w < g.width {
-            let e = (g.width - line_w) / spaces as f64;
-            if atoms.iter().all(|t| !matches!(t, Atom::S(s) if *s < e)) {
+        if g.justify && meta.spaces > 0 && (meta.w > g.width || (!last && !meta.hard)) {
+            let e = (g.width - meta.w) / meta.spaces as f64;
+            if atoms
+                .iter()
+                .all(|t| !matches!(t, Atom::S(s) if *s < e || *s < -3.0 * e))
+            {
                 extra = e;
             }
         }
-        let slack = (g.width - line_w).max(0.0);
+        let slack = (g.width - meta.w).max(0.0);
         let x = g.x0
             + match g.align {
                 HAlign::Center => slack / 2.0,
                 HAlign::Right => slack,
                 HAlign::Left => 0.0,
             };
-        if let Some((mt, mst, mx)) = mk {
+        if let Some((item, mx)) = mk {
             self.items.push(DrawItem::Text {
                 x: mx,
                 y: baseline,
-                font: mst.font,
-                size: mst.size,
-                text: InlineStr::from(mt.as_str()),
+                font: item.style.font,
+                size: item.style.size,
+                paint: item.style.paint,
+                text: InlineStr::from(item.marker.as_str()),
             });
         }
         emit_atoms(&mut self.items, atoms, x, baseline, extra);
@@ -726,62 +1009,39 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         self.fresh = false;
     }
 
-    fn atom_extents(&self, atoms: &[Atom], marker: Option<TextStyle>) -> (f64, f64, f64) {
-        let mut size = 0.0f64;
-        let mut asc = 0.0f64;
-        let mut desc = 0.0f64;
-        let mut extent = |st: TextStyle| {
-            size = size.max(st.size);
-            asc = asc.max(self.m.ascent(st.font) * st.size / 1000.0);
-            desc = desc.max(self.m.descent(st.font) * st.size / 1000.0);
-        };
-        for a in atoms {
-            if let Atom::W(_, _, _, st, _) = a {
-                extent(*st);
-            }
-        }
-        if let Some(st) = marker {
-            extent(st);
-        }
-        if size == 0.0 {
-            size = self.st.font_size;
-            asc = self.m.ascent(FontId::Regular) * size / 1000.0;
-            desc = self.m.descent(FontId::Regular) * size / 1000.0;
-        }
-        (size, asc, desc)
+    fn cell_extents(&self, toks: &[Tok], l: Line) -> Extents {
+        self.extents(toks[l.start..l.end].iter().filter_map(|t| match t {
+            Tok::W(_, st, _) => Some(*st),
+            _ => None,
+        }))
     }
 
-    /// (size, ascent, descent) of a line's tallest run, in pt. Falls back to
-    /// the body font when the line has no word tokens.
-    fn extents(&self, toks: &[Tok], l: Line, marker: Option<TextStyle>) -> (f64, f64, f64) {
-        let mut size = 0.0f64;
-        let mut asc = 0.0f64;
-        let mut desc = 0.0f64;
-        let mut extent = |st: &TextStyle| {
-            size = size.max(st.size);
-            asc = asc.max(self.m.ascent(st.font) * st.size / 1000.0);
-            desc = desc.max(self.m.descent(st.font) * st.size / 1000.0);
-        };
-        for t in &toks[l.start..l.end] {
-            if let Tok::W(_, st, _) = t {
-                extent(st);
-            }
+    /// Tallest run, in pt. Fall back to the body face for empty lines.
+    fn extents(&self, runs: impl Iterator<Item = TextStyle>) -> Extents {
+        let mut line = Extents::default();
+        for st in runs {
+            let top = if matches!(st.font, FontId::Ext(_)) {
+                line.embedded = true;
+                self.m.cap_height(st.font)
+            } else {
+                self.m.ascent(st.font)
+            };
+            line.size = line.size.max(st.size);
+            line.asc = line.asc.max(top * st.size / 1000.0);
+            line.desc = line.desc.max(self.m.descent(st.font) * st.size / 1000.0);
         }
-        if let Some(st) = &marker {
-            extent(st);
+        if line.size == 0.0 {
+            line.size = self.st.font_size;
+            line.asc = self.m.ascent(FontId::Regular) * line.size / 1000.0;
+            line.desc = self.m.descent(FontId::Regular) * line.size / 1000.0;
         }
-        if size == 0.0 {
-            size = self.st.font_size;
-            asc = self.m.ascent(FontId::Regular) * size / 1000.0;
-            desc = self.m.descent(FontId::Regular) * size / 1000.0;
-        }
-        (size, asc, desc)
+        line
     }
 
     /// Tokenize and wrap a table cell at the given width.
     fn cell_lines(&self, cell: &'a [Inline], width: f64) -> (Vec<Tok<'a>>, Vec<Line>) {
         let mut toks = Vec::new();
-        tokenize(&mut toks, cell, self.m, &ident);
+        tokenize(&mut toks, cell, width, self.m, &ident);
         let mut lines = Vec::new();
         break_lines(&toks, width, &mut lines);
         (toks, lines)
@@ -798,7 +1058,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                     }
                 }
                 Inline::HSpace(g) => w = w.max(*g),
-                Inline::LineBreak => {}
+                Inline::LineBreak | Inline::Fraction(_) | Inline::Percent(_) => {}
             }
         }
         w
@@ -855,11 +1115,13 @@ fn note_space<'a>(cur: &mut Vec<Atom<'a>>, st: &mut St, space_w: f64) {
 /// space become one draw item copied from that parent slice.
 fn emit_atoms(items: &mut Vec<DrawItem>, atoms: &[Atom], mut x: f64, baseline: f64, extra: f64) {
     let mut sep = Sep::Brk;
+    let mut space_x = x;
     let mut buf = InlineStr::new();
     let mut bx = 0.0;
     let mut bs = TextStyle {
         font: FontId::Regular,
         size: 0.0,
+        paint: 0,
     };
     let mut has = false;
     let mut span_src: Option<&str> = None;
@@ -896,13 +1158,20 @@ fn emit_atoms(items: &mut Vec<DrawItem>, atoms: &[Atom], mut x: f64, baseline: f
                             y: baseline,
                             font: bs.font,
                             size: bs.size,
+                            paint: bs.paint,
                             text: take_run(&mut buf, span_ok, span_src, span_a, span_b),
                         });
                     }
-                    bx = x;
+                    // A reader cannot reliably infer word boundaries across
+                    // fallback fonts. Keep a real space in its source face.
+                    let keep_space = matches!(bs.font, FontId::Ext(_))
+                        && sep == Sep::Sp
+                        && a > 0
+                        && src.as_bytes()[a - 1] == b' ';
+                    bx = if keep_space { space_x } else { x };
                     bs = st;
                     span_src = Some(src);
-                    span_a = a;
+                    span_a = a - usize::from(keep_space);
                     span_b = b;
                     span_ok = true;
                     has = true;
@@ -911,11 +1180,15 @@ fn emit_atoms(items: &mut Vec<DrawItem>, atoms: &[Atom], mut x: f64, baseline: f
                 sep = Sep::Cat;
             }
             Atom::S(nat) => {
-                x += if extra > 0.0 { nat + extra } else { nat };
-                sep = if extra > 0.0 { Sep::Brk } else { Sep::Sp };
+                space_x = x;
+                x += nat + extra;
+                // A markup space after #h(...) must not rejoin its two runs.
+                if sep != Sep::Brk {
+                    sep = if extra != 0.0 { Sep::Brk } else { Sep::Sp };
+                }
             }
-            Atom::G(g) => {
-                x += g;
+            Atom::G(gap) => {
+                x += gap.w;
                 sep = Sep::Brk;
             }
         }
@@ -926,6 +1199,7 @@ fn emit_atoms(items: &mut Vec<DrawItem>, atoms: &[Atom], mut x: f64, baseline: f
             y: baseline,
             font: bs.font,
             size: bs.size,
+            paint: bs.paint,
             text: take_run(&mut buf, span_ok, span_src, span_a, span_b),
         });
     }
@@ -945,24 +1219,29 @@ fn take_run(
     }
 }
 
-/// Emit merged draw runs for one line of tokens starting at x on `baseline`.
-/// Adjacent same-style words merge into a single `DrawItem::Text`; `extra`
-/// is per-space justification stretch (0 for ragged-right).
+/// Emit merged draw runs for a cell line. Fractional gaps use the cell's
+/// content width, not the column width including padding.
 fn emit_line(
     items: &mut Vec<DrawItem>,
     toks: &[Tok],
     l: Line,
     mut x: f64,
     baseline: f64,
-    extra: f64,
+    width: f64,
     size: f64,
 ) {
+    let unit = if l.fr > 0.0 {
+        (width - l.w).max(0.0) / l.fr
+    } else {
+        0.0
+    };
     let mut sep = Sep::Brk;
     let mut buf = InlineStr::new();
     let mut bx = 0.0;
     let mut bs = TextStyle {
         font: FontId::Regular,
         size,
+        paint: 0,
     };
     let mut has = false;
     for t in &toks[l.start..l.end] {
@@ -980,6 +1259,7 @@ fn emit_line(
                             y: baseline,
                             font: bs.font,
                             size: bs.size,
+                            paint: bs.paint,
                             text: std::mem::take(&mut buf),
                         });
                     }
@@ -992,11 +1272,13 @@ fn emit_line(
                 sep = Sep::Cat;
             }
             Tok::S(nat) => {
-                x += if extra > 0.0 { nat + extra } else { nat };
-                sep = if extra > 0.0 { Sep::Brk } else { Sep::Sp };
+                x += nat;
+                if sep != Sep::Brk {
+                    sep = Sep::Sp;
+                }
             }
-            Tok::G(g) => {
-                x += g;
+            Tok::G(gap) => {
+                x += gap.w + unit * gap.fr;
                 sep = Sep::Brk;
             }
             Tok::B => {}
@@ -1008,6 +1290,7 @@ fn emit_line(
             y: baseline,
             font: bs.font,
             size: bs.size,
+            paint: bs.paint,
             text: buf,
         });
     }
@@ -1127,6 +1410,7 @@ fn push_text_slow<'a, M: FontMetrics>(
 fn tokenize<'a, M: FontMetrics, F: Fn(TextStyle) -> TextStyle>(
     toks: &mut Vec<Tok<'a>>,
     content: &'a [Inline],
+    width: f64,
     m: &M,
     xf: &F,
 ) {
@@ -1141,7 +1425,9 @@ fn tokenize<'a, M: FontMetrics, F: Fn(TextStyle) -> TextStyle>(
                 }
             }
             Inline::LineBreak => toks.push(Tok::B),
-            Inline::HSpace(w) => toks.push(Tok::G(*w)),
+            Inline::HSpace(_) | Inline::Fraction(_) | Inline::Percent(_) => {
+                toks.push(Tok::G(horizontal_gap(i, width)));
+            }
         }
     }
 }
@@ -1151,94 +1437,45 @@ fn break_lines(toks: &[Tok], width: f64, lines: &mut Vec<Line>) {
     let mut start = 0usize;
     let mut end = 0usize;
     let mut w = 0.0f64;
-    let mut sp = 0u32;
+    let mut fr = 0.0;
     let mut pend_w = 0.0f64; // uncommitted space width
-    let mut pend_n = 0u32;
-    let mut i = 0;
-    while i < toks.len() {
-        match toks[i] {
-            Tok::W(_, _, ww) => {
-                if end > start && w + pend_w + ww > width {
-                    lines.push(Line {
-                        start,
-                        end,
-                        w,
-                        spaces: sp,
-                        hard: false,
-                    });
-                    start = i;
-                    end = i + 1;
-                    w = ww;
-                    sp = 0;
-                } else {
-                    if end > start {
-                        w += pend_w;
-                        sp += pend_n;
-                    }
-                    w += ww;
-                    end = i + 1;
-                }
-                pend_w = 0.0;
-                pend_n = 0;
-                i += 1;
-            }
+    for (i, tok) in toks.iter().enumerate() {
+        let advance = match *tok {
+            Tok::W(_, _, ww) => ww,
+            Tok::G(gap) => gap.w,
+            Tok::B => 0.0,
             Tok::S(sw) => {
-                pend_w += sw;
-                pend_n += 1;
-                i += 1;
-            }
-            Tok::G(gw) => {
-                if end > start && w + pend_w + gw > width {
-                    lines.push(Line {
-                        start,
-                        end,
-                        w,
-                        spaces: sp,
-                        hard: false,
-                    });
-                    i += 1;
-                    start = i;
-                    end = i;
-                    w = 0.0;
-                    sp = 0;
+                if start == end {
+                    start = i + 1;
+                    end = start;
                 } else {
-                    if end > start {
-                        w += pend_w;
-                        sp += pend_n;
-                    }
-                    w += gw;
-                    end = i + 1;
-                    i += 1;
+                    pend_w += sw;
                 }
-                pend_w = 0.0;
-                pend_n = 0;
+                continue;
             }
-            Tok::B => {
-                lines.push(Line {
-                    start,
-                    end,
-                    w,
-                    spaces: sp,
-                    hard: true,
-                });
-                i += 1;
-                start = i;
-                end = i;
-                w = 0.0;
-                sp = 0;
-                pend_w = 0.0;
-                pend_n = 0;
+        };
+        if matches!(tok, Tok::B) || (end > start && w + pend_w + advance > width) {
+            lines.push(Line { start, end, w, fr });
+            w = 0.0;
+            fr = 0.0;
+            pend_w = 0.0;
+            // Carry a wrapped word, but not the break or an overflowing gap.
+            if !matches!(tok, Tok::W(..)) {
+                start = i + 1;
+                end = start;
+                continue;
             }
+            start = i;
         }
+        if let Tok::G(gap) = tok {
+            fr += gap.fr;
+        }
+        w += pend_w + advance;
+        end = i + 1;
+        pend_w = 0.0;
     }
     if end > start {
-        lines.push(Line {
-            start,
-            end,
-            w,
-            spaces: sp,
-            hard: false,
-        });
+        lines.push(Line { start, end, w, fr });
     }
 }
 
@@ -1251,27 +1488,30 @@ mod tests {
         fn char_width(&self, _f: FontId, _c: char) -> f64 {
             500.0
         }
+
+        fn cap_height(&self, font: FontId) -> f64 {
+            match font {
+                FontId::Ext(0) => 680.0,
+                FontId::Ext(1) => 700.0,
+                _ => panic!("base-14 layout must use ascent"),
+            }
+        }
     }
 
     fn tdoc(blocks: Vec<Block>) -> Document {
         Document {
             styles: Styles::default(),
             blocks,
-            diags: vec![],
+            metadata: Metadata::default(),
             fonts: vec![],
+            paints: vec![],
         }
     }
 
     fn para(words: usize) -> Block {
         let text = vec!["aaaa"; words].join(" ");
         Block::Paragraph {
-            content: vec![Inline::Text {
-                text,
-                style: TextStyle {
-                    font: FontId::Regular,
-                    size: 11.0,
-                },
-            }],
+            content: cell(&text),
             align: HAlign::Left,
         }
     }
@@ -1286,6 +1526,7 @@ mod tests {
                     font,
                     size,
                     text,
+                    ..
                 } => Some((*x, *y, text.as_str(), *font, *size)),
                 _ => None,
             })
@@ -1302,14 +1543,32 @@ mod tests {
             .collect()
     }
 
-    fn cell(t: &str) -> Vec<Inline> {
-        vec![Inline::Text {
+    fn text(t: &str) -> Inline {
+        Inline::Text {
             text: t.into(),
             style: TextStyle {
                 font: FontId::Regular,
                 size: 11.0,
+                paint: 0,
             },
-        }]
+        }
+    }
+
+    fn cell(t: &str) -> Vec<Inline> {
+        vec![text(t)]
+    }
+
+    fn list_item(depth: usize, marker: &str, body: &str) -> ListItem {
+        ListItem {
+            content: cell(body),
+            marker: marker.into(),
+            style: TextStyle {
+                font: FontId::Regular,
+                size: 11.0,
+                paint: 0,
+            },
+            depth,
+        }
     }
 
     // Fake metrics: word "aaaa" = 4*500*11/1000 = 22pt; space = 5.5pt.
@@ -1357,35 +1616,17 @@ mod tests {
         let doc = tdoc(vec![
             Block::Heading {
                 level: 1,
-                content: vec![Inline::Text {
-                    text: "Title".into(),
-                    style: TextStyle {
-                        font: FontId::Regular,
-                        size: 11.0,
-                    },
-                }],
+                align: HAlign::Left,
+                title: None,
+                content: cell("Title"),
             },
             Block::List {
-                ordered: true,
-                items: vec![
-                    vec![Inline::Text {
-                        text: "first".into(),
-                        style: TextStyle {
-                            font: FontId::Regular,
-                            size: 11.0,
-                        },
-                    }],
-                    vec![Inline::Text {
-                        text: "second".into(),
-                        style: TextStyle {
-                            font: FontId::Regular,
-                            size: 11.0,
-                        },
-                    }],
-                ],
+                items: vec![list_item(0, "1.", "first"), list_item(0, "2.", "second")],
             },
         ]);
         let pages = layout(&doc, &Fake);
+        assert_eq!(pages[0].bookmarks.len(), 1);
+        assert_eq!(pages[0].bookmarks[0].title, "Title");
         let items = texts(&pages[0]);
         // heading: bold 15.4pt (1.4em)
         let (_, hy, ht, hf, hs) = items[0];
@@ -1406,6 +1647,191 @@ mod tests {
     }
 
     #[test]
+    fn nested_markers_hang_from_parent_text_and_restore_each_level() {
+        let mut child = list_item(1, "‣", "aaaa bbbb");
+        child.style = TextStyle {
+            font: FontId::Italic,
+            size: 12.0,
+            paint: 1,
+        };
+        let mut doc = tdoc(vec![Block::List {
+            items: vec![
+                list_item(0, "10.", "root"),
+                child,
+                list_item(2, "–", "ab"),
+                list_item(1, "i.", "cd"),
+                list_item(0, "11.", "end"),
+            ],
+        }]);
+        doc.paints.push(Paint::default());
+        doc.styles.page_width = doc.styles.margin_left + 60.0 + doc.styles.margin_right;
+        let pages = layout(&doc, &Fake);
+        let runs = texts(&pages[0]);
+        assert_eq!(runs.len(), 11);
+        assert_eq!(
+            (runs[2].2, runs[2].3, runs[2].4),
+            ("‣", FontId::Italic, 12.0)
+        );
+        assert!(matches!(pages[0].items[2], DrawItem::Text { paint: 1, .. }));
+        assert_eq!(runs[2].1, runs[3].1);
+        assert_eq!(runs[4].2, "bbbb");
+        assert!(runs[4].1 > runs[3].1);
+        // '10.' hangs by 22pt, the 12pt child hangs by a further 12pt.
+        let offsets = [0., 22., 22., 34., 34., 34., 45., 22., 38.5, 0., 22.];
+        for (run, offset) in runs.iter().zip(offsets) {
+            assert!((run.0 - doc.styles.margin_left - offset).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn embedded_list_items_and_wraps_share_leading() {
+        let style = TextStyle {
+            font: FontId::Ext(0),
+            size: 10.0,
+            paint: 0,
+        };
+        let item = ListItem {
+            marker: "•".into(),
+            style,
+            content: vec![Inline::Text {
+                text: "aaaa bbbb".into(),
+                style,
+            }],
+            depth: 0,
+        };
+        let mut doc = tdoc(vec![
+            Block::Paragraph {
+                content: vec![Inline::Text {
+                    text: "lead".into(),
+                    style,
+                }],
+                align: HAlign::Left,
+            },
+            Block::List {
+                items: vec![item.clone(), item],
+            },
+        ]);
+        doc.styles.font_size = 10.0;
+        doc.styles.par_spacing = 12.0;
+        doc.styles.page_width = doc.styles.margin_left + 40.0 + doc.styles.margin_right;
+        for (height, leading) in [(16.5, 6.5), (13.0, 3.0)] {
+            doc.styles.line_height = height;
+            let pages = layout(&doc, &Fake);
+            let runs = texts(&pages[0]);
+            assert_eq!(runs.len(), 7);
+            assert_eq!(runs[1].3, FontId::Ext(0));
+            for (line, i) in [0, 2, 3, 5, 6].into_iter().enumerate() {
+                let expected = doc.styles.margin_top + 6.8 + line as f64 * (6.8 + leading);
+                assert!((runs[i].1 - expected).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn justified_embedded_list_can_tighten_word_spaces_without_overlapping() {
+        let style = TextStyle {
+            font: FontId::Ext(0),
+            size: 10.,
+            paint: 0,
+        };
+        let mut doc = tdoc(vec![Block::List {
+            items: vec![ListItem {
+                marker: "•".into(),
+                style,
+                depth: 0,
+                content: vec![Inline::Text {
+                    text: "aaaa bbbb".into(),
+                    style,
+                }],
+            }],
+        }]);
+        // The marker takes 10pt; two 20pt words normally have a 5pt gap.
+        for (width, justify, fits) in [(54., true, true), (53., true, false), (54., false, false)] {
+            doc.styles.page_width = doc.styles.margin_left + width + doc.styles.margin_right;
+            doc.styles.justify = justify;
+            let pages = layout(&doc, &Fake);
+            let runs = texts(&pages[0]);
+            assert_eq!(runs[1].1 == runs[2].1, fits);
+            if fits {
+                assert!((runs[2].0 - runs[1].0 - 24.).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn bookmark_follows_replacement_frame_after_page_break() {
+        let mut doc = tdoc(vec![
+            para(1),
+            Block::Bookmark {
+                level: 2,
+                title: "Original".into(),
+            },
+            Block::Frame {
+                inset: [3.0, 0.0, 0.0, 0.0],
+                above: None,
+                below: None,
+                body: vec![Block::Paragraph {
+                    content: cell("REPLACEMENT"),
+                    align: HAlign::Left,
+                }],
+            },
+            Block::Line {
+                length: ColSpec::Auto,
+                stroke: 1.0,
+            },
+        ]);
+        doc.styles.page_height = doc.styles.margin_top + doc.styles.margin_bottom + 22.0;
+        let pages = layout(&doc, &Fake);
+        assert_eq!(pages.len(), 2);
+        assert!(pages[0].bookmarks.is_empty());
+        assert_eq!(pages[1].bookmarks.len(), 1);
+        let mark = &pages[1].bookmarks[0];
+        assert_eq!((mark.level, mark.title.as_str()), (2, "Original"));
+        assert!((mark.y - doc.styles.margin_top - 3.0).abs() < 1e-6);
+        assert!((texts(&pages[1])[0].1 - mark.y - 7.898).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bookmark_skips_empty_lines_and_rules_and_moves_with_text() {
+        let doc = tdoc(vec![
+            Block::Bookmark {
+                level: 1,
+                title: "Code".into(),
+            },
+            Block::Paragraph {
+                content: vec![Inline::LineBreak],
+                align: HAlign::Left,
+            },
+            Block::Line {
+                length: ColSpec::Auto,
+                stroke: 1.0,
+            },
+            Block::VFraction(1.0),
+            Block::RawBlock {
+                text: "example".into(),
+            },
+            Block::Bookmark {
+                level: 2,
+                title: "Cell".into(),
+            },
+            Block::Table {
+                columns: vec![ColSpec::Auto],
+                cells: vec![cell("title")],
+                gutter: [0.0; 2],
+                grid: true,
+                stroke: false,
+            },
+        ]);
+        let pages = layout(&doc, &Fake);
+        let runs = texts(&pages[0]);
+        let marks = &pages[0].bookmarks;
+        assert_eq!(marks.len(), 2);
+        for (mark, run) in marks.iter().zip(runs) {
+            assert!((mark.y + run.4 * 0.718 - run.1).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn layout_justify_and_center() {
         let mut doc = tdoc(vec![para(33)]);
         doc.styles.justify = true;
@@ -1416,13 +1842,7 @@ mod tests {
         assert_eq!(items.len(), 33);
 
         let mut doc = tdoc(vec![Block::Paragraph {
-            content: vec![Inline::Text {
-                text: "aaaa".into(),
-                style: TextStyle {
-                    font: FontId::Regular,
-                    size: 11.0,
-                },
-            }],
+            content: cell("aaaa"),
             align: HAlign::Center,
         }]);
         doc.styles.justify = false;
@@ -1460,29 +1880,11 @@ mod tests {
     fn layout_hspace_and_linebreak() {
         let doc = tdoc(vec![Block::Paragraph {
             content: vec![
-                Inline::Text {
-                    text: "aa".into(),
-                    style: TextStyle {
-                        font: FontId::Regular,
-                        size: 11.0,
-                    },
-                },
+                text("aa"),
                 Inline::HSpace(50.0),
-                Inline::Text {
-                    text: "bb".into(),
-                    style: TextStyle {
-                        font: FontId::Regular,
-                        size: 11.0,
-                    },
-                },
+                text("bb"),
                 Inline::LineBreak,
-                Inline::Text {
-                    text: "cc".into(),
-                    style: TextStyle {
-                        font: FontId::Regular,
-                        size: 11.0,
-                    },
-                },
+                text("cc"),
             ],
             align: HAlign::Left,
         }]);
@@ -1495,6 +1897,372 @@ mod tests {
         assert!((items[2].1 - items[0].1 - 14.39).abs() < 1e-6);
     }
 
+    #[test]
+    fn embedded_cap_heights_replace_ascent_and_paragraph_leading() {
+        let run = |font, size| Inline::Text {
+            text: "A".into(),
+            style: TextStyle {
+                font: FontId::Ext(font),
+                size,
+                paint: 0,
+            },
+        };
+        let mut doc = tdoc(vec![
+            Block::Paragraph {
+                content: vec![run(1, 20.0)],
+                align: HAlign::Center,
+            },
+            Block::Paragraph {
+                content: vec![run(0, 10.0), Inline::LineBreak, run(0, 10.0), run(1, 10.0)],
+                align: HAlign::Left,
+            },
+            Block::Line {
+                length: ColSpec::Auto,
+                stroke: 0.4,
+            },
+            Block::Paragraph {
+                content: vec![run(0, 10.0)],
+                align: HAlign::Left,
+            },
+        ]);
+        doc.styles.margin_top = 30.0;
+        doc.styles.font_size = 10.0;
+        doc.styles.line_height = 13.0;
+        doc.styles.par_spacing = 4.0;
+        let pages = layout(&doc, &Fake);
+        let items = texts(&pages[0]);
+        assert_eq!(items[0].1, 44.0); // 30pt margin + 14pt caps
+        assert!((items[1].1 - 54.8).abs() < 1e-6); // 4pt gap, no descent
+        assert!((items[2].1 - 64.8).abs() < 1e-6); // 3pt leading + taller 7pt caps
+        let rule = rules(&pages[0])[0];
+        assert!((rule.1 + rule.3 / 2.0 - 68.8).abs() < 1e-6);
+        assert!((items[4].1 - 79.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fractions_split_each_line_after_fixed_and_percentage_gaps() {
+        let content = vec![
+            text(" aa"),
+            Inline::Fraction(1.0),
+            text("bbbb"),
+            Inline::Fraction(2.0),
+            text("cc"),
+            Inline::LineBreak,
+            text("x"),
+            Inline::Percent(0.25),
+            text("y"),
+            Inline::HSpace(4.0),
+            Inline::Fraction(1.0),
+            text("z"),
+        ];
+        let mut doc = tdoc(vec![
+            Block::Paragraph {
+                content: content.clone(),
+                align: HAlign::Center,
+            },
+            Block::Table {
+                columns: vec![ColSpec::Fixed(150.0)],
+                cells: vec![content],
+                gutter: [0.0; 2],
+                grid: false,
+                stroke: false,
+            },
+        ]);
+        doc.styles.page_width = doc.styles.margin_left + 140.0 + doc.styles.margin_right;
+        let pages = layout(&doc, &Fake);
+        let items = texts(&pages[0]);
+        assert_eq!(items.len(), 12);
+        // Both content areas are 140pt wide: 44pt of text leaves 32pt/64pt.
+        for (row, left) in items.chunks(6).zip([70.866, 75.866]) {
+            for (item, offset) in row.iter().zip([0.0, 43.0, 129.0, 0.0, 40.5, 134.5]) {
+                assert!((item.0 - left - offset).abs() < 1e-6);
+            }
+            assert!((row[3].1 - row[0].1 - 14.39).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn spaces_around_fractions_keep_same_style_runs_at_opposite_edges() {
+        let emph = |s: &str| Inline::Text {
+            text: s.into(),
+            style: TextStyle {
+                font: FontId::Italic,
+                size: 10.0,
+                paint: 0,
+            },
+        };
+        let row = vec![
+            emph("Degree"),
+            text(" "),
+            Inline::Fraction(1.0),
+            text(" "),
+            emph("May 2027"),
+        ];
+        let mut rows = row.clone();
+        rows.push(Inline::LineBreak);
+        rows.extend_from_slice(&row);
+        let doc = tdoc(vec![
+            Block::Paragraph {
+                content: row,
+                align: HAlign::Left,
+            },
+            Block::Paragraph {
+                content: rows.clone(),
+                align: HAlign::Left,
+            },
+            Block::Table {
+                columns: vec![ColSpec::Fr(1.0)],
+                cells: vec![rows],
+                gutter: [0.0; 2],
+                grid: true,
+                stroke: false,
+            },
+        ]);
+        let pages = layout(&doc, &Fake);
+        let runs = texts(&pages[0]);
+        assert_eq!(runs.len(), 10);
+        let right = doc.styles.page_width - doc.styles.margin_right;
+        for pair in runs.chunks_exact(2) {
+            assert_eq!((pair[0].2, pair[1].2), ("Degree", "May 2027"));
+            assert_eq!(pair[0].0, doc.styles.margin_left);
+            assert_eq!(pair[0].1, pair[1].1);
+            assert!((pair[1].0 + 40.0 - right).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn fractions_take_priority_over_justification_and_reset_on_wrap() {
+        let mut doc = tdoc(vec![Block::Paragraph {
+            content: vec![
+                text("a b"),
+                Inline::Fraction(1.0),
+                text("x ccc"),
+                Inline::Fraction(3.0),
+                text("d"),
+            ],
+            align: HAlign::Left,
+        }]);
+        doc.styles.justify = true;
+        doc.styles.page_width = doc.styles.margin_left + 26.0 + doc.styles.margin_right;
+        let pages = layout(&doc, &Fake);
+        let items = texts(&pages[0]);
+        // 4pt slack on each line. The space inside "a b" stays natural.
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].2, "a b");
+        assert!((items[1].0 - items[0].0 - 20.5).abs() < 1e-6);
+        assert!((items[3].0 - items[2].0 - 20.5).abs() < 1e-6);
+        assert!(items[2].1 > items[1].1);
+    }
+
+    #[test]
+    fn frame_insets_spacing_and_out_of_flow_placements() {
+        let doc = tdoc(vec![
+            para(1),
+            Block::Frame {
+                inset: [3.0, 20.0, 5.0, 10.0],
+                above: Some(9.0),
+                below: Some(2.0),
+                body: vec![
+                    Block::Place {
+                        align: HAlign::Left,
+                        vertical: None,
+                        dx: -10.0,
+                        dy: 0.0,
+                        body: vec![Block::Paragraph {
+                            content: cell("•"),
+                            align: HAlign::Left,
+                        }],
+                    },
+                    Block::Place {
+                        align: HAlign::Right,
+                        vertical: None,
+                        dx: -4.0,
+                        dy: 1.0,
+                        body: vec![para(1)],
+                    },
+                    para(1),
+                    Block::Frame {
+                        inset: [0.0, 2.0, 0.0, 4.0],
+                        above: None,
+                        below: None,
+                        body: vec![Block::Line {
+                            length: ColSpec::Fr(0.5),
+                            stroke: 0.4,
+                        }],
+                    },
+                ],
+            },
+            Block::Line {
+                length: ColSpec::Auto,
+                stroke: 1.0,
+            },
+        ]);
+        let pages = layout(&doc, &Fake);
+        let items = texts(&pages[0]);
+        let rs = rules(&pages[0]);
+        assert_eq!(items[1].0, items[0].0);
+        assert_eq!(items[1].1, items[3].1);
+        assert!((items[2].0 + 22.0 - (524.41 - 20.0 - 4.0)).abs() < 1e-6);
+        assert_eq!(items[2].1, items[3].1 + 1.0);
+        assert!((items[3].0 - 80.866).abs() < 1e-6);
+        assert!((items[3].1 - items[0].1 - (9.0 + 3.0 + 14.39)).abs() < 1e-6);
+        assert!((rs[0].0 - 84.866).abs() < 1e-6);
+        assert!((rs[0].2 - (453.544 - 36.0) / 2.0).abs() < 1e-6);
+        assert_eq!(rs[0].3, 0.4);
+        assert!((rs[1].1 - rs[0].1 - (0.4 + 5.0 + 2.0)).abs() < 1e-6);
+        assert!((rs[1].2 - 453.544).abs() < 1e-6);
+    }
+
+    #[test]
+    fn placement_follows_its_anchor_across_an_automatic_break() {
+        let mut doc = tdoc(vec![
+            para(1),
+            Block::Frame {
+                inset: [2.0, 0.0, 0.0, 0.0],
+                above: None,
+                below: None,
+                body: vec![
+                    Block::Place {
+                        align: HAlign::Center,
+                        vertical: None,
+                        dx: 2.0,
+                        dy: 3.0,
+                        body: vec![Block::Line {
+                            length: ColSpec::Fixed(50.0),
+                            stroke: 1.0,
+                        }],
+                    },
+                    Block::Line {
+                        length: ColSpec::Auto,
+                        stroke: 12.0,
+                    },
+                ],
+            },
+        ]);
+        doc.styles.page_height = doc.styles.margin_top + doc.styles.margin_bottom + 20.0;
+        let pages = layout(&doc, &Fake);
+        assert_eq!(pages.len(), 2);
+        assert!(rules(&pages[0]).is_empty());
+        let rs = rules(&pages[1]);
+        assert!((rs[0].0 - (pages[1].width / 2.0 - 25.0 + 2.0)).abs() < 1e-6);
+        assert!((rs[0].1 - rs[1].1 - 3.0).abs() < 1e-6);
+        assert_eq!(rs[1].1, doc.styles.margin_top + 2.0);
+    }
+
+    #[test]
+    fn style_changes_only_break_pages_on_geometry_changes() {
+        let spaced = Styles {
+            line_height: 25.0,
+            par_spacing: 2.0,
+            ..Styles::default()
+        };
+        let narrow = Styles {
+            margin_left: 90.0,
+            ..spaced.clone()
+        };
+        let letter = Styles {
+            page_width: 612.0,
+            page_height: 792.0,
+            margin_top: 30.0,
+            ..narrow.clone()
+        };
+        let doc = tdoc(vec![
+            para(1),
+            Block::Style(Box::new(spaced)),
+            para(1),
+            para(1),
+            Block::Style(Box::new(narrow)),
+            para(1),
+            Block::PageBreak,
+            Block::Style(Box::new(letter)),
+            para(1),
+        ]);
+        let pages = layout(&doc, &Fake);
+        assert_eq!(pages.len(), 3);
+        let items = texts(&pages[0]);
+        assert!((items[1].1 - items[0].1 - (25.0 + 6.05)).abs() < 1e-6);
+        assert!((items[2].1 - items[1].1 - 27.0).abs() < 1e-6);
+        assert_eq!(pages[1].width, doc.styles.page_width);
+        assert_eq!(texts(&pages[1])[0].0, 90.0);
+        assert_eq!((pages[2].width, pages[2].height), (612.0, 792.0));
+        assert!((texts(&pages[2])[0].1 - 37.898).abs() < 1e-6);
+    }
+
+    #[test]
+    fn paint_is_part_of_a_merged_run_in_headings_and_cells() {
+        let mut link = text("link");
+        if let Inline::Text { style, .. } = &mut link {
+            style.paint = 1;
+        }
+        let content = vec![text("a"), link.clone(), link, text("b")];
+        let mut doc = tdoc(vec![
+            Block::Heading {
+                level: 1,
+                align: HAlign::Left,
+                title: None,
+                content: content.clone(),
+            },
+            Block::Table {
+                columns: vec![ColSpec::Fr(1.0)],
+                cells: vec![content],
+                gutter: [0.0; 2],
+                grid: false,
+                stroke: false,
+            },
+        ]);
+        doc.paints.push(Paint::default());
+        let pages = layout(&doc, &Fake);
+        let runs: Vec<_> = pages[0]
+            .items
+            .iter()
+            .map(|item| match item {
+                DrawItem::Text { text, paint, .. } => (text.as_str(), *paint),
+                _ => panic!("unexpected rule"),
+            })
+            .collect();
+        assert_eq!(runs, [("a", 0), ("linklink", 1), ("b", 0)].repeat(2));
+    }
+
+    #[test]
+    fn grid_uses_no_table_insets() {
+        let doc = tdoc(vec![Block::Table {
+            columns: vec![ColSpec::Auto, ColSpec::Fr(1.0)],
+            cells: vec![
+                cell("aa"),
+                vec![text("b"), Inline::Fraction(1.0), text("c")],
+                cell("d"),
+            ],
+            gutter: [3.0, 4.0],
+            grid: true,
+            stroke: false,
+        }]);
+        let pages = layout(&doc, &Fake);
+        let items = texts(&pages[0]);
+        assert_eq!(items[0].0, doc.styles.margin_left);
+        assert!((items[0].1 - 78.764).abs() < 1e-6);
+        assert!((items[1].0 - items[0].0 - 11.0 - 3.0).abs() < 1e-6);
+        assert!(
+            (items[2].0 + 5.5 - (doc.styles.page_width - doc.styles.margin_right)).abs() < 1e-6
+        );
+        assert!((items[3].1 - items[0].1 - 14.39 - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn table_reserves_gutters_before_sharing_width() {
+        let doc = tdoc(vec![Block::Table {
+            columns: vec![ColSpec::Fr(1.0), ColSpec::Fr(2.0)],
+            cells: vec![cell("a"), cell("b"), cell("c"), cell("d")],
+            gutter: [12.0, 8.0],
+            grid: false,
+            stroke: true,
+        }]);
+        let pages = layout(&doc, &Fake);
+        let items = texts(&pages[0]);
+        assert!((items[1].0 - items[0].0 - (12.0 + (453.544 - 12.0) / 3.0)).abs() < 1e-6);
+        assert!((items[2].1 - items[0].1 - (22.39 + 8.0)).abs() < 1e-6);
+        assert_eq!(rules(&pages[0]).len(), 16); // Four unshared edges per cell.
+    }
+
     // Table geometry with Fake metrics: cell inset 5/4pt, asc = 7.898,
     // lh = 14.39 -> one-line row height = 22.39, first baseline inside a
     // row = row_top + 4 + 7.898.
@@ -1505,6 +2273,8 @@ mod tests {
             Block::Table {
                 columns: vec![ColSpec::Fixed(100.0), ColSpec::Fixed(200.0)],
                 cells: vec![cell("aaaa"), cell("bbbb"), cell("cccc"), cell("dddd")],
+                gutter: [0.0; 2],
+                grid: false,
                 stroke: false,
             },
             para(1),
@@ -1535,6 +2305,8 @@ mod tests {
         let doc = tdoc(vec![Block::Table {
             columns: vec![ColSpec::Auto, ColSpec::Fr(1.0)],
             cells: vec![cell("aaaa bbbbbb"), cell("cc")],
+            gutter: [0.0; 2],
+            grid: false,
             stroke: false,
         }]);
         let pages = layout(&doc, &Fake);
@@ -1555,6 +2327,8 @@ mod tests {
         let doc = tdoc(vec![Block::Table {
             columns: vec![ColSpec::Fixed(200.0)],
             cells: (0..40).map(|_| cell("aaaa")).collect(),
+            gutter: [0.0; 2],
+            grid: false,
             stroke: false,
         }]);
         let pages = layout(&doc, &Fake);
@@ -1571,6 +2345,8 @@ mod tests {
         let doc = tdoc(vec![Block::Table {
             columns: vec![ColSpec::Fixed(100.0), ColSpec::Fixed(200.0)],
             cells: vec![cell("aaaa"), cell("bbbb"), cell("cccc"), cell("dddd")],
+            gutter: [0.0; 2],
+            grid: false,
             stroke: true,
         }]);
         let pages = layout(&doc, &Fake);

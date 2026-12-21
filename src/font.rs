@@ -28,8 +28,6 @@ pub fn base14_name(font: FontId) -> &'static str {
 }
 
 /// Map a Unicode scalar to its WinAnsiEncoding byte, if representable.
-/// Const so the inverse table is built at compile time (Adobe AFM: width
-/// and encoding are a 256-slot array, not a search).
 pub(crate) const fn winansi_u32(c: u32) -> Option<u8> {
     match c {
         0x20..=0x7e | 0xa0..=0xff => Some(c as u8),
@@ -67,26 +65,6 @@ pub(crate) const fn winansi_u32(c: u32) -> Option<u8> {
 /// Map a Unicode char to its WinAnsiEncoding byte, if representable.
 pub(crate) fn winansi_code(c: char) -> Option<u8> {
     winansi_u32(c as u32)
-}
-
-const fn winansi_inverse_const() -> [u32; 256] {
-    let mut t = [0u32; 256];
-    let mut u = 1u32;
-    while u < 0x2200 {
-        if let Some(b) = winansi_u32(u) {
-            t[b as usize] = u;
-        }
-        u += 1;
-    }
-    t
-}
-
-/// Inverse of `winansi_code`: WinAnsi byte -> Unicode scalar (0 = unmapped).
-pub(crate) const WINANSI_INV: [u32; 256] = winansi_inverse_const();
-
-/// Inverse of `winansi_code`. Compile-time table; the copy is ~1 KB.
-pub(crate) fn winansi_inverse() -> [u32; 256] {
-    WINANSI_INV
 }
 
 // Times widths in 1/1000 em (extracted from the system Times faces, which
@@ -297,7 +275,7 @@ impl FontMetrics for Afm {
 /// metrics so an `Ext` id can never panic.
 pub struct DbMetrics {
     base: Afm,
-    ext: Vec<Option<FaceMetrics>>,
+    pub ext: Vec<Option<FaceMetrics>>,
 }
 
 impl DbMetrics {
@@ -309,12 +287,6 @@ impl DbMetrics {
                 .map(|f| fontdb::load_metrics(&f.path, f.ttc_index))
                 .collect(),
         }
-    }
-
-    /// Faces loaded for layout, in `FontId::Ext` order. The PDF writer
-    /// embeds from these instead of parsing each font a second time.
-    pub fn into_faces(self) -> Vec<Option<FaceMetrics>> {
-        self.ext
     }
 }
 
@@ -365,13 +337,7 @@ impl FontMetrics for DbMetrics {
     fn str_width(&self, font: FontId, size: f64, s: &str) -> f64 {
         match font {
             FontId::Ext(i) => match self.ext.get(i as usize) {
-                Some(Some(m)) => {
-                    let mut units = 0u64;
-                    for c in s.chars() {
-                        units += m.advance_units(c) as u64;
-                    }
-                    units as f64 * size / m.upm.max(1) as f64
-                }
+                Some(Some(m)) => m.str_width(size, s),
                 _ => self.base.str_width(FontId::Regular, size, s),
             },
             _ => self.base.str_width(font, size, s),
@@ -386,6 +352,15 @@ impl FontMetrics for DbMetrics {
             },
             _ => self.base.ascent(font),
         }
+    }
+
+    fn cap_height(&self, font: FontId) -> f64 {
+        if let FontId::Ext(i) = font {
+            if let Some(Some(m)) = self.ext.get(i as usize) {
+                return m.cap_height();
+            }
+        }
+        self.ascent(font)
     }
 
     fn descent(&self, font: FontId) -> f64 {

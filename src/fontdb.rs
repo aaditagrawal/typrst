@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::{env, fs, thread};
 
+mod smallcaps;
+
 // ---------- big-endian readers (shared with pdf.rs) ----------
 
 pub(crate) fn u16be(d: &[u8], o: usize) -> Option<u16> {
@@ -234,6 +236,7 @@ fn parse_face(d: &[u8], base: usize, path: &Path, ttc_index: u32) -> Option<Face
     })
 }
 
+#[cfg(test)]
 fn parse_font(path: &Path, d: &[u8], out: &mut Vec<FaceEntry>) {
     if d.get(0..4) == Some(b"ttcf") {
         if let Some(n) = u32be(d, 8) {
@@ -393,7 +396,9 @@ fn scan(roots: &[PathBuf]) -> (Vec<FaceEntry>, Vec<DirFp>) {
 // ---------- sparse sfnt reads ----------
 
 const CLASSIFY_TAGS: &[&[u8; 4]] = &[b"name", b"OS/2", b"head", b"hhea", b"post"];
-const METRIC_TAGS: &[&[u8; 4]] = &[b"head", b"hhea", b"hmtx", b"maxp", b"post", b"cmap"];
+const METRIC_TAGS: &[&[u8; 4]] = &[
+    b"head", b"hhea", b"hmtx", b"maxp", b"post", b"cmap", b"OS/2",
+];
 
 /// A table larger than this is not copied. Glyph outlines are never
 /// requested; a `cmap` this large fails the load instead of being
@@ -801,38 +806,16 @@ impl FontDb {
 /// `OnceCell`, so documents that only use base-14 fonts never pay for
 /// a system scan.
 pub struct Registry<'a> {
-    db: DbSource<'a>,
+    db: &'a std::cell::OnceCell<FontDb>,
     fonts: &'a mut Vec<FontUse>,
     map: HashMap<u32, u16>, // db face index -> Ext index
 }
 
-enum DbSource<'a> {
-    Ready(&'a FontDb),
-    Lazy(&'a std::cell::OnceCell<FontDb>),
-}
-
-impl DbSource<'_> {
-    fn get(&self) -> &FontDb {
-        match self {
-            DbSource::Ready(db) => db,
-            DbSource::Lazy(cell) => cell.get_or_init(FontDb::discover),
-        }
-    }
-}
-
 impl<'a> Registry<'a> {
-    pub fn new(db: &'a FontDb, fonts: &'a mut Vec<FontUse>) -> Self {
-        Registry {
-            db: DbSource::Ready(db),
-            fonts,
-            map: HashMap::new(),
-        }
-    }
-
     /// Discover the font db only on first non-alias resolve.
     pub fn lazy(cell: &'a std::cell::OnceCell<FontDb>, fonts: &'a mut Vec<FontUse>) -> Self {
         Registry {
-            db: DbSource::Lazy(cell),
+            db: cell,
             fonts,
             map: HashMap::new(),
         }
@@ -863,7 +846,7 @@ impl FaceRegistry for Registry<'_> {
             | "arial" | "sans" | "sansserif" => return Some(serif_id(bold, italic)),
             _ => {}
         }
-        let db = self.db.get();
+        let db = self.db.get_or_init(FontDb::discover);
         let i = db.find_idx(family, bold, italic, mono)?;
         if let Some(&e) = self.map.get(&(i as u32)) {
             return Some(FontId::Ext(e));
@@ -888,8 +871,9 @@ impl FaceRegistry for Registry<'_> {
 #[derive(Clone)]
 pub struct FaceMetrics {
     pub upm: u16,
-    pub ascent: i16,  // hhea ascent, font units
-    pub descent: i16, // hhea descent, font units (negative)
+    pub ascent: i16,         // hhea ascent, font units
+    pub descent: i16,        // hhea descent, font units (negative)
+    cap_height: Option<i16>, // OS/2 sCapHeight, font units
     pub bbox: [i16; 4],
     pub italic_angle: i32, // post.italicAngle, 16.16 fixed
     widths: Vec<u16>,      // hmtx advances, numGlyphs entries
@@ -897,26 +881,65 @@ pub struct FaceMetrics {
     /// fallback as [`char_width`](Self::char_width). Layout sums these
     /// and divides by `upm` once per word.
     ascii_adv: [u16; 128],
+    ascii_gid: [u16; 128],
     cmap4: Option<Vec<u8>>,
     cmap12: Option<Vec<u8>>,
+    small_caps: Option<Box<[u16]>>, // original GID -> smcp GID, only on request
 }
 
 impl FaceMetrics {
+    /// A real, in-range glyph, not the advance used for missing text.
+    pub fn has_glyph(&self, c: char) -> bool {
+        self.glyph(c) != 0
+    }
+
     /// Glyph id for a Unicode scalar (0 = .notdef).
     pub fn glyph(&self, c: char) -> u32 {
-        let cp = c as u32;
+        if c.is_ascii() {
+            self.ascii_gid[c as usize] as u32
+        } else {
+            self.lookup(c as u32)
+        }
+    }
+
+    fn lookup(&self, cp: u32) -> u32 {
+        let gid = self.cmap_glyph(cp);
+        match &self.small_caps {
+            Some(map) => map[gid as usize] as u32,
+            None => gid,
+        }
+    }
+
+    fn cmap_glyph(&self, cp: u32) -> u32 {
         if cp <= 0xFFFF {
             if let Some(t) = &self.cmap4 {
                 let g = cmap4_lookup(t, cp as u16);
-                if g != 0 {
+                if g != 0 && (g as usize) < self.widths.len() {
                     return g as u32;
                 }
             }
         }
         if let Some(t) = &self.cmap12 {
-            return cmap12_lookup(t, cp);
+            let g = cmap12_lookup(t, cp);
+            if (g as usize) < self.widths.len() {
+                return g;
+            }
         }
         0
+    }
+
+    fn cache_ascii(&mut self) {
+        // Load all glyphs first: a missing ASCII advance may refer to '?'.
+        for i in 0..128 {
+            self.ascii_gid[i] = self.lookup(i as u32) as u16;
+        }
+        for i in 0..128 {
+            self.ascii_adv[i] = self.advance_of(i as u8 as char);
+        }
+    }
+
+    pub(crate) fn glyph_count(&self) -> usize {
+        self.widths.len()
     }
 
     /// hmtx advance of `c` in font units. Unmapped chars use '?'; a
@@ -953,9 +976,18 @@ impl FaceMetrics {
         self.advance_units(c) as f64 * 1000.0 / self.upm.max(1) as f64
     }
 
+    pub(crate) fn str_width(&self, size: f64, s: &str) -> f64 {
+        let units: u64 = s.chars().map(|c| self.advance_units(c) as u64).sum();
+        units as f64 * size / self.upm as f64
+    }
+
     /// Typographic ascent in 1/1000 em.
     pub fn ascent(&self) -> f64 {
         self.ascent as f64 * 1000.0 / self.upm.max(1) as f64
+    }
+    /// Capital height in 1/1000 em, or ascent for fonts without sCapHeight.
+    pub fn cap_height(&self) -> f64 {
+        self.cap_height.unwrap_or(self.ascent) as f64 * 1000.0 / self.upm as f64
     }
     /// Typographic descent in 1/1000 em (positive).
     pub fn descent(&self) -> f64 {
@@ -983,6 +1015,9 @@ fn cmap4_lookup(t: &[u8], c: u16) -> u16 {
             None => return 0,
         }
     }
+    if lo == seg {
+        return 0;
+    }
     let Some(s) = u16be(t, start + 2 * lo) else {
         return 0;
     };
@@ -1009,6 +1044,9 @@ fn cmap12_lookup(t: &[u8], c: u32) -> u32 {
     let Some(n) = u32be(t, 12) else {
         return 0;
     };
+    if n as usize > (t.len() - 16) / 12 {
+        return 0;
+    }
     let (mut lo, mut hi) = (0u32, n);
     while lo < hi {
         let mid = (lo + hi) / 2;
@@ -1030,13 +1068,13 @@ fn cmap12_lookup(t: &[u8], c: u32) -> u32 {
         return 0;
     };
     if c >= s && c <= e {
-        g0 + (c - s)
+        g0.checked_add(c - s).unwrap_or(0)
     } else {
         0
     }
 }
 
-/// Parse cmap (fmt 4 + 12), hmtx, hhea, head, maxp, post for one face.
+/// Parse cmap (fmt 4 + 12), hmtx, hhea, head, maxp, post and OS/2 for one face.
 /// The file is not slurped: only those tables are read. Glyph outlines
 /// stay on disk, which is most of a CJK or emoji font.
 pub fn load_metrics(path: &Path, ttc_index: u32) -> Option<FaceMetrics> {
@@ -1044,13 +1082,6 @@ pub fn load_metrics(path: &Path, ttc_index: u32) -> Option<FaceMetrics> {
     let base_off = face_file_offset(&file, ttc_index)?;
     let d = subset_face(&file, base_off, METRIC_TAGS)?;
     metrics_from_slice(&d, 0)
-}
-
-/// Metrics from an sfnt (or ttc) already in memory. The PDF writer uses
-/// this so embedding does not read the file a second time.
-pub(crate) fn metrics_of(d: &[u8], ttc_index: u32) -> Option<FaceMetrics> {
-    let base = face_base(d, ttc_index)?;
-    metrics_from_slice(d, base)
 }
 
 fn metrics_from_slice(d: &[u8], base: usize) -> Option<FaceMetrics> {
@@ -1070,14 +1101,12 @@ fn metrics_from_slice(d: &[u8], base: usize) -> Option<FaceMetrics> {
     ];
     let num_h = u16be(hhea, 34)? as usize;
     let num_g = u16be(maxp, 4)? as usize;
+    if upm == 0 || num_h == 0 || num_h > num_g || hmtx.len() < 4 * num_h {
+        return None;
+    }
     let mut widths = Vec::with_capacity(num_g);
-    let mut last = 0u16;
-    for g in 0..num_g.max(1) {
-        let i = g.min(num_h.saturating_sub(1));
-        if let Some(a) = u16be(hmtx, 4 * i) {
-            last = a;
-        }
-        widths.push(last);
+    for g in 0..num_g {
+        widths.push(u16be(hmtx, 4 * g.min(num_h - 1))?);
     }
     let italic_angle = table(&d, base, b"post")
         .and_then(|t| i32be(t, 4))
@@ -1100,18 +1129,17 @@ fn metrics_from_slice(d: &[u8], base: usize) -> Option<FaceMetrics> {
                 let score = match (pf, enc) {
                     (3, 10) | (0, 6) => 6,
                     (0, _) => 5,
-                    (3, 1) | (3, 0) => 4,
-                    (1, 0) => 2,
-                    _ => 1,
+                    (3, 1) => 4,
+                    _ => continue, // not a Unicode cmap
                 };
                 match u16be(sub, 0) {
                     Some(4) if score > s4 => {
                         s4 = score;
-                        c4 = Some(sub.to_vec());
+                        c4 = Some(sub.get(..u16be(sub, 2)? as usize)?.to_vec());
                     }
                     Some(12) if score > s12 => {
                         s12 = score;
-                        c12 = Some(sub.to_vec());
+                        c12 = Some(sub.get(..u32be(sub, 4)? as usize)?.to_vec());
                     }
                     _ => {}
                 }
@@ -1122,16 +1150,20 @@ fn metrics_from_slice(d: &[u8], base: usize) -> Option<FaceMetrics> {
         upm,
         ascent: i16be(hhea, 4)?,
         descent: i16be(hhea, 6)?,
+        cap_height: table(d, base, b"OS/2")
+            .filter(|t| u16be(t, 0).is_some_and(|v| v >= 2))
+            .and_then(|t| i16be(t, 88))
+            .filter(|&h| h > 0),
         bbox,
         italic_angle,
         widths,
         ascii_adv: [0; 128],
+        ascii_gid: [0; 128],
         cmap4: c4,
         cmap12: c12,
+        small_caps: None,
     };
-    for i in 0..128 {
-        face.ascii_adv[i] = face.advance_of(char::from_u32(i as u32).unwrap());
-    }
+    face.cache_ascii();
     Some(face)
 }
 
@@ -1337,12 +1369,28 @@ mod tests {
         let m = load_metrics(&p, 0).unwrap();
         assert_eq!(m.glyph('A'), 1);
         assert_eq!(m.glyph('?'), 2);
+        assert!(m.has_glyph('A'));
+        assert!(!m.has_glyph('Z')); // cmap points past maxp.numGlyphs
+        assert!(!m.has_glyph('→'));
         assert_eq!(m.glyph('\u{10FFFF}'), 0);
         assert_eq!(m.char_width('A'), 600.0);
         assert_eq!(m.char_width('?'), 700.0);
         assert_eq!(m.char_width('\u{1F600}'), 700.0); // unmappable -> '?'
         assert_eq!(m.ascent(), 800.0);
+        assert_eq!(m.cap_height(), m.ascent());
         assert_eq!(m.descent(), 200.0);
+
+        let mut tables = synth_tables("Test Family", "Bold", "TestFam-Bold", 700, false, true);
+        let head = &mut tables.iter_mut().find(|t| t.0 == b"head").unwrap().1;
+        head[18..20].copy_from_slice(&2000u16.to_be_bytes());
+        for (version, expected) in [(1u16, 400.0), (2, 350.0)] {
+            let os2 = &mut tables.iter_mut().find(|t| t.0 == b"OS/2").unwrap().1;
+            os2.resize(96, 0);
+            os2[..2].copy_from_slice(&version.to_be_bytes());
+            os2[88..90].copy_from_slice(&700i16.to_be_bytes());
+            fs::write(&p, synth_ttf(&tables)).unwrap();
+            assert_eq!(load_metrics(&p, 0).unwrap().cap_height(), expected);
+        }
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1384,9 +1432,9 @@ mod tests {
             &ttf("Test Family", "Bold", "TestFam-Bold", 700, false, true),
             &mut v,
         );
-        let db = FontDb::build(v);
+        let db = std::cell::OnceCell::from(FontDb::build(v));
         let mut fonts = Vec::new();
-        let mut r = Registry::new(&db, &mut fonts);
+        let mut r = Registry::lazy(&db, &mut fonts);
         assert_eq!(
             r.resolve("times", false, false, false),
             Some(FontId::Regular)

@@ -1,73 +1,74 @@
 # typrst
 
-typrst is a blazing fast Typst engine written in Rust — a complete rewrite
-of the Typst compilation pipeline from scratch, in the spirit of
-[flash-tex](https://github.com/flash-tex/flashtex): hand-rolled lexer and
-parser, its own layout engine, its own PDF writer, parallel font indexing,
-package resolution — no interpreter, no comemo.
+typrst compiles a [subset of Typst](SPEC.md) to PDF. Its native Rust
+parser, evaluator, layout engine and PDF writer have no crate dependencies.
+Ordinary prose can use built-in font metrics without scanning system fonts.
 
 ```sh
 typrst build main.typ -o main.pdf     # compile to PDF (also: --svg out.svg)
 typrst build main.typ --timing        # per-stage timing breakdown
+typrst build main.typ --compat        # allow fallback to an installed Typst
 typrst bench main.typ -n 100          # in-process micro-benchmark
 typrst fonts                          # list the indexed font families
 typrst supported                      # print the supported subset inventory
 ```
 
-`typrst build` lexes, lays out and paints a document in microseconds, writes
-the PDF with its own bundled writer (base-14 fonts *and* embedded TrueType
-for any system family), resolves `@preview` packages, and emits
-`file:line:col` diagnostics for anything outside the supported subset —
-recognized-but-unimplemented constructs are reported with a recovery note,
-never silently dropped.
+`build` and its alias `compile` run natively by default. If compilation
+reports a diagnostic, typrst exits with an error and leaves existing exports
+alone. For documents that need more of Typst, pass **`--compat`**. On a
+native diagnostic, typrst reports why it switched and runs `typst compile`
+on the original file. Install Typst on `PATH` or set `TYPST` to its executable.
+This path takes a separate compiler invocation per format and does not have
+native build speed. `--compat` does not compare or replace successful renders.
 
-What it is **not** (yet): a full Typst engine. typrst implements a growing
-subset of Typst (headings, paragraphs, `*strong*`/`_emph_`, lists, raw code,
-tables, `#if`/`#for`, `#import`/`#include`, `#set page`/`#set text`/`#set
-par`, `#let`, `#lorem`, `#align`, `#v`/`#h`, `#pagebreak`, …); constructs it
-does not implement — math, show rules, `#let` functions — are reported as
-diagnostics. `typrst supported` prints the exact inventory; see
-[SPEC.md](SPEC.md).
+## Try a résumé
+
+[The résumé fixture](fixtures/resume.typ) uses named helpers, a link show rule,
+placed bullets, section rules, an arrow and flexible gaps that align dates.
+Install Latin Modern Roman (regular, bold and italic) or point typrst at
+the directory containing the OpenType files:
+
+```sh
+export TYPRST_FONT_PATHS="$PWD/fonts-cm"
+typrst fonts -v
+typrst build fixtures/resume.typ -o resume.pdf --timing
+```
+
+typrst also passes those directories to Typst on fallback. Typst's own
+bundled fonts aren't installed system fonts. To use them natively, provide
+the corresponding files separately.
 
 ## Features
 
-- **The `typrst` CLI** — `build` (PDF + optional SVG), `bench` (per-stage
-  in-process timing), `fonts` (dump the discovered index), `supported`
-  (subset inventory), `compile` alias. `file:line:col` diagnostics,
-  build-tool exit codes.
 - **Parallel font discovery & indexing** — `FontDb::discover` walks the
   platform font directories across `available_parallelism` threads, parses
   sfnt headers (`name`/`OS/2`/`head`/`hhea`/`post`, TTC collections
-  included), and indexes ~800+ faces by family/weight/style. The index is
+  included), and indexes faces by family/weight/style. The index is
   cached on disk (`~/.cache/typrst/fontdb-v1.bin`) and validated against
   directory mtimes — a warm load is ~1 ms, and discovery is lazy so
   base-14-only documents never scan at all.
-- **Real font embedding** — `#set text(font: "Menlo")` resolves through
-  the index to an actual face: layout uses the font's own cmap+hmtx
-  metrics and the PDF writer embeds the TrueType data (`/FontFile2`,
-  `/Widths`, descriptor), extracting faces from `.ttc` collections when
-  needed. `pdffonts` confirms `emb=yes`.
+- **Font embedding**: layout and PDF export use the same glyphs and advances.
+  The PDF includes full permitted TrueType or name-keyed OpenType CFF1
+  programs and Unicode maps for text extraction. This can produce larger
+  files than Typst's font subsets. Check embedding with `pdffonts`.
 - **Package resolution** — `#import "@preview/pkg:1.2.3"` searches the
   shared typst package dirs first (already-fetched packages work), then
   downloads from `packages.typst.org` into `~/.cache/typrst/packages`.
   `typst.toml` entrypoints, named/wildcard/stem imports, cycle detection.
-- **A real evaluator** — `#let` bindings with arithmetic, dicts and
-  arrays, `mod.field` access, `#if`/`else if`/`else`, `#for x in …`
-  loops, `#include`, and a scope-carrying module system.
-- **Recovering parser** — single-pass byte-cursor markup parser producing
-  spans on every diagnostic; malformed input never panics.
+- **Templates**: imported functions with lexical scope, named defaults,
+  content arguments, `#show: template.with(...)`, element show rules,
+  conditional styles, loops and collection operations.
 - **Its own layout engine** — greedy line breaking with optional
   justification, hanging-indent lists, headings, stroked tables with
   auto/fr/fixed columns and atomic-row pagination — emitting a flat
   display list.
-- **Its own PDF writer** — minimal PDF 1.4, WinAnsi text, only the faces
-  actually used, deterministic output (no timestamps or IDs).
-- **Zero dependencies** — `cargo build --release` finishes in seconds;
-  the binary is ~450 KB and needs nothing but the source file.
+- **PDF and SVG**: clickable links follow wrapped text. PDF output includes
+  heading bookmarks and optional document title and author. SVG is a preview
+  and relies on fonts available to the viewer.
 
 ## Benchmarks
 
-Measured on 2026-09-15 on an Apple M4 (16 GB), macOS 27.0, `typrst` built
+Historical measurements, before template and CFF support, on an Apple M4 (16 GB), macOS 27.0, `typrst` built
 with `cargo build --release` (rustc 1.96.0, `lto=fat`, `codegen-units=1`,
 `target-cpu=native`). The comparison oracle is `typst` 0.15.1 — the fastest
 existing Typst compiler — run as a fresh `typst compile` process per
@@ -87,11 +88,10 @@ iteration. Median of 15 runs, best in parentheses; both binaries write PDF.
 | `small.typ` | 1.6 µs | 0.9 µs | 2.7 µs | 1.5 µs | **6.6 µs** |
 | `large.typ` | 392 µs | 133 µs | 563 µs | 164 µs | **1.3 ms** |
 
-`typst`'s wall clock is dominated by fixed startup — the fontdb
-system-font scan and general machinery — not per-document work. typrst's
-parallel index + disk cache makes the same work ~1 ms warm, deferred
-entirely when a document only uses base-14 fonts, so its wall clock is
-nearly all exec + I/O overhead: the ~1.5–2 ms macOS process floor.
+Measure again on your own machine. `bench` excludes process startup and
+file I/O for the main source and output. It rejects `--compat`. Both
+benchmark commands stop on failed builds. Compare text, links, fonts and
+pagination separately: timing alone cannot establish compatibility.
 
 **Big documents.** `python3 scripts/bench.py --big` prints the same
 in-process stages for inputs past `fixtures/large.typ`, and times a cold
@@ -133,7 +133,7 @@ fitted against typst's actual PDF content streams:
 - Line height 14.39 pt @ 11 pt body; block gap 6.05 pt; heading sizes
   1.4/1.2/1.05/1.0 em with tight leading; list markers hung at the margin
   with a 0.5 em gap — all measured, not guessed
-- `#set text(font: "…")` swaps in any discovered system face with its
+- `#set text(font: "…")` swaps in a supported system face with its
   real metrics and embeds it — closer than any base-14 stand-in
 - Remaining default-stack differences are intrinsic: Libertinus vs Times
   glyph shapes and widths shift individual line breaks (±one line,
@@ -147,6 +147,7 @@ source ──▶ syntax::parse ──▶ Vec<Node>          recovering markup pa
         │                    ▲                  │
         │              package::resolve ──▶ @preview/local/registry dirs
         │              fontdb::Registry ──▶ parallel index + disk cache
+        ──▶ glyphs::resolve                      fallback + shared face metrics
         ──▶ layout::layout──▶ Vec<Page>         line breaking + pagination
         ──▶ pdf::write_pdf──▶ Vec<u8>           display list -> PDF bytes
         ──▶ svg::render   ──▶ String            debug/preview route
@@ -166,7 +167,7 @@ typrst build main.typ
 ## Development
 
 ```sh
-cargo test            # 73 unit tests across all stages
+cargo test            # unit and CLI integration tests
 cargo build --release
 ```
 

@@ -1,5 +1,5 @@
 //! SVG export of the display list (debug/preview route).
-use crate::ir::{DrawItem, FontId, FontUse, Page};
+use crate::ir::{DrawItem, FontId, FontUse, Page, Paint};
 use std::borrow::Cow;
 use std::fmt::Write;
 
@@ -60,7 +60,7 @@ fn gray_hex(g: f64) -> String {
     format!("#{v:02x}{v:02x}{v:02x}")
 }
 
-pub fn render(pages: &[Page], fonts: &[FontUse]) -> String {
+pub fn render(pages: &[Page], fonts: &[FontUse], paints: &[Paint]) -> String {
     let w = pages.iter().map(|p| p.width).fold(0.0, f64::max);
     let h =
         pages.iter().map(|p| p.height).sum::<f64>() + GAP * pages.len().saturating_sub(1) as f64;
@@ -100,9 +100,17 @@ pub fn render(pages: &[Page], fonts: &[FontUse]) -> String {
                     y,
                     font,
                     size,
+                    paint,
                     text,
                 } => {
                     let (fam, bold, italic) = family(*font, fonts);
+                    let p = paint.checked_sub(1).map(|i| &paints[i as usize]);
+                    let link = p.and_then(|p| p.link.as_ref());
+                    if let Some(uri) = link {
+                        s.push_str("<a href=\"");
+                        esc(uri, &mut s);
+                        s.push_str("\">");
+                    }
                     write!(
                         s,
                         "<text x=\"{}\" y=\"{}\" font-family=\"",
@@ -112,6 +120,16 @@ pub fn render(pages: &[Page], fonts: &[FontUse]) -> String {
                     .unwrap();
                     esc(&fam, &mut s);
                     write!(s, "\" font-size=\"{}\"", num(*size)).unwrap();
+                    if let Some(p) = p {
+                        let [r, g, b] = p.fill;
+                        write!(s, " fill=\"#{r:02x}{g:02x}{b:02x}\"").unwrap();
+                        if p.underline {
+                            s.push_str(" text-decoration=\"underline\"");
+                        }
+                        if p.smallcaps {
+                            s.push_str(" font-variant=\"small-caps\"");
+                        }
+                    }
                     if bold {
                         s.push_str(" font-weight=\"bold\"");
                     }
@@ -121,6 +139,9 @@ pub fn render(pages: &[Page], fonts: &[FontUse]) -> String {
                     s.push('>');
                     esc(text, &mut s);
                     s.push_str("</text>\n");
+                    if link.is_some() {
+                        s.push_str("</a>\n");
+                    }
                 }
                 DrawItem::Rule { x, y, w, h, gray } => {
                     writeln!(
@@ -151,11 +172,13 @@ mod tests {
             Page {
                 width: 595.28,
                 height: 841.89,
+                bookmarks: vec![],
                 items: vec![
                     DrawItem::Text {
                         x: 70.87,
                         y: 85.0,
                         font: FontId::Regular,
+                        paint: 0,
                         size: 11.0,
                         text: "a<b>&\"'".into(),
                     },
@@ -163,6 +186,7 @@ mod tests {
                         x: 70.87,
                         y: 99.3,
                         font: FontId::BoldItalic,
+                        paint: 0,
                         size: 16.0,
                         text: "hi".into(),
                     },
@@ -178,10 +202,12 @@ mod tests {
             Page {
                 width: 595.28,
                 height: 841.89,
+                bookmarks: vec![],
                 items: vec![DrawItem::Text {
                     x: 10.0,
                     y: 20.0,
                     font: FontId::Mono,
+                    paint: 0,
                     size: 10.0,
                     text: "code".into(),
                 }],
@@ -191,7 +217,7 @@ mod tests {
 
     #[test]
     fn stacks_pages_and_escapes() {
-        let s = render(&pages(), &[]);
+        let s = render(&pages(), &[], &[]);
         assert!(s.starts_with("<svg xmlns="));
         assert!(s.ends_with("</svg>\n"));
         // viewBox height = 2 pages + 1 gap
@@ -224,37 +250,42 @@ mod tests {
         let pages = vec![Page {
             width: 100.0,
             height: 100.0,
+            bookmarks: vec![],
             items: vec![DrawItem::Text {
                 x: 5.0,
                 y: 10.0,
                 font: FontId::Ext(0),
+                paint: 0,
                 size: 12.0,
                 text: "hi".into(),
             }],
         }];
-        let s = render(&pages, &fonts);
+        let s = render(&pages, &fonts, &[]);
         assert!(s.contains("font-family=\"&apos;Menlo&apos;\""));
         // out-of-range Ext index degrades to generic serif
         let s2 = render(
             &[Page {
                 width: 10.0,
                 height: 10.0,
+                bookmarks: vec![],
                 items: vec![DrawItem::Text {
                     x: 0.0,
                     y: 0.0,
                     font: FontId::Ext(9),
+                    paint: 0,
                     size: 1.0,
                     text: "z".into(),
                 }],
             }],
             &fonts,
+            &[],
         );
         assert!(s2.contains("font-family=\"serif\""));
     }
 
     #[test]
     fn empty_document() {
-        let s = render(&[], &[]);
+        let s = render(&[], &[], &[]);
         assert!(s.contains("viewBox=\"0 0 0 0\""));
         assert!(s.ends_with("</svg>\n"));
     }

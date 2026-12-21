@@ -1,28 +1,15 @@
 //! Markup parser: source text -> Vec<Node> (see ir.rs / SPEC.md).
 use crate::ir::{Arg, ArithOp, Cmp, CmpOp, Diag, Expr, Length, Node, Rhs, Severity, Span, Value};
 
-/// `#name` calls the parser accepts. Anything else (bound `#let` names
-/// aside) is a `not implemented` diagnostic.
-const IMPLEMENTED: &[&str] = &[
-    "lorem",
-    "pagebreak",
-    "v",
-    "h",
-    "linebreak",
-    "strong",
-    "emph",
-    "text",
-    "align",
-    "table",
-    "grid",
-];
+// Counts nested content, calls, groups and code blocks together.
+const MAX_DEPTH: u32 = 64;
 
-/// Bare `#word` forms that are recognized but not implemented (rather
-/// than treated as variable references, which unknown `#ident`s become).
-const NOT_IMPL_BARE: &[&str] = &[
-    "show", "context", "state", "counter", "place", "figure", "link", "ref", "while", "else", "in",
-    "not", "and", "or", "return", "break", "continue",
-];
+#[derive(Clone, Copy, PartialEq)]
+enum Args {
+    Call,
+    Params,
+    Group,
+}
 
 /// Parse Typst markup. Recovering: returns whatever nodes parsed plus
 /// diagnostics; never panics on bad input.
@@ -32,8 +19,8 @@ pub fn parse(src: &str) -> (Vec<Node>, Vec<Diag>) {
         bytes: src.as_bytes(),
         pos: 0,
         diags: Vec::new(),
-        lets: Vec::new(),
         depth: 0,
+        quotes: [0; 2],
     };
     let nodes = p.body(false, 0);
     (nodes, p.diags)
@@ -44,8 +31,9 @@ struct P<'a> {
     bytes: &'a [u8],
     pos: usize,
     diags: Vec<Diag>,
-    lets: Vec<String>,
     depth: u32,
+    /// Open single and double quotes in the current paragraph.
+    quotes: [u8; 2],
 }
 
 /// Bytes that can end a `*...*` / `_..._` scan, not counting the marker
@@ -68,7 +56,20 @@ const fn plain_byte(c: u8) -> bool {
             && c < 0x7f
             && !matches!(
                 c,
-                b'*' | b'_' | b'`' | b'\\' | b'#' | b'$' | b'<' | b'@' | b'/' | b']'
+                b'*' | b'_'
+                    | b'`'
+                    | b'\\'
+                    | b'#'
+                    | b'$'
+                    | b'<'
+                    | b'@'
+                    | b'/'
+                    | b']'
+                    | b'"'
+                    | b'\''
+                    | b'~'
+                    | b'-'
+                    | b'.'
             ))
 }
 
@@ -92,28 +93,32 @@ fn contains_byte(w: u64, b: u8) -> bool {
     (x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080) != 0
 }
 
-/// Eight source bytes, all of them plain markup text.
+/// Return the end of the plain text run starting at `i`.
 #[inline(always)]
-fn chunk_all_plain(w: u64) -> bool {
-    if w & 0x8080_8080_8080_8080 != 0 {
-        return false;
+fn plain_end(bytes: &[u8], mut i: usize) -> usize {
+    // Most prose chunks contain only letters and spaces. For 7-bit lanes
+    // these additions cannot carry; the high bit flips only in a..=z.
+    // Reject high bytes independently, then use the scalar classification
+    // for mixed chunks instead of comparing against every markup sigil.
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let lower = w | 0x2020_2020_2020_2020;
+        let letters =
+            lower.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) ^ lower.wrapping_add(0x0505_0505_0505_0505);
+        let nonspace = (w ^ 0x2020_2020_2020_2020).wrapping_add(0x7f7f_7f7f_7f7f_7f7f);
+        let mixed = (w | (!letters & nonspace)) & 0x8080_8080_8080_8080;
+        if mixed != 0 {
+            // The first flagged lane is exact even if a non-ASCII byte
+            // caused a carry into later lanes. Don't rescan the prefix.
+            i += mixed.trailing_zeros() as usize / 8;
+            break;
+        }
+        i += 8;
     }
-    // Any byte < 0x20. Space (0x20) stays plain. 0x7f is DEL, not plain,
-    // and it has no high bit so the mask above does not catch it.
-    let below = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
-    if below != 0 || contains_byte(w, 0x7f) {
-        return false;
+    while i < bytes.len() && PLAIN[bytes[i] as usize] != 0 {
+        i += 1;
     }
-    !(contains_byte(w, b'*')
-        || contains_byte(w, b'_')
-        || contains_byte(w, b'`')
-        || contains_byte(w, b'\\')
-        || contains_byte(w, b'#')
-        || contains_byte(w, b'$')
-        || contains_byte(w, b'<')
-        || contains_byte(w, b'@')
-        || contains_byte(w, b'/')
-        || contains_byte(w, b']'))
+    i
 }
 
 /// Eight bytes containing a newline, escape, raw, comment, `]`, or `m`.
@@ -148,54 +153,40 @@ fn is_label(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':')
 }
 
-fn is_ident_start(c: u8) -> bool {
-    c == b'_' || c.is_ascii_alphabetic()
-}
-
-fn is_ident_cont(c: u8) -> bool {
-    c == b'_' || c == b'-' || c.is_ascii_alphanumeric()
-}
-
-/// The name an `#import "spec"` module binds under: file stem for paths,
-/// package name for `@ns/name:ver`.
-fn spec_stem(spec: &str) -> String {
-    if spec.starts_with('@') {
-        spec.rsplit('/')
-            .next()
-            .and_then(|s| s.split(':').next())
-            .unwrap_or("module")
-            .to_string()
-    } else {
-        spec.rsplit('/')
-            .next()
-            .and_then(|s| s.rsplit_once('.').map(|(s, _)| s).or(Some(s)))
-            .unwrap_or("module")
-            .to_string()
-    }
-}
-
-/// Dotted name of a Var/Field rhs (`a.b.c`).
-fn rhs_name(r: &Rhs) -> Option<String> {
+/// Arguments and collection elements keep expressions unevaluated. In
+/// particular, a bare `center` or `blue` is a name, not a string literal.
+fn rhs_value(r: Rhs) -> Value {
     match r {
-        Rhs::Var(n) => Some(n.clone()),
-        Rhs::Field { base, name } => Some(format!("{}.{}", rhs_name(base)?, name)),
-        _ => None,
+        Rhs::Lit(v) => v,
+        other => Value::Expr(Box::new(other)),
     }
 }
 
-/// `Rhs` -> markup `Expr` for `#(expr)`: Var/Field collapse to a dotted
-/// `Expr::Var` (eval resolves fields through dicts), Bin/Lit map over.
+/// A bare test and an explicit comparison with `none` are distinct.
+fn condition(r: Rhs) -> Box<Cmp> {
+    match r {
+        Rhs::Condition(c) => c,
+        lhs => Box::new(Cmp {
+            lhs,
+            op: CmpOp::Truthy,
+            rhs: Rhs::Lit(Value::None),
+            negated: false,
+        }),
+    }
+}
+
+/// Turn a code statement or grouped markup expression into an output node.
 fn rhs_expr(r: Rhs) -> Expr {
     match r {
         Rhs::Lit(v) => Expr::Lit(v),
-        Rhs::Bin { lhs, op, rhs } => Expr::Bin {
-            lhs: *lhs,
-            op,
-            rhs: *rhs,
+        Rhs::Var(name) => Expr::Var { name },
+        Rhs::Call { name, args } => Expr::Func {
+            name,
+            args,
+            content: None,
         },
-        other => Expr::Var {
-            name: rhs_name(&other).unwrap_or_default(),
-        },
+        Rhs::Bin { lhs, op, rhs } => Expr::Bin { lhs, op, rhs },
+        other => Expr::Lit(rhs_value(other)),
     }
 }
 
@@ -224,6 +215,17 @@ impl<'a> P<'a> {
     fn skip_hspace(&mut self) {
         while matches!(self.peek(), Some(b' ') | Some(b'\t') | Some(b'\r')) {
             self.pos += 1;
+        }
+    }
+    /// Comments and spaces in code, stopping at a statement boundary.
+    fn skip_inline_ws(&mut self) {
+        loop {
+            self.skip_hspace();
+            match self.peek() {
+                Some(b'/') if self.at(1) == Some(b'*') => self.block_comment(),
+                Some(b'/') if self.at(1) == Some(b'/') => self.line_comment(),
+                _ => break,
+            }
         }
     }
     fn line_comment(&mut self) {
@@ -318,12 +320,13 @@ impl<'a> P<'a> {
     /// matching `]` (consumed); `bstart` is its `[` offset for diagnostics.
     fn body(&mut self, in_bracket: bool, bstart: usize) -> Vec<Node> {
         self.depth += 1;
-        if self.depth > 250 {
+        if self.depth > MAX_DEPTH {
             self.depth -= 1;
             self.diag(Severity::Error, bstart, "content nested too deeply");
             self.skip_balanced(b'[', b']');
             return Vec::new();
         }
+        let outer_quotes = std::mem::take(&mut self.quotes);
         let mut out: Vec<Node> = Vec::new();
         let mut text = String::with_capacity(128);
         let mut in_para = false;
@@ -344,6 +347,7 @@ impl<'a> P<'a> {
             first = false;
             let cont = in_para && nls == 1 && !self.starts_block();
             if nls >= 2 {
+                self.quotes = [0; 2];
                 flush(&mut out, &mut text);
                 if !out.is_empty() && !matches!(out.last(), Some(Node::Parbreak)) {
                     out.push(Node::Parbreak);
@@ -354,11 +358,26 @@ impl<'a> P<'a> {
             in_para = false;
             // `cont` already proved this line is not a block start.
             if line_start && !cont && self.block(&mut out, &mut text, in_bracket) {
+                self.quotes = [0; 2];
                 continue;
             }
             self.inline(&mut out, &mut text, in_bracket, None);
-            in_para = true;
+            // The newline terminating a declaration isn't also a space in
+            // the output. An explicit `;` leaves the newline in markup.
+            in_para = !text.is_empty()
+                || !matches!(
+                    out.last(),
+                    Some(Node::Expr(
+                        Expr::Let { .. }
+                            | Expr::Function { .. }
+                            | Expr::Show { .. }
+                            | Expr::Set { .. }
+                            | Expr::Import { .. }
+                    ))
+                )
+                || self.bytes[self.pos - 1] == b';';
         }
+        self.quotes = outer_quotes;
         self.depth -= 1;
         flush(&mut out, &mut text);
         out
@@ -368,6 +387,7 @@ impl<'a> P<'a> {
     fn block(&mut self, out: &mut Vec<Node>, text: &mut String, in_bracket: bool) -> bool {
         match self.peek() {
             Some(b'=') if self.starts_block() => {
+                self.quotes = [0; 2];
                 let mut n = 0u8;
                 while self.peek() == Some(b'=') {
                     n += 1;
@@ -465,12 +485,23 @@ impl<'a> P<'a> {
         });
     }
 
-    /// `- ` / `+ ` list. Items end at the next column-0 marker, a blank
-    /// line, a heading, or a fence; indented markers are literal text.
+    fn indent(&self) -> usize {
+        self.bytes[..self.pos]
+            .iter()
+            .rev()
+            .take_while(|&&b| matches!(b, b' ' | b'\t'))
+            .count()
+    }
+
+    /// Each list consumes one indentation level, leaving the gap before
+    /// a dedented sibling or the next block for the enclosing parser.
     fn list(&mut self, out: &mut Vec<Node>, text: &mut String, ordered: bool, in_bracket: bool) {
         let marker = if ordered { b'+' } else { b'-' };
+        let indent = self.indent();
         let mut items = Vec::new();
+        self.depth += 1;
         loop {
+            self.quotes = [0; 2];
             self.pos += 1;
             self.skip_hspace();
             let mut nodes: Vec<Node> = Vec::new();
@@ -478,45 +509,52 @@ impl<'a> P<'a> {
             loop {
                 self.inline(&mut nodes, &mut t, in_bracket, None);
                 let gs = self.pos;
-                let mut nls = 0;
-                let mut stop = false;
-                loop {
-                    match self.peek() {
-                        Some(b'\n') => {
-                            self.pos += 1;
-                            nls += 1;
-                            if self.peek() == Some(marker)
-                                && matches!(self.at(1), Some(b' ') | Some(b'\t'))
-                            {
-                                stop = true; // next item, keep pos at marker
-                                break;
-                            }
-                            if self.block_at(self.pos) {
-                                stop = true;
-                                break;
-                            }
-                        }
-                        Some(b' ') | Some(b'\t') | Some(b'\r') => self.pos += 1,
-                        Some(b'/') if self.at(1) == Some(b'/') => self.line_comment(),
-                        Some(b'/') if self.at(1) == Some(b'*') => self.block_comment(),
-                        _ => break,
-                    }
-                }
-                if stop {
-                    if !(self.peek() == Some(marker)
-                        && matches!(self.at(1), Some(b' ') | Some(b'\t')))
-                    {
-                        self.pos = gs; // let body() recount the boundary
-                    }
-                    break;
-                }
+                let nls = self.gap();
                 if self.eof() || nls >= 2 || (in_bracket && self.peek() == Some(b']')) {
                     self.pos = gs;
                     break;
                 }
-                if nls > 0 {
-                    pad(&mut t, &nodes);
+                if nls == 0 {
+                    continue;
                 }
+                let next = self.indent();
+                if self.starts_block() {
+                    if next == indent && self.peek() == Some(marker) {
+                        break;
+                    }
+                    match self.peek() {
+                        Some(m @ (b'-' | b'+')) if next > indent => {
+                            if self.depth >= MAX_DEPTH {
+                                self.diag(Severity::Error, self.pos, "list nested too deeply");
+                                self.pos = gs;
+                                break;
+                            }
+                            self.list(&mut nodes, &mut t, m == b'+', in_bracket);
+                            continue;
+                        }
+                        Some(b'/' | b'0'..=b'9') if next > indent => {
+                            let offset = self.pos;
+                            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                                self.pos += 1;
+                            }
+                            self.pos += 1;
+                            self.diag(
+                                Severity::NotImplemented,
+                                offset,
+                                "numbered and term nested lists are not implemented",
+                            );
+                            self.skip_hspace();
+                        }
+                        _ => {
+                            self.pos = gs;
+                            break;
+                        }
+                    }
+                } else if next < indent || matches!(nodes.last(), Some(Node::List { .. })) {
+                    self.pos = gs;
+                    break;
+                }
+                pad(&mut t, &nodes);
             }
             flush(&mut nodes, &mut t);
             items.push(nodes);
@@ -524,6 +562,7 @@ impl<'a> P<'a> {
                 break;
             }
         }
+        self.depth -= 1;
         flush(out, text);
         out.push(Node::List { ordered, items });
     }
@@ -551,25 +590,30 @@ impl<'a> P<'a> {
                 return;
             }
             if c == b'/' && matches!(bytes.get(pos + 1), Some(&b'/') | Some(&b'*')) {
+                // The fast scan has already copied the scheme. Only check
+                // for a URL here, not at every `h` in ordinary prose.
+                if let Some(url) = self.url(pos) {
+                    let scheme = pos - url.start;
+                    if text.ends_with(&self.src[url.start..pos]) {
+                        text.truncate(text.len() - scheme);
+                        flush(out, text);
+                        self.pos = url.end;
+                        out.push(Node::Expr(Expr::Func {
+                            name: "link".into(),
+                            args: vec![Arg {
+                                name: None,
+                                value: Value::Str(self.src[url].into()),
+                            }],
+                            content: None,
+                        }));
+                        continue;
+                    }
+                }
                 return;
             }
             // simdjson-style stage split: copy a plain run, then handle one sigil.
             if PLAIN[c as usize] != 0 {
-                let mut i = pos + 1;
-                let n = bytes.len();
-                // Eight bytes per step, then a scalar tail. The class of a
-                // byte used to be a table load; a register check keeps the
-                // scan off the data cache.
-                while i + 8 <= n {
-                    let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-                    if !chunk_all_plain(w) {
-                        break;
-                    }
-                    i += 8;
-                }
-                while i < n && PLAIN[bytes[i] as usize] != 0 {
-                    i += 1;
-                }
+                let i = plain_end(bytes, pos + 1);
                 text.push_str(&self.src[pos..i]);
                 self.pos = i;
                 continue;
@@ -594,6 +638,24 @@ impl<'a> P<'a> {
                 b'\\' => self.escape(out, text),
                 b'#' => self.hash(out, text),
                 b'$' => self.math(),
+                b'"' | b'\'' => self.smart_quote(c, out, text),
+                b'~' => {
+                    text.push('\u{a0}');
+                    self.pos += 1;
+                }
+                b'-' if self.at(1) == Some(b'-') => {
+                    let em = self.at(2) == Some(b'-');
+                    text.push(if em { '—' } else { '–' });
+                    self.pos += if em { 3 } else { 2 };
+                }
+                b'-' if self.at(1) == Some(b'?') => {
+                    text.push('\u{ad}');
+                    self.pos += 2;
+                }
+                b'.' if self.at(1) == Some(b'.') && self.at(2) == Some(b'.') => {
+                    text.push('…');
+                    self.pos += 3;
+                }
                 b'<' => {
                     if !self.label() {
                         text.push('<');
@@ -606,7 +668,10 @@ impl<'a> P<'a> {
                         self.pos += 1;
                     }
                 }
-                b'/' if self.at(1) == Some(b'/') || self.at(1) == Some(b'*') => return,
+                b'.' | b'-' => {
+                    text.push(c as char);
+                    self.pos += 1;
+                }
                 b' ' | b'\t' | b'\r' => {
                     text.push(' ');
                     self.pos += 1;
@@ -619,6 +684,95 @@ impl<'a> P<'a> {
         }
     }
 
+    /// English quotes nest across inline markup, but not into code or other
+    /// content blocks. Contractions don't close an enclosing single quote.
+    #[inline(never)]
+    fn smart_quote(&mut self, c: u8, out: &[Node], text: &mut String) {
+        let double = c == b'"';
+        let depth = &mut self.quotes[double as usize];
+        let prev = text.chars().next_back();
+        let after_word = prev.map_or_else(
+            || {
+                matches!(
+                    out.last(),
+                    Some(
+                        Node::Emph(_)
+                            | Node::Strong(_)
+                            | Node::Raw { block: false, .. }
+                            | Node::Expr(Expr::Var { .. } | Expr::Func { .. } | Expr::Lit(_))
+                    )
+                )
+            },
+            char::is_alphabetic,
+        );
+        self.pos += 1;
+        let ch = if !double
+            && after_word
+            && (*depth == 0
+                || self.src[self.pos..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphabetic))
+        {
+            '’'
+        } else if prev.is_some_and(|c| c.is_ascii_digit()) && *depth == 0 {
+            if double {
+                '″'
+            } else {
+                '′'
+            }
+        } else if *depth == 0
+            || prev.is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{'))
+        {
+            *depth = depth.saturating_add(1);
+            if double {
+                '“'
+            } else {
+                '‘'
+            }
+        } else {
+            *depth -= 1;
+            if double {
+                '”'
+            } else {
+                '’'
+            }
+        };
+        text.push(ch);
+    }
+
+    /// Given a slash after a plain run, recognize a literal web link.
+    /// Keep balanced parentheses but leave surrounding punctuation in prose.
+    fn url(&self, slash: usize) -> Option<std::ops::Range<usize>> {
+        let s = self.bytes;
+        let start = if s[..slash].ends_with(b"https:") {
+            slash - 6
+        } else if s[..slash].ends_with(b"http:") {
+            slash - 5
+        } else {
+            return None;
+        };
+        if s.get(slash + 1) != Some(&b'/') {
+            return None;
+        }
+        let mut parens = 0;
+        let mut end = slash + 2;
+        while let Some(&c) = s.get(end) {
+            match c {
+                b'(' => parens += 1,
+                b')' if parens > 0 => parens -= 1,
+                b')' => break,
+                c if c.is_ascii_alphanumeric() || b"-._~:/?#@!$&'*+,;=%".contains(&c) => {}
+                _ => break,
+            }
+            end += 1;
+        }
+        while b".,;:!?".contains(&s[end - 1]) {
+            end -= 1;
+        }
+        (end > slash + 2).then_some(start..end)
+    }
+
     fn at_marker(&self, m: u8) -> bool {
         self.peek() == Some(m)
             && (m == b'*' || !self.at(1).map_or(false, |c| c.is_ascii_alphanumeric()))
@@ -627,9 +781,31 @@ impl<'a> P<'a> {
     /// `*strong*` / `_emph_`. Only entered when a closer exists in this
     /// paragraph; the closer may span single newlines.
     fn marker(&mut self, m: u8, out: &mut Vec<Node>, text: &mut String, in_bracket: bool) -> bool {
+        // Common case: one plain run, no nested markup. The same scanner
+        // stops before quotes and shorthand so they still take the full path.
+        let open = self.pos;
+        let limit = (open + (1 << 16)).min(self.bytes.len());
+        self.pos = plain_end(&self.bytes[..limit], open + 1);
+        if self.pos > open + 1 && self.pos < limit && self.at_marker(m) {
+            let nodes = vec![Node::Text(self.src[open + 1..self.pos].into())];
+            self.pos += 1;
+            flush(out, text);
+            out.push(if m == b'*' {
+                Node::Strong(nodes)
+            } else {
+                Node::Emph(nodes)
+            });
+            return true;
+        }
+        self.pos = open;
         if self.find_close(m, in_bracket).is_none() {
             return false;
         }
+        if self.depth >= MAX_DEPTH {
+            self.diag(Severity::Error, open, "markup nested too deeply");
+            return false;
+        }
+        self.depth += 1;
         self.pos += 1;
         let mut nodes = Vec::new();
         let mut t = String::new();
@@ -658,6 +834,7 @@ impl<'a> P<'a> {
                 pad(&mut t, &nodes);
             }
         }
+        self.depth -= 1;
         flush(&mut nodes, &mut t);
         flush(out, text);
         out.push(if m == b'*' {
@@ -738,6 +915,10 @@ impl<'a> P<'a> {
                     }
                 }
                 b'/' if s.get(i + 1) == Some(&b'/') => {
+                    if let Some(url) = self.url(i) {
+                        i = url.end;
+                        continue;
+                    }
                     while i < s.len() && s[i] != b'\n' {
                         i += 1;
                     }
@@ -794,25 +975,40 @@ impl<'a> P<'a> {
         self.pos += 1;
     }
 
-    /// `\x`: ASCII punctuation escapes literally; anything else is a
-    /// hard line break.
+    /// A backslash before whitespace forces a break. Other escapes emit
+    /// a literal character, including Unicode scalar escapes.
     fn escape(&mut self, out: &mut Vec<Node>, text: &mut String) {
         self.pos += 1;
         match self.peek() {
-            Some(c) if c.is_ascii_punctuation() => {
-                text.push(c as char);
-                self.pos += 1;
+            Some(b'u') if self.at(1) == Some(b'{') => text.push(self.unicode_escape()),
+            Some(c) if !c.is_ascii_whitespace() => {
+                text.push(self.src[self.pos..].chars().next().unwrap());
+                self.adv();
             }
-            Some(b' ') | Some(b'\t') | Some(b'\r') => {
+            _ => {
                 self.skip_hspace();
                 flush(out, text);
                 out.push(Node::LineBreak);
             }
-            _ => {
-                flush(out, text);
-                out.push(Node::LineBreak);
+        }
+    }
+
+    fn unicode_escape(&mut self) -> char {
+        let a = self.pos - 1;
+        self.pos += 2; // u{
+        let digits = self.pos;
+        while self.peek().is_some_and(|c| c.is_ascii_alphanumeric()) {
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'}') {
+            let hex = &self.src[digits..self.pos];
+            self.pos += 1;
+            if let Some(c) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
+                return c;
             }
         }
+        self.diag(Severity::Error, a, "invalid Unicode escape");
+        char::REPLACEMENT_CHARACTER
     }
 
     /// `$...$` math: recognized, not implemented.
@@ -874,159 +1070,167 @@ impl<'a> P<'a> {
     fn hash(&mut self, out: &mut Vec<Node>, text: &mut String) {
         let a = self.pos;
         self.pos += 1;
-        match self.peek() {
-            Some(c) if is_ident_start(c) => {
-                let name = self.ident().unwrap();
-                match name.as_str() {
-                    "let" => self.parse_let(a, out, text),
-                    "set" => self.parse_set(a, out, text),
-                    "import" => self.parse_import(a, out, text),
-                    "include" => self.parse_include(a, out, text),
-                    "if" => self.parse_if(a, out, text),
-                    "for" => self.parse_for(a, out, text),
-                    _ => self.hash_call(a, name, out, text),
-                }
-            }
-            Some(b'"') => {
-                let v = Value::Str(self.string(a));
-                flush(out, text);
-                out.push(Node::Expr(Expr::Lit(v)));
-            }
-            Some(c)
-                if c.is_ascii_digit()
-                    || (matches!(c, b'-' | b'+')
-                        && self.at(1).map_or(false, |d| d.is_ascii_digit())) =>
-            {
-                if let Some(v) = self.number() {
-                    flush(out, text);
-                    out.push(Node::Expr(Expr::Lit(v)));
-                }
-            }
-            Some(b'(') => {
-                // `#(expr)` — a parenthesized expression if it scans as
-                // `rhs )`, otherwise an array/dict/group literal.
-                let save = self.pos;
-                self.pos += 1;
-                let mut handled = false;
-                if let Some(r) = self.rhs() {
-                    self.skip_ws();
-                    if self.peek() == Some(b')') {
-                        self.pos += 1;
-                        flush(out, text);
-                        out.push(Node::Expr(rhs_expr(r)));
-                        handled = true;
-                    }
-                }
-                if !handled {
-                    self.pos = save;
-                    match self.paren_value() {
-                        Some(v) => {
-                            flush(out, text);
-                            out.push(Node::Expr(Expr::Lit(v)));
-                        }
-                        None => self.diag(
-                            Severity::NotImplemented,
-                            a,
-                            "code expressions are not implemented",
-                        ),
-                    }
-                }
-            }
-            _ => text.push('#'),
+        if let Some(expr) = self.statement(a, true) {
+            flush(out, text);
+            out.push(Node::Expr(expr));
+        } else if self.pos == a + 1 {
+            text.push('#');
         }
     }
 
-    /// `#name` — a function call, a variable reference (possibly with
-    /// `.field` access), or a spaced binary expression `#a + b`.
-    fn hash_call(&mut self, a: usize, name: String, out: &mut Vec<Node>, text: &mut String) {
-        let bound = self.lets.iter().any(|l| l == &name);
-        if matches!(self.peek(), Some(b'(') | Some(b'[')) {
-            let implemented = IMPLEMENTED.contains(&name.as_str()) || bound;
-            let args = if self.peek() == Some(b'(') {
-                self.args()
-            } else {
-                Vec::new()
-            };
-            let content = if self.peek() == Some(b'[') {
-                let bs = self.pos;
-                self.pos += 1;
-                Some(self.body(true, bs))
-            } else {
-                None
-            };
-            if implemented {
-                flush(out, text);
-                out.push(Node::Expr(Expr::Func {
-                    name,
-                    args,
-                    content,
-                }));
-            } else {
+    /// Markup consumes a single atom (`#x + 4` leaves ` + 4` in the
+    /// document). Statements and code blocks consume full expressions.
+    fn statement(&mut self, a: usize, markup: bool) -> Option<Expr> {
+        let start = self.pos;
+        let before = self.diags.len();
+        let name = self.dotted();
+        let expr = match name {
+            Some("let") => self.parse_let(a),
+            Some("set") => self.parse_set(a),
+            Some("show") => self.parse_show(a),
+            Some("import") => self.parse_import(a),
+            Some("include") => self.parse_include(a),
+            Some("if") => self.parse_if(a),
+            Some("for") => self.parse_for(a),
+            Some(
+                word @ ("context" | "while" | "else" | "in" | "not" | "and" | "or" | "return"
+                | "break" | "continue" | "as"),
+            ) if markup || word != "not" => {
                 self.diag(
                     Severity::NotImplemented,
                     a,
-                    format!("#{name} is not implemented"),
+                    format!("`{word}` is not implemented"),
                 );
+                None
             }
-        } else if bound
-            || !(IMPLEMENTED.contains(&name.as_str()) || NOT_IMPL_BARE.contains(&name.as_str()))
-        {
-            // `#var`, `#var.field`, `#a + b`. Unknown names still parse as
-            // `Expr::Var` — eval reports "undefined variable" (this also
-            // covers names bound via `#import "..": *`).
-            let mut dotted = name;
-            let mut lhs = Rhs::Var(dotted.clone());
-            while self.peek() == Some(b'.') && self.at(1).map_or(false, is_ident_start) {
-                self.pos += 1;
-                let f = self.ident().unwrap();
-                dotted.push('.');
-                dotted.push_str(&f);
-                lhs = Rhs::Field {
-                    base: Box::new(lhs),
-                    name: f,
-                };
+            Some(n) if markup && matches!(self.peek(), Some(b'(' | b'[')) => {
+                let (args, content) = self.call_args(!matches!(n, "table" | "grid"));
+                let name = n.into();
+                if self.starts_field() {
+                    self.methods(Rhs::Call { name, args }).map(rhs_expr)
+                } else {
+                    Some(Expr::Func {
+                        name,
+                        args,
+                        content,
+                    })
+                }
             }
-            let save = self.pos;
-            self.skip_hspace();
-            if self.pos > save {
-                if let Some(op) = self.arith_op() {
-                    self.skip_hspace();
-                    if self.rhs_starts() {
-                        if let Some(rhs) = self.rhs() {
-                            flush(out, text);
-                            out.push(Node::Expr(Expr::Bin { lhs, op, rhs }));
-                            return;
-                        }
+            Some(n) if markup => Some(match n {
+                "true" | "false" => Expr::Lit(Value::Bool(n == "true")),
+                "none" | "auto" => Expr::Lit(Value::None),
+                _ => Expr::Var { name: n.into() },
+            }),
+            _ if markup => self.rhs_term().map(rhs_expr),
+            _ => {
+                self.pos = start;
+                self.rhs(false).map(rhs_expr)
+            }
+        };
+        let Some(expr) = expr else {
+            if self.diags.len() == before {
+                self.diag(Severity::Error, a, "expected an expression");
+            }
+            if markup && self.pos == start {
+                return None;
+            }
+            self.recover_statement();
+            return None;
+        };
+
+        if !markup || matches!(name, Some("let" | "set" | "show" | "import")) {
+            self.skip_inline_ws();
+            if !matches!(self.peek(), None | Some(b';' | b'\n' | b']' | b'}')) {
+                // Don't apply e.g. an unsupported conditional set rule
+                // unconditionally, or leak the suffix into markup.
+                self.diag(
+                    Severity::NotImplemented,
+                    self.pos,
+                    "unsupported statement suffix; expected `;` or line break",
+                );
+                self.recover_statement();
+                return None;
+            }
+        } else if self.starts_field() {
+            self.diag(
+                Severity::NotImplemented,
+                self.pos,
+                "field access after an expression is not implemented",
+            );
+            self.recover_statement();
+            return None;
+        }
+        if self.peek() == Some(b';') {
+            self.pos += 1;
+        }
+        Some(expr)
+    }
+
+    /// In markup only the last trailing content block occupies `content`.
+    /// Prior blocks, table cells and all code arguments are positional.
+    fn call_args(&mut self, keep_last: bool) -> (Vec<Arg>, Option<Vec<Node>>) {
+        let mut args = if self.peek() == Some(b'(') {
+            self.args(Args::Call).0
+        } else {
+            Vec::new()
+        };
+        while self.peek() == Some(b'[') {
+            let body = self.content();
+            if keep_last && self.peek() != Some(b'[') && !self.starts_field() {
+                return (args, Some(body));
+            }
+            args.push(Arg {
+                name: None,
+                value: Value::Content(body),
+            });
+        }
+        (args, None)
+    }
+
+    fn content(&mut self) -> Vec<Node> {
+        let start = self.pos;
+        self.pos += 1;
+        self.body(true, start)
+    }
+
+    fn code(&mut self) -> Vec<Node> {
+        let start = self.pos;
+        self.pos += 1;
+        if self.depth >= MAX_DEPTH {
+            self.diag(Severity::Error, start, "code nested too deeply");
+            self.skip_balanced(b'{', b'}');
+            return Vec::new();
+        }
+        self.depth += 1;
+        let mut nodes = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                None | Some(b']') => {
+                    self.diag(Severity::Error, start, "unclosed `{`");
+                    break;
+                }
+                _ => {
+                    if let Some(expr) = self.statement(self.pos, false) {
+                        nodes.push(Node::Expr(expr));
                     }
                 }
             }
-            self.pos = save;
-            flush(out, text);
-            out.push(Node::Expr(Expr::Var { name: dotted }));
-        } else if IMPLEMENTED.contains(&name.as_str()) {
-            flush(out, text);
-            out.push(Node::Expr(Expr::Func {
-                name,
-                args: Vec::new(),
-                content: None,
-            }));
-        } else {
-            self.diag(
-                Severity::NotImplemented,
-                a,
-                format!("#{name} is not implemented"),
-            );
-            self.skip_tail();
         }
+        self.depth -= 1;
+        nodes
     }
 
-    /// `#import "path" [: a, b | *]` — or `"@ns/name:ver"` package spec.
-    fn parse_import(&mut self, a: usize, out: &mut Vec<Node>, text: &mut String) {
+    /// `#import "path" [: a, b as c | *]` — or `"@ns/name:ver"` package spec.
+    fn parse_import(&mut self, a: usize) -> Option<Expr> {
         self.skip_hspace();
         if self.peek() != Some(b'"') {
             self.diag(Severity::Error, a, "expected a string after `#import`");
-            self.skip_to_eol();
-            return;
+            return None;
         }
         let path = self.string(self.pos);
         self.skip_hspace();
@@ -1041,97 +1245,97 @@ impl<'a> P<'a> {
             } else {
                 loop {
                     self.skip_hspace();
-                    match self.ident() {
-                        Some(n) => items.push(n),
-                        None => break,
-                    }
+                    let Some(original) = self.ident() else { break };
                     self.skip_hspace();
+                    let local = if self.keyword("as") {
+                        self.skip_hspace();
+                        let Some(alias) = self.ident() else {
+                            self.diag(Severity::Error, a, "expected an import name after `as`");
+                            return None;
+                        };
+                        self.skip_hspace();
+                        alias
+                    } else {
+                        original
+                    };
+                    items.push((original.into(), local.into()));
                     if self.peek() == Some(b',') {
                         self.pos += 1;
                     } else {
                         break;
                     }
                 }
+                if items.is_empty() {
+                    self.diag(Severity::Error, a, "expected import names or `*`");
+                    return None;
+                }
             }
         }
-        // Register names bound by the import so later `#name` parses as a
-        // variable. With `*` the names are unknown at parse time; the
-        // generic `#ident` -> Var fallback in hash_call covers them.
-        if all {
-        } else if items.is_empty() {
-            self.lets.push(spec_stem(&path));
-        } else {
-            self.lets.extend(items.iter().cloned());
-        }
-        flush(out, text);
-        out.push(Node::Expr(Expr::Import { path, items, all }));
+        Some(Expr::Import { path, items, all })
     }
 
     /// `#include "path"` — emits `#include("path")` with no parens in source.
-    fn parse_include(&mut self, a: usize, out: &mut Vec<Node>, text: &mut String) {
+    fn parse_include(&mut self, a: usize) -> Option<Expr> {
         self.skip_hspace();
         if self.peek() != Some(b'"') {
             self.diag(Severity::Error, a, "expected a string after `#include`");
-            self.skip_to_eol();
-            return;
+            return None;
         }
         let path = self.string(self.pos);
-        flush(out, text);
-        out.push(Node::Expr(Expr::Func {
+        Some(Expr::Func {
             name: "include".into(),
             args: vec![Arg {
                 name: None,
                 value: Value::Str(path),
             }],
             content: None,
-        }));
+        })
+    }
+
+    fn branch(&mut self) -> Option<Vec<Node>> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'[') => Some(self.content()),
+            Some(b'{') => Some(self.code()),
+            _ => {
+                self.diag(
+                    Severity::Error,
+                    self.pos,
+                    "expected a content or code block",
+                );
+                None
+            }
+        }
     }
 
     /// `#if cond [..] else if cond [..] else [..]`.
-    fn parse_if(&mut self, a: usize, out: &mut Vec<Node>, text: &mut String) {
+    fn parse_if(&mut self, a: usize) -> Option<Expr> {
         let mut arms = Vec::new();
         let mut els = None;
         loop {
-            let Some(c) = self.cmp() else {
-                self.diag(Severity::Error, a, "expected a condition after `#if`");
-                break;
-            };
-            self.skip_ws();
-            if self.peek() != Some(b'[') {
-                self.diag(Severity::Error, a, "expected `[` after `#if` condition");
-                break;
-            }
-            let bs = self.pos;
-            self.pos += 1;
-            arms.push((c, self.body(true, bs)));
+            arms.push((*self.cmp()?, self.branch()?));
             let save = self.pos;
             self.gap();
-            if self.ident().as_deref() != Some("else") {
+            if self.ident() != Some("else") {
                 self.pos = save;
                 break;
             }
             self.gap();
-            if self.ident().as_deref() == Some("if") {
-                continue;
+            if let Some(word) = self.ident() {
+                if word == "if" {
+                    continue;
+                }
+                self.diag(Severity::Error, a, "expected a block or `if` after `else`");
+                return None;
             }
-            self.skip_ws();
-            if self.peek() == Some(b'[') {
-                let bs = self.pos;
-                self.pos += 1;
-                els = Some(self.body(true, bs));
-            } else {
-                self.diag(Severity::Error, a, "expected `[` or `if` after `else`");
-            }
+            els = Some(self.branch()?);
             break;
         }
-        if !arms.is_empty() || els.is_some() {
-            flush(out, text);
-            out.push(Node::Expr(Expr::If { arms, els }));
-        }
+        Some(Expr::If { arms, els })
     }
 
     /// `#for x in expr [..]` / `#for (k, v) in expr [..]`.
-    fn parse_for(&mut self, a: usize, out: &mut Vec<Node>, text: &mut String) {
+    fn parse_for(&mut self, a: usize) -> Option<Expr> {
         self.skip_hspace();
         let mut vars = Vec::new();
         if self.peek() == Some(b'(') {
@@ -1139,7 +1343,7 @@ impl<'a> P<'a> {
             loop {
                 self.skip_ws();
                 if let Some(n) = self.ident() {
-                    vars.push(n);
+                    vars.push(n.into());
                 }
                 self.skip_ws();
                 match self.peek() {
@@ -1152,50 +1356,101 @@ impl<'a> P<'a> {
                 }
             }
         } else if let Some(n) = self.ident() {
-            vars.push(n);
+            vars.push(n.into());
         }
         if vars.is_empty() {
             self.diag(Severity::Error, a, "expected a variable after `#for`");
-            self.skip_to_eol();
-            return;
+            return None;
+        }
+        if vars.len() > 2 {
+            self.diag(
+                Severity::NotImplemented,
+                a,
+                "more than two loop bindings are not implemented",
+            );
+            return None;
         }
         self.skip_hspace();
-        if self.ident().as_deref() != Some("in") {
+        if self.ident() != Some("in") {
             self.diag(Severity::Error, a, "expected `in` in `#for`");
-            self.skip_to_eol();
-            return;
+            return None;
         }
-        let Some(iter) = self.rhs() else {
+        let Some(iter) = self.rhs(false) else {
             self.diag(Severity::Error, a, "expected an expression after `in`");
-            self.skip_to_eol();
-            return;
+            return None;
         };
-        self.skip_ws();
-        if self.peek() != Some(b'[') {
-            self.diag(Severity::Error, a, "expected `[` after `#for` expression");
-            self.skip_to_eol();
-            return;
-        }
-        let bs = self.pos;
-        self.pos += 1;
-        // Register loop vars before parsing the body so `#var` resolves.
-        self.lets.extend(vars.iter().cloned());
-        let body = self.body(true, bs);
-        flush(out, text);
-        out.push(Node::Expr(Expr::For { vars, iter, body }));
+        let body = self.branch()?;
+        Some(Expr::For {
+            vars,
+            iter: Box::new(iter),
+            body,
+        })
     }
 
-    /// A condition: `[not] rhs (cmp-op rhs)?`. Bare `#if x` desugars to
-    /// `x != none` (eval treats it as a truthiness test).
-    fn cmp(&mut self) -> Option<Cmp> {
-        self.skip_ws();
-        let save = self.pos;
-        let negated = self.ident().as_deref() == Some("not");
-        if !negated {
-            self.pos = save;
+    fn cmp(&mut self) -> Option<Box<Cmp>> {
+        let start = self.pos;
+        let before = self.diags.len();
+        let Some(value) = self.rhs(false) else {
+            self.diag(Severity::Error, start, "expected a condition after `if`");
+            return None;
+        };
+        if self.keyword("in") || self.keyword("not") {
+            self.diag(
+                Severity::NotImplemented,
+                start,
+                "membership tests are not implemented",
+            );
+            return None;
         }
-        let lhs = self.rhs()?;
+        // Do not apply a rule using a partially recovered condition.
+        (self.diags.len() == before).then(|| condition(value))
+    }
+
+    fn rhs(&mut self, multiline: bool) -> Option<Rhs> {
+        self.logical(multiline, true)
+    }
+
+    /// `and` binds more tightly than `or`. The recursive call parses
+    /// only a conjunction, so long boolean chains don't grow the stack.
+    fn logical(&mut self, multiline: bool, allow_or: bool) -> Option<Rhs> {
+        let mut lhs = self.comparison(multiline)?;
+        let mut ops = 0;
+        loop {
+            let op = if self.keyword("and") {
+                CmpOp::And
+            } else if allow_or && self.keyword("or") {
+                CmpOp::Or
+            } else {
+                return Some(lhs);
+            };
+            ops += 1;
+            if ops > MAX_DEPTH {
+                self.diag(Severity::Error, self.pos, "condition nested too deeply");
+                return None;
+            }
+            let rhs = if op == CmpOp::Or {
+                self.logical(multiline, false)?
+            } else {
+                self.comparison(multiline)?
+            };
+            lhs = Rhs::Condition(Box::new(Cmp {
+                lhs: Rhs::Condition(condition(lhs)),
+                op,
+                rhs: Rhs::Condition(condition(rhs)),
+                negated: false,
+            }));
+        }
+    }
+
+    /// `not` applies to a comparison or to a grouped condition.
+    fn comparison(&mut self, multiline: bool) -> Option<Rhs> {
         self.skip_ws();
+        let mut negated = false;
+        while self.keyword("not") {
+            negated = !negated;
+            self.skip_ws();
+        }
+        let lhs = self.binary(multiline, 0)?;
         let (op, adv) = match self.peek() {
             Some(b'=') if self.at(1) == Some(b'=') => (CmpOp::Eq, 2),
             Some(b'!') if self.at(1) == Some(b'=') => (CmpOp::Ne, 2),
@@ -1203,390 +1458,356 @@ impl<'a> P<'a> {
             Some(b'>') if self.at(1) == Some(b'=') => (CmpOp::Ge, 2),
             Some(b'<') => (CmpOp::Lt, 1),
             Some(b'>') => (CmpOp::Gt, 1),
-            _ => (CmpOp::Ne, 0),
+            _ if negated => {
+                let mut c = condition(lhs);
+                c.negated = !c.negated;
+                return Some(Rhs::Condition(c));
+            }
+            _ => return Some(lhs),
         };
         self.pos += adv;
-        let rhs = if adv > 0 {
-            self.rhs()?
-        } else {
-            Rhs::Lit(Value::None)
-        };
-        Some(Cmp {
+        Some(Rhs::Condition(Box::new(Cmp {
             lhs,
             op,
-            rhs,
+            rhs: self.binary(multiline, 0)?,
             negated,
-        })
+        })))
     }
 
-    /// Right-hand side: `mul-level` terms joined by `+`/`-`, folded left.
-    fn rhs(&mut self) -> Option<Rhs> {
-        let mut lhs = self.rhs_mul()?;
-        loop {
-            let save = self.pos;
-            self.skip_ws();
-            let op = match self.peek() {
-                Some(b'+') => ArithOp::Add,
-                Some(b'-') => ArithOp::Sub,
-                _ => {
-                    self.pos = save;
-                    break;
-                }
-            };
-            self.pos += 1;
-            self.skip_ws();
-            match self.rhs_mul() {
-                Some(r) => {
-                    lhs = Rhs::Bin {
-                        lhs: Box::new(lhs),
-                        op,
-                        rhs: Box::new(r),
-                    }
-                }
-                None => {
-                    self.pos = save;
-                    break;
-                }
-            }
-        }
-        Some(lhs)
-    }
-
-    /// `*`/`/` level of an rhs, folded left.
-    fn rhs_mul(&mut self) -> Option<Rhs> {
-        let mut lhs = self.rhs_term()?;
-        loop {
-            let save = self.pos;
-            self.skip_ws();
-            let op = match self.peek() {
-                Some(b'*') => ArithOp::Mul,
-                Some(b'/') if !matches!(self.at(1), Some(b'/') | Some(b'*')) => ArithOp::Div,
-                _ => {
-                    self.pos = save;
-                    break;
-                }
-            };
-            self.pos += 1;
-            self.skip_ws();
-            match self.rhs_term() {
-                Some(r) => {
-                    lhs = Rhs::Bin {
-                        lhs: Box::new(lhs),
-                        op,
-                        rhs: Box::new(r),
-                    }
-                }
-                None => {
-                    self.pos = save;
-                    break;
-                }
-            }
-        }
-        Some(lhs)
-    }
-
-    /// One operand: literal, `var`, `var.field`, `(...)`, or `[content]`.
-    fn rhs_term(&mut self) -> Option<Rhs> {
+    /// Only inside parentheses can a new line start with a continuation
+    /// operator. In particular, `#let x = 1` must not eat the next list.
+    fn binary(&mut self, multiline: bool, min_prec: u8) -> Option<Rhs> {
         self.skip_ws();
-        match self.peek()? {
-            b'(' => self.paren_value().map(Rhs::Lit),
-            b'"' => Some(Rhs::Lit(Value::Str(self.string(self.pos)))),
-            b'[' => {
-                let bs = self.pos;
-                self.pos += 1;
-                Some(Rhs::Lit(Value::Content(self.body(true, bs))))
+        let mut lhs = self.rhs_term()?;
+        let mut ops = 0;
+        loop {
+            if multiline {
+                self.skip_ws();
+            } else {
+                self.skip_inline_ws();
             }
+            let (op, prec) = match self.peek() {
+                Some(b'+') => (ArithOp::Add, 1),
+                Some(b'-') => (ArithOp::Sub, 1),
+                Some(b'*') => (ArithOp::Mul, 2),
+                Some(b'/') => (ArithOp::Div, 2),
+                _ => break,
+            };
+            if prec < min_prec {
+                break;
+            }
+            ops += 1;
+            if ops > MAX_DEPTH {
+                self.diag(Severity::Error, self.pos, "expression nested too deeply");
+                return None;
+            }
+            self.pos += 1;
+            let Some(rhs) = self.binary(multiline, prec + 1) else {
+                self.diag(Severity::Error, self.pos, "expected an operand");
+                return None;
+            };
+            lhs = Rhs::Bin {
+                lhs: Box::new(lhs),
+                op,
+                rhs: Box::new(rhs),
+            };
+        }
+        Some(lhs)
+    }
+
+    /// One operand, starting exactly at the cursor (also used after `#`).
+    fn rhs_term(&mut self) -> Option<Rhs> {
+        let value = match self.peek()? {
+            b'(' => self.paren_value(),
+            b'"' => Some(Rhs::Lit(Value::Str(self.string(self.pos)))),
+            b'[' => Some(Rhs::Lit(Value::Content(self.content()))),
+            b'{' => Some(Rhs::Code(self.code())),
             c if c.is_ascii_digit()
                 || (matches!(c, b'-' | b'+')
-                    && self.at(1).map_or(false, |d| d.is_ascii_digit()))
-                || (c == b'.' && self.at(1).map_or(false, |d| d.is_ascii_digit())) =>
+                    && (self.at(1).is_some_and(|d| d.is_ascii_digit())
+                        || (self.at(1) == Some(b'.')
+                            && self.at(2).is_some_and(|d| d.is_ascii_digit()))))
+                || (c == b'.' && self.at(1).is_some_and(|d| d.is_ascii_digit())) =>
             {
                 self.number().map(Rhs::Lit)
             }
-            c if is_ident_start(c) => {
-                let n = self.ident().unwrap();
-                let mut r = match n.as_str() {
-                    "true" => Rhs::Lit(Value::Bool(true)),
-                    "false" => Rhs::Lit(Value::Bool(false)),
+            _ => {
+                let name = self.dotted()?;
+                Some(match name {
+                    "and" | "or" | "not" => return None,
+                    _ if matches!(self.peek(), Some(b'(' | b'[')) => Rhs::Call {
+                        name: name.into(),
+                        args: self.call_args(false).0,
+                    },
+                    n @ ("true" | "false") => Rhs::Lit(Value::Bool(n == "true")),
                     "none" | "auto" => Rhs::Lit(Value::None),
-                    _ => Rhs::Var(n),
-                };
-                while self.peek() == Some(b'.') && self.at(1).map_or(false, is_ident_start) {
-                    self.pos += 1;
-                    let f = self.ident().unwrap();
-                    r = Rhs::Field {
-                        base: Box::new(r),
-                        name: f,
-                    };
-                }
-                Some(r)
+                    n => Rhs::Var(n.into()),
+                })
             }
-            _ => None,
-        }
+        }?;
+        self.methods(value)
     }
 
-    /// Does an rhs operand start here?
-    fn rhs_starts(&self) -> bool {
-        match self.peek() {
-            Some(b'"') | Some(b'(') | Some(b'[') => true,
-            Some(c) if c.is_ascii_digit() || is_ident_start(c) => true,
-            Some(b'-') | Some(b'+') => self.at(1).map_or(false, |d| d.is_ascii_digit()),
-            Some(b'.') => self.at(1).map_or(false, |d| d.is_ascii_digit()),
-            _ => false,
-        }
+    fn starts_field(&self) -> bool {
+        self.peek() == Some(b'.')
+            && self.src[self.pos + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c == '_' || c.is_alphabetic())
     }
 
-    /// `+` `-` `*` `/` — but `/` must not start a `//` or `/*` comment.
-    fn arith_op(&mut self) -> Option<ArithOp> {
-        let op = match self.peek()? {
-            b'+' => ArithOp::Add,
-            b'-' => ArithOp::Sub,
-            b'*' => ArithOp::Mul,
-            b'/' if !matches!(self.at(1), Some(b'/') | Some(b'*')) => ArithOp::Div,
-            _ => return None,
-        };
-        self.pos += 1;
-        Some(op)
+    /// A dotted name is a single variable or callee. A method after a
+    /// call or group instead needs the preceding value as its receiver.
+    fn methods(&mut self, mut receiver: Rhs) -> Option<Rhs> {
+        let mut count = 0;
+        while self.starts_field() {
+            count += 1;
+            if count > MAX_DEPTH {
+                self.diag(Severity::Error, self.pos, "method calls nested too deeply");
+                return None;
+            }
+            let start = self.pos;
+            self.pos += 1;
+            let name = self.ident()?;
+            if !matches!(self.peek(), Some(b'(' | b'[')) {
+                self.diag(
+                    Severity::NotImplemented,
+                    start,
+                    "field access after an expression is not implemented",
+                );
+                return None;
+            }
+            receiver = Rhs::Method {
+                receiver: Box::new(receiver),
+                name: name.into(),
+                args: self.call_args(false).0,
+            };
+        }
+        Some(receiver)
     }
 
     /// `( a, b, ... )` literal: dict if any item is `name: value`, array
     /// if >1 items or a trailing comma, otherwise a plain group.
-    fn paren_value(&mut self) -> Option<Value> {
-        self.pos += 1;
-        self.depth += 1;
-        let v = self.paren_inner();
-        self.depth -= 1;
-        v
-    }
-
-    fn paren_inner(&mut self) -> Option<Value> {
-        if self.depth > 250 {
-            self.diag(Severity::Error, self.pos, "expression nested too deeply");
-            self.skip_balanced(b'(', b')');
-            return None;
-        }
-        let mut items: Vec<Arg> = Vec::new();
-        let mut trailing = false;
-        loop {
-            self.skip_ws();
-            match self.peek() {
-                None => {
-                    self.diag(Severity::Error, self.pos, "unclosed `(`");
-                    return None;
-                }
-                Some(b')') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => {}
-            }
-            let mut name = None;
-            let save = self.pos;
-            if let Some(n) = self.ident() {
-                self.skip_hspace();
-                if self.peek() == Some(b':') {
-                    self.pos += 1;
-                    name = Some(n);
-                } else {
-                    self.pos = save;
-                }
-            }
-            match self.value() {
-                Some(v) => items.push(Arg { name, value: v }),
-                None => {
-                    self.diag(Severity::Error, self.pos, "expected a value");
-                    self.recover_arg();
-                }
-            }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                    let s2 = self.pos;
-                    self.skip_ws();
-                    if self.peek() == Some(b')') {
-                        self.pos += 1;
-                        trailing = true;
-                        break;
-                    }
-                    self.pos = s2;
-                }
-                Some(b')') | None => {}
-                _ => {
-                    self.diag(Severity::Error, self.pos, "expected `,` or `)`");
-                    self.recover_arg();
-                }
-            }
-        }
+    fn paren_value(&mut self) -> Option<Rhs> {
+        let (mut items, trailing) = self.args(Args::Group);
         if items.iter().any(|a| a.name.is_some()) {
             let mut ps = Vec::new();
             for a in items {
                 match a.name {
                     Some(k) => ps.push((k, a.value)),
-                    None => self.diag(
-                        Severity::Warning,
-                        self.pos,
-                        "positional item ignored in dict literal",
-                    ),
+                    None => {
+                        self.diag(Severity::Error, self.pos, "positional item in dictionary");
+                        return None;
+                    }
                 }
             }
-            Some(Value::Dict(ps))
+            Some(Rhs::Lit(Value::Dict(ps)))
         } else if items.len() == 1 && !trailing {
-            Some(items.pop().unwrap().value)
+            Some(match items.pop().unwrap().value {
+                Value::Expr(r) => *r,
+                literal => Rhs::Lit(literal),
+            })
         } else {
-            Some(Value::Array(items.into_iter().map(|a| a.value).collect()))
+            Some(Rhs::Lit(Value::Array(
+                items.into_iter().map(|a| a.value).collect(),
+            )))
         }
     }
 
-    /// Remainder of an unrecognized `#foo` construct: trailing string /
-    /// `(...)` / `[...]` operands, or a `#show: ...`-style rest of line.
-    fn skip_tail(&mut self) {
-        loop {
-            self.skip_hspace();
-            match self.peek() {
-                Some(b'"') => {
-                    self.string(self.pos);
-                }
-                Some(b'(') => {
-                    self.pos += 1;
-                    self.skip_balanced(b'(', b')');
-                }
-                Some(b'[') => {
-                    self.pos += 1;
-                    self.skip_balanced(b'[', b']');
-                }
-                Some(b':') => {
-                    self.skip_to_eol();
-                    return;
-                }
-                _ => return,
-            }
-        }
-    }
-
-    fn parse_let(&mut self, a: usize, out: &mut Vec<Node>, text: &mut String) {
+    fn parse_let(&mut self, a: usize) -> Option<Expr> {
         self.skip_hspace();
         let Some(name) = self.ident() else {
             self.diag(Severity::Error, a, "expected a name after `#let`");
-            self.skip_to_eol();
-            return;
+            return None;
         };
+        let params = (self.peek() == Some(b'(')).then(|| self.args(Args::Params).0);
         self.skip_hspace();
-        if self.peek() == Some(b'(') {
-            // `#let f(..) = ..` — function definitions are out of scope.
-            self.pos += 1;
-            self.skip_balanced(b'(', b')');
-            self.skip_hspace();
-            if self.peek() == Some(b'=') {
-                self.pos += 1;
-                self.skip_hspace();
-            }
-            match self.peek() {
-                Some(b'[') => {
-                    self.pos += 1;
-                    self.skip_balanced(b'[', b']');
-                }
-                Some(b'(') => {
-                    self.pos += 1;
-                    self.skip_balanced(b'(', b')');
-                }
-                Some(b'"') => {
-                    self.string(self.pos);
-                }
-                _ => self.skip_to_eol(),
-            }
-            self.diag(
-                Severity::NotImplemented,
-                a,
-                "#let function definitions are not implemented",
-            );
-            return;
-        }
         if self.peek() != Some(b'=') {
             self.diag(Severity::Error, a, "expected `=` in `#let`");
-            self.skip_to_eol();
-            return;
+            return None;
         }
         self.pos += 1;
-        match self.rhs() {
-            Some(v) => {
-                self.lets.push(name.clone());
-                flush(out, text);
-                out.push(Node::Expr(Expr::Let { name, value: v }));
-                // A trailing `(..)` is a function call — not implemented.
-                let save = self.pos;
-                self.skip_hspace();
-                if self.peek() == Some(b'(') {
-                    self.pos += 1;
-                    self.skip_balanced(b'(', b')');
+        let Some(value) = self.rhs(false) else {
+            self.diag(Severity::Error, a, "expected a value in `#let`");
+            return None;
+        };
+        Some(match params {
+            Some(params) => Expr::Function {
+                name: name.into(),
+                params,
+                body: Box::new(value),
+            },
+            None => Expr::Let {
+                name: name.into(),
+                value,
+            },
+        })
+    }
+
+    fn parse_set(&mut self, a: usize) -> Option<Expr> {
+        self.skip_hspace();
+        let Some(target) = self.dotted() else {
+            self.diag(Severity::Error, a, "expected a target after `#set`");
+            return None;
+        };
+        self.skip_hspace();
+        if self.peek() != Some(b'(') {
+            self.diag(Severity::Error, a, "expected `(..)` after `#set` target");
+            return None;
+        }
+        let args = self.args(Args::Call).0;
+        self.skip_inline_ws();
+        let condition = if self.keyword("if") {
+            Some(self.cmp()?)
+        } else {
+            None
+        };
+        Some(Expr::Set {
+            target: target.into(),
+            args,
+            condition,
+        })
+    }
+
+    fn parse_show(&mut self, a: usize) -> Option<Expr> {
+        self.skip_hspace();
+        let mut selector = self.dotted();
+        let mut level = None;
+        if selector == Some("heading.where") && self.peek() == Some(b'(') {
+            let before = self.diags.len();
+            let args = self.args(Args::Call).0;
+            if self.diags.len() != before {
+                return None;
+            }
+            match args.as_slice() {
+                [Arg {
+                    name: Some(k),
+                    value: Value::Int(n),
+                }] if k == "level" && (1..=255).contains(n) => {
+                    selector = Some("heading");
+                    level = Some(*n as u8);
+                }
+                _ => {
                     self.diag(
                         Severity::NotImplemented,
                         a,
-                        "function calls in `#let` are not implemented",
+                        "expected `heading.where(level: <positive integer>)`",
                     );
-                } else {
-                    self.pos = save;
+                    return None;
                 }
             }
-            None => {
-                self.diag(Severity::Error, a, "expected a value in `#let`");
-                self.skip_to_eol();
-            }
         }
-    }
-
-    fn parse_set(&mut self, a: usize, out: &mut Vec<Node>, text: &mut String) {
         self.skip_hspace();
-        let Some(target) = self.ident() else {
-            self.diag(Severity::Error, a, "expected a target after `#set`");
-            self.skip_to_eol();
-            return;
-        };
-        self.skip_hspace();
-        let args = if self.peek() == Some(b'(') {
-            self.args()
-        } else {
-            self.diag(Severity::Error, a, "expected `(..)` after `#set` target");
-            Vec::new()
-        };
-        flush(out, text);
-        out.push(Node::Expr(Expr::Set { target, args }));
-    }
-
-    fn ident(&mut self) -> Option<String> {
-        if !self.peek().map_or(false, is_ident_start) {
+        if self.peek() != Some(b':') {
+            self.diag(
+                Severity::NotImplemented,
+                a,
+                "expected a simple `#show` selector followed by `:`",
+            );
             return None;
         }
-        let s = self.pos;
-        while self.peek().map_or(false, is_ident_cont) {
-            self.pos += 1;
-        }
-        Some(self.src[s..self.pos].to_string())
-    }
-
-    /// `( arg, name: arg, ... )` — consumes the `(` and `)`.
-    fn args(&mut self) -> Vec<Arg> {
         self.pos += 1;
-        self.depth += 1;
-        let args = self.arg_list();
-        self.depth -= 1;
-        args
+        self.skip_ws();
+        let Some(name) = self.dotted() else {
+            self.diag(Severity::NotImplemented, a, "unsupported `#show` transform");
+            return None;
+        };
+        self.skip_hspace();
+        let transform = if name == "set" {
+            self.parse_set(a)?
+        } else if !name.contains('.') && self.bytes[self.pos..].starts_with(b"=>") {
+            self.pos += 2;
+            let Some(body) = self.rhs(false) else {
+                self.diag(Severity::Error, a, "expected a transform body after `=>`");
+                return None;
+            };
+            Expr::Function {
+                name: String::new(),
+                params: vec![Arg {
+                    name: None,
+                    value: Value::Str(name.into()),
+                }],
+                body: Box::new(body),
+            }
+        } else if name.ends_with(".with") && self.peek() == Some(b'(') {
+            Expr::Func {
+                name: name.into(),
+                args: self.args(Args::Call).0,
+                content: None,
+            }
+        } else {
+            Expr::Var { name: name.into() }
+        };
+        Some(Expr::Show {
+            selector: selector.map(String::from),
+            level,
+            transform: Box::new(transform),
+        })
     }
 
-    /// Arg list body after `(` is consumed. Nested `(x: v, ...)` groups
-    /// become `Value::Dict`/`Value::Array` via `paren_value`.
-    fn arg_list(&mut self) -> Vec<Arg> {
-        if self.depth > 250 {
-            self.diag(Severity::Error, self.pos, "arguments nested too deeply");
-            self.skip_balanced(b'(', b')');
-            return Vec::new();
+    /// Match whole keywords only: `notable` is not `not able`.
+    fn keyword(&mut self, word: &str) -> bool {
+        let start = self.pos;
+        if self.src[start..].starts_with(word) && self.ident() == Some(word) {
+            true
+        } else {
+            self.pos = start;
+            false
         }
+    }
+
+    fn ident(&mut self) -> Option<&'a str> {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c == b'_'
+                || c.is_ascii_alphabetic()
+                || (self.pos > start && (c == b'-' || c.is_ascii_digit()))
+            {
+                self.pos += 1;
+            } else if !c.is_ascii() {
+                let ch = self.src[self.pos..].chars().next().unwrap();
+                if !ch.is_alphabetic() && !(self.pos > start && ch.is_numeric()) {
+                    break;
+                }
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        (self.pos > start).then(|| &self.src[start..self.pos])
+    }
+
+    fn dotted(&mut self) -> Option<&'a str> {
+        let start = self.pos;
+        self.ident()?;
+        while self.peek() == Some(b'.') {
+            self.pos += 1;
+            if self.ident().is_none() {
+                self.pos -= 1; // punctuation, not a field
+                break;
+            }
+        }
+        Some(&self.src[start..self.pos])
+    }
+
+    /// Calls, function parameters and parenthesized values share the same
+    /// comma syntax. A trailing comma distinguishes `(x,)` from `(x)`.
+    fn args(&mut self, kind: Args) -> (Vec<Arg>, bool) {
+        let open = self.pos;
+        self.pos += 1;
+        if self.depth >= MAX_DEPTH {
+            self.diag(Severity::Error, open, "arguments nested too deeply");
+            self.skip_balanced(b'(', b')');
+            return (Vec::new(), false);
+        }
+        self.depth += 1;
         let mut args = Vec::new();
+        let mut trailing = false;
         loop {
             self.skip_ws();
             match self.peek() {
-                None => {
-                    self.diag(Severity::Error, self.pos, "unclosed `(`");
+                None | Some(b']' | b'}' | b';') => {
+                    self.diag(Severity::Error, open, "unclosed `(`");
                     break;
                 }
                 Some(b')') => {
@@ -1595,65 +1816,120 @@ impl<'a> P<'a> {
                 }
                 _ => {}
             }
-            let mut name = None;
-            let save = self.pos;
-            if let Some(n) = self.ident() {
-                self.skip_hspace();
-                if self.peek() == Some(b':') {
-                    self.pos += 1;
-                    name = Some(n);
-                } else {
-                    self.pos = save;
-                }
-            }
+            let start = self.pos;
+            let arg = self.arg(kind);
             self.skip_ws();
-            if let Some(v) = self.value() {
-                args.push(Arg { name, value: v });
-            } else {
-                self.diag(Severity::Error, self.pos, "expected a value");
-                self.recover_arg();
-            }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b')') | None => {}
+            match arg {
+                Some(arg) if matches!(self.peek(), Some(b',' | b')')) => args.push(arg),
                 _ => {
-                    self.diag(Severity::Error, self.pos, "expected `,` or `)`");
-                    self.recover_arg();
+                    if self.bytes[self.pos..].starts_with(b"=>") {
+                        self.diag(
+                            Severity::NotImplemented,
+                            start,
+                            "only single-parameter closures in call arguments are supported",
+                        );
+                    } else if kind == Args::Group && self.bytes[start..].starts_with(b"..") {
+                        self.diag(
+                            Severity::NotImplemented,
+                            start,
+                            "spreads in collections are not implemented",
+                        );
+                    } else {
+                        self.diag(
+                            Severity::Error,
+                            start,
+                            "expected an argument followed by `,` or `)`",
+                        );
+                    }
+                    self.recover_until(b",)]};");
                 }
+            }
+            trailing = self.peek() == Some(b',');
+            if trailing {
+                self.pos += 1;
             }
         }
-        args
+        self.depth -= 1;
+        (args, trailing)
     }
 
-    /// After a bad arg, skip to `,` or `)` at this depth.
-    fn recover_arg(&mut self) {
-        let mut d = 0i32;
+    fn arg(&mut self, kind: Args) -> Option<Arg> {
+        let start = self.pos;
+        let mut name = None;
+        if self.bytes[start..].starts_with(b"..") {
+            if kind == Args::Group {
+                return None;
+            }
+            self.pos += 2;
+            self.skip_ws();
+            name = Some("..".into());
+            if kind == Args::Params {
+                return Some(Arg {
+                    name,
+                    value: Value::Str(self.ident()?.into()),
+                });
+            }
+        } else if let Some(n) = self.ident() {
+            self.skip_hspace();
+            if self.peek() == Some(b':') {
+                self.pos += 1;
+                name = Some(n.into());
+            } else if kind == Args::Params {
+                return Some(Arg {
+                    name: None,
+                    value: Value::Str(n.into()),
+                });
+            } else {
+                self.pos = start;
+            }
+        } else if kind == Args::Params {
+            return None;
+        }
+        let mut value = self.rhs(true)?;
+        if kind == Args::Call && self.bytes[self.pos..].starts_with(b"=>") {
+            let Rhs::Var(param) = value else { return None };
+            if param.contains('.') {
+                return None;
+            }
+            self.pos += 2;
+            value = Rhs::Lambda {
+                param,
+                body: Box::new(self.rhs(true)?),
+            };
+        }
+        Some(Arg {
+            name,
+            value: rhs_value(value),
+        })
+    }
+
+    fn recover_statement(&mut self) {
+        self.recover_until(b";\n]}");
+        if self.peek() == Some(b';') {
+            self.pos += 1;
+        }
+    }
+
+    /// Resume at a delimiter in the current scope, not inside a string or
+    /// nested argument. Callers handle (and make progress past) the delimiter.
+    fn recover_until(&mut self, stops: &[u8]) {
         while let Some(c) = self.peek() {
             match c {
-                b'(' | b'[' => d += 1,
-                b')' | b']' => {
-                    if d == 0 {
-                        return;
-                    }
-                    d -= 1;
-                }
-                b',' if d == 0 => return,
-                b'"' => {
+                c if stops.contains(&c) => break,
+                b'(' | b'[' | b'{' => {
                     self.pos += 1;
-                    while let Some(c) = self.peek() {
-                        self.pos += 1;
-                        if c == b'"' || c == b'\n' {
-                            break;
-                        }
-                    }
-                    continue;
+                    let close = match c {
+                        b'(' => b')',
+                        b'[' => b']',
+                        _ => b'}',
+                    };
+                    self.skip_balanced(c, close);
                 }
-                _ => {}
+                b'"' => {
+                    self.string(self.pos);
+                }
+                _ => self.adv(),
             }
-            self.pos += 1;
         }
     }
 
@@ -1682,39 +1958,6 @@ impl<'a> P<'a> {
                 continue;
             }
             self.pos += 1;
-        }
-    }
-
-    /// A literal value: string, number/length, bool/none/auto, `[content]`,
-    /// a `(...)` array/dict/group, or a bare identifier (stored as
-    /// `Value::Str`, e.g. `center`).
-    fn value(&mut self) -> Option<Value> {
-        self.skip_ws();
-        match self.peek()? {
-            b'"' => Some(Value::Str(self.string(self.pos))),
-            b'(' => self.paren_value(),
-            b'[' => {
-                let bs = self.pos;
-                self.pos += 1;
-                Some(Value::Content(self.body(true, bs)))
-            }
-            c if c.is_ascii_digit()
-                || (matches!(c, b'-' | b'+')
-                    && self.at(1).map_or(false, |d| d.is_ascii_digit()))
-                || (c == b'.' && self.at(1).map_or(false, |d| d.is_ascii_digit())) =>
-            {
-                self.number()
-            }
-            c if is_ident_start(c) => {
-                let n = self.ident().unwrap();
-                Some(match n.as_str() {
-                    "true" => Value::Bool(true),
-                    "false" => Value::Bool(false),
-                    "none" | "auto" => Value::None,
-                    _ => Value::Str(n),
-                })
-            }
-            _ => None,
         }
     }
 
@@ -1747,11 +1990,12 @@ impl<'a> P<'a> {
                             s.push('\r');
                             self.pos += 1;
                         }
-                        Some(_) => {
-                            let ch = self.src[self.pos..].chars().next().unwrap();
-                            s.push(ch);
-                            self.pos += ch.len_utf8();
+                        Some(b'u') if self.at(1) == Some(b'{') => s.push(self.unicode_escape()),
+                        Some(c @ (b'\\' | b'"')) => {
+                            s.push(c as char);
+                            self.pos += 1;
                         }
+                        Some(_) => s.push('\\'), // unknown escapes keep the slash
                         None => {
                             self.diag(Severity::Error, a, "unclosed string");
                             break;
@@ -1768,7 +2012,7 @@ impl<'a> P<'a> {
         s
     }
 
-    /// Number with optional fraction and length unit (pt/mm/cm/in/em).
+    /// Number with optional length, fraction or ratio suffix.
     fn number(&mut self) -> Option<Value> {
         let a = self.pos;
         if matches!(self.peek(), Some(b'-') | Some(b'+')) {
@@ -1786,6 +2030,10 @@ impl<'a> P<'a> {
             }
         }
         let v: f64 = self.src[a..self.pos].parse().ok()?;
+        if self.peek() == Some(b'%') {
+            self.pos += 1;
+            return Some(Value::Percent(v / 100.0));
+        }
         let us = self.pos;
         while self.peek().map_or(false, |c| c.is_ascii_alphabetic()) {
             self.pos += 1;
@@ -1805,9 +2053,7 @@ impl<'a> P<'a> {
             "mm" => Value::Length(Length::Pt(v * 2.83465)),
             "cm" => Value::Length(Length::Pt(v * 28.3465)),
             "in" => Value::Length(Length::Pt(v * 72.0)),
-            // `1fr` column fractions — no Value variant exists, so they
-            // are encoded as strings and recognized by table/grid eval.
-            "fr" => Value::Str(format!("{v}fr")),
+            "fr" => Value::Fraction(v),
             _ => {
                 self.diag(Severity::Warning, us, format!("unknown unit `{unit}`"));
                 plain()
@@ -1840,17 +2086,22 @@ mod tests {
                     bytes.contains(&b),
                     "contains {b} at {pos}"
                 );
-                let expect = bytes.iter().all(|&c| PLAIN[c as usize] != 0);
-                assert_eq!(chunk_all_plain(w), expect, "plain {bytes:?}");
+                let expect = bytes
+                    .iter()
+                    .take_while(|&&c| PLAIN[c as usize] != 0)
+                    .count();
+                assert_eq!(plain_end(&bytes, 0), expect, "plain {bytes:?}");
             }
         }
         // Two varying bytes, the shape a real chunk has.
         for a in (0..=255u8).step_by(3) {
             for b in (0..=255u8).step_by(5) {
                 let bytes = [a, b, b' ', b'.', b'e', b',', b'z', b'0'];
-                let w = u64::from_le_bytes(bytes);
-                let expect = bytes.iter().all(|&c| PLAIN[c as usize] != 0);
-                assert_eq!(chunk_all_plain(w), expect, "pair {bytes:?}");
+                let expect = bytes
+                    .iter()
+                    .take_while(|&&c| PLAIN[c as usize] != 0)
+                    .count();
+                assert_eq!(plain_end(&bytes, 0), expect, "pair {bytes:?}");
             }
         }
     }
@@ -1918,13 +2169,116 @@ mod tests {
                 },
             ]
         );
-        // continuation line and indented marker inside an item
+        let (n, d) = parse("  - a\n    cont\n  - b");
+        assert!(d.is_empty(), "{d:?}");
         assert_eq!(
-            nodes("- a\n  cont\n  - b\n- c"),
+            n,
             vec![Node::List {
                 ordered: false,
-                items: vec![vec![t("a cont - b")], vec![t("c")]],
+                items: vec![vec![t("a cont")], vec![t("b")]],
             }]
+        );
+    }
+
+    #[test]
+    fn indented_lists_belong_to_the_preceding_item() {
+        let (n, d) = parse("- a\n  cont\n  - b\n    + c\n    + d\n  - e\n- f\n== End");
+        assert!(d.is_empty(), "{d:?}");
+        let inner = Node::List {
+            ordered: true,
+            items: vec![vec![t("c")], vec![t("d")]],
+        };
+        let nested = Node::List {
+            ordered: false,
+            items: vec![vec![t("b"), inner], vec![t("e")]],
+        };
+        assert_eq!(
+            n,
+            vec![
+                Node::List {
+                    ordered: false,
+                    items: vec![vec![t("a cont"), nested], vec![t("f")]],
+                },
+                Node::Heading {
+                    level: 2,
+                    body: vec![t("End")]
+                },
+            ]
+        );
+        let (n, d) = parse("#[+ a\n  - b] next");
+        assert!(d.is_empty(), "{d:?}");
+        let Node::Expr(Expr::Lit(Value::Content(body))) = &n[0] else {
+            panic!()
+        };
+        assert!(matches!(&body[0], Node::List { ordered: true, items }
+            if matches!(items[0].last(), Some(Node::List { ordered: false, .. }))));
+        assert_eq!(n[1], t(" next"));
+    }
+
+    #[test]
+    fn unsupported_nested_lists_report_the_marker_and_recover() {
+        for marker in ["3.", "10)", "/"] {
+            let src = format!("- a\n  cont\n  {marker} b\n- c");
+            let (n, d) = parse(&src);
+            assert_eq!(d.len(), 1, "{d:?}");
+            assert_eq!(d[0].severity, Severity::NotImplemented);
+            assert!(d[0].message.contains("nested lists"));
+            let span = d[0].span.unwrap();
+            assert_eq!(&src[span.start..span.end], marker);
+            assert_eq!(
+                n,
+                vec![Node::List {
+                    ordered: false,
+                    items: vec![vec![t("a cont b")], vec![t("c")]],
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn english_smart_quotes() {
+        assert_eq!(
+            nodes(r#""Work" and 'don't' aren't 5'6"."#),
+            vec![t("“Work” and ‘don’t’ aren’t 5′6″.")]
+        );
+        assert_eq!(nodes(r#""He said 'go'...""#), vec![t("“He said ‘go’…”")]);
+        assert_eq!(
+            nodes(r#""*Work*""#),
+            vec![t("“"), Node::Strong(vec![t("Work")]), t("”")]
+        );
+        assert_eq!(
+            nodes(r#"*"Work"---now...*"#),
+            vec![Node::Strong(vec![t("“Work”—now…")])]
+        );
+        assert_eq!(
+            nodes("\"unclosed\n\n\"Next\""),
+            vec![t("“unclosed"), Node::Parbreak, t("“Next”")]
+        );
+    }
+
+    #[test]
+    fn shorthands_only_in_markup() {
+        assert_eq!(
+            nodes("A~B -- C --- D ... ---- .... a-b 1.2 a-?b"),
+            vec![t("A\u{a0}B – C — D … —- …. a-b 1.2 a\u{ad}b")]
+        );
+        assert_eq!(nodes(r#"\"\'\~ \-- \..."#), vec![t("\"'~ -- ...")]);
+        assert_eq!(
+            nodes(r#"`"x"~--...`"#),
+            vec![Node::Raw {
+                text: "\"x\"~--...".into(),
+                block: false
+            }]
+        );
+        assert_eq!(
+            nodes(r#"#"'x'~--...""#),
+            vec![Node::Expr(Expr::Lit(Value::Str("'x'~--...".into())))]
+        );
+        assert_eq!(
+            nodes(r#"#["x"~--...]"#),
+            vec![Node::Expr(Expr::Lit(Value::Content(vec![t(
+                "“x”\u{a0}–…"
+            )])))]
         );
     }
 
@@ -1942,6 +2296,34 @@ mod tests {
         assert_eq!(nodes("\\* \\` \\# \\\\ \\/"), vec![t("* ` # \\ /")]);
         assert_eq!(nodes("a\\ b"), vec![t("a"), Node::LineBreak, t("b")]);
         assert_eq!(nodes("a\\\nb"), vec![t("a"), Node::LineBreak, t("b")]);
+        assert_eq!(nodes(r"A\u{2192}B\é"), vec![t("A→Bé")]);
+        assert_eq!(
+            nodes(r#"#"\u{1f600}\q""#),
+            vec![Node::Expr(Expr::Lit(Value::Str("😀\\q".into())))]
+        );
+        assert_eq!(parse(r"\u{d800}").1[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn literal_links_are_not_comments() {
+        let url = "https://example.org/a_b(x)/~a--b...c'd?q=OK#top";
+        let (nodes, diags) = parse(&format!("See ({url}). // comment\nNext"));
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(
+            nodes,
+            vec![
+                t("See ("),
+                Node::Expr(Expr::Func {
+                    name: "link".into(),
+                    args: vec![Arg {
+                        name: None,
+                        value: Value::Str(url.into())
+                    }],
+                    content: None,
+                }),
+                t("). Next"),
+            ]
+        );
     }
 
     #[test]
@@ -1986,6 +2368,7 @@ mod tests {
             n,
             vec![Node::Expr(Expr::Set {
                 target: "page".into(),
+                condition: None,
                 args: vec![
                     Arg {
                         name: Some("paper".into()),
@@ -2006,7 +2389,6 @@ mod tests {
                     name: "x".into(),
                     value: Rhs::Lit(Value::Str("hi".into())),
                 }),
-                t(" "),
                 Node::Expr(Expr::Var { name: "x".into() }),
             ]
         );
@@ -2041,7 +2423,7 @@ mod tests {
                 name: "align".into(),
                 args: vec![Arg {
                     name: None,
-                    value: Value::Str("center".into())
+                    value: Value::Expr(Box::new(Rhs::Var("center".into())))
                 }],
                 content: Some(vec![t("x")]),
             })]
@@ -2088,10 +2470,14 @@ mod tests {
             })]
         );
         assert_eq!(
-            nodes("#import \"lib.typ\": a, b"),
+            nodes("#import \"lib.typ\": a as alpha, b, c as delta"),
             vec![Node::Expr(Expr::Import {
                 path: "lib.typ".into(),
-                items: vec!["a".into(), "b".into()],
+                items: vec![
+                    ("a".into(), "alpha".into()),
+                    ("b".into(), "b".into()),
+                    ("c".into(), "delta".into())
+                ],
                 all: false,
             })]
         );
@@ -2107,7 +2493,7 @@ mod tests {
             nodes("#import \"@preview/cetz:0.3.1\": canvas"),
             vec![Node::Expr(Expr::Import {
                 path: "@preview/cetz:0.3.1".into(),
-                items: vec!["canvas".into()],
+                items: vec![("canvas".into(), "canvas".into())],
                 all: false,
             })]
         );
@@ -2126,7 +2512,6 @@ mod tests {
 
     #[test]
     fn ifs() {
-        // bare `#if x` desugars to `x != none`
         let (n, d) = parse("#if x [yes]");
         assert!(d.is_empty());
         assert_eq!(
@@ -2135,7 +2520,7 @@ mod tests {
                 arms: vec![(
                     Cmp {
                         lhs: Rhs::Var("x".into()),
-                        op: CmpOp::Ne,
+                        op: CmpOp::Truthy,
                         rhs: Rhs::Lit(Value::None),
                         negated: false,
                     },
@@ -2173,6 +2558,51 @@ mod tests {
     }
 
     #[test]
+    fn conditional_rules_and_boolean_precedence() {
+        let (n, d) = parse(
+            "#if notable or n + 2 >= 3 and not url != none [yes]\n#set text(size: 10pt) if not (a or b) and c\n- next",
+        );
+        assert!(d.is_empty(), "{d:?}");
+        let Node::Expr(Expr::If { arms, .. }) = &n[0] else {
+            panic!("{n:?}")
+        };
+        let c = &arms[0].0;
+        assert_eq!(c.op, CmpOp::Or);
+        let (Rhs::Condition(a), Rhs::Condition(b)) = (&c.lhs, &c.rhs) else {
+            panic!()
+        };
+        assert_eq!(a.op, CmpOp::Truthy);
+        assert_eq!(a.lhs, Rhs::Var("notable".into()));
+        assert_eq!(b.op, CmpOp::And);
+        let (Rhs::Condition(l), Rhs::Condition(r)) = (&b.lhs, &b.rhs) else {
+            panic!()
+        };
+        assert_eq!(l.op, CmpOp::Ge);
+        assert!(matches!(
+            l.lhs,
+            Rhs::Bin {
+                op: ArithOp::Add,
+                ..
+            }
+        ));
+        assert_eq!(r.op, CmpOp::Ne);
+        assert!(r.negated);
+        assert_eq!(r.rhs, Rhs::Lit(Value::None));
+
+        assert_eq!(n[1], t(" "));
+        let Node::Expr(Expr::Set {
+            condition: Some(c), ..
+        }) = &n[2]
+        else {
+            panic!("{n:?}")
+        };
+        assert_eq!(c.op, CmpOp::And);
+        assert!(matches!(&c.lhs, Rhs::Condition(l) if l.negated && l.op == CmpOp::Or));
+        assert!(matches!(&c.rhs, Rhs::Condition(r) if r.op == CmpOp::Truthy));
+        assert!(matches!(n[3], Node::List { .. }));
+    }
+
+    #[test]
     fn fors() {
         let (n, d) = parse("#for x in xs [#x]");
         assert!(d.is_empty(), "{d:?}");
@@ -2180,7 +2610,7 @@ mod tests {
             panic!("{n:?}")
         };
         assert_eq!(vars, &["x"]);
-        assert_eq!(*iter, Rhs::Var("xs".into()));
+        assert_eq!(**iter, Rhs::Var("xs".into()));
         assert_eq!(*body, vec![Node::Expr(Expr::Var { name: "x".into() })]);
 
         let (n, d) = parse("#for (k, v) in dict [#k = #v]");
@@ -2197,7 +2627,7 @@ mod tests {
             panic!("{n:?}")
         };
         assert_eq!(
-            *iter,
+            **iter,
             Rhs::Lit(Value::Array(vec![Value::Int(1), Value::Int(2)]))
         );
     }
@@ -2208,7 +2638,6 @@ mod tests {
             "#let n = 1 + 2\n#let a = (1, 2pt, \"s\")\n#let d = (k: 1)\n#let g = (5,)\n#let h = (5)\n#let f = m.x",
         );
         assert!(d.is_empty(), "{d:?}");
-        // `\n` after each `#let` becomes a separating space Text node.
         let lets: Vec<&Rhs> = n
             .iter()
             .filter_map(|n| {
@@ -2241,25 +2670,230 @@ mod tests {
         let Rhs::Lit(Value::Int(5)) = lets[4] else {
             panic!("{lets:?}")
         };
-        let Rhs::Field { name, .. } = lets[5] else {
-            panic!("{lets:?}")
-        };
-        assert_eq!(name, "x");
+        assert_eq!(lets[5], &Rhs::Var("m.x".into()));
     }
 
     #[test]
     fn markup_bin() {
-        let (n, d) = parse("#let a = 1\n#a + 2 end");
+        let (n, d) = parse("#let a = 1\n#a + 2 end #(a + 2)");
         assert!(d.is_empty(), "{d:?}");
+        assert_eq!(n[1], Node::Expr(Expr::Var { name: "a".into() }));
+        assert_eq!(n[2], t(" + 2 end "));
         assert_eq!(
-            n[2],
+            n[3],
             Node::Expr(Expr::Bin {
-                lhs: Rhs::Var("a".into()),
+                lhs: Box::new(Rhs::Var("a".into())),
                 op: ArithOp::Add,
-                rhs: Rhs::Lit(Value::Int(2)),
+                rhs: Box::new(Rhs::Lit(Value::Int(2))),
             })
         );
-        assert_eq!(n[3], t(" end"));
+    }
+
+    #[test]
+    fn function_parameters_spread_and_code() {
+        let (n, d) = parse("#let wrap(body, size: 11pt, ..opts) = { let x = upper(body); text(size: size, ..opts)[#x] }\n#wrap[Work]");
+        assert!(d.is_empty(), "{d:?}");
+        let Node::Expr(Expr::Function { name, params, body }) = &n[0] else {
+            panic!("{n:?}")
+        };
+        assert_eq!(name, "wrap");
+        assert_eq!(
+            params,
+            &[
+                Arg {
+                    name: None,
+                    value: Value::Str("body".into())
+                },
+                Arg {
+                    name: Some("size".into()),
+                    value: Value::Length(Length::Pt(11.0))
+                },
+                Arg {
+                    name: Some("..".into()),
+                    value: Value::Str("opts".into())
+                },
+            ]
+        );
+        let Rhs::Code(code) = &**body else {
+            panic!("{body:?}")
+        };
+        assert!(
+            matches!(&code[0], Node::Expr(Expr::Let { value: Rhs::Call { name, .. }, .. }) if name == "upper")
+        );
+        let Node::Expr(Expr::Func { args, .. }) = &code[1] else {
+            panic!("{code:?}")
+        };
+        assert_eq!(args[1].name.as_deref(), Some(".."));
+        assert_eq!(
+            args[1].value,
+            Value::Expr(Box::new(Rhs::Var("opts".into())))
+        );
+        assert!(matches!(args[2].value, Value::Content(_)));
+        assert!(
+            matches!(&n[1], Node::Expr(Expr::Func { name, content: Some(_), .. }) if name == "wrap")
+        );
+    }
+
+    #[test]
+    fn show_rules() {
+        let (n, d) = parse(
+            r#"#show link: set text(fill: blue)
+#show heading: it => upper(it.body)
+#show: body => [BEGIN #body END]
+#show: wrap.with(name: "Y")
+#show: wrap"#,
+        );
+        assert!(d.is_empty(), "{d:?}");
+        let rule = |i: usize, expected: Option<&str>| {
+            let Node::Expr(Expr::Show {
+                selector,
+                level: None,
+                transform,
+            }) = &n[i]
+            else {
+                panic!("{n:?}")
+            };
+            assert_eq!(selector.as_deref(), expected);
+            &**transform
+        };
+        assert!(
+            matches!(rule(0, Some("link")), Expr::Set { target, args, condition: None } if target == "text"
+            && args[0].value == Value::Expr(Box::new(Rhs::Var("blue".into()))))
+        );
+        let Expr::Function { name, params, body } = rule(1, Some("heading")) else {
+            panic!()
+        };
+        assert!(name.is_empty());
+        assert_eq!(params[0].value, Value::Str("it".into()));
+        let Rhs::Call { name, args } = &**body else {
+            panic!()
+        };
+        assert_eq!(name, "upper");
+        assert_eq!(
+            args[0].value,
+            Value::Expr(Box::new(Rhs::Var("it.body".into())))
+        );
+        assert!(
+            matches!(rule(2, None), Expr::Function { body, .. } if matches!(**body, Rhs::Lit(Value::Content(_))))
+        );
+        assert!(matches!(rule(3, None), Expr::Func { name, .. } if name == "wrap.with"));
+        assert!(matches!(rule(4, None), Expr::Var { name } if name == "wrap"));
+
+        let (n, d) = parse("#show heading.where(level: 2): it => [#smallcaps(it.body)]");
+        assert!(d.is_empty(), "{d:?}");
+        assert!(
+            matches!(&n[0], Node::Expr(Expr::Show { selector: Some(s), level: Some(2), transform })
+            if s == "heading" && matches!(**transform, Expr::Function { .. }))
+        );
+    }
+
+    #[test]
+    fn predicate_closures_and_chained_calls() {
+        let src = r#"items.filter(x => x != none).join(" | ")"#;
+        let (n, d) = parse(&format!("#let joined = {src}\n#{src}."));
+        assert!(d.is_empty(), "{d:?}");
+        let Node::Expr(Expr::Let { value, .. }) = &n[0] else {
+            panic!()
+        };
+        let Rhs::Method {
+            receiver,
+            name,
+            args,
+        } = value
+        else {
+            panic!("{value:?}")
+        };
+        assert_eq!(name, "join");
+        assert_eq!(args[0].value, Value::Str(" | ".into()));
+        let Rhs::Call { name, args } = &**receiver else {
+            panic!()
+        };
+        assert_eq!(name, "items.filter");
+        let Value::Expr(f) = &args[0].value else {
+            panic!()
+        };
+        let Rhs::Lambda { param, body } = &**f else {
+            panic!()
+        };
+        assert_eq!(param, "x");
+        let Rhs::Condition(c) = &**body else { panic!() };
+        assert_eq!(c.lhs, Rhs::Var("x".into()));
+        assert_eq!(c.op, CmpOp::Ne);
+        assert_eq!(c.rhs, Rhs::Lit(Value::None));
+        assert!(matches!(&n[1], Node::Expr(Expr::Lit(Value::Expr(v))) if **v == *value));
+        assert_eq!(n[2], t("."));
+    }
+
+    #[test]
+    fn expression_arguments_and_trailing_content() {
+        let (n, d) = parse("#mod.card(upper(title), gap: (n + 2) * 4pt, data: (id: n))[A][B]");
+        assert!(d.is_empty(), "{d:?}");
+        let Node::Expr(Expr::Func {
+            name,
+            args,
+            content,
+        }) = &n[0]
+        else {
+            panic!()
+        };
+        assert_eq!(name, "mod.card");
+        assert!(
+            matches!(&args[0].value, Value::Expr(r) if matches!(&**r, Rhs::Call { name, .. } if name == "upper"))
+        );
+        assert!(
+            matches!(&args[1].value, Value::Expr(r) if matches!(&**r, Rhs::Bin { op: ArithOp::Mul, .. }))
+        );
+        assert_eq!(
+            args[2].value,
+            Value::Dict(vec![(
+                "id".into(),
+                Value::Expr(Box::new(Rhs::Var("n".into())))
+            )])
+        );
+        assert_eq!(args[3].value, Value::Content(vec![t("A")]));
+        assert_eq!(content, &Some(vec![t("B")]));
+
+        for call in ["table", "grid"] {
+            let (n, d) = parse(&format!("#{call}(columns: (auto, 1.5fr, 50%))[A][B][C]"));
+            assert!(d.is_empty(), "{d:?}");
+            let Node::Expr(Expr::Func {
+                args,
+                content: None,
+                ..
+            }) = &n[0]
+            else {
+                panic!()
+            };
+            assert_eq!(
+                args[0].value,
+                Value::Array(vec![Value::None, Value::Fraction(1.5), Value::Percent(0.5)])
+            );
+            assert_eq!(args.len(), 4);
+            assert_eq!(args[3].value, Value::Content(vec![t("C")]));
+        }
+    }
+
+    #[test]
+    fn code_content_and_terminators() {
+        let (n, d) = parse("#let π = 2;#π;#[OK]#{let n = 3\nn + 2 * π}");
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(n[1], Node::Expr(Expr::Var { name: "π".into() }));
+        assert_eq!(n[2], Node::Expr(Expr::Lit(Value::Content(vec![t("OK")]))));
+        let Node::Expr(Expr::Lit(Value::Expr(r))) = &n[3] else {
+            panic!()
+        };
+        let Rhs::Code(code) = &**r else { panic!() };
+        assert!(matches!(
+            &code[1],
+            Node::Expr(Expr::Bin {
+                op: ArithOp::Add,
+                rhs,
+                ..
+            }) if matches!(**rhs, Rhs::Bin { op: ArithOp::Mul, .. })
+        ));
+        let (n, d) = parse("#let x = 1\n- list");
+        assert!(d.is_empty(), "{d:?}");
+        assert!(matches!(n[1], Node::List { .. }));
     }
 
     #[test]
@@ -2270,18 +2904,63 @@ mod tests {
         assert_eq!(d[0].severity, Severity::NotImplemented);
 
         for (src, what) in [
-            ("#image(\"x.png\")", "#image"),
-            ("#figure[..]", "#figure"),
+            ("#context text.size", "context"),
+            ("#while true {}", "while"),
+            ("#if true in items [yes] else [no]", "membership"),
             ("/ term: desc", "term"),
             ("1. item", "numbered"),
             ("<lbl>", "labels"),
             ("@lbl", "references"),
-            ("#let f(x) = x * 2", "function definition"),
-            ("#show: it => it", "#show"),
+            ("#items.filter(x => x).field", "field after a call"),
+            ("#show heading.where(level: n): upper", "dynamic selector"),
+            (
+                "#show heading.where(level: 2, other: true): upper",
+                "multiple filters",
+            ),
+            ("#import \"x.typ\" as mod", "module alias"),
         ] {
-            let (_, d) = parse(src);
+            let (n, d) = parse(src);
+            assert!(n.is_empty(), "{src}: {n:?}");
             assert!(!d.is_empty(), "{src}");
             assert_eq!(d[0].severity, Severity::NotImplemented, "{src} ({what})");
+        }
+    }
+
+    #[test]
+    fn malformed_rules_and_chains_are_diagnosed() {
+        for src in [
+            "#set text(size: 9pt) if",
+            "#set text(size: 9pt) if a and",
+            "#set text(size: 9pt) if (a or)",
+            "#show heading.where(level: 2, other:): upper",
+            "#show heading.where(level: 0): upper",
+            "#show heading.where(level: 256): upper",
+            "#import \"x.typ\": a as",
+        ] {
+            let (n, d) = parse(src);
+            assert!(n.is_empty() && !d.is_empty(), "{src}: {n:?} {d:?}");
+        }
+        for src in [
+            "#f(x => )",
+            "#f((x,y) => x)",
+            "#if a and or b [yes]",
+            "#{a and}",
+            "#{a ==}",
+        ] {
+            assert!(!parse(src).1.is_empty(), "{src}");
+        }
+        let lists: String = (0..100)
+            .map(|i| format!("{}- x\n", " ".repeat(i)))
+            .collect();
+        for deep in [
+            lists,
+            format!("#f(){}", ".g()".repeat(2000)),
+            format!("#if {}x [yes]", "x or ".repeat(2000)),
+        ] {
+            assert!(parse(&deep)
+                .1
+                .iter()
+                .any(|d| d.message.contains("too deeply")));
         }
     }
 
@@ -2295,6 +2974,12 @@ mod tests {
             "#(",
             "#f(",
             "#f(x",
+            "#f(x]",
+            "#f(a: }",
+            "#{;}",
+            "#{let x = [a]",
+            "#show: x =>",
+            "#let f(x: , ..) = {}",
             "#let",
             "#let 1",
             "#let x",
@@ -2332,7 +3017,12 @@ mod tests {
             let _ = parse(src);
         }
         // deep nesting stays bounded
-        let deep = "#f[".repeat(2000) + &"]".repeat(2000);
-        let _ = parse(&deep);
+        for (prefix, open, close) in [("", "#f[", "]"), ("#", "f(", ")"), ("#", "{", "}")] {
+            let deep = format!("{prefix}{}a{}", open.repeat(2000), close.repeat(2000));
+            assert!(parse(&deep)
+                .1
+                .iter()
+                .any(|d| d.message.contains("too deeply")));
+        }
     }
 }

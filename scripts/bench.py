@@ -47,7 +47,9 @@ def bench(cmd, n):
     times = []
     for _ in range(n):
         t = time.perf_counter()
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if result.returncode:
+            sys.exit(f"{cmd[0]} failed: {result.stderr.decode(errors='replace')}")
         times.append((time.perf_counter() - t) * 1000)
     times.sort()
     return times[0], statistics.median(times)
