@@ -38,7 +38,7 @@ typrst also passes those directories to Typst on fallback. Typst's own
 bundled fonts aren't installed system fonts. To use them natively, provide
 the corresponding files separately.
 
-## Rebuild a CV with a warm Typst compiler
+## Rebuild a document with a warm Typst compiler
 
 For repeated edits to a file that needs fallback, keep one Typst compiler
 running on Unix. In a Python virtual environment, start the worker from
@@ -81,11 +81,13 @@ attempt and PDF export.
   `typst.toml` entrypoints, named/wildcard/stem imports, cycle detection.
 - **Templates**: imported functions with lexical scope, named defaults,
   content arguments, `#show: template.with(...)`, element show rules,
-  conditional styles, loops and collection operations.
+  conditional styles, loops, collection operations, numeric calculations
+  and date arithmetic. The [tidy-quote starter](https://typst.app/universe/package/tidy-quote/)
+  builds its quote, invoice and payment schedule natively at version 0.1.0.
 - **Its own layout engine** — greedy line breaking with optional
-  justification, hanging-indent lists, headings, stroked tables with
-  auto/fr/fixed columns and atomic-row pagination — emitting a flat
-  display list.
+  justification, nested enumerations, term lists, numbered headings,
+  repeated page headers and footers, and tables with auto/fr/fixed
+  columns and atomic-row pagination.
 - **PDF and SVG**: clickable links follow wrapped text. PDF output includes
   heading bookmarks and optional document title and author. SVG is a preview
   and relies on fonts available to the viewer.
@@ -116,6 +118,11 @@ Measure again on your own machine. `bench` excludes process startup and
 file I/O for the main source and output. It rejects `--compat`. Both
 benchmark commands stop on failed builds. Compare text, links, fonts and
 pagination separately: timing alone cannot establish compatibility.
+
+For a before/after comparison, save the old release binary, rebuild, and
+run `python3 scripts/bench.py --against path/to/old-typrst 201`. It runs
+both native compilers on each input in randomized order, including process
+startup and PDF export. Append paths to measure your own documents.
 
 **Big documents.** `python3 scripts/bench.py --big` prints the same
 in-process stages for inputs past `fixtures/large.typ`, and times a cold
@@ -188,6 +195,13 @@ cargo install --path .
 typrst build main.typ
 ```
 
+On `x86_64-unknown-linux-gnu`, builds from this checkout statically link
+the C runtime to avoid loading libc and libm on every short-lived build.
+This makes the binary larger and requires the static libraries from your
+distribution's development packages. To use dynamic linking instead, set
+`RUSTFLAGS="-C target-cpu=native"` when building. Other targets keep
+their usual runtime linkage.
+
 ## Development
 
 ```sh
@@ -198,7 +212,7 @@ cargo build --release
 Fixture documents live in `fixtures/` and are valid input to both `typst`
 and `typrst`, which is what makes the benchmark comparison honest.
 
-### Check public CVs against Typst
+### Check public documents against Typst
 
 With Typst 0.15.1 on `PATH`, install PyMuPDF in a virtual environment and
 point `TYPRST_FONT_PATHS` at New Computer Modern, Libertinus Serif and
@@ -209,18 +223,38 @@ static Inter faces. Run the four native examples or compare the full
 python -m pip install pymupdf
 python scripts/check-cvs.py basic-resume ats-friendly-resume signal-resume modern-jakarta-cv
 python scripts/check-cvs.py --compat
+python scripts/check-cvs.py --manifest scripts/documents.tsv --compat
+python scripts/check-cvs.py --examples path/to/typst-checkout --compat
 ```
 
 The script runs `typst init` for missing starters under `target/cvs` and
 reuses those sources on later runs. It compares normalized text, page
 count and sizes, link targets per page, title, outline and long horizontal
-rules. It does not check exact line breaks or pixels.
+rules. It reports words split across lines by discretionary soft hyphens
+separately. It does not check exact line breaks, font shapes or pixels.
+Omit `--compat` to see what still fails natively. A fallback match means
+Typst compiled the document.
 
-Of 56 starters, 53 compiled in Typst: 4 matched natively and 49 matched
-using fallback. `chuli-cv`, `fantastic-cv` and `vantage-cv` failed in Typst
-itself. The script reports these separately and exits nonzero on any
-failure or mismatch.
+To find more examples, query the Typst Universe index for recently updated
+templates outside the two pinned sets. Check the generated TSV before
+running it, then keep the name, version and entrypoint of each new case
+in [documents.tsv](scripts/documents.tsv). Run unfamiliar templates in an
+isolated environment without credentials.
+
+```sh
+python scripts/check-cvs.py --recent 12 > target/recent.tsv
+python scripts/check-cvs.py --manifest target/recent.tsv --compat
+```
+
+The comparison uses Typst 0.15.1 and the examples extracted from
+[this Typst source revision](https://github.com/typst/typst/tree/172df910adba27499c471d187b2b4461ea109828).
+It reports initialization, reference and build failures separately and
+exits nonzero on any failure or mismatch. Reference failures include
+examples that need unavailable external assets or a newer Typst, and the
+CVs `chuli-cv`, `fantastic-cv` and `vantage-cv`.
 
 ## License
 
-MIT
+MIT. The placeholder text corpora come from
+[lipsum 0.9.1](https://github.com/mgeisler/lipsum/tree/0.9.1/src) under
+its [MIT license](src/eval/lorem/LICENSE).

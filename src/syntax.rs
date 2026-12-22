@@ -11,6 +11,13 @@ enum Args {
     Group,
 }
 
+struct ListMarker {
+    /// `-`, `/`, or `+` (including explicitly numbered items).
+    kind: u8,
+    number: Option<usize>,
+    end: usize,
+}
+
 /// Parse Typst markup. Recovering: returns whatever nodes parsed plus
 /// diagnostics; never panics on bad input.
 pub fn parse(src: &str) -> (Vec<Node>, Vec<Diag>) {
@@ -64,6 +71,7 @@ const fn plain_byte(c: u8) -> bool {
                     | b'<'
                     | b'@'
                     | b'/'
+                    | b':'
                     | b']'
                     | b'"'
                     | b'\''
@@ -287,6 +295,31 @@ impl<'a> P<'a> {
         nls
     }
 
+    /// Only a dot followed by whitespace turns a decimal number into a
+    /// marker. In particular `1.2`, `1)` and overflowing numbers are prose.
+    fn list_marker(&self, i: usize) -> Option<ListMarker> {
+        let mut end = i + 1;
+        let (kind, number) = match *self.bytes.get(i)? {
+            m @ (b'-' | b'+' | b'/') => (m, None),
+            b'0'..=b'9' => {
+                while self.bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                    end += 1;
+                }
+                if self.bytes.get(end) != Some(&b'.') {
+                    return None;
+                }
+                let number = self.src[i..end].parse().ok()?;
+                end += 1;
+                (b'+', Some(number))
+            }
+            _ => return None,
+        };
+        self.bytes
+            .get(end)?
+            .is_ascii_whitespace()
+            .then_some(ListMarker { kind, number, end })
+    }
+
     /// Does a block construct start at byte offset `i` (line start)?
     fn block_at(&self, i: usize) -> bool {
         let s = self.bytes;
@@ -299,17 +332,16 @@ impl<'a> P<'a> {
                 }
                 n <= 6 && matches!(at(n), None | Some(b' ') | Some(b'\t') | Some(b'\n'))
             }
-            Some(b'-') | Some(b'+') | Some(b'/') => matches!(at(1), Some(b' ') | Some(b'\t')),
-            Some(b'`') => at(1) == Some(b'`') && at(2) == Some(b'`'),
-            Some(c) if c.is_ascii_digit() => {
-                let mut n = 0;
-                while at(n).map_or(false, |c| c.is_ascii_digit()) {
-                    n += 1;
-                }
-                matches!(at(n), Some(b'.') | Some(b')'))
-                    && matches!(at(n + 1), Some(b' ') | Some(b'\t'))
+            Some(b'`') => {
+                at(1) == Some(b'`')
+                    && at(2) == Some(b'`')
+                    && !self.src[i + 3..]
+                        .split('\n')
+                        .next()
+                        .unwrap()
+                        .contains("```")
             }
-            _ => false,
+            _ => self.list_marker(i).is_some(),
         }
     }
     fn starts_block(&self) -> bool {
@@ -326,30 +358,44 @@ impl<'a> P<'a> {
             self.skip_balanced(b'[', b']');
             return Vec::new();
         }
+        let out = self.markup(in_bracket, None);
+        if in_bracket {
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+            } else {
+                self.diag(Severity::Warning, bstart, "unclosed `[`");
+            }
+        }
+        self.depth -= 1;
+        out
+    }
+
+    /// List bodies use the same markup as content blocks, but leave the
+    /// enclosing `]` and the gap before a dedented line to their caller.
+    fn markup(&mut self, in_bracket: bool, item_indent: Option<usize>) -> Vec<Node> {
         let outer_quotes = std::mem::take(&mut self.quotes);
         let mut out: Vec<Node> = Vec::new();
-        let mut text = String::with_capacity(128);
+        let mut text = String::with_capacity(if item_indent.is_some() { 0 } else { 128 });
         let mut in_para = false;
         let mut first = true;
         loop {
+            let gap = self.pos;
             let nls = self.gap();
             // A horizontal space inside a content literal can separate two
             // inline values, e.g. `contacts.join([ #sym.dot.c ])`.
             if first
                 && in_bracket
+                && item_indent.is_none()
                 && nls == 0
-                && matches!(self.bytes.get(bstart + 1), Some(b' ' | b'\t'))
+                && matches!(self.bytes.get(gap), Some(b' ' | b'\t'))
             {
                 text.push(' ');
             }
-            if in_bracket && self.peek() == Some(b']') {
-                self.pos += 1;
+            if self.eof() || (in_bracket && self.peek() == Some(b']')) {
                 break;
             }
-            if self.eof() {
-                if in_bracket {
-                    self.diag(Severity::Warning, bstart, "unclosed `[`");
-                }
+            if nls > 0 && item_indent.is_some_and(|indent| self.indent() <= indent) {
+                self.pos = gap;
                 break;
             }
             let line_start = first || nls > 0;
@@ -366,7 +412,7 @@ impl<'a> P<'a> {
             }
             in_para = false;
             // `cont` already proved this line is not a block start.
-            if line_start && !cont && self.block(&mut out, &mut text, in_bracket) {
+            if line_start && !cont && self.block(&mut out, &mut text, in_bracket, item_indent) {
                 self.quotes = [0; 2];
                 continue;
             }
@@ -387,13 +433,18 @@ impl<'a> P<'a> {
                 || self.bytes[self.pos - 1] == b';';
         }
         self.quotes = outer_quotes;
-        self.depth -= 1;
         flush(&mut out, &mut text);
         out
     }
 
     /// One block construct at line start. Returns false if none matched.
-    fn block(&mut self, out: &mut Vec<Node>, text: &mut String, in_bracket: bool) -> bool {
+    fn block(
+        &mut self,
+        out: &mut Vec<Node>,
+        text: &mut String,
+        in_bracket: bool,
+        item_indent: Option<usize>,
+    ) -> bool {
         match self.peek() {
             Some(b'=') if self.starts_block() => {
                 self.quotes = [0; 2];
@@ -411,35 +462,22 @@ impl<'a> P<'a> {
                 out.push(Node::Heading { level: n, body });
                 true
             }
-            Some(b'`') if self.at(1) == Some(b'`') && self.at(2) == Some(b'`') => {
+            Some(b'`') if self.starts_block() => {
                 self.fence(out, text);
                 true
             }
-            Some(m @ (b'-' | b'+')) if matches!(self.at(1), Some(b' ') | Some(b'\t')) => {
-                self.list(out, text, m == b'+', in_bracket);
+            _ => {
+                let Some(marker) = self.list_marker(self.pos) else {
+                    return false;
+                };
+                if self.depth >= MAX_DEPTH {
+                    self.diag(Severity::Error, self.pos, "list nested too deeply");
+                    return false;
+                }
+                flush(out, text);
+                out.push(self.list(marker, in_bracket, item_indent));
                 true
             }
-            Some(b'/') if matches!(self.at(1), Some(b' ') | Some(b'\t')) => {
-                let a = self.pos;
-                self.skip_to_eol();
-                self.diag(
-                    Severity::NotImplemented,
-                    a,
-                    "term lists are not implemented",
-                );
-                true
-            }
-            Some(c) if c.is_ascii_digit() && self.starts_block() => {
-                let a = self.pos;
-                self.skip_to_eol();
-                self.diag(
-                    Severity::NotImplemented,
-                    a,
-                    "numbered lists are not implemented",
-                );
-                true
-            }
-            _ => false,
         }
     }
 
@@ -494,86 +532,76 @@ impl<'a> P<'a> {
         });
     }
 
+    /// Count from the start of the line or content literal, including any
+    /// parent marker for immediately nested items like `2. 1. Nested`.
     fn indent(&self) -> usize {
-        self.bytes[..self.pos]
-            .iter()
+        self.src[..self.pos]
+            .chars()
             .rev()
-            .take_while(|&&b| matches!(b, b' ' | b'\t'))
+            .take_while(|&c| c != '\n' && c != '[')
             .count()
     }
 
-    /// Each list consumes one indentation level, leaving the gap before
-    /// a dedented sibling or the next block for the enclosing parser.
-    fn list(&mut self, out: &mut Vec<Node>, text: &mut String, ordered: bool, in_bracket: bool) {
-        let marker = if ordered { b'+' } else { b'-' };
-        let indent = self.indent();
+    /// A dedented marker is still a sibling if it's past the parent marker.
+    /// Leave the gap before any other block for the enclosing parser.
+    fn list(&mut self, mut marker: ListMarker, in_bracket: bool, parent: Option<usize>) -> Node {
         let mut items = Vec::new();
+        let mut terms = Vec::new();
         self.depth += 1;
         loop {
+            let indent = self.indent();
             self.quotes = [0; 2];
-            self.pos += 1;
+            self.pos = marker.end;
             self.skip_hspace();
-            let mut nodes: Vec<Node> = Vec::new();
-            let mut t = String::new();
-            loop {
-                self.inline(&mut nodes, &mut t, in_bracket, None);
-                let gs = self.pos;
-                let nls = self.gap();
-                if self.eof() || nls >= 2 || (in_bracket && self.peek() == Some(b']')) {
-                    self.pos = gs;
-                    break;
-                }
-                if nls == 0 {
+            if marker.kind == b'/' {
+                let term = self.term(in_bracket);
+                terms.push((term, self.markup(in_bracket, Some(indent))));
+            } else {
+                items.push((marker.number, self.markup(in_bracket, Some(indent))));
+            }
+
+            let gap = self.pos;
+            if self.gap() > 0 && parent.is_none_or(|p| self.indent() > p) {
+                if let Some(next) = self.list_marker(self.pos).filter(|m| m.kind == marker.kind) {
+                    marker = next;
                     continue;
                 }
-                let next = self.indent();
-                if self.starts_block() {
-                    if next == indent && self.peek() == Some(marker) {
-                        break;
-                    }
-                    match self.peek() {
-                        Some(m @ (b'-' | b'+')) if next > indent => {
-                            if self.depth >= MAX_DEPTH {
-                                self.diag(Severity::Error, self.pos, "list nested too deeply");
-                                self.pos = gs;
-                                break;
-                            }
-                            self.list(&mut nodes, &mut t, m == b'+', in_bracket);
-                            continue;
-                        }
-                        Some(b'/' | b'0'..=b'9') if next > indent => {
-                            let offset = self.pos;
-                            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                                self.pos += 1;
-                            }
-                            self.pos += 1;
-                            self.diag(
-                                Severity::NotImplemented,
-                                offset,
-                                "numbered and term nested lists are not implemented",
-                            );
-                            self.skip_hspace();
-                        }
-                        _ => {
-                            self.pos = gs;
-                            break;
-                        }
-                    }
-                } else if next < indent || matches!(nodes.last(), Some(Node::List { .. })) {
-                    self.pos = gs;
-                    break;
-                }
-                pad(&mut t, &nodes);
             }
-            flush(&mut nodes, &mut t);
-            items.push(nodes);
-            if !(self.peek() == Some(marker) && matches!(self.at(1), Some(b' ') | Some(b'\t'))) {
-                break;
-            }
+            self.pos = gap;
+            break;
         }
         self.depth -= 1;
-        flush(out, text);
-        out.push(Node::List { ordered, items });
+        if marker.kind == b'/' {
+            Node::Terms(terms)
+        } else if items.iter().any(|(n, _)| n.is_some()) {
+            Node::Enumerated(items)
+        } else {
+            Node::List {
+                ordered: marker.kind == b'+',
+                items: items.into_iter().map(|(_, body)| body).collect(),
+            }
+        }
+    }
+
+    /// Only a top-level, unescaped colon separates term and description.
+    fn term(&mut self, in_bracket: bool) -> Vec<Node> {
+        let mut term = Vec::new();
+        let mut text = String::new();
+        loop {
+            self.inline(&mut term, &mut text, in_bracket, Some(b':'));
+            if self.peek() != Some(b'/') {
+                break;
+            }
+            self.skip_inline_ws();
+        }
+        text.truncate(text.trim_end_matches(' ').len());
+        flush(&mut term, &mut text);
+        if self.peek() == Some(b':') {
+            self.pos += 1;
+        } else {
+            self.diag(Severity::Error, self.pos, "expected colon after term");
+        }
+        term
     }
 
     /// One line of inline content; stops at `\n`, `]` (in bracket), the
@@ -789,7 +817,11 @@ impl<'a> P<'a> {
 
     fn at_marker(&self, m: u8) -> bool {
         self.peek() == Some(m)
-            && (m == b'*' || !self.at(1).map_or(false, |c| c.is_ascii_alphanumeric()))
+            && match m {
+                b'_' => !self.at(1).is_some_and(|c| c.is_ascii_alphanumeric()),
+                b':' => self.at(1) != Some(b'/') || self.url(self.pos + 1).is_none(),
+                _ => true,
+            }
     }
 
     /// `*strong*` / `_emph_`. Only entered when a closer exists in this
@@ -967,6 +999,26 @@ impl<'a> P<'a> {
 
     /// `` `inline` `` raw; an unclosed backtick is literal text.
     fn raw_inline(&mut self, out: &mut Vec<Node>, text: &mut String) {
+        if self.src[self.pos..].starts_with("```") {
+            let start = self.pos + 3;
+            let line = self.src[start..].split('\n').next().unwrap();
+            if let Some(end) = line.find("```") {
+                let raw = &line[..end];
+                let body =
+                    raw.trim_start_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-'));
+                let body = body.strip_prefix(' ').unwrap_or(body);
+                let body = body
+                    .strip_suffix("` ")
+                    .map_or(body, |_| &body[..body.len() - 1]);
+                self.pos = start + end + 3;
+                flush(out, text);
+                out.push(Node::Raw {
+                    text: body.to_owned(),
+                    block: false,
+                });
+                return;
+            }
+        }
         let s = self.src.as_bytes();
         let mut i = self.pos + 1;
         while i < s.len() {
@@ -1534,7 +1586,37 @@ impl<'a> P<'a> {
     /// operator. In particular, `#let x = 1` must not eat the next list.
     fn binary(&mut self, multiline: bool, min_prec: u8) -> Option<Rhs> {
         self.skip_ws();
+        let sign = match self.peek() {
+            Some(b'-') => Some(-1),
+            Some(b'+') => Some(1),
+            _ => None,
+        };
+        if sign.is_some() {
+            self.pos += 1;
+            self.skip_ws();
+        }
         let mut lhs = self.rhs_term()?;
+        // A sign in code applies after method calls: -2.bit-not() is 3.
+        // Fold literals directly so a signed em length stays relative.
+        if let Some(sign) = sign {
+            match &mut lhs {
+                Rhs::Lit(Value::Int(n)) => *n *= sign,
+                Rhs::Lit(
+                    Value::Float(n)
+                    | Value::Angle(n)
+                    | Value::Fraction(n)
+                    | Value::Percent(n)
+                    | Value::Length(Length::Pt(n) | Length::Em(n)),
+                ) => *n *= sign as f64,
+                _ => {
+                    lhs = Rhs::Bin {
+                        lhs: Box::new(Rhs::Lit(Value::Int(sign))),
+                        op: ArithOp::Mul,
+                        rhs: Box::new(lhs),
+                    };
+                }
+            }
+        }
         let mut ops = 0;
         loop {
             if multiline {
@@ -1580,10 +1662,6 @@ impl<'a> P<'a> {
             b'[' => Some(Rhs::Lit(Value::Content(self.content()))),
             b'{' => Some(Rhs::Code(self.code())),
             c if c.is_ascii_digit()
-                || (matches!(c, b'-' | b'+')
-                    && (self.at(1).is_some_and(|d| d.is_ascii_digit())
-                        || (self.at(1) == Some(b'.')
-                            && self.at(2).is_some_and(|d| d.is_ascii_digit()))))
                 || (c == b'.' && self.at(1).is_some_and(|d| d.is_ascii_digit())) =>
             {
                 self.number().map(Rhs::Lit)
@@ -2080,53 +2158,95 @@ impl<'a> P<'a> {
         s
     }
 
-    /// Number with optional length, fraction or ratio suffix.
+    fn decimal_digits(&mut self) {
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+    }
+
+    /// Consume invalid digits and suffixes too, even in markup.
+    fn number_tail(&mut self) -> &'a str {
+        let start = self.pos;
+        while self
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'%')
+        {
+            self.pos += 1;
+        }
+        &self.src[start..self.pos]
+    }
+
+    /// Prefixed integers, or decimal numbers with an optional exponent and unit.
     fn number(&mut self) -> Option<Value> {
         let a = self.pos;
-        if matches!(self.peek(), Some(b'-') | Some(b'+')) {
-            self.pos += 1;
+        let radix = match (self.peek(), self.at(1)) {
+            (Some(b'0'), Some(b'x')) => Some(16),
+            (Some(b'0'), Some(b'o')) => Some(8),
+            (Some(b'0'), Some(b'b')) => Some(2),
+            _ => None,
+        };
+        if let Some(radix) = radix {
+            self.pos += 2;
+            return match i64::from_str_radix(self.number_tail(), radix) {
+                Ok(n) => Some(Value::Int(n)),
+                Err(_) => {
+                    self.diag(Severity::Error, a, format!("invalid base {radix} integer"));
+                    None
+                }
+            };
         }
-        while self.peek().map_or(false, |c| c.is_ascii_digit()) {
+
+        self.decimal_digits();
+        if self.peek() == Some(b'.') && self.at(1) != Some(b'.') && !self.starts_field() {
             self.pos += 1;
+            self.decimal_digits();
         }
-        let mut float = false;
-        if self.peek() == Some(b'.') && self.at(1).map_or(false, |c| c.is_ascii_digit()) {
-            float = true;
+        if matches!(self.peek(), Some(b'e' | b'E')) && !self.bytes[self.pos..].starts_with(b"em") {
             self.pos += 1;
-            while self.peek().map_or(false, |c| c.is_ascii_digit()) {
+            if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
+            self.decimal_digits();
         }
-        let v: f64 = self.src[a..self.pos].parse().ok()?;
-        if self.peek() == Some(b'%') {
-            self.pos += 1;
-            return Some(Value::Percent(v / 100.0));
-        }
+        let number = &self.src[a..self.pos];
         let us = self.pos;
-        while self.peek().map_or(false, |c| c.is_ascii_alphabetic()) {
-            self.pos += 1;
-        }
-        let unit = &self.src[us..self.pos];
-        let plain = || {
-            if float {
-                Value::Float(v)
-            } else {
-                Value::Int(v as i64)
+        let unit = self.number_tail();
+        // Typst 0.15.1 falls back to float for out-of-range decimal literals,
+        // but not prefixed integers. Never round a valid integer through f64.
+        if unit.is_empty() {
+            if let Ok(n) = number.parse::<i64>() {
+                return Some(Value::Int(n));
             }
+        }
+        let Ok(v) = number.parse::<f64>() else {
+            self.diag(Severity::Error, a, "invalid floating point number");
+            return None;
         };
-        Some(match unit {
-            "" => plain(),
+        let value = match unit {
+            "" => Value::Float(v),
+            "%" => Value::Percent(v / 100.0),
             "pt" => Value::Length(Length::Pt(v)),
             "em" => Value::Length(Length::Em(v)),
             "mm" => Value::Length(Length::Pt(v * 2.83465)),
             "cm" => Value::Length(Length::Pt(v * 28.3465)),
             "in" => Value::Length(Length::Pt(v * 72.0)),
             "fr" => Value::Fraction(v),
+            "deg" => Value::Angle(v.to_radians()),
+            "rad" => Value::Angle(v),
             _ => {
-                self.diag(Severity::Warning, us, format!("unknown unit `{unit}`"));
-                plain()
+                self.diag(
+                    Severity::Error,
+                    us,
+                    format!("invalid number suffix `{unit}`"),
+                );
+                return None;
             }
-        })
+        };
+        if !v.is_finite() || matches!(value, Value::Length(Length::Pt(p)) if !p.is_finite()) {
+            self.diag(Severity::NotImplemented, a, "non-finite number");
+            return None;
+        }
+        Some(value)
     }
 }
 
@@ -2284,23 +2404,125 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_nested_lists_report_the_marker_and_recover() {
-        for marker in ["3.", "10)", "/"] {
-            let src = format!("- a\n  cont\n  {marker} b\n- c");
-            let (n, d) = parse(&src);
+    fn explicit_and_automatic_numbers_share_one_list() {
+        let (n, d) = parse("Intro\n+ First\n3. Item,\n  continued.\n7. *Seven*!\n+ Next.\nAfter");
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(
+            n,
+            vec![
+                t("Intro"),
+                Node::Enumerated(vec![
+                    (None, vec![t("First")]),
+                    (Some(3), vec![t("Item, continued.")]),
+                    (Some(7), vec![Node::Strong(vec![t("Seven")]), t("!")]),
+                    (None, vec![t("Next.")]),
+                ]),
+                t("After"),
+            ]
+        );
+        assert_eq!(
+            nodes("0. Zero\n\n010.\tTen"),
+            vec![Node::Enumerated(vec![
+                (Some(0), vec![t("Zero")]),
+                (Some(10), vec![t("Ten")]),
+            ])]
+        );
+        for prose in [
+            "1.2",
+            "2.No",
+            "10) text",
+            "18446744073709551616. text",
+            "/Nope",
+        ] {
+            let (n, d) = parse(prose);
+            assert!(d.is_empty(), "{d:?}");
+            assert_eq!(n, vec![t(prose)]);
+        }
+    }
+
+    #[test]
+    fn terms_keep_inline_markup_and_indented_paragraphs() {
+        let (n, d) =
+            parse("/ *A:B* :First: _one_.\n/ C\\:D:\n  Two\n  lines.\n\n  More!\n/ End:\nOutside");
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(
+            n,
+            vec![
+                Node::Terms(vec![
+                    (
+                        vec![Node::Strong(vec![t("A:B")])],
+                        vec![t("First: "), Node::Emph(vec![t("one")]), t(".")]
+                    ),
+                    (
+                        vec![t("C:D")],
+                        vec![t("Two lines."), Node::Parbreak, t("More!")]
+                    ),
+                    (vec![t("End")], vec![]),
+                ]),
+                t("Outside"),
+            ]
+        );
+        for term in [
+            "#word",
+            "#text(size: 9pt)[a:b]",
+            "`x:y`",
+            "https://example.org",
+        ] {
+            let (n, d) = parse(&format!("/ {term}: desc."));
+            assert!(d.is_empty(), "{d:?}");
+            assert_eq!(n, vec![Node::Terms(vec![(nodes(term), vec![t("desc.")])])]);
+        }
+    }
+
+    #[test]
+    fn mixed_nested_lists_leave_the_content_closer() {
+        let (n, d) = parse("#[- a\n  3. b\n    / c: d\n  + e\n- f] next.");
+        assert!(d.is_empty(), "{d:?}");
+        let terms = Node::Terms(vec![(vec![t("c")], vec![t("d")])]);
+        let numbered = Node::Enumerated(vec![(Some(3), vec![t("b"), terms]), (None, vec![t("e")])]);
+        let list = Node::List {
+            ordered: false,
+            items: vec![vec![t("a"), numbered], vec![t("f")]],
+        };
+        assert_eq!(
+            n,
+            vec![
+                Node::Expr(Expr::Lit(Value::Content(vec![list]))),
+                t(" next.")
+            ]
+        );
+        assert_eq!(
+            nodes("2. 1. B\n   2. C\n + D"),
+            vec![Node::Enumerated(vec![(
+                Some(2),
+                vec![Node::Enumerated(vec![
+                    (Some(1), vec![t("B")]),
+                    (Some(2), vec![t("C")]),
+                    (None, vec![t("D")]),
+                ])]
+            )])]
+        );
+    }
+
+    #[test]
+    fn malformed_and_unsupported_list_content_is_diagnosed() {
+        let (n, d) = parse("#[/ No colon] outside: ok");
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].severity, Severity::Error);
+        assert!(d[0].message.contains("colon"));
+        assert_eq!(n[1], t(" outside: ok"));
+        for src in ["- a\n  3. $x$", "/ T: $x$"] {
+            let (_, d) = parse(src);
             assert_eq!(d.len(), 1, "{d:?}");
             assert_eq!(d[0].severity, Severity::NotImplemented);
-            assert!(d[0].message.contains("nested lists"));
             let span = d[0].span.unwrap();
-            assert_eq!(&src[span.start..span.end], marker);
-            assert_eq!(
-                n,
-                vec![Node::List {
-                    ordered: false,
-                    items: vec![vec![t("a cont b")], vec![t("c")]],
-                }]
-            );
+            assert_eq!(&src[span.start..span.end], "$x$");
         }
+        let deep = format!("{}end", "3. / T: ".repeat(100));
+        assert!(parse(&deep)
+            .1
+            .iter()
+            .any(|d| d.message.contains("too deeply")));
     }
 
     #[test]
@@ -2507,6 +2729,55 @@ mod tests {
                 Node::Expr(Expr::Lit(Value::Str("s".into()))),
             ]
         );
+    }
+
+    #[test]
+    fn numeric_literals_preserve_integer_precision_and_float_units() {
+        for (src, value) in [
+            ("#9007199254740993", Value::Int(9_007_199_254_740_993)),
+            ("#9223372036854775807", Value::Int(i64::MAX)),
+            ("#9223372036854775808", Value::Float(9223372036854775808.0)),
+            ("#0x7FFFFFFFFFFFFFFF", Value::Int(i64::MAX)),
+            ("#(-0xFe)", Value::Int(-254)),
+            ("#0o10", Value::Int(8)),
+            ("#(+0b1001)", Value::Int(9)),
+            ("#1.", Value::Float(1.0)),
+            ("#1e4", Value::Float(10000.0)),
+            ("#(-.9E+2)", Value::Float(-90.0)),
+            ("#2.5e-1pt", Value::Length(Length::Pt(0.25))),
+            ("#(-1em)", Value::Length(Length::Em(-1.0))),
+            ("#1e1em", Value::Length(Length::Em(10.0))),
+            ("#5e1%", Value::Percent(0.5)),
+        ] {
+            let (nodes, diags) = parse(src);
+            assert!(diags.is_empty(), "{src}: {diags:?}");
+            assert_eq!(nodes, [Node::Expr(Expr::Lit(value))], "{src}");
+        }
+    }
+
+    #[test]
+    fn invalid_and_unsupported_numbers_are_diagnosed() {
+        for src in [
+            "#-1",
+            "#0x",
+            "#0Xff",
+            "#0b102",
+            "#0o78",
+            "#0x123z4",
+            "#0xff%",
+            "#0b1pt",
+            "#0x8000000000000000",
+            "#(-0x8000000000000000)",
+            "#1e",
+            "#1e+",
+            "#.9E-",
+            "#1e2e3",
+            "#1e309",
+            "#1e308in",
+            "#3.8d",
+        ] {
+            assert!(!parse(src).1.is_empty(), "{src}");
+        }
     }
 
     #[test]
@@ -2988,8 +3259,6 @@ mod tests {
             ("#context text.size", "context"),
             ("#while true {}", "while"),
             ("#if true in items [yes] else [no]", "membership"),
-            ("/ term: desc", "term"),
-            ("1. item", "numbered"),
             ("<lbl>", "labels"),
             ("@lbl", "references"),
             ("#items.filter(x => x).field", "field after a call"),

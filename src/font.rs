@@ -261,6 +261,15 @@ impl FontMetrics for Afm {
         }
     }
 
+    fn cap_height(&self, font: FontId) -> f64 {
+        // Libertinus Serif's regular caps are slightly taller than its bold caps.
+        if font == FontId::Regular {
+            658.
+        } else {
+            self.ascent(font)
+        }
+    }
+
     fn descent(&self, font: FontId) -> f64 {
         if is_mono(font) {
             157.0
@@ -360,7 +369,7 @@ impl FontMetrics for DbMetrics {
                 return m.cap_height();
             }
         }
-        self.ascent(font)
+        self.base.cap_height(font)
     }
 
     fn descent(&self, font: FontId) -> f64 {

@@ -5,12 +5,16 @@
         Wall clock of `typrst build` against `typst compile`.
         typst must be on PATH. Median and best of N (default 15).
 
+    python3 scripts/bench.py --against path/to/old-typrst [N] [fixtures...]
+        Interleave native builds from two binaries. Neither uses fallback.
+
     python3 scripts/bench.py --big
         In-process stage times for synthesized big documents, plus a
         cold and warm `typrst fonts` against a private cache directory
         (does not touch ~/.cache/typrst).
 """
 import os
+import random
 import statistics
 import subprocess
 import sys
@@ -43,30 +47,30 @@ fn example(n) {
 """
 
 
-def bench(cmd, n):
-    times = []
-    for _ in range(n):
-        t = time.perf_counter()
-        result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        if result.returncode:
-            sys.exit(f"{cmd[0]} failed: {result.stderr.decode(errors='replace')}")
-        times.append((time.perf_counter() - t) * 1000)
-    times.sort()
-    return times[0], statistics.median(times)
-
-
-def wall(n, fixtures):
-    print(f"{'document':<22} {'typst compile':>22} {'typrst build':>22} {'speedup':>8}")
+def wall(n, fixtures, baseline):
+    label = "previous build" if baseline else "typst compile"
+    rng = random.Random(42)
+    print(f"{'document':<22} {label:>22} {'typrst build':>22} {'speedup':>8}")
     for f in fixtures:
         name = os.path.basename(f)
         with tempfile.TemporaryDirectory() as td:
-            t_best, t_med = bench(["typst", "compile", f, f"{td}/t.pdf"], n)
-            r_best, r_med = bench([TYPRST, "build", f, "-o", f"{td}/r.pdf"], n)
+            reference = ([baseline, "build", f, "-o"] if baseline
+                         else [os.getenv("TYPST", "typst"), "compile", f])
+            commands = [reference + [f"{td}/t.pdf"], [TYPRST, "build", f, "-o", f"{td}/r.pdf"]]
+            times = [[], []]
+            for _ in range(n):
+                for i in rng.sample((0, 1), 2):
+                    t = time.perf_counter()
+                    result = subprocess.run(commands[i], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                    if result.returncode:
+                        sys.exit(f"{commands[i][0]} failed: {result.stderr.decode(errors='replace')}")
+                    times[i].append((time.perf_counter() - t) * 1000)
+            t_med, r_med = map(statistics.median, times)
             print(
-                f"{name:<22} {t_med:>9.1f}ms ({t_best:.1f}) "
-                f"{r_med:>9.1f}ms ({r_best:.1f}) {t_med / r_med:>7.1f}x"
+                f"{name:<22} {t_med:>9.3f}ms ({min(times[0]):.3f}) "
+                f"{r_med:>9.3f}ms ({min(times[1]):.3f}) {t_med / r_med:>7.2f}x"
             )
-    print("\n(columns: median (best), ms; speedup = typst_median / typrst_median)")
+    print("\n(columns: median (best), ms; speedup = reference median / typrst median)")
 
 
 def synthesize(dest):
@@ -134,6 +138,11 @@ def main():
             sys.exit("usage: scripts/bench.py --big")
         big()
         return
+    baseline = None
+    if args[:1] == ["--against"]:
+        if len(args) < 2:
+            sys.exit("usage: scripts/bench.py --against <previous-typrst> [N] [fixtures...]")
+        baseline, args = args[1], args[2:]
     # Only the leading argument is a run count. Later numeric names
     # (`python3 scripts/bench.py 1 123`) are fixture paths.
     n = 15
@@ -141,9 +150,11 @@ def main():
     if args and args[0].isdigit():
         n = int(args[0])
         fixtures = args[1:]
+    if n <= 0:
+        sys.exit("expected a positive iteration count")
     if not fixtures:
         fixtures = ["fixtures/small.typ", "fixtures/large.typ"]
-    wall(n, fixtures)
+    wall(n, fixtures, baseline)
 
 
 if __name__ == "__main__":

@@ -5,73 +5,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+mod calc;
+mod calendar;
+mod collections;
+mod lorem;
+mod numbering;
 mod template;
-
-const LOREM: &[&str] = &[
-    "lorem",
-    "ipsum",
-    "dolor",
-    "sit",
-    "amet",
-    "consectetur",
-    "adipiscing",
-    "elit",
-    "sed",
-    "do",
-    "eiusmod",
-    "tempor",
-    "incididunt",
-    "ut",
-    "labore",
-    "et",
-    "dolore",
-    "magna",
-    "aliqua",
-    "enim",
-    "ad",
-    "minim",
-    "veniam",
-    "quis",
-    "nostrud",
-    "exercitation",
-    "ullamco",
-    "laboris",
-    "nisi",
-    "aliquip",
-    "ex",
-    "ea",
-    "commodo",
-    "consequat",
-    "duis",
-    "aute",
-    "irure",
-    "in",
-    "reprehenderit",
-    "voluptate",
-    "velit",
-    "esse",
-    "cillum",
-    "eu",
-    "fugiat",
-    "nulla",
-    "pariatur",
-    "excepteur",
-    "sint",
-    "occaecat",
-    "cupidatat",
-    "non",
-    "proident",
-    "sunt",
-    "culpa",
-    "qui",
-    "officia",
-    "deserunt",
-    "mollit",
-    "anim",
-    "id",
-    "est",
-    "laborum",
-];
 
 /// External context handed to `eval`: where files resolve from, how
 /// fonts resolve, and guards against runaway imports.
@@ -148,6 +87,10 @@ struct Ev<'e, 'a> {
     align: HAlign,
     list_marker: Option<String>,
     list_layout: ListLayout,
+    numbering: numbering::Settings,
+    headings: Vec<usize>,
+    next_enum: Option<(usize, usize)>,
+    explicit_margins: [bool; 4],
     spacing: Option<Length>,
     paints: Vec<Paint>,
     scope: Scope,
@@ -188,6 +131,10 @@ impl<'e, 'a> Ev<'e, 'a> {
             align: HAlign::Left,
             list_marker: None,
             list_layout: ListLayout::default(),
+            numbering: numbering::Settings::default(),
+            headings: Vec::new(),
+            next_enum: None,
+            explicit_margins: [false; 4],
             spacing: None,
             text: TextStyle {
                 font: FontId::Regular,
@@ -327,7 +274,27 @@ impl<'e, 'a> Ev<'e, 'a> {
 
     // --------------------------- nodes ---------------------------
 
-    fn heading(&mut self, level: u8, mut content: Vec<Inline>, title: Option<String>) {
+    fn heading(&mut self, level: u8, mut content: Vec<Inline>, mut title: Option<String>) {
+        let level = level.saturating_add(self.numbering.offset);
+        if let Some(pattern) = &self.numbering.heading {
+            self.headings.resize(level as usize, 0);
+            self.headings[level as usize - 1] += 1;
+            let Some(mut prefix) = numbering::format(pattern, &self.headings, true) else {
+                self.diag(Severity::NotImplemented, "unsupported heading numbering");
+                return;
+            };
+            prefix.push(' ');
+            if let Some(title) = &mut title {
+                title.insert_str(0, &prefix);
+            }
+            content.insert(
+                0,
+                Inline::Text {
+                    text: prefix,
+                    style: self.text,
+                },
+            );
+        }
         for run in &mut content {
             if let Inline::Text { style, .. } = run {
                 if matches!(style.font, FontId::Ext(_)) {
@@ -341,44 +308,6 @@ impl<'e, 'a> Ev<'e, 'a> {
             title,
             align: self.align,
         });
-    }
-
-    fn list_items(
-        &mut self,
-        ordered: bool,
-        items: &[Vec<Node>],
-        depth: usize,
-        dest: &mut Vec<ListItem>,
-    ) {
-        for (i, item) in items.iter().enumerate() {
-            let end = item
-                .iter()
-                .position(|n| matches!(n, Node::List { .. }))
-                .unwrap_or(item.len());
-            let mut content = Vec::new();
-            let style = self.cur();
-            inlines(&item[..end], style, &mut content, self);
-            let marker = if ordered {
-                format!("{}.", i + 1)
-            } else {
-                self.list_marker
-                    .clone()
-                    .unwrap_or_else(|| ["•", "‣", "–"][depth % 3].into())
-            };
-            dest.push(ListItem {
-                marker,
-                content,
-                style,
-                depth,
-            });
-            for child in &item[end..] {
-                if let Node::List { ordered, items } = child {
-                    self.list_items(*ordered, items, depth + 1, dest);
-                } else {
-                    self.diag(Severity::NotImplemented, "content following a nested list");
-                }
-            }
-        }
     }
 
     /// Consuming walk used for the root tree. Moves `Node::Text` buffers.
@@ -417,7 +346,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                 self.eat_styled(body, st, &mut c);
                 self.heading(level, c, None);
             }
-            Node::List { .. } => self.node(&n, out),
+            Node::List { .. } | Node::Enumerated(_) | Node::Terms(_) => self.node(&n, out),
             Node::Raw { text, block: true } => {
                 self.flush(out);
                 self.blocks.push(Block::RawBlock { text });
@@ -456,10 +385,12 @@ impl<'e, 'a> Ev<'e, 'a> {
                     });
                 }
                 Node::Parbreak => out.push(Inline::LineBreak),
-                Node::Heading { .. } | Node::List { .. } => self.diag(
-                    Severity::NotImplemented,
-                    "block-level construct inside inline content",
-                ),
+                Node::Heading { .. } | Node::List { .. } | Node::Enumerated(_) | Node::Terms(_) => {
+                    self.diag(
+                        Severity::NotImplemented,
+                        "block-level construct inside inline content",
+                    )
+                }
                 Node::Expr(e) => self.expr(&e, Some(st), out),
             }
         }
@@ -503,19 +434,9 @@ impl<'e, 'a> Ev<'e, 'a> {
                 inlines(body, st, &mut c, self);
                 self.heading(*level, c, None);
             }
-            Node::List { ordered, items } => {
+            Node::List { .. } | Node::Enumerated(_) | Node::Terms(_) => {
                 self.flush(out);
-                let mut dest = Vec::with_capacity(items.len());
-                self.list_items(*ordered, items, 0, &mut dest);
-                let layout = if *ordered {
-                    ListLayout::default()
-                } else {
-                    self.list_layout
-                };
-                self.blocks.push(Block::List {
-                    items: dest,
-                    layout,
-                });
+                self.list(n);
             }
             Node::Raw { text, block: true } => {
                 self.flush(out);
@@ -534,6 +455,8 @@ impl<'e, 'a> Ev<'e, 'a> {
         let align = self.align;
         let marker = self.list_marker.clone();
         let layout = self.list_layout;
+        let numbering = self.numbering.clone();
+        let margins = self.explicit_margins;
         let spacing = self.spacing;
         let family = self.cur_fam;
         let rules = self.rules.len();
@@ -562,6 +485,8 @@ impl<'e, 'a> Ev<'e, 'a> {
         }
         self.list_marker = marker;
         self.list_layout = layout;
+        self.numbering = numbering;
+        self.explicit_margins = margins;
         self.spacing = spacing;
         self.text = text;
         self.cur_fam = family;
@@ -687,6 +612,37 @@ impl<'e, 'a> Ev<'e, 'a> {
             Rhs::Code(nodes) => self.code(nodes),
             Rhs::Var(n) => match self.resolve_var(n) {
                 Some(v) => Some(v),
+                None if matches!(
+                    n.as_str(),
+                    "calc.even"
+                        | "calc.odd"
+                        | "calc.abs"
+                        | "calc.floor"
+                        | "calc.ceil"
+                        | "calc.round"
+                        | "upper"
+                        | "lower"
+                        | "str"
+                ) =>
+                {
+                    // Passing a native unary function to map/filter is equivalent
+                    // to a one-argument closure calling it.
+                    Some(Value::Function(Rc::new(Function {
+                        params: vec![Arg {
+                            name: None,
+                            value: Value::Str("it".into()),
+                        }],
+                        body: Rhs::Call {
+                            name: n.clone(),
+                            args: vec![Arg {
+                                name: None,
+                                value: Value::Expr(Box::new(Rhs::Var("it".into()))),
+                            }],
+                        },
+                        scope: Scope::default(),
+                        dir: self.dir.clone(),
+                    })))
+                }
                 None => {
                     self.diag(Severity::Warning, format!("undefined variable '#{n}'"));
                     None
@@ -724,7 +680,10 @@ impl<'e, 'a> Ev<'e, 'a> {
     /// `+ - * /` on ints/floats/lengths; `+` concatenates strings and content.
     fn arith(&mut self, l: &Value, op: ArithOp, r: &Value) -> Option<Value> {
         let em = self.st.font_size;
-        match (l, r) {
+        let result = match (l, r) {
+            (Value::Date(_) | Value::Duration(_), _) | (_, Value::Date(_) | Value::Duration(_)) => {
+                self.builtin("date arithmetic", calendar::arith(l, op, r))
+            }
             (Value::Length(width), Value::Str(color))
             | (Value::Str(color), Value::Length(width))
                 if op == ArithOp::Add =>
@@ -832,7 +791,12 @@ impl<'e, 'a> Ev<'e, 'a> {
                     None
                 }
             },
+        }?;
+        if matches!(result, Value::Float(x) | Value::Length(Length::Pt(x)) if !x.is_finite()) {
+            self.diag(Severity::NotImplemented, "non-finite arithmetic result");
+            return None;
         }
+        Some(result)
     }
 
     /// Evaluate a comparison to a boolean.
@@ -937,6 +901,10 @@ impl<'e, 'a> Ev<'e, 'a> {
                 })
                 .collect(),
             Value::Array(vs) => vs.into_iter().map(It::One).collect(),
+            Value::Str(s) if vars.len() == 1 && s.is_ascii() => s
+                .chars()
+                .map(|c| It::One(Value::Str(c.to_string())))
+                .collect(),
             Value::Dict(ps) if vars.len() == 2 => ps
                 .into_iter()
                 .map(|(k, v)| It::Two(Value::Str(k), v))
@@ -1110,58 +1078,33 @@ impl<'e, 'a> Ev<'e, 'a> {
                     | "grid"
                     | "stack"
                     | "list"
+                    | "enum"
                     | "align"
                     | "block"
                     | "line"
                     | "place"
                     | "pad"
                     | "heading"
-                    | "lorem"
             )
         {
             self.diag(Severity::NotImplemented, format!("nested block #{name}"));
             return;
         }
         match name {
-            "lorem" => {
-                self.flush(out);
-                let n = args
-                    .iter()
-                    .find_map(|a| match &a.value {
-                        Value::Int(i) if a.name.is_none() => Some(*i),
-                        Value::Float(f) if a.name.is_none() => Some(*f as i64),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                if !(1..=1_000_000).contains(&n) {
-                    self.diag(Severity::Error, "invalid #lorem word count");
-                    return;
-                }
-                let mut s = String::with_capacity(n as usize * 8);
-                for i in 0..n as usize {
-                    if i > 0 {
-                        s.push(' ');
-                    }
-                    s.push_str(LOREM[i % LOREM.len()]);
-                }
-                s[..1].make_ascii_uppercase();
-                s.push('.');
-                let st = self.cur();
-                self.blocks.push(Block::Paragraph {
-                    content: vec![Inline::Text { text: s, style: st }],
-                    align: HAlign::Left,
-                });
-            }
             "pagebreak" => {
                 self.flush(out);
-                if !matches!(template::named(args, "weak"), Some(Value::Bool(true)))
-                    || !matches!(self.blocks.last(), None | Some(Block::PageBreak))
-                {
-                    self.blocks.push(Block::PageBreak);
+                let mut weak = false;
+                let mut odd = None;
+                for a in args {
+                    match (a.name.as_deref(), &a.value) {
+                        (Some("weak"), Value::Bool(b)) => weak = *b,
+                        (Some("to"), Value::Str(s)) if s == "odd" || s == "even" => {
+                            odd = Some(s == "odd")
+                        }
+                        _ => self.diag(Severity::NotImplemented, "unsupported pagebreak argument"),
+                    }
                 }
+                self.blocks.push(Block::PageBreak { weak, odd });
             }
             "v" => {
                 self.flush(out);
@@ -1179,6 +1122,16 @@ impl<'e, 'a> Ev<'e, 'a> {
                     }
                 } else {
                     self.diag(Severity::Error, "#v expects a length or fraction");
+                }
+            }
+            "h" if template::named(args, "weak") == Some(&Value::Bool(true)) => {
+                if let Some(Value::Length(l)) = template::pos(args, 0) {
+                    out.push(Inline::WeakSpace(l.pt(st.size)));
+                } else {
+                    self.diag(
+                        Severity::NotImplemented,
+                        "expected a length for weak spacing",
+                    );
                 }
             }
             "h" => match template::pos(args, 0) {
@@ -1233,25 +1186,32 @@ impl<'e, 'a> Ev<'e, 'a> {
                     None => self.diag(Severity::Error, "#include expects a string path"),
                 }
             }
-            "list" => {
+            "list" | "enum" => {
                 self.flush(out);
-                let saved = (self.list_marker.clone(), self.list_layout);
+                let saved = (
+                    self.list_marker.clone(),
+                    self.list_layout,
+                    self.numbering.clone(),
+                );
                 let mut items = Vec::new();
                 for a in args {
                     if a.name.is_some() {
-                        self.set_list(a);
+                        if name == "enum" {
+                            self.set_numbering(name, a);
+                        } else {
+                            self.set_list(a);
+                        }
                     } else {
                         items.push(vec![Node::Expr(Expr::Lit(a.value.clone()))]);
                     }
                 }
-                self.node(
-                    &Node::List {
-                        ordered: false,
-                        items,
-                    },
-                    out,
-                );
-                (self.list_marker, self.list_layout) = saved;
+                self.next_enum = None;
+                self.list(&Node::List {
+                    ordered: name == "enum",
+                    items,
+                });
+                self.next_enum = None;
+                (self.list_marker, self.list_layout, self.numbering) = saved;
             }
             "table" | "grid" | "stack" => self.table(name, args, out),
             _ => {
@@ -1267,7 +1227,8 @@ impl<'e, 'a> Ev<'e, 'a> {
     fn table(&mut self, name: &str, args: &[Arg], out: &mut Vec<Inline>) {
         self.flush(out);
         let mut columns = None;
-        let mut stroke = name == "table";
+        let mut stroke = (name == "table").then_some((1., [0; 3]));
+        let mut inset = if name == "table" { 5. } else { 0. };
         let mut gutter = [0.; 2];
         let mut align = self.align;
         for a in args {
@@ -1290,10 +1251,19 @@ impl<'e, 'a> Ev<'e, 'a> {
                         );
                     }
                 }
+                Some("inset") if name == "table" => match a.value {
+                    Value::Length(l) => inset = l.pt(self.text.size),
+                    _ => self.diag(
+                        Severity::NotImplemented,
+                        "expected a length for table inset",
+                    ),
+                },
                 Some("stroke") if name != "stack" => match &a.value {
-                    Value::Bool(b) => stroke = *b,
-                    Value::None => stroke = false,
-                    _ => self.diag(Severity::Warning, "stroke expects a boolean"),
+                    Value::Bool(true) => stroke = Some((1., [0; 3])),
+                    Value::None | Value::Bool(false) => stroke = None,
+                    Value::Length(l) => stroke = Some((l.pt(self.text.size), [0; 3])),
+                    Value::Stroke(l, color) => stroke = Some((l.pt(self.text.size), *color)),
+                    _ => self.diag(Severity::NotImplemented, "unsupported table stroke"),
                 },
                 Some(key @ ("gutter" | "column-gutter" | "row-gutter")) => {
                     if let Some(gap) = val_pt(&a.value, self.st.font_size) {
@@ -1322,7 +1292,7 @@ impl<'e, 'a> Ev<'e, 'a> {
             }]
         });
         let values = args.iter().filter(|a| a.name.is_none());
-        if name != "table" && !stroke {
+        if name != "table" && stroke.is_none() {
             let cells = values.map(|a| self.blocks_for(&a.value)).collect();
             self.blocks.push(Block::Grid {
                 columns,
@@ -1343,7 +1313,7 @@ impl<'e, 'a> Ev<'e, 'a> {
             cells,
             stroke,
             gutter,
-            grid: name == "grid",
+            inset,
         });
     }
 
@@ -1384,13 +1354,7 @@ impl<'e, 'a> Ev<'e, 'a> {
     // ----------------------------- set ----------------------------
 
     fn change_style(&mut self, next: Styles, out: &mut Vec<Inline>) {
-        if self.st.page_width != next.page_width
-            || self.st.page_height != next.page_height
-            || self.st.margin_top != next.margin_top
-            || self.st.margin_left != next.margin_left
-            || self.st.margin_right != next.margin_right
-            || self.st.margin_bottom != next.margin_bottom
-        {
+        if !self.st.same_page(&next) {
             self.flush(out);
         }
         if !self.blocks.is_empty() {
@@ -1441,6 +1405,12 @@ impl<'e, 'a> Ev<'e, 'a> {
                     self.set_list(a);
                 }
             }
+            "enum" | "terms" | "heading" => {
+                self.next_enum = None;
+                for a in args {
+                    self.set_numbering(target, a);
+                }
+            }
             "document" => {
                 for arg in args {
                     match (arg.name.as_deref(), &arg.value) {
@@ -1463,32 +1433,30 @@ impl<'e, 'a> Ev<'e, 'a> {
 
     fn set_page(&mut self, args: &[Arg]) {
         let mut flipped = false;
+        // Explicit width and height override the paper regardless of order.
+        if let Some(paper) = template::named(args, "paper").or_else(|| template::pos(args, 0)) {
+            if let Value::Str(s) = paper {
+                if let Some((width, height)) = paper_size(&s.to_ascii_lowercase()) {
+                    self.st.page_width = width;
+                    self.st.page_height = height;
+                } else {
+                    self.diag(Severity::Warning, format!("unknown paper '{s}'"));
+                }
+            } else {
+                self.diag(Severity::Warning, "page paper expects a string");
+            }
+        }
         for a in args {
             match a.name.as_deref() {
-                Some("paper") | None => match &a.value {
-                    Value::Str(s) => match s.to_ascii_lowercase().as_str() {
-                        "a4" => {
-                            self.st.page_width = 595.28;
-                            self.st.page_height = 841.89;
-                        }
-                        "a5" => {
-                            self.st.page_width = 419.53;
-                            self.st.page_height = 595.28;
-                        }
-                        "us-letter" | "letter" => {
-                            self.st.page_width = 612.0;
-                            self.st.page_height = 792.0;
-                        }
-                        _ => self.diag(Severity::Warning, format!("unknown paper '{s}'")),
-                    },
-                    _ => self.diag(Severity::Warning, "page paper expects a string"),
-                },
+                Some("paper") | None => (),
                 Some("flipped") => match &a.value {
                     Value::Bool(b) => flipped = *b,
                     _ => self.diag(Severity::Warning, "flipped expects a boolean"),
                 },
                 Some("margin") => self.set_margin(&a.value),
-                Some("header" | "footer") if a.value == Value::None => (),
+                Some(key @ ("numbering" | "number-align" | "header" | "footer" | "fill")) => {
+                    self.set_page_extra(key, &a.value);
+                }
                 Some(key @ ("width" | "height")) => match val_pt(&a.value, self.st.font_size) {
                     Some(p) if p.is_finite() && p > 0. => {
                         if key == "width" {
@@ -1508,13 +1476,69 @@ impl<'e, 'a> Ev<'e, 'a> {
         if flipped {
             std::mem::swap(&mut self.st.page_width, &mut self.st.page_height);
         }
+        // Typst scales the default 25 mm A4 margin with the shorter edge.
+        let auto =
+            (self.st.page_width.min(self.st.page_height) * 25. / 210. * 1000.).round() / 1000.;
+        for (explicit, side) in self.explicit_margins.iter().zip([
+            &mut self.st.margin_top,
+            &mut self.st.margin_right,
+            &mut self.st.margin_bottom,
+            &mut self.st.margin_left,
+        ]) {
+            if !explicit {
+                *side = auto;
+            }
+        }
+    }
+
+    fn set_page_extra(&mut self, key: &str, value: &Value) {
+        let extras = Rc::make_mut(self.st.page_extras.get_or_insert_with(Rc::default));
+        match (key, value) {
+            ("fill", Value::None) => extras.fill = None,
+            ("fill", Value::Str(s)) => {
+                extras.fill = template::rgb(s);
+                if extras.fill.is_none() {
+                    self.diag(Severity::NotImplemented, "unsupported page fill");
+                }
+            }
+            ("numbering", Value::None) => extras.numbering = None,
+            ("numbering", Value::Str(s)) => extras.numbering = Some((s.clone(), self.text)),
+            ("number-align", Value::Alignment(h, v)) if *v != Some(VAlign::Horizon) => {
+                extras.number_align = *h;
+                extras.number_top = *v == Some(VAlign::Top);
+            }
+            ("header" | "footer", _) => {
+                let mut blocks = self.blocks_for(value);
+                blocks.retain(|block| !matches!(block, Block::Style(_)));
+                let content = match (blocks.pop(), blocks.is_empty()) {
+                    (Some(Block::Paragraph { content, align }), true) => (align, content),
+                    (None, _) => (HAlign::Left, vec![]),
+                    _ => {
+                        self.diag(
+                            Severity::NotImplemented,
+                            "expected one paragraph in page margin",
+                        );
+                        return;
+                    }
+                };
+                let extras = Rc::make_mut(self.st.page_extras.as_mut().unwrap());
+                if key == "header" {
+                    extras.header = Some(content);
+                } else {
+                    extras.footer = Some(content);
+                }
+            }
+            _ => self.diag(Severity::NotImplemented, format!("unsupported page {key}")),
+        }
     }
 
     fn set_margin(&mut self, v: &Value) {
         let em = self.st.font_size;
         match v {
+            Value::None => self.explicit_margins = [false; 4],
             Value::Length(_) | Value::Int(_) | Value::Float(_) => {
                 if let Some(p) = val_pt(v, em) {
+                    self.explicit_margins = [true; 4];
                     self.st.margin_top = p;
                     self.st.margin_bottom = p;
                     self.st.margin_left = p;
@@ -1532,28 +1556,33 @@ impl<'e, 'a> Ev<'e, 'a> {
                             .filter(|(k, _)| !matches!(k.as_str(), "x" | "y" | "rest")),
                     )
                 {
-                    let Some(p) = val_pt(vv, em) else { continue };
+                    let sides: &[usize] = match k.as_str() {
+                        "top" => &[0],
+                        "right" => &[1],
+                        "bottom" => &[2],
+                        "left" => &[3],
+                        "x" => &[1, 3],
+                        "y" => &[0, 2],
+                        "rest" => &[0, 1, 2, 3],
+                        _ => {
+                            self.diag(Severity::Warning, format!("unknown margin key '{k}'"));
+                            continue;
+                        }
+                    };
                     any = true;
-                    match k.as_str() {
-                        "x" => {
-                            self.st.margin_left = p;
-                            self.st.margin_right = p;
+                    for &index in sides {
+                        self.explicit_margins[index] = *vv != Value::None;
+                        if let Some(p) = val_pt(vv, em) {
+                            *[
+                                &mut self.st.margin_top,
+                                &mut self.st.margin_right,
+                                &mut self.st.margin_bottom,
+                                &mut self.st.margin_left,
+                            ][index] = p;
+                        } else if *vv != Value::None {
+                            self.diag(Severity::NotImplemented, "unsupported margin value");
+                            break;
                         }
-                        "y" => {
-                            self.st.margin_top = p;
-                            self.st.margin_bottom = p;
-                        }
-                        "top" => self.st.margin_top = p,
-                        "right" => self.st.margin_right = p,
-                        "bottom" => self.st.margin_bottom = p,
-                        "left" => self.st.margin_left = p,
-                        "rest" => {
-                            self.st.margin_top = p;
-                            self.st.margin_bottom = p;
-                            self.st.margin_left = p;
-                            self.st.margin_right = p;
-                        }
-                        _ => self.diag(Severity::Warning, format!("unknown margin key '{k}'")),
                     }
                 }
                 if !any {
@@ -1715,6 +1744,9 @@ fn kind(v: &Value) -> &'static str {
         Value::Bool(_) => "bool",
         Value::Int(_) => "int",
         Value::Float(_) => "float",
+        Value::Angle(_) => "angle",
+        Value::Date(_) => "datetime",
+        Value::Duration(_) => "duration",
         Value::Length(_) => "length",
         Value::Stroke(..) => "stroke",
         Value::Percent(_) => "ratio",
@@ -1801,6 +1833,36 @@ fn text_style(args: &[Arg], mut st: TextStyle, cx: &mut Ev) -> TextStyle {
     st
 }
 
+fn paper_size(name: &str) -> Option<(f64, f64)> {
+    match name {
+        "letter" | "us-letter" => return Some((612., 792.)),
+        "us-legal" => return Some((612., 1008.)),
+        "us-tabloid" => return Some((792., 1224.)),
+        _ => (),
+    }
+    // Each size's height is the width of the previous sheet, in millimetres.
+    let (edges, index): (&[u16], usize) = if let Some(n) = name.strip_prefix('a') {
+        (
+            &[1189, 841, 594, 420, 297, 210, 148, 105, 74, 52, 37, 26, 18],
+            n.parse().ok()?,
+        )
+    } else if let Some(n) = name.strip_prefix("iso-b") {
+        (
+            &[1000, 707, 500, 353, 250, 176, 125, 88, 62],
+            n.parse::<usize>().ok()?.checked_sub(1)?,
+        )
+    } else {
+        let n = name.strip_prefix("iso-c")?;
+        (
+            &[458, 324, 229, 162, 114, 81, 57],
+            n.parse::<usize>().ok()?.checked_sub(3)?,
+        )
+    };
+    let pair = edges.get(index..)?.get(..2)?;
+    let points = |mm: u16| (f64::from(mm) * 72. / 25.4 * 100.).round() / 100.;
+    Some((points(pair[1]), points(pair[0])))
+}
+
 /// Convert a run of nodes to inline content under a base style.
 fn inlines(nodes: &[Node], mut st: TextStyle, out: &mut Vec<Inline>, cx: &mut Ev) {
     for n in nodes {
@@ -1834,10 +1896,11 @@ fn inlines(nodes: &[Node], mut st: TextStyle, out: &mut Vec<Inline>, cx: &mut Ev
                 });
             }
             Node::Parbreak => out.push(Inline::LineBreak),
-            Node::Heading { .. } | Node::List { .. } => cx.diag(
-                Severity::NotImplemented,
-                "block-level construct inside inline content",
-            ),
+            Node::Heading { .. } | Node::List { .. } | Node::Enumerated(_) | Node::Terms(_) => cx
+                .diag(
+                    Severity::NotImplemented,
+                    "block-level construct inside inline content",
+                ),
             Node::Expr(Expr::Set {
                 target,
                 args,
@@ -1855,31 +1918,51 @@ fn inlines(nodes: &[Node], mut st: TextStyle, out: &mut Vec<Inline>, cx: &mut Ev
     }
 }
 
-/// Display form of a value: arrays join with ", ", dicts render
-/// `(k: v, ...)`.
+fn repr(v: &Value) -> String {
+    match v {
+        Value::Str(s) => format!("{s:?}"),
+        Value::Float(f) => format!("{f:?}"),
+        _ => value_str(v),
+    }
+}
+
+fn collection_repr(parts: Vec<String>, singleton: bool) -> String {
+    let joined = parts.join(", ");
+    if joined.len() > 50 || joined.contains('\n') {
+        format!("(\n  {},\n)", parts.join(",\n").replace('\n', "\n  "))
+    } else if singleton {
+        format!("({joined},)")
+    } else {
+        format!("({joined})")
+    }
+}
+
 fn value_str(v: &Value) -> String {
     match v {
         Value::Str(s) => s.clone(),
         Value::Int(i) => format!("{i}"),
         Value::Float(f) => format!("{f}"),
+        Value::Angle(rad) => format!("{}deg", (rad.to_degrees() * 100.).round() / 100.),
         Value::Bool(b) => format!("{b}"),
         Value::Length(Length::Pt(p)) => format!("{p}pt"),
         Value::Length(Length::Em(e)) => format!("{e}em"),
         Value::Fraction(f) => format!("{f}fr"),
         Value::Percent(p) => format!("{}%", p * 100.),
         Value::Function(_)
+        | Value::Date(_)
+        | Value::Duration(_)
         | Value::Stroke(..)
         | Value::Expr(_)
         | Value::Bound(_)
         | Value::Element(_)
         | Value::Alignment(..) => kind(v).to_owned(),
-        Value::Array(vs) => vs.iter().map(value_str).collect::<Vec<_>>().join(", "),
-        Value::Dict(ps) => format!(
-            "({})",
+        Value::Array(vs) => collection_repr(vs.iter().map(repr).collect(), vs.len() == 1),
+        Value::Dict(ps) if ps.is_empty() => "(:)".into(),
+        Value::Dict(ps) => collection_repr(
             ps.iter()
-                .map(|(k, v)| format!("{k}: {}", value_str(v)))
-                .collect::<Vec<_>>()
-                .join(", ")
+                .map(|(k, v)| format!("{k}: {}", repr(v)))
+                .collect(),
+            false,
         ),
         Value::Content(ns) => ns
             .iter()
@@ -2172,7 +2255,13 @@ mod tests {
         };
         assert_eq!(text, "Lorem ipsum dolor sit amet.");
         assert!(matches!(doc.blocks[1], Block::VSpace(v) if v == 24.0));
-        assert!(matches!(doc.blocks[2], Block::PageBreak));
+        assert!(matches!(
+            doc.blocks[2],
+            Block::PageBreak {
+                weak: false,
+                odd: None
+            }
+        ));
         let Block::Paragraph { content, .. } = &doc.blocks[3] else {
             panic!()
         };
@@ -2247,6 +2336,15 @@ mod tests {
     }
 
     #[test]
+    fn arithmetic_overflow_does_not_render_as_literal_inf() {
+        for source in ["#(1e308 * 10)", "#(1e308pt * 10)"] {
+            let (doc, diags) = run_src(source, Path::new("."));
+            assert_eq!(diags[0].severity, Severity::NotImplemented);
+            assert!(all_text(&doc).is_empty());
+        }
+    }
+
+    #[test]
     fn eval_bin_in_markup() {
         let (doc, d) = run_src("#let a = 20\na + 1 = #a + 1", Path::new("."));
         assert!(d.is_empty(), "{d:?}");
@@ -2298,7 +2396,7 @@ mod tests {
         };
         assert_eq!(columns.len(), 2);
         assert_eq!(cells.len(), 4);
-        assert!(*stroke);
+        assert_eq!(*stroke, Some((1., [0; 3])));
         let Block::Grid { columns, cells, .. } = tables[1] else {
             panic!()
         };
@@ -2313,7 +2411,7 @@ mod tests {
             Path::new("."),
         );
         assert!(d.is_empty(), "{d:?}");
-        assert_eq!(all_text(&doc).trim(), "1, x / (k: 2)");
+        assert_eq!(all_text(&doc).trim(), "(1, \"x\") / (k: 2)");
     }
 
     #[test]

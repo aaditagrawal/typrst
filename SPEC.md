@@ -18,7 +18,9 @@ returns an error and preserves previous exports. See README for setup.
 ## Markup
 
 - Comments: `// line`, `/* block */` (nestable)
-- Headings: `=` through `======` (levels 1–6), inline content after space
+- Headings: `=` through `======` (levels 1–6), inline content after space.
+  `#set heading(numbering: "1.a)", offset: 1)` numbers sections and PDF
+  bookmarks. Patterns support decimal, Latin and Roman numerals.
 - Paragraphs separated by blank lines; single newlines inside a paragraph
   collapse to spaces
 - Inline: `*strong*`, `_emph_`, `` `raw` `` (inline), fenced
@@ -27,10 +29,13 @@ returns an error and preserves previous exports. See README for setup.
   `\[`, `\]`, `\(`, `\)`, `\~`, `\$`, `\"` — backslash followed by any
   other ASCII punctuation emits that punctuation literally; `\` at
   end-of-line (or anywhere inline) is a hard line break (`Node::LineBreak`)
-- Lists: `- item` bullets, `+ item` enumerations, indented sublists at the
+- Lists: `- item` bullets, `+ item` or `3. item` enumerations, indented sublists at the
   end of an item and `#list([first], [second])`. `#set list(marker: [!],
   indent: L, body-indent: L, spacing: L)` sets a single-character marker,
   marker indent, gap to the body and spacing between items.
+- `#enum(start: 3, numbering: "a)")[First][Second]` and `#set enum(...)`
+  support numbering patterns, `full`, `reversed`, indents and spacing.
+  `/ Term: description` takes `#set terms(separator: [: ], hanging-indent: 2em)`.
 - Smart quotes, common dashes and ellipses, nonbreaking spaces, Unicode
   escapes and bare HTTP(S) links.
 
@@ -42,7 +47,14 @@ comma required for 1-element), dictionaries `(a: 1, b: "x")`, percentages
 and fractions (`1fr`) in the layout contexts below.
 
 - `#set document(title: "..", author: "..")` sets PDF metadata.
-- `#set page(paper: "a4" | "a5" | "us-letter", width: L, height: L, margin: L | (x: L, y: L) | (top: .., right: .., bottom: .., left: ..) | (rest: L), flipped: bool)`
+- `#set page(paper: "a4", width: L, height: L, margin: L | (x: L, y: L) | (top: .., right: .., bottom: .., left: ..) | (rest: L), flipped: bool)`.
+  Paper sizes: `a0`–`a11`, `iso-b1`–`iso-b8`, `iso-c3`–`iso-c8`, `us-letter`,
+  `us-legal` and `us-tabloid`. Explicit dimensions override paper defaults.
+- `#set page(header: [Title], numbering: "1 of 1", number-align: right)`.
+  Pages accept a solid `fill` and single-paragraph headers and footers.
+  Numbering uses one or two decimal, Latin or Roman placeholders for the
+  current page and total. An explicit header or footer overrides a number
+  on the same side. Contextual content and counter resets require Typst.
 - `#set text(size: L, font: "..", weight: "bold" | int, style: "italic", fill: rgb("#26428b"))` — `font` resolves through the font
   database: base-14 aliases (`times`, `courier`, `serif`, `mono`, `sans`,
   …) map to the built-in Times/Courier faces; any other family is looked
@@ -53,7 +65,8 @@ and fractions (`1fr`) in the layout contexts below.
 - `#let name = <expr>` — literal, variable, `mod.field`, or binary
   arithmetic (`+ - * /` on numbers/lengths; `+` also concatenates
   strings and content). Later `#name` substitutes the value.
-- `#var` — bound variable; arrays/dicts render as `1, 2` / `(k: v)`.
+- `#var` substitutes the bound value. Arrays and dictionaries display as
+  `(1, 2)` and `(k: "value")`, with multiline formatting for long values.
 - `#a.b` — field access on dictionaries, show elements and imported modules.
 - `#let row(role, year: "") = [*#role*#h(1fr)#year]` defines a lexical
   function. Calls accept positional arguments, named defaults and trailing
@@ -71,14 +84,30 @@ and fractions (`1fr`) in the layout contexts below.
   tests truthiness (`x != none`, non-false, non-zero).
 - `#for x in <array> [..]`, `#for (i, x) in <array> [..]` (index+elem),
   `#for (k, v) in <dict> [..]` (key+value) — body evaluated per item.
-- `range`, `str`, `calc.min`, `calc.max`, array `len`, `join`, `map` and
-  `filter` with simple closures such as `items.filter(x => x != none)`.
+- `range(start, end, step: n, inclusive: bool)`, `str` and simple `repr`.
+  Arrays support indexing, slicing, `len`, `enumerate`, `rev`, `chunks`,
+  `windows`, `flatten`, `sum`, `product`, `join` and single-argument
+  callbacks for `map`, `filter`, `find`, `position`, `any` and `all`.
+  Generated ranges are limited to 100,000 entries. Dictionary access and
+  literal string searches are supported; regular expressions are not.
+- Numeric `calc` operations include min/max, rounding, powers, roots, logs,
+  trigonometry (`rad` and `deg`), remainders, factorials and binomials.
+  `calc.pi`, `calc.tau` and `calc.e` are available. Non-finite results
+  and decimal-number operations require Typst.
+- Integers support `0b`, `0o`, `0x`, `int.min`, `int.max`, `int(value)`,
+  `int("ff", base: 16)`, `signum` and bit operations. Floats and lengths
+  support scientific notation, for example `1.2e-3` and `2e1pt`.
+- Gregorian date-only `datetime`, `datetime.today()` (UTC or an explicit
+  offset), whole-second `duration`, date arithmetic in whole days, field
+  accessors and common `display` patterns such as `"[year]-[month]-[day]"`.
 - `#import "spec" [: a, b | : *]`, `: a as b` and grouped imports
   with a module alias such as `#import "lib.typ" as cv: (a, b as c)`.
 - `#include "file.typ"` — parses and evaluates the file inline.
-- `#lorem(n)` emits n placeholder words. The sequence differs from Typst's.
-- `#pagebreak(weak: bool)`, `#v(length | fraction)`, `#h(length | percentage | fraction)`, `#linebreak()`.
+- `#lorem(n)` emits Typst 0.15.1's deterministic placeholder text inline,
+  up to one million words per call.
+- `#pagebreak(weak: bool, to: "odd" | "even")`, `#v(length | fraction)`, `#h(length | percentage | fraction)`, `#linebreak()`.
   Positive fractions divide leftover space proportionally on a line or page.
+  `#h(length, weak: true)` replaces adjacent spaces and drops at line ends.
   `#v(length, weak: true)` replaces implicit paragraph spacing.
 - `#block(width: 100%, above: L, below: L, spacing: L, inset: L | (left: L, ...))[..]`,
   `#pad(left: L, right: L, top: L, bottom: L)[..]` and out-of-flow
@@ -93,7 +122,7 @@ and fractions (`1fr`) in the layout contexts below.
 - `#strong[..]`, `#emph[..]`, `#text(size: L, weight: "bold"|int,
   font: "..")[..]`
 - `#set align(left | center | right)` and `#align(center + horizon)[..]`.
-- `#table(columns: n | (spec, ..), stroke: bool, ..cells)`,
+- `#table(columns: n | (spec, ..), inset: L, stroke: none | L | L + color, ..cells)`,
   `#grid(columns: .., ..cells)` — column spec `auto`, length, or `Nfr`;
   cells are row-major positional or trailing content arguments. `gutter`,
   `column-gutter` and `row-gutter` take lengths. Unstroked grids support
@@ -157,16 +186,16 @@ and fractions (`1fr`) in the layout contexts below.
   indent — continuation lines align at text start.
 - Raw inline: Courier, same size. Raw block: Courier at 0.9em, preserving
   internal line breaks, surrounded by block spacing.
-- Tables: cell inset 5pt/4pt, atomic-row pagination, 0.5pt borders when
-  `stroke` is on (`#grid` defaults off).
+- Tables: 5pt default cell inset, atomic-row pagination, 1pt default
+  borders centered on cell boundaries (`#grid` defaults off).
 - Greedy line breaking at spaces; `justify` distributes slack across
   space widths.
 
 ## Outside the native subset
 
-Use `--compat` for equations, images, figures, footnotes, term lists, columns,
-headers and footers, row or column spans, arbitrary selectors, context,
+Use `--compat` for equations, images, figures, footnotes, columns,
+dynamic headers and footers, row or column spans, arbitrary selectors, context,
 queries, counters, state, labels and references. Native text has no general
-shaping, kerning or bidirectional layout. CID-keyed CFF, CFF2, variable and
+shaping, kerning, hyphenation or bidirectional layout. CID-keyed CFF, CFF2, variable and
 color fonts require another renderer. Use Typst directly for exact reference
 output or features that typrst approximates.

@@ -243,7 +243,8 @@ fn compile(
         layout::layout(&doc, &font::Afm)
     } else {
         layout::layout(&doc, &metrics)
-    };
+    }
+    .map_err(unsupported)?;
     let t_layout = t.elapsed();
 
     let t = Instant::now();

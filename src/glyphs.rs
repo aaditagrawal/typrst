@@ -1,7 +1,7 @@
 //! Resolve fallback runs before measuring, so PDF and layout use the same face.
 use crate::font::{winansi_code, DbMetrics};
 use crate::fontdb::{load_metrics, FaceMetrics, FontDb};
-use crate::ir::{Block, Document, FontId, FontUse, Inline, Paint};
+use crate::ir::{Block, Document, FontId, FontUse, Inline, Paint, Styles};
 use std::cell::OnceCell;
 
 pub fn resolve(doc: &mut Document, db: &OnceCell<FontDb>) -> Result<DbMetrics, String> {
@@ -13,6 +13,7 @@ pub fn resolve(doc: &mut Document, db: &OnceCell<FontDb>) -> Result<DbMetrics, S
         paints: &doc.paints,
         smallcaps: Vec::new(),
     };
+    fonts.margins(&mut doc.styles)?;
     fonts.blocks(&mut doc.blocks)?;
     Ok(metrics)
 }
@@ -26,9 +27,20 @@ struct Fonts<'a> {
 }
 
 impl Fonts<'_> {
+    fn margins(&mut self, styles: &mut Styles) -> Result<(), String> {
+        if let Some(extras) = &mut styles.page_extras {
+            let extras = std::rc::Rc::make_mut(extras);
+            for (_, runs) in extras.header.iter_mut().chain(&mut extras.footer) {
+                self.runs(runs)?;
+            }
+        }
+        Ok(())
+    }
+
     fn blocks(&mut self, blocks: &mut [Block]) -> Result<(), String> {
         for block in blocks {
             match block {
+                Block::Style(st) => self.margins(st)?,
                 Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                     self.runs(content)?
                 }

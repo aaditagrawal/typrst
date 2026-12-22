@@ -49,7 +49,34 @@ struct St {
     spaces: u32,
     has: bool,
     pend_w: f64,
-    pend_n: u32,
+    pending: Pending,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pending {
+    None,
+    Space,
+    Weak,
+}
+
+impl St {
+    #[inline]
+    fn commit_space(&mut self, cur: &mut Vec<Atom<'_>>) {
+        if self.has && self.pending != Pending::None {
+            if self.pending == Pending::Space {
+                cur.push(Atom::S(self.pend_w));
+                self.spaces += 1;
+            } else {
+                cur.push(Atom::G(Gap {
+                    w: self.pend_w,
+                    fr: 0.,
+                }));
+            }
+            self.w += self.pend_w;
+        }
+        self.pend_w = 0.;
+        self.pending = Pending::None;
+    }
 }
 
 struct Meta {
@@ -197,19 +224,74 @@ fn column_widths<T>(
     widths
 }
 
-pub fn layout<M: FontMetrics>(doc: &Document, metrics: &M) -> Vec<Page> {
+pub fn layout<M: FontMetrics>(doc: &Document, metrics: &M) -> Result<Vec<Page>, String> {
     let mut lx = Lx::new(&doc.styles, metrics);
     lx.blocks(&doc.blocks, [0.0; 2]);
-    if !lx.items.is_empty() || lx.pages.is_empty() {
+    if !lx.items.is_empty()
+        || lx.pages.is_empty()
+        || matches!(
+            doc.blocks.last(),
+            Some(Block::PageBreak { weak: false, .. })
+        )
+    {
         lx.finish_page();
     }
-    lx.pages
+    // Total page count includes blank pages inserted by parity breaks.
+    let total = lx.pages.len();
+    for (index, st) in lx.decorated {
+        let page = &mut lx.pages[index];
+        let extras = st.page_extras.as_ref().unwrap();
+        let number = extras.page_number(index + 1, total)?;
+        let mut items = Vec::new();
+        if let Some(color) = extras.fill {
+            items.push(DrawItem::Rule {
+                x: 0.,
+                y: 0.,
+                w: page.width,
+                h: page.height,
+                color,
+            });
+        }
+        for (top, margin) in [(true, &extras.header), (false, &extras.footer)] {
+            if !top {
+                items.append(&mut page.items);
+            }
+            let (align, content) = match margin {
+                Some((align, runs)) => (*align, runs.as_slice()),
+                None if top == extras.number_top => (
+                    extras.number_align.unwrap_or(HAlign::Center),
+                    number.as_slice(),
+                ),
+                None => continue,
+            };
+            if content.is_empty() {
+                continue;
+            }
+            let mut inner = Lx::new(st, metrics);
+            inner.placed = true;
+            inner.y = 0.;
+            let width = page.width - st.margin_left - st.margin_right;
+            inner.cell = Some((width, align));
+            inner.flow(content, st.margin_left, width, align, false, None, &ident);
+            // Typst leaves 30% of each margin clear next to the body.
+            let dy = if top {
+                st.margin_top * 0.7 - inner.y
+            } else {
+                page.height - st.margin_bottom * 0.7
+            };
+            translate(&mut inner.items, 0., dy);
+            items.append(&mut inner.items);
+        }
+        page.items = items;
+    }
+    Ok(lx.pages)
 }
 
 struct Lx<'a, M: FontMetrics> {
     m: &'a M,
     st: &'a Styles,
     pages: Vec<Page>,
+    decorated: Vec<(usize, &'a Styles)>,
     items: Vec<DrawItem>,
     bookmarks: Vec<Bookmark>,
     heading: Option<(u8, String)>,
@@ -236,6 +318,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
             m,
             st,
             pages: Vec::new(),
+            decorated: Vec::new(),
             items: Vec::new(),
             bookmarks: Vec::new(),
             heading: None,
@@ -271,6 +354,9 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
             }
         }
         let items = std::mem::take(&mut self.items);
+        if self.st.page_extras.is_some() {
+            self.decorated.push((self.pages.len(), self.st));
+        }
         self.pages.push(Page {
             width: self.st.page_width,
             height: self.st.page_height,
@@ -285,15 +371,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
     }
 
     fn set_style(&mut self, st: &'a Styles) {
-        let old = self.st;
-        if !self.placed
-            && (old.page_width != st.page_width
-                || old.page_height != st.page_height
-                || old.margin_left != st.margin_left
-                || old.margin_right != st.margin_right
-                || old.margin_top != st.margin_top
-                || old.margin_bottom != st.margin_bottom)
-        {
+        if !self.placed && !self.st.same_page(st) {
             if !self.items.is_empty() {
                 self.finish_page();
             }
@@ -671,12 +749,11 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 columns,
                 cells,
                 gutter: [col_gap, row_gap],
-                grid,
+                inset,
                 stroke,
             } => {
-                let (ix, iy) = if *grid { (0.0, 0.0) } else { (5.0, 4.0) };
-                const W: f64 = 0.5; // stroke weight
-                self.gap(0.0);
+                let (ix, iy) = (*inset, *inset);
+                self.gap(1.2 * self.st.font_size);
                 if cells.is_empty() {
                     return;
                 }
@@ -698,42 +775,47 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                             self.cell_lines(&cells[i], (widths[c] - 2.0 * ix).max(0.0));
                         let mut h = 2.0 * iy;
                         for (k, l) in lines.iter().enumerate() {
-                            h += self.advance(&self.cell_extents(&toks, *l), k == 0);
+                            let line = self.cell_extents(&toks, *l);
+                            h += if k == 0 {
+                                line.asc
+                            } else {
+                                self.advance(&line, false)
+                            };
                         }
                         row_h = row_h.max(h);
                     }
                     // Rows are atomic; an oversized row just overflows.
                     let gap = if r == 0 { 0.0 } else { *row_gap };
                     let top = self.next_y(0.0, gap, row_h);
-                    if *stroke {
+                    if let Some((weight, color)) = *stroke {
                         // Share edges where cells touch, but leave gutters open.
                         let mut rule = |x, y, w, h| {
                             self.items.push(DrawItem::Rule {
-                                x,
-                                y,
-                                w,
-                                h,
-                                color: [0; 3],
+                                x: x - weight / 2.,
+                                y: y - weight / 2.,
+                                w: w + weight,
+                                h: h + weight,
+                                color,
                             });
                         };
                         let draw_top = self.fresh || r == 0 || *row_gap != 0.0;
                         if *col_gap == 0.0 {
                             if draw_top {
-                                rule(ml, top, table_w, W);
+                                rule(ml, top, table_w, 0.);
                             }
-                            rule(ml, top + row_h, table_w, W);
+                            rule(ml, top + row_h, table_w, 0.);
                         }
                         let mut cx = ml;
                         for (c, &w) in widths.iter().enumerate() {
                             if *col_gap != 0.0 {
                                 if draw_top {
-                                    rule(cx, top, w, W);
+                                    rule(cx, top, w, 0.);
                                 }
-                                rule(cx, top + row_h, w, W);
+                                rule(cx, top + row_h, w, 0.);
                             }
-                            rule(cx, top, W, row_h);
+                            rule(cx, top, 0., row_h);
                             if c + 1 == ncols || *col_gap != 0.0 {
-                                rule(cx + w, top, W, row_h);
+                                rule(cx + w, top, 0., row_h);
                             }
                             cx += w + col_gap;
                         }
@@ -788,8 +870,14 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 self.anchor = None;
                 self.after = 0.0;
             }
-            Block::PageBreak => {
-                if !self.placed {
+            Block::PageBreak { weak, odd } => {
+                if self.placed {
+                    return;
+                }
+                if !weak || !self.fresh {
+                    self.finish_page();
+                }
+                if odd.is_some_and(|want_odd| want_odd != self.pages.len().is_multiple_of(2)) {
                     self.finish_page();
                 }
             }
@@ -825,7 +913,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
             spaces: 0,
             has: false,
             pend_w: 0.0,
-            pend_n: 0,
+            pending: Pending::None,
         };
         let mut meta = Meta {
             on: false,
@@ -849,6 +937,14 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 }
                 Inline::LineBreak => {
                     self.park(true, &mut cur, &mut held, &mut st, &mut meta, &g);
+                }
+                Inline::WeakSpace(w) => {
+                    if st.has {
+                        // Replace the markup spaces on either side. Waiting for
+                        // the next word also discards the gap at a line break.
+                        st.pend_w = *w;
+                        st.pending = Pending::Weak;
+                    }
                 }
                 Inline::HSpace(_) | Inline::Fraction(_) | Inline::Percent(_) => {
                     let gap = horizontal_gap(inl, width);
@@ -992,30 +1088,39 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
             // Justified embedded text can tighten its spaces by up to a
             // third. Only inspect the other gaps when a word would wrap.
             let fits = g.justify && matches!(style.font, FontId::Ext(_)) && st.fr == 0.0 && {
-                let count = st.spaces + st.pend_n;
+                let count = st.spaces + u32::from(st.pending == Pending::Space);
                 let shrink = (width - g.width) / f64::from(count.max(1));
                 count > 0
-                    && (st.pend_n == 0 || shrink <= st.pend_w / 3.0)
+                    && (st.pending != Pending::Space || shrink <= st.pend_w / 3.0)
                     && cur
                         .iter()
                         .all(|t| !matches!(t, Atom::S(w) if shrink > *w / 3.0))
             };
             if !fits {
-                st.pend_w = 0.0;
-                st.pend_n = 0;
                 self.park(false, cur, held, st, meta, g);
             }
         }
-        if st.has && st.pend_n > 0 {
-            cur.push(Atom::S(st.pend_w));
-            st.w += st.pend_w;
-            st.spaces += 1;
+        // Only justification needs separate stretchable space atoms. For
+        // ordinary prose extend the previous source slice as soon as it fits.
+        if !g.justify && st.pending == Pending::Space {
+            if let Some(Atom::W(prev, _, end, _, run_width)) = cur.last_mut() {
+                if *end + 1 == a
+                    && std::ptr::eq(*prev, src)
+                    && src.as_bytes()[*end as usize] == b' '
+                {
+                    *end = b;
+                    *run_width += st.pend_w + ww;
+                    st.w = width;
+                    st.pending = Pending::None;
+                    st.pend_w = 0.;
+                    return;
+                }
+            }
         }
+        st.commit_space(cur);
         cur.push(Atom::W(src, a, b, style, ww));
         st.w += ww;
         st.has = true;
-        st.pend_w = 0.0;
-        st.pend_n = 0;
     }
 
     fn push_gap(
@@ -1028,22 +1133,14 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         g: &Geom,
     ) {
         if st.has && st.w + st.pend_w + gap.w > g.width {
-            st.pend_w = 0.0;
-            st.pend_n = 0;
             self.park(false, cur, held, st, meta, g);
             return;
         }
-        if st.has && st.pend_n > 0 {
-            cur.push(Atom::S(st.pend_w));
-            st.w += st.pend_w;
-            st.spaces += 1;
-        }
+        st.commit_space(cur);
         cur.push(Atom::G(gap));
         st.w += gap.w;
         st.fr += gap.fr;
         st.has = true;
-        st.pend_w = 0.0;
-        st.pend_n = 0;
     }
 
     /// Move the current line into the hold slot, placing the previous one.
@@ -1058,7 +1155,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
     ) {
         if !hard && !st.has {
             st.pend_w = 0.0;
-            st.pend_n = 0;
+            st.pending = Pending::None;
             return;
         }
         // An empty hard line's range does not include a leading space.
@@ -1096,7 +1193,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         st.spaces = 0;
         st.has = false;
         st.pend_w = 0.0;
-        st.pend_n = 0;
+        st.pending = Pending::None;
     }
 
     fn place_atoms(&mut self, atoms: &[Atom], meta: &Meta, g: &Geom, last: bool) {
@@ -1105,7 +1202,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
             Atom::W(_, _, _, st, _) => Some(*st),
             _ => None,
         });
-        let line = self.extents(runs.chain(mk.map(|m| m.item.style)));
+        let line = self.extents(runs.chain(mk.map(|m| m.item.style)), self.cell.is_some());
         self.embedded = line.embedded;
         // Explicit list spacing replaces leading only between items. A
         // continuation line and the first item retain their usual advance.
@@ -1136,7 +1233,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
             }
         }
         let x = g.x0 + offset(g.align, g.width - meta.w);
-        if let Some(&Marker { item, x, .. }) = mk {
+        if let Some(&Marker { item, x, .. }) = mk.filter(|m| !m.item.marker.is_empty()) {
             self.items.push(DrawItem::Text {
                 x,
                 y: baseline,
@@ -1152,18 +1249,20 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
     }
 
     fn cell_extents(&self, toks: &[Tok], l: Line) -> Extents {
-        self.extents(toks[l.start..l.end].iter().filter_map(|t| match t {
+        let runs = toks[l.start..l.end].iter().filter_map(|t| match t {
             Tok::W(_, st, _) => Some(*st),
             _ => None,
-        }))
+        });
+        self.extents(runs, true)
     }
 
     /// Tallest run, in pt. Fall back to the body face for empty lines.
-    fn extents(&self, runs: impl Iterator<Item = TextStyle>) -> Extents {
+    fn extents(&self, runs: impl Iterator<Item = TextStyle>, cell: bool) -> Extents {
         let mut line = Extents::default();
         for st in runs {
-            let top = if matches!(st.font, FontId::Ext(_)) {
-                line.embedded = true;
+            let embedded = matches!(st.font, FontId::Ext(_));
+            line.embedded |= embedded;
+            let top = if cell || embedded {
                 self.m.cap_height(st.font)
             } else {
                 self.m.ascent(st.font)
@@ -1225,7 +1324,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 | Block::WeakSpace(_)
                 | Block::VFraction(_)
                 | Block::Place { .. }
-                | Block::PageBreak => {}
+                | Block::PageBreak { .. } => {}
                 _ => return width,
             }
         }
@@ -1242,7 +1341,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                         w = w.max(self.m.str_width(style.font, style.size, wd));
                     }
                 }
-                Inline::HSpace(g) => w = w.max(*g),
+                Inline::HSpace(g) | Inline::WeakSpace(g) => w = w.max(*g),
                 Inline::LineBreak | Inline::Fraction(_) | Inline::Percent(_) => {}
             }
         }
@@ -1290,9 +1389,9 @@ fn note_space<'a>(cur: &mut Vec<Atom<'a>>, st: &mut St, space_w: f64) {
         if !matches!(cur.last(), Some(Atom::S(_))) {
             cur.push(Atom::S(space_w));
         }
-    } else if st.pend_n == 0 {
+    } else if st.pending == Pending::None {
         st.pend_w = space_w;
-        st.pend_n = 1;
+        st.pending = Pending::Space;
     }
 }
 
@@ -1610,6 +1709,12 @@ fn tokenize<'a, M: FontMetrics, F: Fn(TextStyle) -> TextStyle>(
                 }
             }
             Inline::LineBreak => toks.push(Tok::B),
+            Inline::WeakSpace(w) => {
+                if matches!(toks.last(), Some(Tok::S(_))) {
+                    toks.pop();
+                }
+                toks.push(Tok::S(*w));
+            }
             Inline::HSpace(_) | Inline::Fraction(_) | Inline::Percent(_) => {
                 toks.push(Tok::G(horizontal_gap(i, width)));
             }
@@ -1670,6 +1775,10 @@ fn break_lines(toks: &[Tok], width: f64, lines: &mut Vec<Line>) {
 mod tests {
     use super::*;
 
+    fn layout(doc: &Document, metrics: &impl FontMetrics) -> Vec<Page> {
+        super::layout(doc, metrics).unwrap()
+    }
+
     struct Fake;
     impl FontMetrics for Fake {
         fn char_width(&self, _f: FontId, _c: char) -> f64 {
@@ -1680,7 +1789,7 @@ mod tests {
             match font {
                 FontId::Ext(0) => 680.0,
                 FontId::Ext(1) => 700.0,
-                _ => panic!("base-14 layout must use ascent"),
+                _ => self.ascent(font),
             }
         }
     }
@@ -1781,7 +1890,14 @@ mod tests {
 
     #[test]
     fn layout_page_break() {
-        let doc = tdoc(vec![para(3), Block::PageBreak, para(3)]);
+        let doc = tdoc(vec![
+            para(3),
+            Block::PageBreak {
+                weak: false,
+                odd: None,
+            },
+            para(3),
+        ]);
         let pages = layout(&doc, &Fake);
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].items.len(), 1);
@@ -2063,8 +2179,8 @@ mod tests {
                 columns: vec![ColSpec::Auto],
                 cells: vec![cell("title")],
                 gutter: [0.0; 2],
-                grid: true,
-                stroke: false,
+                inset: 0.,
+                stroke: None,
             },
         ]);
         let pages = layout(&doc, &Fake);
@@ -2210,8 +2326,8 @@ mod tests {
                 columns: vec![ColSpec::Fixed(150.0)],
                 cells: vec![content],
                 gutter: [0.0; 2],
-                grid: false,
-                stroke: false,
+                inset: 5.,
+                stroke: None,
             },
         ]);
         doc.styles.page_width = doc.styles.margin_left + 140.0 + doc.styles.margin_right;
@@ -2260,8 +2376,8 @@ mod tests {
                 columns: vec![ColSpec::Fr(1.0)],
                 cells: vec![rows],
                 gutter: [0.0; 2],
-                grid: true,
-                stroke: false,
+                inset: 0.,
+                stroke: None,
             },
         ]);
         let pages = layout(&doc, &Fake);
@@ -2423,7 +2539,10 @@ mod tests {
             para(1),
             Block::Style(Box::new(narrow)),
             para(1),
-            Block::PageBreak,
+            Block::PageBreak {
+                weak: false,
+                odd: None,
+            },
             Block::Style(Box::new(letter)),
             para(1),
         ]);
@@ -2456,8 +2575,8 @@ mod tests {
                 columns: vec![ColSpec::Fr(1.0)],
                 cells: vec![content],
                 gutter: [0.0; 2],
-                grid: false,
-                stroke: false,
+                inset: 5.,
+                stroke: None,
             },
         ]);
         doc.paints.push(Paint::default());
@@ -2573,8 +2692,8 @@ mod tests {
                 cell("d"),
             ],
             gutter: [3.0, 4.0],
-            grid: true,
-            stroke: false,
+            inset: 0.,
+            stroke: None,
         }]);
         let pages = layout(&doc, &Fake);
         let items = texts(&pages[0]);
@@ -2584,7 +2703,7 @@ mod tests {
         assert!(
             (items[2].0 + 5.5 - (doc.styles.page_width - doc.styles.margin_right)).abs() < 1e-6
         );
-        assert!((items[3].1 - items[0].1 - 14.39 - 4.0).abs() < 1e-6);
+        assert!((items[3].1 - items[0].1 - 7.898 - 4.0).abs() < 1e-6);
     }
 
     #[test]
@@ -2593,19 +2712,17 @@ mod tests {
             columns: vec![ColSpec::Fr(1.0), ColSpec::Fr(2.0)],
             cells: vec![cell("a"), cell("b"), cell("c"), cell("d")],
             gutter: [12.0, 8.0],
-            grid: false,
-            stroke: true,
+            inset: 5.,
+            stroke: Some((1., [0; 3])),
         }]);
         let pages = layout(&doc, &Fake);
         let items = texts(&pages[0]);
         assert!((items[1].0 - items[0].0 - (12.0 + (453.544 - 12.0) / 3.0)).abs() < 1e-6);
-        assert!((items[2].1 - items[0].1 - (22.39 + 8.0)).abs() < 1e-6);
+        assert!((items[2].1 - items[0].1 - (17.898 + 8.0)).abs() < 1e-6);
         assert_eq!(rules(&pages[0]).len(), 16); // Four unshared edges per cell.
     }
 
-    // Table geometry with Fake metrics: cell inset 5/4pt, asc = 7.898,
-    // lh = 14.39 -> one-line row height = 22.39, first baseline inside a
-    // row = row_top + 4 + 7.898.
+    // The first line occupies its cap height; only wrapped lines add leading.
 
     #[test]
     fn table_fixed_columns() {
@@ -2614,8 +2731,8 @@ mod tests {
                 columns: vec![ColSpec::Fixed(100.0), ColSpec::Fixed(200.0)],
                 cells: vec![cell("aaaa"), cell("bbbb"), cell("cccc"), cell("dddd")],
                 gutter: [0.0; 2],
-                grid: false,
-                stroke: false,
+                inset: 5.,
+                stroke: None,
             },
             para(1),
         ]);
@@ -2625,16 +2742,16 @@ mod tests {
         assert_eq!(items.len(), 5);
         assert!(rules(&pages[0]).is_empty());
         // first baseline of row 1: margin_top + inset + ascent
-        assert!((items[0].1 - (70.866 + 4.0 + 7.898)).abs() < 1e-3);
+        assert!((items[0].1 - (70.866 + 5.0 + 7.898)).abs() < 1e-3);
         // col 0 text at margin + inset; col 1 at margin + 100 + inset
         assert!((items[0].0 - (70.866 + 5.0)).abs() < 1e-6);
         assert!((items[1].0 - (70.866 + 100.0 + 5.0)).abs() < 1e-6);
         assert_eq!(items[1].1, items[0].1); // same row, same baseline
                                             // row 2 starts one row height (lh + 2*inset) lower
-        assert!((items[2].1 - items[0].1 - (14.39 + 8.0)).abs() < 1e-6);
+        assert!((items[2].1 - items[0].1 - (7.898 + 10.0)).abs() < 1e-6);
         assert!((items[3].0 - (70.866 + 100.0 + 5.0)).abs() < 1e-6);
         // paragraph after the table: table bottom + lh + par_spacing
-        let bottom = 70.866 + 2.0 * 22.39;
+        let bottom = 70.866 + 2.0 * 17.898;
         assert!((items[4].1 - (bottom + 14.39 + 6.05)).abs() < 1e-3);
     }
 
@@ -2646,8 +2763,8 @@ mod tests {
             columns: vec![ColSpec::Auto, ColSpec::Fr(1.0)],
             cells: vec![cell("aaaa bbbbbb"), cell("cc")],
             gutter: [0.0; 2],
-            grid: false,
-            stroke: false,
+            inset: 5.,
+            stroke: None,
         }]);
         let pages = layout(&doc, &Fake);
         let items = texts(&pages[0]);
@@ -2663,21 +2780,21 @@ mod tests {
 
     #[test]
     fn table_paginates_rows() {
-        // 40 single-line rows of 22.39pt; page fits 31 -> 31 + 9 rows.
+        // 40 single-line rows of 17.898pt; page fits 39.
         let doc = tdoc(vec![Block::Table {
             columns: vec![ColSpec::Fixed(200.0)],
             cells: (0..40).map(|_| cell("aaaa")).collect(),
             gutter: [0.0; 2],
-            grid: false,
-            stroke: false,
+            inset: 5.,
+            stroke: None,
         }]);
         let pages = layout(&doc, &Fake);
         assert_eq!(pages.len(), 2);
-        assert_eq!(texts(&pages[0]).len(), 31);
+        assert_eq!(texts(&pages[0]).len(), 39);
         let p2 = texts(&pages[1]);
-        assert_eq!(p2.len(), 9);
+        assert_eq!(p2.len(), 1);
         // continued rows start at the top margin again
-        assert!((p2[0].1 - (70.866 + 4.0 + 7.898)).abs() < 1e-3);
+        assert!((p2[0].1 - (70.866 + 5.0 + 7.898)).abs() < 1e-3);
     }
 
     #[test]
@@ -2686,30 +2803,30 @@ mod tests {
             columns: vec![ColSpec::Fixed(100.0), ColSpec::Fixed(200.0)],
             cells: vec![cell("aaaa"), cell("bbbb"), cell("cccc"), cell("dddd")],
             gutter: [0.0; 2],
-            grid: false,
-            stroke: true,
+            inset: 5.,
+            stroke: Some((1., [0; 3])),
         }]);
         let pages = layout(&doc, &Fake);
         let rs = rules(&pages[0]);
         // per row: 1 horizontal top edge + 3 column edges; +1 bottom edge.
         assert_eq!(rs.len(), 9);
         assert!(rs.iter().all(|r| r.4 == [0; 3]));
-        // table top edge spans the full 300pt
-        assert!(rs.iter().any(|r| (r.0 - 70.866).abs() < 1e-6
-            && (r.1 - 70.866).abs() < 1e-6
-            && (r.2 - 300.0).abs() < 1e-6
-            && (r.3 - 0.5).abs() < 1e-6));
+        // The 1pt stroke is centered on each boundary and joins at corners.
+        assert!(rs.iter().any(|r| (r.0 - 70.366).abs() < 1e-6
+            && (r.1 - 70.366).abs() < 1e-6
+            && (r.2 - 301.0).abs() < 1e-6
+            && (r.3 - 1.).abs() < 1e-6));
         // column boundaries at margin + 0 / 100 / 300, spanning row height
         for x in [70.866, 170.866, 370.866] {
-            assert!(rs.iter().any(|r| (r.0 - x).abs() < 1e-6
-                && (r.1 - 70.866).abs() < 1e-6
-                && (r.2 - 0.5).abs() < 1e-6
-                && (r.3 - 22.39).abs() < 1e-3));
+            assert!(rs.iter().any(|r| (r.0 + 0.5 - x).abs() < 1e-6
+                && (r.1 - 70.366).abs() < 1e-6
+                && (r.2 - 1.).abs() < 1e-6
+                && (r.3 - 18.898).abs() < 1e-3));
         }
         // shared bottom edge drawn once below the last row
-        let bottom = 70.866 + 2.0 * 22.39;
+        let bottom = 70.366 + 2.0 * 17.898;
         assert!(rs
             .iter()
-            .any(|r| (r.1 - bottom).abs() < 1e-3 && (r.2 - 300.0).abs() < 1e-6));
+            .any(|r| (r.1 - bottom).abs() < 1e-3 && (r.2 - 301.0).abs() < 1e-6));
     }
 }

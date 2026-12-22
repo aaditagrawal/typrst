@@ -25,6 +25,16 @@ fn arg(value: Value) -> Arg {
     Arg { name: None, value }
 }
 
+fn content_repr(nodes: &[Node]) -> Option<String> {
+    Some(match nodes {
+        [] => "[]".into(),
+        [Node::Text(t)] => format!("[{t}]"),
+        [Node::Strong(body)] => format!("strong(body: {})", content_repr(body)?),
+        [Node::Emph(body)] => format!("emph(body: {})", content_repr(body)?),
+        _ => return None,
+    })
+}
+
 pub(super) fn rgb(s: &str) -> Option<[u8; 3]> {
     let hex = s.strip_prefix('#').unwrap_or(s);
     if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -36,6 +46,11 @@ pub(super) fn rgb(s: &str) -> Option<[u8; 3]> {
 
 pub(super) fn constant(name: &str) -> Option<Value> {
     let s = match name {
+        "int.min" => return Some(Value::Int(i64::MIN)),
+        "int.max" => return Some(Value::Int(i64::MAX)),
+        "calc.pi" => return Some(Value::Float(std::f64::consts::PI)),
+        "calc.tau" => return Some(Value::Float(std::f64::consts::TAU)),
+        "calc.e" => return Some(Value::Float(std::f64::consts::E)),
         "left" => return Some(Value::Alignment(Some(HAlign::Left), None)),
         "right" => return Some(Value::Alignment(Some(HAlign::Right), None)),
         "center" => return Some(Value::Alignment(Some(HAlign::Center), None)),
@@ -48,6 +63,17 @@ pub(super) fn constant(name: &str) -> Option<Value> {
         "green" => "#2ecc40",
         "white" => "#ffffff",
         "gray" => "#aaaaaa",
+        "aqua" => "#7fdbff",
+        "fuchsia" => "#f012be",
+        "lime" => "#01ff70",
+        "maroon" => "#85144b",
+        "navy" => "#001f3f",
+        "olive" => "#3d9970",
+        "orange" => "#ff851b",
+        "purple" => "#b10dc9",
+        "silver" => "#dddddd",
+        "teal" => "#39cccc",
+        "yellow" => "#ffdc00",
         "sym.arrow" | "sym.arrow.r" => "→",
         "sym.arrow.l" => "←",
         "sym.arrow.r.long" => "⟶",
@@ -137,13 +163,35 @@ impl Ev<'_, '_> {
             Value::Content(ns) => self.run_body(ns, inline, out),
             Value::Element(e) => self.render(&e.body, inline, out),
             Value::None => (),
+            Value::Date(_) | Value::Duration(_) => self.diag(
+                Severity::NotImplemented,
+                "use .display() or a duration unit",
+            ),
             Value::Function(_) | Value::Expr(_) | Value::Alignment(..) | Value::Stroke(..) => {
                 self.diag(Severity::Error, "expected displayable content")
             }
-            _ => out.push(Inline::Text {
-                text: value_str(v),
-                style: inline.unwrap_or(self.text),
-            }),
+            _ => {
+                let mut text = value_str(v);
+                let mut style = inline.unwrap_or(self.text);
+                if matches!(v, Value::Int(_) | Value::Float(_)) && text.starts_with('-') {
+                    text.replace_range(..1, "−");
+                } else if matches!(v, Value::Array(_) | Value::Dict(_) | Value::Bool(_)) {
+                    style.font = FontId::Mono;
+                    if text.contains('\n') {
+                        for (index, line) in text.lines().enumerate() {
+                            if index > 0 {
+                                out.push(Inline::LineBreak);
+                            }
+                            out.push(Inline::Text {
+                                text: line.to_owned(),
+                                style,
+                            });
+                        }
+                        return;
+                    }
+                }
+                out.push(Inline::Text { text, style });
+            }
         }
     }
 
@@ -266,41 +314,44 @@ impl Ev<'_, '_> {
         if let Some(Value::Function(f)) = self.resolve_var(name) {
             return self.invoke(&f, args);
         }
+        if let Some(op) = name.strip_prefix("calc.") {
+            return self.builtin(name, calc::call(op, args));
+        }
         match (name, pos(args, 0)) {
+            ("int", _) => return self.builtin(name, calc::construct_int(args)),
+            ("datetime" | "datetime.today" | "duration", _) => {
+                return self.builtin(name, calendar::call(name, args))
+            }
             ("upper", Some(Value::Str(s))) => return Some(Value::Str(s.to_uppercase())),
             ("lower", Some(Value::Str(s))) => return Some(Value::Str(s.to_lowercase())),
-            ("str", Some(v)) => return Some(Value::Str(value_str(v))),
-            ("rgb", Some(Value::Str(s))) => return Some(Value::Str(s.clone())),
-            ("range", Some(Value::Int(n))) => {
-                let (start, end) = match pos(args, 1) {
-                    Some(Value::Int(end)) => (*n, *end),
-                    _ => (0, *n),
-                };
-                if end.saturating_sub(start) <= 100_000 && args.iter().all(|a| a.name.is_none()) {
-                    return Some(Value::Array((start..end).map(Value::Int).collect()));
+            ("str", Some(v)) if args.len() == 1 => return Some(Value::Str(value_str(v))),
+            ("repr", Some(Value::Bound(c))) if args.len() == 1 => {
+                if let Some(s) = content_repr(&c.nodes) {
+                    return Some(Value::Str(s));
                 }
             }
-            ("calc.min" | "calc.max", Some(_)) => {
-                let mut values = args.iter().map(|a| scalar(&a.value));
-                if let Some(mut x) = values.next().flatten() {
-                    for v in values {
-                        let Some(v) = v else {
-                            self.diag(Severity::Error, "expected a number");
-                            return None;
-                        };
-                        x = if name == "calc.max" {
-                            x.max(v)
-                        } else {
-                            x.min(v)
-                        };
-                    }
-                    return Some(Value::Float(x));
+            ("repr", Some(v)) if args.len() == 1 => return Some(Value::Str(repr(v))),
+            ("rgb", Some(Value::Str(s))) => return Some(Value::Str(s.clone())),
+            ("range", _) => return self.builtin(name, collections::range(args)),
+            ("lorem", Some(Value::Int(n))) if args.len() == 1 && (0..=1_000_000).contains(n) => {
+                return Some(Value::Str(lorem::generate(*n as usize)));
+            }
+            ("numbering", Some(Value::Str(p))) if args.len() > 1 => {
+                let nums = args[1..]
+                    .iter()
+                    .map(|a| match a.value {
+                        Value::Int(n) if a.name.is_none() => usize::try_from(n).ok(),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>();
+                if let Some(s) = nums.and_then(|nums| numbering::format(p, &nums, true)) {
+                    return Some(Value::Str(s));
                 }
             }
             (
                 "upper" | "lower" | "text" | "emph" | "strong" | "link" | "underline" | "smallcaps"
                 | "block" | "line" | "place" | "align" | "pad" | "grid" | "table" | "stack"
-                | "list" | "h" | "v",
+                | "list" | "enum" | "h" | "v",
                 _,
             ) => {
                 return Some(self.capture(&[Node::Expr(Expr::Func {
@@ -315,6 +366,9 @@ impl Ev<'_, '_> {
             if let Some(receiver) = self.resolve_var(base) {
                 return self.method(receiver, method, args);
             }
+            if base == "int" {
+                return self.builtin(name, calc::int_method(None, method, args));
+            }
         }
         self.diag(
             Severity::NotImplemented,
@@ -323,9 +377,38 @@ impl Ev<'_, '_> {
         None
     }
 
+    pub(super) fn builtin(
+        &mut self,
+        name: &str,
+        result: Result<Value, &'static str>,
+    ) -> Option<Value> {
+        result
+            .map_err(|err| self.diag(Severity::NotImplemented, format!("{name}: {err}")))
+            .ok()
+    }
+
     pub(super) fn method(&mut self, receiver: Value, method: &str, args: &[Arg]) -> Option<Value> {
         match (receiver, method, pos(args, 0)) {
-            (Value::Array(v), "len", _) if args.is_empty() => Some(Value::Int(v.len() as i64)),
+            (Value::Int(n), _, _) => self.builtin(method, calc::int_method(Some(n), method, args)),
+            (v @ (Value::Date(_) | Value::Duration(_)), _, _) => {
+                self.builtin(method, calendar::method(&v, method, args))
+            }
+            (Value::Array(v), "sum" | "product", _) if args.is_empty() => {
+                let mut iter = v.into_iter();
+                let Some(first) = iter.next() else {
+                    self.diag(
+                        Severity::Error,
+                        "cannot reduce an empty array without a default",
+                    );
+                    return None;
+                };
+                let op = if method == "sum" {
+                    ArithOp::Add
+                } else {
+                    ArithOp::Mul
+                };
+                iter.try_fold(first, |acc, item| self.arith(&acc, op, &item))
+            }
             (Value::Array(v), "join", sep) if args.len() == usize::from(sep.is_some()) => {
                 let mut ns = Vec::new();
                 for (i, item) in v.into_iter().enumerate() {
@@ -338,30 +421,37 @@ impl Ev<'_, '_> {
                 }
                 Some(self.capture(&ns))
             }
-            (Value::Array(v), "filter" | "map", Some(Value::Function(f))) if args.len() == 1 => {
+            (
+                Value::Array(v),
+                "filter" | "map" | "find" | "position" | "any" | "all",
+                Some(Value::Function(f)),
+            ) if args.len() == 1 => {
                 let mut items = Vec::with_capacity(v.len());
-                for item in v {
+                for (i, item) in v.into_iter().enumerate() {
                     let result = self.invoke(f, &[arg(item.clone())])?;
                     if method == "map" {
                         items.push(result);
                     } else if let Value::Bool(keep) = result {
-                        if keep {
-                            items.push(item);
+                        match method {
+                            "find" if keep => return Some(item),
+                            "position" if keep => return Some(Value::Int(i as i64)),
+                            "any" if keep => return Some(Value::Bool(true)),
+                            "all" if !keep => return Some(Value::Bool(false)),
+                            "filter" if keep => items.push(item),
+                            _ => (),
                         }
                     } else {
-                        self.diag(Severity::Error, "array filter must return a boolean");
+                        self.diag(Severity::Error, "array predicate must return a boolean");
                         return None;
                     }
                 }
-                Some(Value::Array(items))
+                Some(match method {
+                    "find" | "position" => Value::None,
+                    "any" | "all" => Value::Bool(method == "all"),
+                    _ => Value::Array(items),
+                })
             }
-            _ => {
-                self.diag(
-                    Severity::NotImplemented,
-                    format!("unsupported method '.{method}'"),
-                );
-                None
-            }
+            (receiver, _, _) => self.builtin(method, collections::method(receiver, method, args)),
         }
     }
 
@@ -660,9 +750,11 @@ impl Ev<'_, '_> {
     pub(super) fn blocks_for(&mut self, value: &Value) -> Vec<Block> {
         let outer = std::mem::take(&mut self.blocks);
         let initial = self.initial.take();
+        let next_enum = self.next_enum.take();
         let mut content = Vec::new();
         self.render(value, None, &mut content);
         self.flush(&mut content);
+        self.next_enum = next_enum;
         // A local set rule before the first child belongs to this frame,
         // not to the beginning of the surrounding document.
         if let Some(local) = std::mem::replace(&mut self.initial, initial) {

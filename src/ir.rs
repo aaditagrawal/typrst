@@ -73,6 +73,10 @@ pub enum Node {
         ordered: bool,
         items: Vec<Vec<Node>>,
     },
+    /// An explicit number resets the counter for following `+` items.
+    Enumerated(Vec<(Option<usize>, Vec<Node>)>),
+    /// `/ term: description` pairs.
+    Terms(Vec<(Vec<Node>, Vec<Node>)>),
     /// Raw code: `` `inline` `` (block=false) or a fenced ``` block.
     Raw { text: String, block: bool },
     /// Explicit paragraph boundary (a blank line).
@@ -212,6 +216,9 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Float(f64),
+    Angle(f64),    // Radians.
+    Date(i32),     // Days since the Unix epoch.
+    Duration(i64), // Seconds.
     Length(Length),
     Stroke(Length, [u8; 3]),
     Fraction(f64),
@@ -289,6 +296,7 @@ pub struct Styles {
     pub margin_bottom: f64,
     pub margin_left: f64,
     pub margin_right: f64,
+    pub page_extras: Option<std::rc::Rc<PageExtras>>,
     pub font_size: f64,          // pt
     pub line_height: f64,        // pt, baseline to baseline
     pub leading: Option<Length>, // Resolve em against the line's text size.
@@ -311,6 +319,7 @@ impl Default for Styles {
             margin_bottom: 70.866,
             margin_left: 70.866,
             margin_right: 70.866,
+            page_extras: None,
             font_size: 11.0,
             line_height: 14.39, // measured baseline-to-baseline in typst output
             leading: None,
@@ -319,6 +328,30 @@ impl Default for Styles {
             font_family: None,
         }
     }
+}
+
+impl Styles {
+    pub fn same_page(&self, other: &Self) -> bool {
+        self.page_width == other.page_width
+            && self.page_height == other.page_height
+            && self.margin_left == other.margin_left
+            && self.margin_right == other.margin_right
+            && self.margin_top == other.margin_top
+            && self.margin_bottom == other.margin_bottom
+            && self.page_extras == other.page_extras
+    }
+}
+
+/// Absent on ordinary pages. An explicit header or footer, even an empty
+/// one, overrides the automatic page number on that side of the page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PageExtras {
+    pub fill: Option<[u8; 3]>,
+    pub header: Option<(HAlign, Vec<Inline>)>,
+    pub footer: Option<(HAlign, Vec<Inline>)>,
+    pub numbering: Option<(String, TextStyle)>,
+    pub number_align: Option<HAlign>,
+    pub number_top: bool,
 }
 
 /// Horizontal alignment for a block (`#align(..)`).
@@ -401,8 +434,11 @@ pub enum Block {
         below: Option<f64>,
         body: Vec<Block>,
     },
-    /// Forced page break (`#pagebreak()`).
-    PageBreak,
+    /// A parity constraint may insert a blank page after pagination.
+    PageBreak {
+        weak: bool,
+        odd: Option<bool>,
+    },
     /// Unpadded cells with their own flow, including lists and rules.
     Grid {
         columns: Vec<ColSpec>,
@@ -417,9 +453,8 @@ pub enum Block {
         columns: Vec<ColSpec>,
         cells: Vec<Vec<Inline>>,
         gutter: [f64; 2],
-        grid: bool,
-        /// Draw cell borders (`#table` true, `#grid` false).
-        stroke: bool,
+        inset: f64,
+        stroke: Option<(f64, [u8; 3])>,
     },
 }
 
@@ -435,7 +470,7 @@ pub enum ColSpec {
 }
 
 /// Inline content inside a block.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Inline {
     Text {
         text: String,
@@ -444,6 +479,7 @@ pub enum Inline {
     LineBreak,
     /// Explicit horizontal space in pt (`#h(..)`).
     HSpace(f64),
+    WeakSpace(f64),
     Fraction(f64),
     Percent(f64),
 }

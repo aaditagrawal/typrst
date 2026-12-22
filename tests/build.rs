@@ -272,6 +272,142 @@ Top#v(1fr)
 }
 
 #[test]
+fn quote_computes_amounts_and_due_date_without_typst() {
+    let project = Project::new(
+        "quote",
+        r#"
+#let entries = ((item: "Print", price: 14.25), (item: "Postage", price: 5))
+#let issue = datetime(year: 2024, month: 2, day: 27)
+#let due = issue + duration(days: 3)
+= Estimate
+Due: #due.display("[year]-[month]-[day]")
+
+#table(columns: (1fr, auto), inset: 6pt, stroke: 0.5pt + gray,
+  ..entries.map(e => ([#e.item], [#e.price])).flatten(),
+  [*Total*], [#calc.round(entries.map(e => e.price).sum(), digits: 1)],
+)
+"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    for text in ["2024-03-01", "Print", "14.25", "Postage", "Total", "19.3"] {
+        assert!(svg.contains(text), "missing {text}: {svg}");
+    }
+}
+
+#[test]
+fn nested_numbering_continues_across_loop_iterations_and_resets_at_text() {
+    let project = Project::new(
+        "numbers",
+        r#"
+#set heading(numbering: "1.a)")
+= Methods
+== Sampling
+#set enum(numbering: "1.a)", full: true)
+3. Test
+   + Run
+   - Log
++ Review
+
+/ Input: Data
+#for i in range(1, 7).filter(calc.even) [+ Sample #i]
+"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    let mut rest = svg.as_str();
+    for label in [
+        "1) Methods",
+        "1.a) Sampling",
+        "3)",
+        "3.a)",
+        "•",
+        "4)",
+        "Input",
+        "Data",
+        "1)",
+        "Sample 2",
+        "2)",
+        "Sample 4",
+        "3)",
+        "Sample 6",
+    ] {
+        rest = rest
+            .split_once(label)
+            .unwrap_or_else(|| panic!("missing {label}: {svg}"))
+            .1;
+    }
+}
+
+#[test]
+fn page_parity_counts_the_blank_page_on_short_paper() {
+    let project = Project::new(
+        "parity",
+        r#"
+#set page(height: 30pt)
+First.
+#pagebreak(to: "odd")
+Third.
+#pagebreak(to: "even")
+Fourth.
+#pagebreak(weak: true)
+"#,
+    );
+    let result = project.run(&["build", "main.typ"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&pdf);
+    assert!(pdf.contains("/Count 4"));
+    for text in ["First.", "Third.", "Fourth."] {
+        assert!(pdf.contains(text));
+    }
+}
+
+#[test]
+fn page_numbers_include_parity_pages_and_yield_to_explicit_footers() {
+    let project = Project::new(
+        "margins",
+        r#"
+#set page("iso-b6", margin: 30pt, header: [Lab #h(1fr) Notes],
+  numbering: "i / I", number-align: right, fill: rgb("eeeeff"))
+First.
+#pagebreak(to: "odd")
+Third.
+#set page(footer: [Private])
+Fourth.
+"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    assert_eq!(svg.matches("fill=\"#eeeeff\"").count(), 4);
+    assert_eq!(svg.matches(">Lab<").count(), 4);
+    assert_eq!(svg.matches(">Notes<").count(), 4);
+    for label in ["i / IV", "ii / IV", "iii / IV", "Private"] {
+        assert_eq!(svg.matches(&format!(">{label}<")).count(), 1);
+    }
+    assert!(!svg.contains(">iv / IV<"));
+}
+
+#[test]
 fn unsupported_input_preserves_previous_exports_and_cannot_be_benchmarked() {
     let project = Project::new("failure", "Before $a^2$ after");
     for file in ["main.pdf", "out.svg"] {
