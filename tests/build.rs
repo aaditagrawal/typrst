@@ -272,6 +272,46 @@ Top#v(1fr)
 }
 
 #[test]
+fn title_uses_captured_markup_without_becoming_a_heading() {
+    let project = Project::new(
+        "title",
+        r#"
+#let topic = "Ice"
+#set document(title: [#topic _Flow_], author: ("Alex", "Sam"),
+  description: [A *study*], keywords: ("glacier", "water"))
+#let topic = "Water"
+#show title: set align(center)
+#show title: set text(size: 17pt)
+#show title: set block(below: 1.2em)
+#title()
+#topic
+"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&pdf);
+    for field in [
+        "/Title (Ice Flow)",
+        "/Author (Alex, Sam)",
+        "/Subject (A study)",
+        "/Keywords (glacier, water)",
+    ] {
+        assert!(pdf.contains(field), "{field}");
+    }
+    assert!(!pdf.contains("/Outlines"));
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    let flow = svg.lines().find(|l| l.contains(">Flow<")).unwrap();
+    assert!(flow.contains("font-size=\"17\"") && flow.contains("font-style=\"italic\""));
+    let water = svg.lines().find(|l| l.contains(">Water<")).unwrap();
+    assert!(water.contains("font-size=\"11\"") && !water.contains("bold"));
+}
+
+#[test]
 fn quote_computes_amounts_and_due_date_without_typst() {
     let project = Project::new(
         "quote",

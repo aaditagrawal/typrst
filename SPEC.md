@@ -46,7 +46,14 @@ Literals: integers, floats, strings `"..."`, lengths (`pt`, `mm`, `cm`,
 comma required for 1-element), dictionaries `(a: 1, b: "x")`, percentages
 and fractions (`1fr`) in the layout contexts below.
 
-- `#set document(title: "..", author: "..")` sets PDF metadata.
+- `#set document(title: [..], author: ("..", ".."))` sets PDF metadata.
+  Title and description accept strings or inline content. Author and
+  keywords accept strings or arrays of strings. The description becomes
+  the PDF subject.
+- `#title()` displays the configured document title, including inline
+  styles. `#title[Other title]` overrides only the visible text. Titles
+  support `#show title: set text(..)`, horizontal alignment and block
+  spacing (`above`, `below`). They do not create heading bookmarks.
 - `#set page(paper: "a4", width: L, height: L, margin: L | (x: L, y: L) | (top: .., right: .., bottom: .., left: ..) | (rest: L), flipped: bool)`.
   Paper sizes: `a0`–`a11`, `iso-b1`–`iso-b8`, `iso-c3`–`iso-c8`, `us-letter`,
   `us-legal` and `us-tabloid`. Explicit dimensions override paper defaults.

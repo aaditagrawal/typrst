@@ -23,8 +23,8 @@ in scripts/cvs.tsv or scripts/documents.tsv. Use --index for a saved snapshot.
 Examples that need external assets or a newer Typst may fail in the reference.
 
 Match means NFKC text with collapsed whitespace, page count and sizes
-(0.1 pt), per-page link targets including duplicates, outline, title and
-section rules (thin horizontal lines spanning at least half a page). Report
+(0.1 pt), per-page link targets including duplicates, outline, title, author,
+subject, keywords and section rules (thin lines spanning at least half a page). Report
 differences from discretionary line-end hyphens separately from changed words.
 Link counts are Typst/typrst. Times are single-run wall ms, excluding init
 and PDF inspection; use scripts/bench.py for repeated measurements.
@@ -161,7 +161,8 @@ def inspect(path):
                       link.get("nameddest"), link.get("page"), to] += 1
         return dict(text=" ".join(joined.split()), wraps=" ".join(text.split()),
                     pages=pages, links=links, rules=rules,
-                    outline=doc.get_toc(), title=doc.metadata["title"])
+                    outline=doc.get_toc(), **{k: doc.metadata[k] for k in
+                                             ("title", "author", "subject", "keywords")})
 
 
 def run(*cmd):

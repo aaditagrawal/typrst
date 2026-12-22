@@ -501,7 +501,16 @@ pub fn write_pdf(
     }
     let first_ext = used.len() - embedded.len();
     let mut out = Vec::with_capacity(capacity);
-    let info = (metadata.title.is_some() || metadata.author.is_some()).then_some(obj);
+    let fields = [
+        ("Title", &metadata.title),
+        ("Author", &metadata.author),
+        ("Subject", &metadata.subject),
+        ("Keywords", &metadata.keywords),
+    ];
+    let info = fields
+        .iter()
+        .any(|(_, value)| value.is_some())
+        .then_some(obj);
     obj += usize::from(info.is_some());
     let marks = pages.iter().map(|p| p.bookmarks.len()).sum::<usize>();
     let outline = (marks > 0).then_some(obj);
@@ -693,7 +702,7 @@ pub fn write_pdf(
     if let Some(id) = info {
         begin(&mut out, id);
         out.extend_from_slice(b"<<");
-        for (key, value) in [("Title", &metadata.title), ("Author", &metadata.author)] {
+        for (key, value) in fields {
             if let Some(s) = value {
                 write!(out, " /{key} ").unwrap();
                 outline::text(&mut out, s);

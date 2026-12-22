@@ -350,8 +350,8 @@ impl Ev<'_, '_> {
             }
             (
                 "upper" | "lower" | "text" | "emph" | "strong" | "link" | "underline" | "smallcaps"
-                | "block" | "line" | "place" | "align" | "pad" | "grid" | "table" | "stack"
-                | "list" | "enum" | "h" | "v",
+                | "title" | "block" | "line" | "place" | "align" | "pad" | "grid" | "table"
+                | "stack" | "list" | "enum" | "h" | "v",
                 _,
             ) => {
                 return Some(self.capture(&[Node::Expr(Expr::Func {
@@ -456,7 +456,7 @@ impl Ev<'_, '_> {
     }
 
     pub(super) fn add_rule(&mut self, selector: &str, level: Option<u8>, transform: &Expr) {
-        if !matches!(selector, "link" | "heading" | "strong" | "emph") {
+        if !matches!(selector, "link" | "heading" | "strong" | "emph" | "title") {
             self.diag(
                 Severity::NotImplemented,
                 format!("unsupported selector '{selector}'"),
@@ -468,7 +468,9 @@ impl Ev<'_, '_> {
                 target,
                 args,
                 condition,
-            } if target == "text" => {
+            } if target == "text"
+                || selector == "title" && matches!(target.as_str(), "align" | "block") =>
+            {
                 if condition.as_ref().is_some_and(|c| !self.cmp_val(c)) {
                     return;
                 }
@@ -482,7 +484,7 @@ impl Ev<'_, '_> {
                 }
             }
             Expr::Var { name } if selector == "link" && name == "underline" => transform.clone(),
-            Expr::Function { params, body, .. } if selector != "link" => {
+            Expr::Function { params, body, .. } if !matches!(selector, "link" | "title") => {
                 Expr::Lit(Value::Function(Rc::new(Function {
                     params: params.clone(),
                     body: *body.clone(),
@@ -594,16 +596,68 @@ impl Ev<'_, '_> {
         true
     }
 
+    pub(super) fn title(&mut self, args: &[Arg], out: &mut Vec<Inline>) {
+        self.flush(out);
+        let body = match args {
+            [] => self.document_title.as_deref().cloned(),
+            [Arg {
+                name: None,
+                value: v @ (Value::Str(_) | Value::Bound(_)),
+            }] => Some(v.clone()),
+            _ => {
+                self.diag(Severity::NotImplemented, "unsupported #title arguments");
+                return;
+            }
+        };
+        let Some(body) = body else {
+            self.diag(Severity::Error, "document title was not set");
+            return;
+        };
+        let mut st = self.text;
+        st.size *= 1.7;
+        st.font = self.vary(st.font, Some(true), None, None);
+        let mut align = self.align;
+        let mut above = Length::Em(1.125);
+        let mut below = Length::Em(0.75);
+        for i in 0..self.rules.len() {
+            if self.rules[i].selector != "title" {
+                continue;
+            }
+            let Expr::Set { target, args, .. } = self.rules[i].transform.clone() else {
+                unreachable!()
+            };
+            match target.as_str() {
+                "text" => st = text_style(&args, st, self),
+                "align" => match pos(&args, 0) {
+                    Some(Value::Alignment(Some(h), None)) if args.len() == 1 => align = *h,
+                    _ => self.diag(Severity::NotImplemented, "unsupported title alignment"),
+                },
+                "block" => {
+                    for a in args {
+                        match (a.name.as_deref(), a.value) {
+                            (Some("above"), Value::Length(l)) => above = l,
+                            (Some("below"), Value::Length(l)) => below = l,
+                            _ => self.diag(Severity::NotImplemented, "unsupported title spacing"),
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        let mut content = Vec::new();
+        self.render(&body, Some(st), &mut content);
+        self.blocks.push(Block::Frame {
+            inset: [0.; 4],
+            above: Some(above.pt(st.size)),
+            below: Some(below.pt(st.size)),
+            body: vec![Block::Paragraph { content, align }],
+        });
+    }
+
     fn show_heading(&mut self, level: u8, original: &[Node], replacement: &Value) {
         let mut runs = Vec::new();
         inlines(original, self.text, &mut runs, self);
-        let title = runs
-            .iter()
-            .map(|i| match i {
-                Inline::Text { text, .. } => text.as_str(),
-                _ => " ",
-            })
-            .collect();
+        let title = plain_text(&runs);
         let normal = self.text;
         let scale = match level {
             1 => 1.4,

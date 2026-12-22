@@ -484,6 +484,15 @@ pub enum Inline {
     Percent(f64),
 }
 
+pub fn plain_text(runs: &[Inline]) -> String {
+    runs.iter()
+        .map(|i| match i {
+            Inline::Text { text, .. } => text.as_str(),
+            _ => " ",
+        })
+        .collect()
+}
+
 /// Font identities. The six base variants map to PDF base-14 faces;
 /// `Ext(i)` indexes `Document::fonts` — a face resolved through the
 /// font database and embedded into the PDF.
@@ -553,6 +562,8 @@ pub trait FaceRegistry {
 pub struct Metadata {
     pub title: Option<String>,
     pub author: Option<String>,
+    pub subject: Option<String>,
+    pub keywords: Option<String>,
 }
 
 /// The evaluated document.

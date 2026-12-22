@@ -603,15 +603,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 align,
                 title,
             } => {
-                let title = title.clone().unwrap_or_else(|| {
-                    content
-                        .iter()
-                        .map(|i| match i {
-                            Inline::Text { text, .. } => text.as_str(),
-                            _ => " ",
-                        })
-                        .collect()
-                });
+                let title = title.clone().unwrap_or_else(|| plain_text(content));
                 self.heading = Some((*level, title));
                 let f = match level {
                     1 => 1.4,

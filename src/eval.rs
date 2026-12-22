@@ -83,6 +83,7 @@ struct Ev<'e, 'a> {
     st: Styles,
     initial: Option<Styles>,
     metadata: Metadata,
+    document_title: Option<Box<Value>>,
     text: TextStyle,
     align: HAlign,
     list_marker: Option<String>,
@@ -128,6 +129,7 @@ impl<'e, 'a> Ev<'e, 'a> {
             st: Styles::default(),
             initial: None,
             metadata: Metadata::default(),
+            document_title: None,
             align: HAlign::Left,
             list_marker: None,
             list_layout: ListLayout::default(),
@@ -1085,6 +1087,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                     | "place"
                     | "pad"
                     | "heading"
+                    | "title"
             )
         {
             self.diag(Severity::NotImplemented, format!("nested block #{name}"));
@@ -1166,6 +1169,7 @@ impl<'e, 'a> Ev<'e, 'a> {
             "strong" | "emph" | "text" | "link" | "underline" | "smallcaps" => {
                 self.styled(name, args, inline, out)
             }
+            "title" => self.title(args, out),
             "block" | "line" | "place" | "pad" | "align" | "heading" => {
                 self.container(name, args, out)
             }
@@ -1414,8 +1418,50 @@ impl<'e, 'a> Ev<'e, 'a> {
             "document" => {
                 for arg in args {
                     match (arg.name.as_deref(), &arg.value) {
-                        (Some("title"), Value::Str(s)) => self.metadata.title = Some(s.clone()),
-                        (Some("author"), Value::Str(s)) => self.metadata.author = Some(s.clone()),
+                        (
+                            Some(key @ ("title" | "description")),
+                            v @ (Value::Str(_) | Value::Bound(_) | Value::None),
+                        ) => {
+                            let text = match v {
+                                Value::None => None,
+                                Value::Str(s) => Some(s.clone()),
+                                _ => {
+                                    let mut runs = Vec::new();
+                                    self.render(v, Some(self.text), &mut runs);
+                                    Some(plain_text(&runs).trim().to_owned())
+                                }
+                            };
+                            if key == "title" {
+                                // Keep the captured markup for #title(), not just its PDF text.
+                                self.document_title = text.as_ref().map(|_| Box::new(v.clone()));
+                                self.metadata.title = text;
+                            } else {
+                                self.metadata.subject = text;
+                            }
+                        }
+                        (Some(key @ ("author" | "keywords")), v) => {
+                            let values = match v {
+                                Value::Array(items) => items.as_slice(),
+                                _ => std::slice::from_ref(v),
+                            };
+                            let mut strings = Vec::new();
+                            for value in values {
+                                if let Value::Str(s) = value {
+                                    strings.push(s.as_str());
+                                } else {
+                                    self.diag(
+                                        Severity::Error,
+                                        format!("document {key} expects strings"),
+                                    );
+                                }
+                            }
+                            let text = (!strings.is_empty()).then(|| strings.join(", "));
+                            if key == "author" {
+                                self.metadata.author = text;
+                            } else {
+                                self.metadata.keywords = text;
+                            }
+                        }
                         _ => self.diag(Severity::NotImplemented, "unsupported document metadata"),
                     }
                 }

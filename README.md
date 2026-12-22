@@ -89,8 +89,9 @@ attempt and PDF export.
   repeated page headers and footers, and tables with auto/fr/fixed
   columns and atomic-row pagination.
 - **PDF and SVG**: clickable links follow wrapped text. PDF output includes
-  heading bookmarks and optional document title and author. SVG is a preview
-  and relies on fonts available to the viewer.
+  heading bookmarks and optional title, authors, subject and keywords. Use
+  `#title()` to display the document title. SVG is a preview and relies on
+  fonts available to the viewer.
 
 ## Benchmarks
 
@@ -229,9 +230,10 @@ python scripts/check-cvs.py --examples path/to/typst-checkout --compat
 
 The script runs `typst init` for missing starters under `target/cvs` and
 reuses those sources on later runs. It compares normalized text, page
-count and sizes, link targets per page, title, outline and long horizontal
-rules. It reports words split across lines by discretionary soft hyphens
-separately. It does not check exact line breaks, font shapes or pixels.
+count and sizes, link targets per page, outline, long horizontal rules and
+PDF metadata (title, author, subject and keywords). It reports words split
+across lines by discretionary soft hyphens separately. It does not check
+exact line breaks, font shapes or pixels.
 Omit `--compat` to see what still fails natively. A fallback match means
 Typst compiled the document.
 
