@@ -448,6 +448,127 @@ Fourth.
 }
 
 #[test]
+fn letter_margins_use_the_physical_page_and_captured_sender() {
+    let project = Project::new(
+        "letter",
+        r#"
+#let sent = datetime(year: 2024, month: 2, day: 29)
+#set document(title: [Reminder], date: sent) if type(sent) == datetime
+#let first = 1
+#let sender = [Alice]
+#set page(width: 240pt, height: 160pt, margin: 30pt,
+  header-ascent: 8pt, footer-descent: 20%,
+  header: context if here().page() == first { text(size: 9pt, sender) } else [Copy #here().page()],
+  footer: context [#set align(right); #counter(page).display("1 of I", both: true)],
+)
+#set text(size: 10pt)
+#let sender = [Bob]
+#show title: set text(size: 10pt)
+#show title: set block(below: auto, inset: (left: 10%))
+#v(12pt)
+#title()
+#sender
+#pagebreak(to: "odd")
+Third
+"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&pdf);
+    assert!(pdf.contains("/CreationDate (D:20240229000000Z)"));
+    assert!(pdf.contains("/ModDate (D:20240229000000Z)"));
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    let line = |s: &str| svg.lines().find(|l| l.contains(s)).unwrap();
+    assert_eq!(svg.matches("Alice").count(), 1);
+    assert!(line("Alice").contains("y=\"22\""));
+    // Auto-width title: the inset is 10% of the padded title, not the page.
+    assert!(line("Reminder").contains("x=\"34.75\" y=\"48.45\""));
+    assert!(line("Bob").contains("y=\"67.03\""));
+    assert!(line("1 of III").contains("y=\"142.58\""));
+    for label in ["Copy 2", "2 of III", "Copy 3", "3 of III"] {
+        assert_eq!(svg.matches(label).count(), 1, "{svg}");
+    }
+}
+
+#[test]
+fn type_tests_distinguish_values_from_their_text() {
+    let project = Project::new(
+        "types",
+        r#"
+#if type(none) != type(auto) and type(blue) == color and type("blue") == str [Paint]
+#if type(<note>) == label and type((k: 1)) == dictionary and type(int) == type [Kinds]
+#if type(sym.dash.en) == symbol and type("x" + sym.dash.en) == str [Symbol]
+#if type("datetime") == datetime or type([body]) == "content" [Wrong]
+#let sequence = (1, 2, 3).map(str).join("/")
+#if type(sequence) == str [#sequence]
+"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    for label in ["Paint", "Kinds", "Symbol", "1/2/3"] {
+        assert!(svg.contains(label), "{svg}");
+    }
+    assert!(!svg.contains("Wrong"));
+}
+
+#[test]
+fn optional_dateline_keeps_its_line_without_exporting_hidden_text_or_links() {
+    let project = Project::new(
+        "dateline",
+        r#"
+#set page(margin: 30pt, header: context if counter(page).get().first() > 1 [Continued],
+  footer: context counter(page).display(both: true))
+#let fields = (none, none).filter(x => x != none).join(", ")
+Before
+
+#if fields == none { hide(" ") } else { fields }
+
+After
+#pagebreak()
+#hide[#link("https://example.org/")[Hidden]] Text
+"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    let baseline = |label: &str| {
+        let line = svg.lines().find(|l| l.contains(label)).unwrap();
+        let y = line
+            .split_once(" y=\"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0;
+        y.parse::<f64>().unwrap()
+    };
+    // Two paragraph advances, even when the dateline is invisible.
+    assert!((baseline("After") - baseline("Before") - 2. * (14.39 + 6.05)).abs() < 0.01);
+    assert!(svg.contains(">1.2<") && svg.contains(">2.2<"));
+    assert_eq!(svg.matches("Continued").count(), 1);
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&pdf);
+    for text in [svg.as_str(), pdf.as_ref()] {
+        assert!(text.contains("Text"));
+        assert!(!text.contains("Hidden") && !text.contains("example.org"));
+    }
+}
+
+#[test]
 fn unsupported_input_preserves_previous_exports_and_cannot_be_benchmarked() {
     let project = Project::new("failure", "Before $a^2$ after");
     for file in ["main.pdf", "out.svg"] {

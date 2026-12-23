@@ -86,9 +86,39 @@ pub(super) fn constant(name: &str) -> Option<Value> {
         "sym.dot.c" => "·",
         "sym.checkmark" => "✓",
         "sym.star" => "★",
-        _ => return None,
+        _ => {
+            const TYPES: &[&str] = &[
+                "alignment",
+                "angle",
+                "array",
+                "bool",
+                "color",
+                "content",
+                "datetime",
+                "dictionary",
+                "duration",
+                "float",
+                "fraction",
+                "function",
+                "int",
+                "label",
+                "length",
+                "ratio",
+                "str",
+                "stroke",
+                "symbol",
+                "type",
+            ];
+            return TYPES
+                .iter()
+                .find(|&&ty| ty == name)
+                .map(|ty| Value::Type(ty));
+        }
     };
-    Some(Value::Str(s.to_owned()))
+    Some(match rgb(s) {
+        Some(color) => Value::Color(color),
+        None => Value::Symbol(s),
+    })
 }
 
 impl Ev<'_, '_> {
@@ -163,6 +193,16 @@ impl Ev<'_, '_> {
             Value::Content(ns) => self.run_body(ns, inline, out),
             Value::Element(e) => self.render(&e.body, inline, out),
             Value::None => (),
+            Value::Str(s) if s.bytes().all(|b| b == b' ') => {
+                out.push(Inline::LiteralSpace {
+                    text: s.as_str().into(),
+                    style: inline.unwrap_or(self.text),
+                });
+            }
+            Value::Label(_) => self.diag(
+                Severity::NotImplemented,
+                "attaching labels is not implemented",
+            ),
             Value::Date(_) | Value::Duration(_) => self.diag(
                 Severity::NotImplemented,
                 "use .display() or a duration unit",
@@ -175,8 +215,19 @@ impl Ev<'_, '_> {
                 let mut style = inline.unwrap_or(self.text);
                 if matches!(v, Value::Int(_) | Value::Float(_)) && text.starts_with('-') {
                     text.replace_range(..1, "−");
-                } else if matches!(v, Value::Array(_) | Value::Dict(_) | Value::Bool(_)) {
+                } else if matches!(
+                    v,
+                    Value::Array(_)
+                        | Value::Dict(_)
+                        | Value::Bool(_)
+                        | Value::Type(_)
+                        | Value::Color(_)
+                        | Value::Auto
+                ) {
                     style.font = FontId::Mono;
+                    if matches!(v, Value::Type(_)) {
+                        style.size *= 0.8;
+                    }
                     if text.contains('\n') {
                         for (index, line) in text.lines().enumerate() {
                             if index > 0 {
@@ -311,27 +362,43 @@ impl Ev<'_, '_> {
     }
 
     pub(super) fn call_value(&mut self, name: &str, args: &[Arg]) -> Option<Value> {
-        if let Some(Value::Function(f)) = self.resolve_var(name) {
-            return self.invoke(&f, args);
+        if let Some(Value::Function(f)) = self.lookup(name) {
+            return self.invoke(&f.clone(), args);
         }
         if let Some(op) = name.strip_prefix("calc.") {
             return self.builtin(name, calc::call(op, args));
         }
         match (name, pos(args, 0)) {
+            ("type", Some(v)) if args.len() == 1 => return Some(Value::Type(kind(v))),
+            ("label", Some(Value::Str(s))) if args.len() == 1 => {
+                return Some(Value::Label(s.clone()))
+            }
             ("int", _) => return self.builtin(name, calc::construct_int(args)),
             ("datetime" | "datetime.today" | "duration", _) => {
                 return self.builtin(name, calendar::call(name, args))
             }
             ("upper", Some(Value::Str(s))) => return Some(Value::Str(s.to_uppercase())),
             ("lower", Some(Value::Str(s))) => return Some(Value::Str(s.to_lowercase())),
+            ("str", Some(Value::Label(s))) if args.len() == 1 => {
+                return Some(Value::Str(s.clone()))
+            }
             ("str", Some(v)) if args.len() == 1 => return Some(Value::Str(value_str(v))),
             ("repr", Some(Value::Bound(c))) if args.len() == 1 => {
                 if let Some(s) = content_repr(&c.nodes) {
                     return Some(Value::Str(s));
                 }
             }
+            ("repr", Some(Value::Symbol(_))) => {
+                self.diag(Severity::NotImplemented, "symbol variants in repr");
+                return None;
+            }
             ("repr", Some(v)) if args.len() == 1 => return Some(Value::Str(repr(v))),
-            ("rgb", Some(Value::Str(s))) => return Some(Value::Str(s.clone())),
+            ("rgb", Some(Value::Str(s))) if args.len() == 1 => {
+                return self.builtin(
+                    name,
+                    rgb(s).map(Value::Color).ok_or("expected six hex digits"),
+                )
+            }
             ("range", _) => return self.builtin(name, collections::range(args)),
             ("lorem", Some(Value::Int(n))) if args.len() == 1 && (0..=1_000_000).contains(n) => {
                 return Some(Value::Str(lorem::generate(*n as usize)));
@@ -351,7 +418,7 @@ impl Ev<'_, '_> {
             (
                 "upper" | "lower" | "text" | "emph" | "strong" | "link" | "underline" | "smallcaps"
                 | "title" | "block" | "line" | "place" | "align" | "pad" | "grid" | "table"
-                | "stack" | "list" | "enum" | "h" | "v",
+                | "stack" | "list" | "enum" | "h" | "v" | "hide",
                 _,
             ) => {
                 return Some(self.capture(&[Node::Expr(Expr::Func {
@@ -365,9 +432,6 @@ impl Ev<'_, '_> {
         if let Some((base, method)) = name.rsplit_once('.') {
             if let Some(receiver) = self.resolve_var(base) {
                 return self.method(receiver, method, args);
-            }
-            if base == "int" {
-                return self.builtin(name, calc::int_method(None, method, args));
             }
         }
         self.diag(
@@ -389,7 +453,15 @@ impl Ev<'_, '_> {
 
     pub(super) fn method(&mut self, receiver: Value, method: &str, args: &[Arg]) -> Option<Value> {
         match (receiver, method, pos(args, 0)) {
+            (Value::Type("int"), _, _) => {
+                self.builtin(method, calc::int_method(None, method, args))
+            }
             (Value::Int(n), _, _) => self.builtin(method, calc::int_method(Some(n), method, args)),
+            (Value::Array(v), "map", Some(Value::Type(name))) if args.len() == 1 => v
+                .into_iter()
+                .map(|item| self.call_value(name, &[arg(item)]))
+                .collect::<Option<_>>()
+                .map(Value::Array),
             (v @ (Value::Date(_) | Value::Duration(_)), _, _) => {
                 self.builtin(method, calendar::method(&v, method, args))
             }
@@ -410,6 +482,27 @@ impl Ev<'_, '_> {
                 iter.try_fold(first, |acc, item| self.arith(&acc, op, &item))
             }
             (Value::Array(v), "join", sep) if args.len() == usize::from(sep.is_some()) => {
+                if v.len() < 2 {
+                    return Some(v.into_iter().next().unwrap_or(Value::None));
+                }
+                if matches!(sep, None | Some(Value::None | Value::Str(_)))
+                    && v.iter().all(|item| matches!(item, Value::Str(_)))
+                {
+                    let separator = match sep {
+                        Some(Value::Str(s)) => s.as_str(),
+                        _ => "",
+                    };
+                    let mut text = String::new();
+                    for (index, item) in v.into_iter().enumerate() {
+                        if index > 0 {
+                            text.push_str(separator);
+                        }
+                        if let Value::Str(s) = item {
+                            text.push_str(&s);
+                        }
+                    }
+                    return Some(Value::Str(text));
+                }
                 let mut ns = Vec::new();
                 for (i, item) in v.into_iter().enumerate() {
                     if i > 0 {
@@ -487,7 +580,7 @@ impl Ev<'_, '_> {
             Expr::Function { params, body, .. } if !matches!(selector, "link" | "title") => {
                 Expr::Lit(Value::Function(Rc::new(Function {
                     params: params.clone(),
-                    body: *body.clone(),
+                    body: body.clone(),
                     scope: self.scope.clone(),
                     dir: self.dir.clone(),
                 })))
@@ -518,7 +611,7 @@ impl Ev<'_, '_> {
             } => {
                 let f = Function {
                     params: params.clone(),
-                    body: *rhs.clone(),
+                    body: rhs.clone(),
                     scope: self.scope.clone(),
                     dir: self.dir.clone(),
                 };
@@ -617,8 +710,9 @@ impl Ev<'_, '_> {
         st.size *= 1.7;
         st.font = self.vary(st.font, Some(true), None, None);
         let mut align = self.align;
-        let mut above = Length::Em(1.125);
-        let mut below = Length::Em(0.75);
+        let mut above = Some(Length::Em(1.125));
+        let mut below = Some(Length::Em(0.75));
+        let mut inset = None;
         for i in 0..self.rules.len() {
             if self.rules[i].selector != "title" {
                 continue;
@@ -635,8 +729,11 @@ impl Ev<'_, '_> {
                 "block" => {
                     for a in args {
                         match (a.name.as_deref(), a.value) {
-                            (Some("above"), Value::Length(l)) => above = l,
-                            (Some("below"), Value::Length(l)) => below = l,
+                            (Some("above"), Value::Length(l)) => above = Some(l),
+                            (Some("below"), Value::Length(l)) => below = Some(l),
+                            (Some("above"), Value::Auto) => above = None,
+                            (Some("below"), Value::Auto) => below = None,
+                            (Some("inset"), v) => inset = Some(v),
                             _ => self.diag(Severity::NotImplemented, "unsupported title spacing"),
                         }
                     }
@@ -646,10 +743,12 @@ impl Ev<'_, '_> {
         }
         let mut content = Vec::new();
         self.render(&body, Some(st), &mut content);
+        let inset = self.insets(&[], inset.as_ref(), st.size);
         self.blocks.push(Block::Frame {
-            inset: [0.; 4],
-            above: Some(above.pt(st.size)),
-            below: Some(below.pt(st.size)),
+            inset: Box::new(inset),
+            auto_width: true,
+            above: above.map(|l| l.pt(st.size)),
+            below: below.map(|l| l.pt(st.size)),
             body: vec![Block::Paragraph { content, align }],
         });
     }
@@ -695,7 +794,8 @@ impl Ev<'_, '_> {
         heading.par_spacing = above;
         body.insert(1, Block::Style(Box::new(heading)));
         self.blocks.push(Block::Frame {
-            inset: [0.; 4],
+            inset: Box::new([Rel::Pt(0.); 4]),
+            auto_width: false,
             above: Some(above),
             below: Some(em * 0.75),
             body,
@@ -714,13 +814,11 @@ impl Ev<'_, '_> {
     }
 
     pub(super) fn fill(&mut self, st: &mut TextStyle, fill: &Value) {
-        if let Value::Str(s) = fill {
-            if let Some(color) = rgb(s) {
-                self.paint(st, |p| p.fill = color);
-                return;
-            }
+        if let Value::Color(color) = fill {
+            self.paint(st, |p| p.fill = *color);
+        } else {
+            self.diag(Severity::NotImplemented, "unsupported text paint");
         }
-        self.diag(Severity::NotImplemented, "unsupported text paint");
     }
 
     pub(super) fn styled(
@@ -746,6 +844,7 @@ impl Ev<'_, '_> {
         match name {
             "underline" => self.paint(&mut st, |p| p.underline = true),
             "smallcaps" => self.paint(&mut st, |p| p.smallcaps = true),
+            "hide" => self.paint(&mut st, |p| p.hidden = true),
             "strong" => st.font = self.vary(st.font, Some(true), None, None),
             "emph" => st.font = self.vary(st.font, None, Some(true), None),
             "text" => st = text_style(args, st, self),
@@ -858,7 +957,7 @@ impl Ev<'_, '_> {
                 None => Some((1., [0; 3])),
                 Some(Value::Length(l)) => Some((l.pt(em), [0; 3])),
                 Some(Value::Stroke(l, color)) => Some((l.pt(em), *color)),
-                Some(Value::Str(s)) => rgb(s).map(|color| (1., color)),
+                Some(Value::Color(color)) => Some((1., *color)),
                 _ => None,
             };
             let Some((stroke, color)) = style else {
@@ -931,51 +1030,62 @@ impl Ev<'_, '_> {
                 body,
             }),
             _ => {
-                let mut inset = [0.; 4];
-                let mut set = |key: &str, v: &Value| {
-                    let Some(p) = val_pt(v, em) else {
-                        self.diag(Severity::NotImplemented, "unsupported inset");
-                        return;
-                    };
-                    match key {
-                        "left" => inset[3] = p,
-                        "right" => inset[1] = p,
-                        "top" => inset[0] = p,
-                        "bottom" => inset[2] = p,
-                        "x" => {
-                            inset[1] = p;
-                            inset[3] = p;
-                        }
-                        "y" => {
-                            inset[0] = p;
-                            inset[2] = p;
-                        }
-                        "rest" => inset = [p; 4],
-                        _ => self.diag(Severity::NotImplemented, format!("unknown inset '{key}'")),
-                    }
-                };
-                if name == "pad" {
-                    for a in args {
-                        if let Some(k) = &a.name {
-                            set(k, &a.value);
-                        }
-                    }
-                } else if let Some(v) = named(args, "inset") {
-                    if let Value::Dict(pairs) = v {
-                        for (k, v) in pairs {
-                            set(k, v);
-                        }
-                    } else {
-                        set("rest", v);
-                    }
-                }
+                let pad = if name == "pad" { args } else { &[] };
+                let inset = self.insets(pad, named(args, "inset"), em);
                 self.blocks.push(Block::Frame {
-                    inset,
+                    inset: Box::new(inset),
+                    auto_width: name == "block" && named(args, "width").is_none(),
                     above: length("above").or(length("spacing")),
                     below: length("below").or(length("spacing")),
                     body,
                 });
             }
         }
+    }
+
+    fn insets(&mut self, pad: &[Arg], value: Option<&Value>, em: f64) -> [Rel; 4] {
+        let mut inset = [Rel::Pt(0.); 4];
+        let mut set = |key: &str, v: &Value| {
+            let Some(p) = relative(v, em) else {
+                self.diag(Severity::NotImplemented, "unsupported inset");
+                return;
+            };
+            if matches!(p, Rel::Ratio(_)) && !matches!(key, "x" | "left" | "right") {
+                self.diag(Severity::NotImplemented, "vertical percentage inset");
+                return;
+            }
+            match key {
+                "left" => inset[3] = p,
+                "right" => inset[1] = p,
+                "top" => inset[0] = p,
+                "bottom" => inset[2] = p,
+                "x" => {
+                    inset[1] = p;
+                    inset[3] = p;
+                }
+                "y" => {
+                    inset[0] = p;
+                    inset[2] = p;
+                }
+                "rest" => inset = [p; 4],
+                _ => self.diag(Severity::NotImplemented, format!("unknown inset '{key}'")),
+            }
+        };
+        match value {
+            Some(Value::Dict(pairs)) => {
+                for (k, v) in pairs {
+                    set(k, v);
+                }
+            }
+            Some(v) => set("rest", v),
+            None => {
+                for a in pad {
+                    if let Some(k) = &a.name {
+                        set(k, &a.value);
+                    }
+                }
+            }
+        }
+        inset
     }
 }

@@ -3,7 +3,7 @@
 
     cargo build --release
     python3 -m pip install pymupdf  # dev only
-    export TYPRST_FONT_PATHS="$PWD/newcm:$PWD/libertinus:$PWD/inter"
+    export TYPRST_FONT_PATHS="$PWD/newcm:$PWD/libertinus:$PWD/inter:$PWD/ptsans"
     python3 scripts/check-cvs.py [--work target/cvs] [--compat] [basic-resume ...]
     python3 scripts/check-cvs.py --manifest scripts/documents.tsv [--compat]
     python3 scripts/check-cvs.py --recent 10 > target/recent.tsv
@@ -11,8 +11,8 @@
     python3 scripts/check-cvs.py --examples path/to/typst-checkout [--compat]
 
 Use Typst 0.15.1 on PATH (or set TYPST) and target/release/typrst (or set
-TYPRST). Supply New Computer Modern, Libertinus Serif and static Inter for
-native builds; the same paths go to Typst. The default scripts/cvs.tsv
+TYPRST). Supply New Computer Modern, Libertinus Serif, static Inter and PT Sans
+for native builds; the same paths go to Typst. The default scripts/cvs.tsv
 reuses --work/<name>. Explicit manifests use --work/<name>-<version>.
 Missing starters are initialized with typst init. Omit names to run all.
 

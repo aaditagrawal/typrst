@@ -194,6 +194,13 @@ fn parts(days: i32) -> Parts {
     }
 }
 
+pub(super) fn pdf_date(days: i32) -> Option<String> {
+    let Parts {
+        year, month, day, ..
+    } = parts(days);
+    (year >= 0).then(|| format!("D:{year:04}{month:02}{day:02}000000Z"))
+}
+
 pub(super) fn method(v: &Value, name: &str, args: &[Arg]) -> Output {
     match v {
         Duration(s) if args.is_empty() => Ok(Float(*s as f64 / unit(name)? as f64)),

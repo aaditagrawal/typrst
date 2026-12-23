@@ -30,8 +30,8 @@ impl Fonts<'_> {
     fn margins(&mut self, styles: &mut Styles) -> Result<(), String> {
         if let Some(extras) = &mut styles.page_extras {
             let extras = std::rc::Rc::make_mut(extras);
-            for (_, runs) in extras.header.iter_mut().chain(&mut extras.footer) {
-                self.runs(runs)?;
+            for branch in extras.header.iter_mut().chain(&mut extras.footer).flatten() {
+                self.runs(&mut branch.content)?;
             }
         }
         Ok(())

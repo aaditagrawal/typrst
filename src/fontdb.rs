@@ -773,28 +773,29 @@ impl FontDb {
         if key.is_empty() {
             return None;
         }
-        let cand: Vec<usize> = if let Some(v) = self.index.get(&key) {
-            v.iter().map(|&i| i as usize).collect()
-        } else if let Some(&i) = self.ps_index.get(&key) {
-            vec![i as usize]
-        } else {
-            self.faces
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| {
-                    let nf = norm(&f.family);
-                    nf.contains(&key) || key.contains(&nf)
-                })
-                .map(|(i, _)| i)
-                .collect()
-        };
         let want_w = if bold { 700i32 } else { 400 };
-        cand.into_iter().min_by_key(|&i| {
-            let f = &self.faces[i];
-            (f.weight as i32 - want_w).unsigned_abs()
+        let rank = |&i: &u32| {
+            let f = &self.faces[i as usize];
+            let distance = (f.weight as i32 - want_w).unsigned_abs()
                 + if f.italic != italic { 500 } else { 0 }
-                + if mono && !f.monospace { 200 } else { 0 }
-        })
+                + if mono && !f.monospace { 200 } else { 0 };
+            // Break ties in file order, independent of hash iteration order.
+            (distance, i)
+        };
+        let best = if let Some(v) = self.index.get(&key) {
+            v.iter().copied().min_by_key(rank)
+        } else if let Some(&i) = self.ps_index.get(&key) {
+            Some(i)
+        } else {
+            // Fuzzy matches (e.g. New Computer Modern 10) reuse the
+            // normalized family names instead of normalizing every face.
+            self.index
+                .iter()
+                .filter(|(name, _)| name.contains(&key) || key.contains(name.as_str()))
+                .flat_map(|(_, faces)| faces.iter().copied())
+                .min_by_key(rank)
+        };
+        best.map(|i| i as usize)
     }
 }
 
@@ -1414,13 +1415,19 @@ mod tests {
             ),
             &mut v,
         );
+        parse_font(
+            Path::new("/c.ttf"),
+            &ttf("Test Serif", "Regular", "TestSerif", 400, false, false),
+            &mut v,
+        );
         let db = FontDb::build(v);
         let b = db.find("test family", true, false).unwrap();
         assert_eq!(b.path, Path::new("/a.ttf"));
         let r = db.find("Test-Family", false, false).unwrap();
         assert_eq!(r.path, Path::new("/b.ttf"));
-        // Fuzzy: substring match.
-        assert!(db.find("test", false, false).is_some());
+        // Fuzzy: two regular faces tie, but the bold style still wins for bold.
+        assert_eq!(db.find("test", false, false).unwrap().path, r.path);
+        assert_eq!(db.find("test", true, false).unwrap().path, b.path);
         assert!(db.find("nothing-here", false, false).is_none());
     }
 

@@ -256,8 +256,20 @@ pub fn layout<M: FontMetrics>(doc: &Document, metrics: &M) -> Result<Vec<Page>, 
             if !top {
                 items.append(&mut page.items);
             }
+            let resolved;
             let (align, content) = match margin {
-                Some((align, runs)) => (*align, runs.as_slice()),
+                Some(branches) => {
+                    let current = index + 1;
+                    let Some(branch) = branches.iter().find(|branch| {
+                        branch
+                            .condition
+                            .is_none_or(|(op, n)| op.matches((current as i64).cmp(&n)))
+                    }) else {
+                        continue;
+                    };
+                    resolved = branch.runs(current, total)?;
+                    (branch.align, resolved.as_ref())
+                }
                 None if top == extras.number_top => (
                     extras.number_align.unwrap_or(HAlign::Center),
                     number.as_slice(),
@@ -275,14 +287,26 @@ pub fn layout<M: FontMetrics>(doc: &Document, metrics: &M) -> Result<Vec<Page>, 
             inner.flow(content, st.margin_left, width, align, false, None, &ident);
             // Typst leaves 30% of each margin clear next to the body.
             let dy = if top {
-                st.margin_top * 0.7 - inner.y
+                let gap = extras.header_ascent.unwrap_or(Rel::Ratio(0.3));
+                st.margin_top - gap.resolve(st.margin_top) - inner.y
             } else {
-                page.height - st.margin_bottom * 0.7
+                let gap = extras.footer_descent.unwrap_or(Rel::Ratio(0.3));
+                page.height - st.margin_bottom + gap.resolve(st.margin_bottom)
             };
             translate(&mut inner.items, 0., dy);
             items.append(&mut inner.items);
         }
         page.items = items;
+    }
+    // Hidden runs participate in wrapping, pagination and alignment, but
+    // neither exporter should see their text or link annotations.
+    if doc.paints.iter().any(|p| p.hidden) {
+        for page in &mut lx.pages {
+            page.items.retain(|item| {
+                !matches!(item, DrawItem::Text { paint, .. }
+                if *paint != 0 && doc.paints[*paint as usize - 1].hidden)
+            });
+        }
     }
     Ok(lx.pages)
 }
@@ -479,18 +503,44 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         match b {
             Block::Style(st) => self.set_style(st),
             Block::Frame {
-                inset: [top, right, bottom, left],
+                inset: sides,
+                auto_width,
                 above,
                 below,
                 body,
             } => {
                 let outer = self.st;
+                let [top, right, bottom, left] = **sides;
+                let base = if *auto_width
+                    && matches!((left, right), (Rel::Ratio(_), _) | (_, Rel::Ratio(_)))
+                {
+                    self.frame_width(body, width, left, right)
+                } else {
+                    width
+                };
+                let height = outer.page_height - outer.margin_top - outer.margin_bottom;
+                let (top, bottom) = (top.resolve(height), bottom.resolve(height));
+                // Explicit block spacing takes precedence over a paragraph's implicit gap.
+                if above.is_some() {
+                    if self.after == outer.par_spacing {
+                        self.after = 0.;
+                    }
+                    if self.pending_gap == outer.par_spacing {
+                        self.pending_gap = 0.;
+                    }
+                }
                 self.gap(above.unwrap_or(0.0));
-                if *top != 0.0 {
+                if top != 0.0 {
                     self.anchor.get_or_insert((self.items.len(), 0.0)).1 += top;
                 }
                 self.y += top;
-                self.blocks(body, [inset[0] + left, inset[1] + right]);
+                self.blocks(
+                    body,
+                    [
+                        inset[0] + left.resolve(base),
+                        inset[1] + right.resolve(base),
+                    ],
+                );
                 self.y += bottom;
                 // A local size change (e.g. a title and rule in a stack)
                 // must not change the spacing outside the frame.
@@ -850,9 +900,10 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                 }
                 self.after = self.st.par_spacing;
             }
+            // Strong space survives at page top and breaks tight list adjacency.
             Block::VSpace(v) => {
-                self.pending_gap += self.after + v;
-                self.after = 0.0;
+                self.y += v;
+                self.gap(0.);
             }
             // An explicit weak spacer replaces implicit paragraph spacing.
             Block::WeakSpace(v) => self.after = *v,
@@ -916,6 +967,23 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         };
         for inl in content {
             match inl {
+                Inline::PageNumber(_) => unreachable!("unresolved margin counter"),
+                Inline::LiteralSpace { text, style } => {
+                    let style = xf(*style);
+                    let w = self.m.str_width(style.font, style.size, text);
+                    self.push_word(
+                        text,
+                        0,
+                        text.len() as u32,
+                        style,
+                        w,
+                        &mut cur,
+                        &mut held,
+                        &mut st,
+                        &mut meta,
+                        &g,
+                    );
+                }
                 Inline::Text { text, style } => {
                     self.feed_text(
                         text,
@@ -974,57 +1042,27 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
             let scale = style.size / self.m.unit_div(style.font);
             let space_w = lut[b' ' as usize] as f64 * scale;
             let mut i = 0;
-            let len = bytes.len();
-            while i < len {
-                let b = bytes[i];
-                // ASCII is the whole hot path: one compare, no helper call.
-                if b < 0x80 && byte_is_ws(b) {
-                    i += 1;
-                    while i < len && bytes[i] < 0x80 && byte_is_ws(bytes[i]) {
-                        i += 1;
-                    }
-                    while i < len && bytes[i] >= 0x80 && byte_is_ws_at(text, i) {
-                        i += text[i..].chars().next().unwrap().len_utf8();
-                    }
-                    note_space(cur, st, space_w);
-                    continue;
-                }
-                if b >= 0x80 && byte_is_ws_at(text, i) {
-                    skip_ws(text, &mut i);
-                    note_space(cur, st, space_w);
-                    continue;
-                }
+            while i < bytes.len() {
                 let start = i;
-                let mut units = 0u64;
-                while i < len {
-                    let b = bytes[i];
-                    if b < 0x80 {
-                        if byte_is_ws(b) {
-                            break;
-                        }
-                        units += lut[b as usize] as u64;
-                        i += 1;
-                    } else {
-                        let c = text[i..].chars().next().unwrap();
-                        if c.is_whitespace() {
-                            break;
-                        }
-                        units += self.m.char_units(style.font, c) as u64;
-                        i += c.len_utf8();
-                    }
+                let units = word_units(text, &mut i, style.font, lut, self.m);
+                if i > start {
+                    self.push_word(
+                        text,
+                        start as u32,
+                        i as u32,
+                        style,
+                        units as f64 * scale,
+                        cur,
+                        held,
+                        st,
+                        meta,
+                        g,
+                    );
                 }
-                self.push_word(
-                    text,
-                    start as u32,
-                    i as u32,
-                    style,
-                    units as f64 * scale,
-                    cur,
-                    held,
-                    st,
-                    meta,
-                    g,
-                );
+                if i < bytes.len() {
+                    note_space(cur, st, space_w);
+                    skip_ws(text, &mut i);
+                }
             }
             return;
         }
@@ -1062,6 +1100,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         }
     }
 
+    #[inline(always)]
     fn push_word(
         &mut self,
         src: &'a str,
@@ -1280,6 +1319,23 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
         (toks, lines)
     }
 
+    /// The available width limits wrapping, but a percentage inset on an
+    /// auto block is a fraction of the resulting outer width.
+    fn frame_width(&self, body: &'a [Block], width: f64, left: Rel, right: Rel) -> f64 {
+        let (mut fixed, mut fraction) = (0., 0.);
+        for side in [left, right] {
+            match side {
+                Rel::Pt(p) => fixed += p,
+                Rel::Ratio(r) => fraction += r,
+            }
+        }
+        if fraction >= 1. {
+            return width;
+        }
+        let available = (width - left.resolve(width) - right.resolve(width)).max(0.);
+        ((self.grid_cell_width(body, available) + fixed) / (1. - fraction)).min(width)
+    }
+
     /// Unlike a table, an auto grid track fits an entire line (including
     /// spaces between runs). Width-dependent blocks use the available area.
     fn grid_cell_width(&self, cell: &'a [Block], width: f64) -> f64 {
@@ -1303,8 +1359,7 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                     }
                 }
                 Block::Frame { inset, body, .. } => {
-                    let pad = inset[1] + inset[3];
-                    natural = natural.max(pad + self.grid_cell_width(body, (width - pad).max(0.0)));
+                    natural = natural.max(self.frame_width(body, width, inset[3], inset[1]));
                 }
                 Block::Line {
                     length: ColSpec::Fixed(w),
@@ -1334,6 +1389,10 @@ impl<'a, M: FontMetrics> Lx<'a, M> {
                     }
                 }
                 Inline::HSpace(g) | Inline::WeakSpace(g) => w = w.max(*g),
+                Inline::LiteralSpace { text, style } => {
+                    w = w.max(self.m.str_width(style.font, style.size, text));
+                }
+                Inline::PageNumber(_) => unreachable!("page number in table cell"),
                 Inline::LineBreak | Inline::Fraction(_) | Inline::Percent(_) => {}
             }
         }
@@ -1584,6 +1643,32 @@ fn push_space<'a>(toks: &mut Vec<Tok<'a>>, space_w: f64) {
     }
 }
 
+/// Scan once up to the next space, accumulating advances in font units.
+/// Ordinary letters need a single range test and no UTF-8 decoding.
+#[inline(always)]
+fn word_units<M: FontMetrics>(
+    text: &str,
+    i: &mut usize,
+    font: FontId,
+    lut: &[u16; 128],
+    m: &M,
+) -> u64 {
+    let mut units = 0;
+    while let Some(&b) = text.as_bytes().get(*i) {
+        if (b'!'..=0x7f).contains(&b) {
+            units += u64::from(lut[b as usize]);
+            *i += 1;
+        } else if byte_is_ws_at(text, *i) {
+            break;
+        } else {
+            let c = text[*i..].chars().next().unwrap();
+            units += u64::from(m.char_units(font, c));
+            *i += c.len_utf8();
+        }
+    }
+    units
+}
+
 /// Word widths from a byte LUT. The font match happened once, outside.
 fn push_text_lut<'a, M: FontMetrics>(
     toks: &mut Vec<Tok<'a>>,
@@ -1597,41 +1682,15 @@ fn push_text_lut<'a, M: FontMetrics>(
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let b = bytes[i];
-        if b < 0x80 && byte_is_ws(b) {
-            push_space(toks, space_w);
-            i += 1;
-            continue;
-        }
-        if b >= 0x80 {
-            let c = text[i..].chars().next().unwrap();
-            if c.is_whitespace() {
-                push_space(toks, space_w);
-                i += c.len_utf8();
-                continue;
-            }
-        }
         let start = i;
-        let mut units = 0u64;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b < 0x80 {
-                if byte_is_ws(b) {
-                    break;
-                }
-                units += lut[b as usize] as u64;
-                i += 1;
-            } else {
-                let c = text[i..].chars().next().unwrap();
-                if c.is_whitespace() {
-                    break;
-                }
-                units += m.char_units(st.font, c) as u64;
-                i += c.len_utf8();
-            }
+        let units = word_units(text, &mut i, st.font, lut, m);
+        if i > start {
+            toks.push(Tok::W(&text[start..i], st, units as f64 * scale));
         }
-        let w = &text[start..i];
-        toks.push(Tok::W(w, st, units as f64 * scale));
+        if i < bytes.len() {
+            push_space(toks, space_w);
+            skip_ws(text, &mut i);
+        }
     }
 }
 
@@ -1692,6 +1751,10 @@ fn tokenize<'a, M: FontMetrics, F: Fn(TextStyle) -> TextStyle>(
 ) {
     for i in content {
         match i {
+            Inline::LiteralSpace { text, style } => {
+                let st = xf(*style);
+                toks.push(Tok::W(text, st, m.str_width(st.font, st.size, text)));
+            }
             Inline::Text { text, style } => {
                 let st = xf(*style);
                 if let Some(lut) = m.ascii_units(st.font) {
@@ -1700,6 +1763,7 @@ fn tokenize<'a, M: FontMetrics, F: Fn(TextStyle) -> TextStyle>(
                     push_text_slow(toks, text, st, m);
                 }
             }
+            Inline::PageNumber(_) => unreachable!("page number in table cell"),
             Inline::LineBreak => toks.push(Tok::B),
             Inline::WeakSpace(w) => {
                 if matches!(toks.last(), Some(Tok::S(_))) {
@@ -2118,7 +2182,8 @@ mod tests {
                 title: "Original".into(),
             },
             Block::Frame {
-                inset: [3.0, 0.0, 0.0, 0.0],
+                inset: Box::new([3.0, 0.0, 0.0, 0.0].map(Rel::Pt)),
+                auto_width: false,
                 above: None,
                 below: None,
                 body: vec![Block::Paragraph {
@@ -2413,7 +2478,8 @@ mod tests {
         let doc = tdoc(vec![
             para(1),
             Block::Frame {
-                inset: [3.0, 20.0, 5.0, 10.0],
+                inset: Box::new([3.0, 20.0, 5.0, 10.0].map(Rel::Pt)),
+                auto_width: false,
                 above: Some(9.0),
                 below: Some(2.0),
                 body: vec![
@@ -2436,7 +2502,8 @@ mod tests {
                     },
                     para(1),
                     Block::Frame {
-                        inset: [0.0, 2.0, 0.0, 4.0],
+                        inset: Box::new([0.0, 2.0, 0.0, 4.0].map(Rel::Pt)),
+                        auto_width: false,
                         above: None,
                         below: None,
                         body: vec![Block::Line {
@@ -2474,7 +2541,8 @@ mod tests {
         let mut doc = tdoc(vec![
             para(1),
             Block::Frame {
-                inset: [2.0, 0.0, 0.0, 0.0],
+                inset: Box::new([2.0, 0.0, 0.0, 0.0].map(Rel::Pt)),
+                auto_width: false,
                 above: None,
                 below: None,
                 body: vec![

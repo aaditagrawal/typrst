@@ -80,7 +80,7 @@ fn copy_size(value: &Value, depth: usize) -> usize {
     }
     std::mem::size_of::<Value>()
         + match value {
-            Str(s) => s.len(),
+            Str(s) | Value::Label(s) => s.len(),
             Array(v) => v.iter().map(|v| copy_size(v, depth - 1)).sum(),
             Dict(d) => d
                 .iter()

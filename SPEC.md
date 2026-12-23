@@ -49,11 +49,13 @@ and fractions (`1fr`) in the layout contexts below.
 - `#set document(title: [..], author: ("..", ".."))` sets PDF metadata.
   Title and description accept strings or inline content. Author and
   keywords accept strings or arrays of strings. The description becomes
-  the PDF subject.
+  the PDF subject. An explicit date-only `datetime` sets both PDF dates
+  to midnight UTC. Omit `date` or use `none` to leave them unset.
 - `#title()` displays the configured document title, including inline
   styles. `#title[Other title]` overrides only the visible text. Titles
   support `#show title: set text(..)`, horizontal alignment and block
-  spacing (`above`, `below`). They do not create heading bookmarks.
+  spacing (`above`, `below`, including `auto`) and `inset`. They do not
+  create heading bookmarks.
 - `#set page(paper: "a4", width: L, height: L, margin: L | (x: L, y: L) | (top: .., right: .., bottom: .., left: ..) | (rest: L), flipped: bool)`.
   Paper sizes: `a0`–`a11`, `iso-b1`–`iso-b8`, `iso-c3`–`iso-c8`, `us-letter`,
   `us-legal` and `us-tabloid`. Explicit dimensions override paper defaults.
@@ -61,7 +63,13 @@ and fractions (`1fr`) in the layout contexts below.
   Pages accept a solid `fill` and single-paragraph headers and footers.
   Numbering uses one or two decimal, Latin or Roman placeholders for the
   current page and total. An explicit header or footer overrides a number
-  on the same side. Contextual content and counter resets require Typst.
+  on the same side. `header-ascent` and `footer-descent` take lengths or
+  percentages of the respective margin.
+- In a header or footer, `context if here().page() == 1 [Sender]` selects
+  content by physical page. A single comparison with an integer per `if`
+  or `else if` is supported, as is `counter(page).get().first()` in place
+  of `here().page()`. Use `context [#counter(page).display("1 of 1", both: true)]`
+  to show the current and total pages, including blank parity pages.
 - `#set text(size: L, font: "..", weight: "bold" | int, style: "italic", fill: rgb("#26428b"))` — `font` resolves through the font
   database: base-14 aliases (`times`, `courier`, `serif`, `mono`, `sans`,
   …) map to the built-in Times/Courier faces; any other family is looked
@@ -74,6 +82,10 @@ and fractions (`1fr`) in the layout contexts below.
   strings and content). Later `#name` substitutes the value.
 - `#var` substitutes the bound value. Arrays and dictionaries display as
   `(1, 2)` and `(k: "value")`, with multiline formatting for long values.
+- `type(value)` returns a type for comparisons such as `type(sent) == datetime`.
+  Colors, symbols, labels, strings, `auto` and `none` are distinct. Label
+  values can be inspected, but attaching labels and resolving references
+  require Typst.
 - `#a.b` — field access on dictionaries, show elements and imported modules.
 - `#let row(role, year: "") = [*#role*#h(1fr)#year]` defines a lexical
   function. Calls accept positional arguments, named defaults and trailing
@@ -119,13 +131,18 @@ and fractions (`1fr`) in the layout contexts below.
 - `#block(width: 100%, above: L, below: L, spacing: L, inset: L | (left: L, ...))[..]`,
   `#pad(left: L, right: L, top: L, bottom: L)[..]` and out-of-flow
   `#place(right + top, dx: L, dy: L)[..]`. Without a vertical alignment,
-  placement is relative to the next line.
+  placement is relative to the next line. Horizontal insets (`left`, `right`,
+  `x`) also accept percentages. Vertical insets require lengths.
+- `#hide[inline text]` reserves space without drawing the runs. Do not
+  use this for redaction: outlines and document metadata can include text.
 - `#line(length: 100%, stroke: 0.5pt + rgb("802020"))` draws a horizontal
   rule. The color defaults to black.
 - `#link("https://example.org")[..]`, `http:`, `mailto:` and `tel:` links,
   `#underline`, `#upper`, `#lower`, `#smallcaps` and common symbols such as
   `#sym.arrow.r`, `#sym.dash.em` and `#sym.bullet`. A single supported
   dotted symbol such as `$dash.em$` also works in inline math delimiters.
+  With embedded fonts, inline math prefers New CM Math Book, then New
+  Computer Modern, then the surrounding face. Base-14 text keeps its face.
 - `#strong[..]`, `#emph[..]`, `#text(size: L, weight: "bold"|int,
   font: "..")[..]`
 - `#set align(left | center | right)` and `#align(center + horizon)[..]`.
@@ -201,8 +218,9 @@ and fractions (`1fr`) in the layout contexts below.
 ## Outside the native subset
 
 Use `--compat` for equations, images, figures, footnotes, columns,
-dynamic headers and footers, row or column spans, arbitrary selectors, context,
-queries, counters, state, labels and references. Native text has no general
+row or column spans, arbitrary selectors, queries, state and references.
+Context and counters outside the page margin cases above, including counter
+resets, require Typst. Native text has no general
 shaping, kerning, hyphenation or bidirectional layout. CID-keyed CFF, CFF2, variable and
 color fonts require another renderer. Use Typst directly for exact reference
 output or features that typrst approximates.

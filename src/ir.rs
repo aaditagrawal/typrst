@@ -99,7 +99,7 @@ pub enum Expr {
     Function {
         name: String,
         params: Vec<Arg>,
-        body: Box<Rhs>,
+        body: std::rc::Rc<Rhs>,
     },
     Show {
         selector: Option<String>,
@@ -108,6 +108,8 @@ pub enum Expr {
     },
     /// `#name` — a bound variable reference.
     Var { name: String },
+    /// `$dash.em$` uses the equation face, unlike `#sym.dash.em`.
+    MathSymbol(String),
     /// `#func(args)` with optional trailing `[content]`.
     Func {
         name: String,
@@ -128,6 +130,8 @@ pub enum Expr {
         arms: Vec<(Cmp, Vec<Node>)>,
         els: Option<Vec<Node>>,
     },
+    /// The page is only known after the body has been paginated.
+    Context(Vec<Node>),
     /// `#for x in expr [..]` — `vars` is 1 name, or 2 for `(k, v)` pairs.
     For {
         vars: Vec<String>,
@@ -157,7 +161,7 @@ pub enum Rhs {
     Condition(Box<Cmp>),
     Lambda {
         param: String,
-        body: Box<Rhs>,
+        body: std::rc::Rc<Rhs>,
     },
     Method {
         receiver: Box<Rhs>,
@@ -195,6 +199,20 @@ pub enum CmpOp {
     Ge,
 }
 
+impl CmpOp {
+    pub fn matches(self, order: std::cmp::Ordering) -> bool {
+        match self {
+            Self::Eq => order.is_eq(),
+            Self::Ne => order.is_ne(),
+            Self::Lt => order.is_lt(),
+            Self::Le => order.is_le(),
+            Self::Gt => order.is_gt(),
+            Self::Ge => order.is_ge(),
+            Self::Truthy | Self::And | Self::Or => unreachable!(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArithOp {
     Add,
@@ -213,6 +231,11 @@ pub struct Arg {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     None,
+    Auto,
+    Type(&'static str),
+    Label(String),
+    Symbol(&'static str),
+    Color([u8; 3]),
     Bool(bool),
     Int(i64),
     Float(f64),
@@ -252,7 +275,8 @@ pub struct Element {
 #[derive(Debug, PartialEq)]
 pub struct Function {
     pub params: Vec<Arg>,
-    pub body: Rhs,
+    /// Closures keep the parsed body and capture their own bindings.
+    pub body: std::rc::Rc<Rhs>,
     pub scope: Scope,
     pub dir: std::path::PathBuf,
 }
@@ -347,11 +371,36 @@ impl Styles {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PageExtras {
     pub fill: Option<[u8; 3]>,
-    pub header: Option<(HAlign, Vec<Inline>)>,
-    pub footer: Option<(HAlign, Vec<Inline>)>,
+    pub header: Option<Vec<MarginBranch>>,
+    pub footer: Option<Vec<MarginBranch>>,
+    pub header_ascent: Option<Rel>,
+    pub footer_descent: Option<Rel>,
     pub numbering: Option<(String, TextStyle)>,
     pub number_align: Option<HAlign>,
     pub number_top: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarginBranch {
+    pub condition: Option<(CmpOp, i64)>,
+    pub align: HAlign,
+    pub content: Vec<Inline>,
+}
+
+/// Percentages use the size of the containing frame or page margin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Rel {
+    Pt(f64),
+    Ratio(f64),
+}
+
+impl Rel {
+    pub fn resolve(self, base: f64) -> f64 {
+        match self {
+            Self::Pt(v) => v,
+            Self::Ratio(r) => r * base,
+        }
+    }
 }
 
 /// Horizontal alignment for a block (`#align(..)`).
@@ -428,8 +477,10 @@ pub enum Block {
         body: Vec<Block>,
     },
     Frame {
-        /// Top, right, bottom, left, in points.
-        inset: [f64; 4],
+        /// Top, right, bottom, left. Keep the four relative lengths off
+        /// the hot path for plain paragraphs.
+        inset: Box<[Rel; 4]>,
+        auto_width: bool,
         above: Option<f64>,
         below: Option<f64>,
         body: Vec<Block>,
@@ -469,6 +520,13 @@ pub enum ColSpec {
     Fixed(f64),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageNumber {
+    pub pattern: String,
+    pub both: bool,
+    pub style: TextStyle,
+}
+
 /// Inline content inside a block.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Inline {
@@ -476,6 +534,14 @@ pub enum Inline {
         text: String,
         style: TextStyle,
     },
+    /// Explicit spaces occupy a line on their own. A boxed slice keeps
+    /// this variant smaller than Text, so ordinary text needs no extra tag.
+    LiteralSpace {
+        text: Box<str>,
+        style: TextStyle,
+    },
+    /// Contextual page margins only. Resolved before line breaking.
+    PageNumber(Box<PageNumber>),
     LineBreak,
     /// Explicit horizontal space in pt (`#h(..)`).
     HSpace(f64),
@@ -488,6 +554,7 @@ pub fn plain_text(runs: &[Inline]) -> String {
     runs.iter()
         .map(|i| match i {
             Inline::Text { text, .. } => text.as_str(),
+            Inline::LiteralSpace { text, .. } => text.as_ref(),
             _ => " ",
         })
         .collect()
@@ -533,6 +600,7 @@ pub struct Paint {
     pub link: Option<String>,
     pub underline: bool,
     pub smallcaps: bool,
+    pub hidden: bool,
 }
 
 /// A discovered font face registered during evaluation. `FontId::Ext(i)`
@@ -564,6 +632,7 @@ pub struct Metadata {
     pub author: Option<String>,
     pub subject: Option<String>,
     pub keywords: Option<String>,
+    pub date: Option<String>,
 }
 
 /// The evaluated document.

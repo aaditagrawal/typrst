@@ -699,7 +699,14 @@ impl<'a> P<'a> {
                     self.pos += 3;
                 }
                 b'<' => {
-                    if !self.label() {
+                    let start = self.pos;
+                    if self.label().is_some() {
+                        self.diag(
+                            Severity::NotImplemented,
+                            start,
+                            "attaching labels is not implemented",
+                        );
+                    } else {
                         text.push('<');
                         self.pos += 1;
                     }
@@ -1085,9 +1092,7 @@ impl<'a> P<'a> {
         if let Some(name) = self.dotted() {
             if name.contains('.') && self.peek() == Some(b'$') {
                 self.pos += 1;
-                return Some(Node::Expr(Expr::Var {
-                    name: format!("sym.{name}"),
-                }));
+                return Some(Node::Expr(Expr::MathSymbol(format!("sym.{name}"))));
             }
         }
         while let Some(c) = self.peek() {
@@ -1105,7 +1110,7 @@ impl<'a> P<'a> {
     }
 
     /// `<name>` label.
-    fn label(&mut self) -> bool {
+    fn label(&mut self) -> Option<&'a str> {
         let a = self.pos;
         let s = self.src.as_bytes();
         let mut i = self.pos + 1;
@@ -1114,10 +1119,9 @@ impl<'a> P<'a> {
         }
         if i > a + 1 && s.get(i) == Some(&b'>') {
             self.pos = i + 1;
-            self.diag(Severity::NotImplemented, a, "labels are not implemented");
-            true
+            Some(&self.src[a + 1..i])
         } else {
-            false
+            None
         }
     }
 
@@ -1194,7 +1198,8 @@ impl<'a> P<'a> {
             }
             Some(n) if markup => Some(match n {
                 "true" | "false" => Expr::Lit(Value::Bool(n == "true")),
-                "none" | "auto" => Expr::Lit(Value::None),
+                "none" => Expr::Lit(Value::None),
+                "auto" => Expr::Lit(Value::Auto),
                 _ => Expr::Var { name: n.into() },
             }),
             _ if markup => self.rhs_term().map(rhs_expr),
@@ -1657,6 +1662,7 @@ impl<'a> P<'a> {
     fn rhs_term(&mut self) -> Option<Rhs> {
         let value = match self.peek()? {
             b'(' => self.paren_value(),
+            b'<' => Some(Rhs::Lit(Value::Label(self.label()?.to_owned()))),
             b'$' => Some(Rhs::Lit(Value::Content(vec![self.math_symbol()?]))),
             b'"' => Some(Rhs::Lit(Value::Str(self.string(self.pos)))),
             b'[' => Some(Rhs::Lit(Value::Content(self.content()))),
@@ -1670,23 +1676,35 @@ impl<'a> P<'a> {
                 let name = self.dotted()?;
                 Some(match name {
                     "and" | "or" | "not" => return None,
-                    "if" => {
+                    "if" | "context" => {
                         let start = self.pos - name.len();
                         if self.depth >= MAX_DEPTH {
                             self.diag(Severity::Error, start, "condition nested too deeply");
                             return None;
                         }
+                        self.skip_ws();
                         self.depth += 1;
-                        let branch = self.parse_if(start);
+                        let body = if name == "if" || self.keyword("if") {
+                            self.parse_if(start).map(|branch| vec![Node::Expr(branch)])
+                        } else if matches!(self.peek(), Some(b'[' | b'{')) {
+                            self.branch()
+                        } else {
+                            self.rhs_term().map(|rhs| vec![Node::Expr(rhs_expr(rhs))])
+                        };
                         self.depth -= 1;
-                        Rhs::Code(vec![Node::Expr(branch?)])
+                        if name == "context" {
+                            Rhs::Lit(Value::Content(vec![Node::Expr(Expr::Context(body?))]))
+                        } else {
+                            Rhs::Code(body?)
+                        }
                     }
                     _ if matches!(self.peek(), Some(b'(' | b'[')) => Rhs::Call {
                         name: name.into(),
                         args: self.call_args(false).0,
                     },
                     n @ ("true" | "false") => Rhs::Lit(Value::Bool(n == "true")),
-                    "none" | "auto" => Rhs::Lit(Value::None),
+                    "none" => Rhs::Lit(Value::None),
+                    "auto" => Rhs::Lit(Value::Auto),
                     n => Rhs::Var(n.into()),
                 })
             }
@@ -1781,7 +1799,7 @@ impl<'a> P<'a> {
             Some(params) => Expr::Function {
                 name: name.into(),
                 params,
-                body: Box::new(value),
+                body: value.into(),
             },
             None => Expr::Let {
                 name: name.into(),
@@ -1873,7 +1891,7 @@ impl<'a> P<'a> {
                     name: None,
                     value: Value::Str(name.into()),
                 }],
-                body: Box::new(body),
+                body: body.into(),
             }
         } else if name.ends_with(".with") && self.peek() == Some(b'(') {
             Expr::Func {
@@ -2040,7 +2058,7 @@ impl<'a> P<'a> {
             self.pos += 2;
             value = Rhs::Lambda {
                 param,
-                body: Box::new(self.rhs(true)?),
+                body: self.rhs(true)?.into(),
             };
         }
         Some(Arg {
@@ -3218,7 +3236,7 @@ mod tests {
             };
             assert_eq!(
                 args[0].value,
-                Value::Array(vec![Value::None, Value::Fraction(1.5), Value::Percent(0.5)])
+                Value::Array(vec![Value::Auto, Value::Fraction(1.5), Value::Percent(0.5)])
             );
             assert_eq!(args.len(), 4);
             assert_eq!(args[3].value, Value::Content(vec![t("C")]));

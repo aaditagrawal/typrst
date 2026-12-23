@@ -506,6 +506,8 @@ pub fn write_pdf(
         ("Author", &metadata.author),
         ("Subject", &metadata.subject),
         ("Keywords", &metadata.keywords),
+        ("CreationDate", &metadata.date),
+        ("ModDate", &metadata.date),
     ];
     let info = fields
         .iter()
@@ -915,9 +917,8 @@ mod tests {
         page.items.extend(run(FontId::Regular, "plain", 0).items);
         let paints = [Paint {
             fill: [0, 128, 255],
-            underline: false,
-            smallcaps: false,
             link: Some("https://example.org/é(a)\\b".into()),
+            ..Paint::default()
         }];
         let pdf = write_pdf(&[page], &[], &[], &paints).unwrap();
         check_xref(&pdf);
@@ -956,10 +957,8 @@ mod tests {
             .map(|(i, t)| run(FontId::Ext(i as u16), t, 1))
             .collect();
         let paints = [Paint {
-            fill: [0; 3],
-            underline: false,
-            smallcaps: false,
             link: Some("mailto:test@example.org".into()),
+            ..Paint::default()
         }];
         let result = write_pdf(&pages, &fonts, &faces, &paints);
         std::fs::remove_file(path).unwrap();

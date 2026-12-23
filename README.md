@@ -84,6 +84,8 @@ attempt and PDF export.
   conditional styles, loops, collection operations, numeric calculations
   and date arithmetic. The [tidy-quote starter](https://typst.app/universe/package/tidy-quote/)
   builds its quote, invoice and payment schedule natively at version 0.1.0.
+  The [appreciated-letter starter](https://typst.app/universe/package/appreciated-letter/)
+  at version 0.2.0 uses PT Sans and shows the sender on the first page only.
 - **Its own layout engine** — greedy line breaking with optional
   justification, nested enumerations, term lists, numbered headings,
   repeated page headers and footers, and tables with auto/fr/fixed
@@ -216,13 +218,14 @@ and `typrst`, which is what makes the benchmark comparison honest.
 ### Check public documents against Typst
 
 With Typst 0.15.1 on `PATH`, install PyMuPDF in a virtual environment and
-point `TYPRST_FONT_PATHS` at New Computer Modern, Libertinus Serif and
-static Inter faces. Run the four native examples or compare the full
-[pinned corpus](scripts/cvs.tsv) with CLI fallback enabled:
+point `TYPRST_FONT_PATHS` at New Computer Modern, Libertinus Serif, static
+Inter and PT Sans faces. Run the native starters or compare the pinned
+[CVs](scripts/cvs.tsv) and [documents](scripts/documents.tsv) with CLI fallback enabled:
 
 ```sh
 python -m pip install pymupdf
-python scripts/check-cvs.py basic-resume ats-friendly-resume signal-resume modern-jakarta-cv
+python scripts/check-cvs.py basic-resume ats-friendly-resume signal-resume modern-jakarta-cv coral-cv
+python scripts/check-cvs.py --manifest scripts/documents.tsv tidy-quote appreciated-letter
 python scripts/check-cvs.py --compat
 python scripts/check-cvs.py --manifest scripts/documents.tsv --compat
 python scripts/check-cvs.py --examples path/to/typst-checkout --compat

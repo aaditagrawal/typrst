@@ -9,6 +9,7 @@ mod calc;
 mod calendar;
 mod collections;
 mod lorem;
+mod margins;
 mod numbering;
 mod template;
 
@@ -48,6 +49,7 @@ pub fn eval(nodes: Vec<Node>, diags: &mut Vec<Diag>, env: &mut EvalEnv) -> Docum
         }
         ev.eat(n, &mut pending);
     }
+    ev.finish_margins(&mut pending);
     ev.flush(&mut pending);
     Document {
         styles: ev.initial.unwrap_or(ev.st),
@@ -84,6 +86,8 @@ struct Ev<'e, 'a> {
     initial: Option<Styles>,
     metadata: Metadata,
     document_title: Option<Box<Value>>,
+    pending_margins: Option<Box<[Option<Value>; 2]>>,
+    margin_context: bool,
     text: TextStyle,
     align: HAlign,
     list_marker: Option<String>,
@@ -130,6 +134,8 @@ impl<'e, 'a> Ev<'e, 'a> {
             initial: None,
             metadata: Metadata::default(),
             document_title: None,
+            pending_margins: None,
+            margin_context: false,
             align: HAlign::Left,
             list_marker: None,
             list_layout: ListLayout::default(),
@@ -216,24 +222,34 @@ impl<'e, 'a> Ev<'e, 'a> {
         self.fam_cache.len() - 1
     }
 
-    /// Resolve a cached family. A hit is an array load — no string clone.
-    fn resolve_idx(&mut self, idx: usize, bold: bool, italic: bool, mono: bool) -> FontId {
+    /// Cache misses too: a missing math face would otherwise trigger a
+    /// scan of all installed fonts for every inline symbol.
+    fn try_face(&mut self, idx: usize, bold: bool, italic: bool, mono: bool) -> Option<FontId> {
         let bit = style_bit(bold, italic, mono);
         if let Some(r) = self.fam_cache[idx].slots[bit] {
-            return r.unwrap_or_else(|| base14(bold, italic, mono));
+            return r;
         }
-        let name = self.fam_cache[idx].name.clone();
-        let r = self.env.registry.resolve(&name, bold, italic, mono);
+        let name = &self.fam_cache[idx].name;
+        let r = self.env.registry.resolve(name, bold, italic, mono);
         if let Some(id) = r {
             self.face_info.push((id, idx as u32, bold, italic, mono));
-        } else if self.font_warned.insert(name.clone()) {
+        }
+        self.fam_cache[idx].slots[bit] = Some(r);
+        r
+    }
+
+    fn resolve_idx(&mut self, idx: usize, bold: bool, italic: bool, mono: bool) -> FontId {
+        if let Some(id) = self.try_face(idx, bold, italic, mono) {
+            return id;
+        }
+        let name = &self.fam_cache[idx].name;
+        if self.font_warned.insert(name.clone()) {
             self.diag(
                 Severity::Warning,
                 format!("font '{name}' not found; using base-14 fallback"),
             );
         }
-        self.fam_cache[idx].slots[bit] = Some(r);
-        r.unwrap_or_else(|| base14(bold, italic, mono))
+        base14(bold, italic, mono)
     }
 
     fn resolve_face(&mut self, family: &str, bold: bool, italic: bool, mono: bool) -> FontId {
@@ -314,6 +330,9 @@ impl<'e, 'a> Ev<'e, 'a> {
 
     /// Consuming walk used for the root tree. Moves `Node::Text` buffers.
     fn eat(&mut self, n: Node, out: &mut Vec<Inline>) {
+        if self.pending_margins.is_some() && !margins::is_style(&n) {
+            self.finish_margins(out);
+        }
         if !self.rules.is_empty() && self.transform(&n, None, out) {
             return;
         }
@@ -399,6 +418,9 @@ impl<'e, 'a> Ev<'e, 'a> {
     }
 
     fn node(&mut self, n: &Node, out: &mut Vec<Inline>) {
+        if self.pending_margins.is_some() && !margins::is_style(n) {
+            self.finish_margins(out);
+        }
         if !self.rules.is_empty() && self.transform(n, None, out) {
             return;
         }
@@ -477,6 +499,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                     }
                     self.node(n, out);
                 }
+                self.finish_margins(out);
             }
         }
         self.scope = scope;
@@ -522,7 +545,7 @@ impl<'e, 'a> Ev<'e, 'a> {
             Expr::Function { name, params, body } => {
                 let function = Function {
                     params: params.clone(),
-                    body: *body.clone(),
+                    body: body.clone(),
                     scope: self.scope.clone(),
                     dir: self.dir.clone(),
                 };
@@ -545,6 +568,31 @@ impl<'e, 'a> Ev<'e, 'a> {
                     Rc::make_mut(&mut self.scope).insert(name.clone(), v);
                 }
             }
+            Expr::MathSymbol(name) => {
+                let Some(Value::Symbol(symbol)) = template::constant(name) else {
+                    self.diag(
+                        Severity::NotImplemented,
+                        format!("unsupported math symbol {name}"),
+                    );
+                    return;
+                };
+                let mut style = inline.unwrap_or(self.text);
+                if matches!(style.font, FontId::Ext(_)) {
+                    // The math and text faces of New CM share a cap height.
+                    // Keep base-14 documents independent of system fonts.
+                    for family in ["NewCMMath-Book", "New Computer Modern"] {
+                        let idx = self.fam_index(family);
+                        if let Some(font) = self.try_face(idx, false, false, false) {
+                            style.font = font;
+                            break;
+                        }
+                    }
+                }
+                out.push(Inline::Text {
+                    text: symbol.into(),
+                    style,
+                });
+            }
             Expr::Var { name } => match self.resolve_var(name) {
                 Some(v) => self.render(&v, inline, out),
                 None => self.diag(Severity::Warning, format!("undefined variable '#{name}'")),
@@ -556,6 +604,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                 all,
             } => self.do_import(path, alias.as_deref(), items, *all),
             Expr::If { arms, els } => self.do_if(arms, els.as_deref(), inline, out),
+            Expr::Context(_) => self.diag(Severity::NotImplemented, "context outside page margins"),
             Expr::For { vars, iter, body } => self.do_for(vars, iter, body, inline, out),
             Expr::Bin { lhs, op, rhs } => {
                 if let Some(v) = self.bin_val(lhs, *op, rhs) {
@@ -563,6 +612,15 @@ impl<'e, 'a> Ev<'e, 'a> {
                 }
             }
             Expr::Lit(v) => {
+                if self.margin_context {
+                    if let Value::Expr(rhs) = v {
+                        if let Some(counter) = self.margin_counter(rhs, inline.unwrap_or(self.text))
+                        {
+                            out.push(Inline::PageNumber(Box::new(counter)));
+                            return;
+                        }
+                    }
+                }
                 if let Some(v) = self.value(v) {
                     self.render(&v, inline, out);
                 }
@@ -589,10 +647,22 @@ impl<'e, 'a> Ev<'e, 'a> {
 
     /// Dotted names use the same lookup in markup, calls, and code.
     fn resolve_var(&self, name: &str) -> Option<Value> {
+        if let Some(v) = self.lookup(name) {
+            return Some(v.clone());
+        }
+        // A local binding shadows the entire module, including missing fields.
+        if name
+            .split_once('.')
+            .is_some_and(|(root, _)| self.scope.contains_key(root))
+        {
+            return None;
+        }
+        template::constant(name)
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Value> {
         let mut parts = name.split('.');
-        let Some(mut v) = self.scope.get(parts.next()?) else {
-            return template::constant(name);
-        };
+        let mut v = self.scope.get(parts.next()?)?;
         for p in parts {
             v = match v {
                 Value::Dict(ps) => &ps.iter().find(|(k, _)| k == p)?.1,
@@ -601,7 +671,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                 _ => return None,
             };
         }
-        Some(v.clone())
+        Some(v)
     }
 
     fn rhs_val(&mut self, r: &Rhs) -> Option<Value> {
@@ -624,7 +694,6 @@ impl<'e, 'a> Ev<'e, 'a> {
                         | "calc.round"
                         | "upper"
                         | "lower"
-                        | "str"
                 ) =>
                 {
                     // Passing a native unary function to map/filter is equivalent
@@ -634,13 +703,13 @@ impl<'e, 'a> Ev<'e, 'a> {
                             name: None,
                             value: Value::Str("it".into()),
                         }],
-                        body: Rhs::Call {
+                        body: Rc::new(Rhs::Call {
                             name: n.clone(),
                             args: vec![Arg {
                                 name: None,
                                 value: Value::Expr(Box::new(Rhs::Var("it".into()))),
                             }],
-                        },
+                        }),
                         scope: Scope::default(),
                         dir: self.dir.clone(),
                     })))
@@ -656,7 +725,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                     name: None,
                     value: Value::Str(param.clone()),
                 }],
-                body: *body.clone(),
+                body: body.clone(),
                 scope: self.scope.clone(),
                 dir: self.dir.clone(),
             }))),
@@ -686,18 +755,14 @@ impl<'e, 'a> Ev<'e, 'a> {
             (Value::Date(_) | Value::Duration(_), _) | (_, Value::Date(_) | Value::Duration(_)) => {
                 self.builtin("date arithmetic", calendar::arith(l, op, r))
             }
-            (Value::Length(width), Value::Str(color))
-            | (Value::Str(color), Value::Length(width))
+            (Value::Length(width), Value::Color(color))
+            | (Value::Color(color), Value::Length(width))
                 if op == ArithOp::Add =>
             {
-                let Some(rgb) = template::rgb(color) else {
-                    self.diag(Severity::NotImplemented, "unsupported stroke color");
-                    return None;
-                };
-                Some(Value::Stroke(*width, rgb))
+                Some(Value::Stroke(*width, *color))
             }
-            (Value::Bound(_), Value::Bound(_) | Value::Str(_))
-            | (Value::Str(_), Value::Bound(_))
+            (Value::Bound(_), Value::Bound(_) | Value::Str(_) | Value::Symbol(_))
+            | (Value::Str(_) | Value::Symbol(_), Value::Bound(_))
                 if op == ArithOp::Add =>
             {
                 Some(self.capture(&[
@@ -728,6 +793,15 @@ impl<'e, 'a> Ev<'e, 'a> {
                         None
                     }
                 }
+            }
+            (Value::Str(a), Value::Symbol(b)) if op == ArithOp::Add => {
+                Some(Value::Str(format!("{a}{b}")))
+            }
+            (Value::Symbol(a), Value::Str(b)) if op == ArithOp::Add => {
+                Some(Value::Str(format!("{a}{b}")))
+            }
+            (Value::Symbol(a), Value::Symbol(b)) if op == ArithOp::Add => {
+                Some(Value::Str(format!("{a}{b}")))
             }
             (Value::Str(a), Value::Str(b)) => match op {
                 ArithOp::Add => Some(Value::Str(format!("{a}{b}"))),
@@ -821,7 +895,6 @@ impl<'e, 'a> Ev<'e, 'a> {
     }
 
     fn compare(&mut self, op: CmpOp, l: &Value, r: &Value) -> bool {
-        use std::cmp::Ordering::*;
         let em = self.st.font_size;
         let ord = match (l, r) {
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
@@ -833,15 +906,7 @@ impl<'e, 'a> Ev<'e, 'a> {
             },
         };
         match ord {
-            Some(o) => match op {
-                CmpOp::Eq => o == Equal,
-                CmpOp::Ne => o != Equal,
-                CmpOp::Lt => o == Less,
-                CmpOp::Le => o != Greater,
-                CmpOp::Gt => o == Greater,
-                CmpOp::Ge => o != Less,
-                CmpOp::Truthy | CmpOp::And | CmpOp::Or => unreachable!(),
-            },
+            Some(o) => op.matches(o),
             None => match op {
                 CmpOp::Eq => l == r,
                 CmpOp::Ne => l != r,
@@ -1065,8 +1130,8 @@ impl<'e, 'a> Ev<'e, 'a> {
 
     fn call(&mut self, name: &str, args: &[Arg], inline: Option<TextStyle>, out: &mut Vec<Inline>) {
         let st = inline.unwrap_or(self.text);
-        if let Some(Value::Function(f)) = self.resolve_var(name) {
-            if let Some(v) = self.invoke(&f, args) {
+        if let Some(Value::Function(f)) = self.lookup(name) {
+            if let Some(v) = self.invoke(&f.clone(), args) {
                 self.render(&v, inline, out);
             }
             return;
@@ -1166,7 +1231,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                     }
                 }
             }
-            "strong" | "emph" | "text" | "link" | "underline" | "smallcaps" => {
+            "strong" | "emph" | "text" | "link" | "underline" | "smallcaps" | "hide" => {
                 self.styled(name, args, inline, out)
             }
             "title" => self.title(args, out),
@@ -1394,6 +1459,12 @@ impl<'e, 'a> Ev<'e, 'a> {
     fn do_set(&mut self, target: &str, args: &[Arg], out: &mut Vec<Inline>) {
         let prev = self.st.clone();
         match target {
+            "page" | "document" if self.margin_context => {
+                self.diag(
+                    Severity::NotImplemented,
+                    "page or document settings inside a margin",
+                );
+            }
             "page" => self.set_page(args),
             "text" => self.set_text(args),
             "par" => self.set_par(args),
@@ -1418,6 +1489,13 @@ impl<'e, 'a> Ev<'e, 'a> {
             "document" => {
                 for arg in args {
                     match (arg.name.as_deref(), &arg.value) {
+                        (Some("date"), Value::None) => self.metadata.date = None,
+                        (Some("date"), Value::Date(days)) => {
+                            self.metadata.date = calendar::pdf_date(*days);
+                            if self.metadata.date.is_none() {
+                                self.diag(Severity::NotImplemented, "PDF dates before year zero");
+                            }
+                        }
                         (
                             Some(key @ ("title" | "description")),
                             v @ (Value::Str(_) | Value::Bound(_) | Value::None),
@@ -1500,7 +1578,14 @@ impl<'e, 'a> Ev<'e, 'a> {
                     _ => self.diag(Severity::Warning, "flipped expects a boolean"),
                 },
                 Some("margin") => self.set_margin(&a.value),
-                Some(key @ ("numbering" | "number-align" | "header" | "footer" | "fill")) => {
+                Some(key @ ("header" | "footer")) => {
+                    let margins = self.pending_margins.get_or_insert_with(Default::default);
+                    margins[usize::from(key == "footer")] = Some(a.value.clone());
+                }
+                Some(
+                    key @ ("numbering" | "number-align" | "header-ascent" | "footer-descent"
+                    | "fill"),
+                ) => {
                     self.set_page_extra(key, &a.value);
                 }
                 Some(key @ ("width" | "height")) => match val_pt(&a.value, self.st.font_size) {
@@ -1541,37 +1626,22 @@ impl<'e, 'a> Ev<'e, 'a> {
         let extras = Rc::make_mut(self.st.page_extras.get_or_insert_with(Rc::default));
         match (key, value) {
             ("fill", Value::None) => extras.fill = None,
-            ("fill", Value::Str(s)) => {
-                extras.fill = template::rgb(s);
-                if extras.fill.is_none() {
-                    self.diag(Severity::NotImplemented, "unsupported page fill");
-                }
-            }
+            ("fill", Value::Color(color)) => extras.fill = Some(*color),
             ("numbering", Value::None) => extras.numbering = None,
             ("numbering", Value::Str(s)) => extras.numbering = Some((s.clone(), self.text)),
             ("number-align", Value::Alignment(h, v)) if *v != Some(VAlign::Horizon) => {
                 extras.number_align = *h;
                 extras.number_top = *v == Some(VAlign::Top);
             }
-            ("header" | "footer", _) => {
-                let mut blocks = self.blocks_for(value);
-                blocks.retain(|block| !matches!(block, Block::Style(_)));
-                let content = match (blocks.pop(), blocks.is_empty()) {
-                    (Some(Block::Paragraph { content, align }), true) => (align, content),
-                    (None, _) => (HAlign::Left, vec![]),
-                    _ => {
-                        self.diag(
-                            Severity::NotImplemented,
-                            "expected one paragraph in page margin",
-                        );
-                        return;
-                    }
+            ("header-ascent" | "footer-descent", _) => {
+                let Some(gap) = relative(value, self.st.font_size) else {
+                    self.diag(Severity::NotImplemented, "unsupported page margin gap");
+                    return;
                 };
-                let extras = Rc::make_mut(self.st.page_extras.as_mut().unwrap());
-                if key == "header" {
-                    extras.header = Some(content);
+                if key == "header-ascent" {
+                    extras.header_ascent = Some(gap);
                 } else {
-                    extras.footer = Some(content);
+                    extras.footer_descent = Some(gap);
                 }
             }
             _ => self.diag(Severity::NotImplemented, format!("unsupported page {key}")),
@@ -1581,7 +1651,7 @@ impl<'e, 'a> Ev<'e, 'a> {
     fn set_margin(&mut self, v: &Value) {
         let em = self.st.font_size;
         match v {
-            Value::None => self.explicit_margins = [false; 4],
+            Value::Auto => self.explicit_margins = [false; 4],
             Value::Length(_) | Value::Int(_) | Value::Float(_) => {
                 if let Some(p) = val_pt(v, em) {
                     self.explicit_margins = [true; 4];
@@ -1617,7 +1687,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                     };
                     any = true;
                     for &index in sides {
-                        self.explicit_margins[index] = *vv != Value::None;
+                        self.explicit_margins[index] = *vv != Value::Auto;
                         if let Some(p) = val_pt(vv, em) {
                             *[
                                 &mut self.st.margin_top,
@@ -1625,7 +1695,7 @@ impl<'e, 'a> Ev<'e, 'a> {
                                 &mut self.st.margin_bottom,
                                 &mut self.st.margin_left,
                             ][index] = p;
-                        } else if *vv != Value::None {
+                        } else if *vv != Value::Auto {
                             self.diag(Severity::NotImplemented, "unsupported margin value");
                             break;
                         }
@@ -1739,6 +1809,14 @@ fn with_font(st: TextStyle, f: FontId) -> TextStyle {
     TextStyle { font: f, ..st }
 }
 
+fn relative(value: &Value, em: f64) -> Option<Rel> {
+    match value {
+        Value::Percent(p) => Some(Rel::Ratio(*p)),
+        Value::Length(l) => Some(Rel::Pt(l.pt(em))),
+        _ => None,
+    }
+}
+
 fn val_pt(v: &Value, em: f64) -> Option<f64> {
     match v {
         Value::Length(l) => Some(l.pt(em)),
@@ -1783,10 +1861,15 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
-/// Value kind name for diagnostics.
+/// Built-in type names used by type() and diagnostics.
 fn kind(v: &Value) -> &'static str {
     match v {
         Value::None => "none",
+        Value::Auto => "auto",
+        Value::Type(_) => "type",
+        Value::Label(_) => "label",
+        Value::Color(_) => "color",
+        Value::Symbol(_) => "symbol",
         Value::Bool(_) => "bool",
         Value::Int(_) => "int",
         Value::Float(_) => "float",
@@ -1800,17 +1883,17 @@ fn kind(v: &Value) -> &'static str {
         Value::Alignment(..) => "alignment",
         Value::Expr(_) => "expression",
         Value::Function(_) => "function",
-        Value::Str(_) => "string",
+        Value::Str(_) => "str",
         Value::Content(_) | Value::Bound(_) | Value::Element(_) => "content",
         Value::Array(_) => "array",
-        Value::Dict(_) => "dict",
+        Value::Dict(_) => "dictionary",
     }
 }
 
 /// `columns:` element -> ColSpec.
 fn col_spec(v: &Value, em: f64) -> Option<ColSpec> {
     match v {
-        Value::None => Some(ColSpec::Auto),
+        Value::Auto => Some(ColSpec::Auto),
         Value::Str(s) if s.trim() == "auto" => Some(ColSpec::Auto),
         Value::Fraction(f) if f.is_finite() && *f > 0. => Some(ColSpec::Fr(*f)),
         Value::Length(l) => Some(ColSpec::Fixed(l.pt(em))),
@@ -1985,6 +2068,11 @@ fn collection_repr(parts: Vec<String>, singleton: bool) -> String {
 
 fn value_str(v: &Value) -> String {
     match v {
+        Value::Type(name @ ("none" | "auto")) => format!("type({name})"),
+        Value::Type(s) | Value::Symbol(s) => (*s).to_owned(),
+        Value::Label(name) => format!("<{name}>"),
+        Value::Auto => "auto".into(),
+        Value::Color([r, g, b]) => format!("rgb(\"#{r:02x}{g:02x}{b:02x}\")"),
         Value::Str(s) => s.clone(),
         Value::Int(i) => format!("{i}"),
         Value::Float(f) => format!("{f}"),
@@ -2524,7 +2612,9 @@ mod tests {
                 Some(FontId::Ext(self.0.len() as u16 - 1))
             }
         }
-        let (nodes, _) = crate::syntax::parse("#set text(font: \"Fira\")\nplain *bold* _it_");
+        let (nodes, _) = crate::syntax::parse(
+            "#set text(font: \"Fira\")\nplain *bold* _it_ #sym.dash.em $dash.em$",
+        );
         let mut reg = Faces(Vec::new());
         let mut loaded = HashSet::new();
         let mut env = EvalEnv {
@@ -2548,5 +2638,17 @@ mod tests {
             panic!()
         };
         assert!(matches!(style.font, FontId::Ext(_)));
+        let dash_faces: Vec<_> = content
+            .iter()
+            .filter_map(|run| match run {
+                Inline::Text { text, style } if text == "—" => Some(style.font),
+                _ => None,
+            })
+            .collect();
+        let [text, FontId::Ext(math)] = dash_faces.as_slice() else {
+            panic!("{dash_faces:?}")
+        };
+        assert_eq!(*text, style.font);
+        assert_eq!(reg.0[*math as usize].0, "NewCMMath-Book");
     }
 }
