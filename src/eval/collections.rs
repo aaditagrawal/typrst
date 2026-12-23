@@ -1,13 +1,13 @@
-//! Pure collection methods. The caller has already evaluated the arguments.
+//! Collection operations on already evaluated values.
 use super::*;
-use Value::{Array, Bool, Dict, Int, Str};
+use Value::{Array, Bool, Bytes, Dict, Int, Str};
 
-const LIMIT: usize = 100_000;
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const LIMIT: usize = 100_000;
+pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
 const TOO_LARGE: &str = "collection result too large";
 const UNSUPPORTED: &str = "unsupported collection method or arguments";
 
-fn array(items: impl Iterator<Item = Value>) -> Result<Value, &'static str> {
+pub(super) fn array(items: impl Iterator<Item = Value>) -> Result<Value, &'static str> {
     let items: Vec<_> = items.take(LIMIT + 1).collect();
     if items.len() > LIMIT {
         return Err(TOO_LARGE);
@@ -46,7 +46,7 @@ pub(super) fn range(args: &[Arg]) -> Result<Value, &'static str> {
     )
 }
 
-// Both arrays and strings use signed offsets, including the end for slicing.
+// Arrays, strings and bytes use signed offsets, including the end for slicing.
 fn index(len: usize, n: i64) -> Option<usize> {
     let offset = if n < 0 { len as i64 + n } else { n };
     usize::try_from(offset).ok().filter(|&i| i <= len)
@@ -86,9 +86,23 @@ fn copy_size(value: &Value, depth: usize) -> usize {
                 .iter()
                 .map(|(k, v)| k.len() + copy_size(v, depth - 1))
                 .sum(),
+            Value::Arguments(args) => args
+                .iter()
+                .map(|a| {
+                    std::mem::size_of::<Option<String>>()
+                        + a.name.as_ref().map_or(0, String::len)
+                        + copy_size(&a.value, depth - 1)
+                })
+                .sum(),
             Value::Expr(_) | Value::Content(_) => MAX_BYTES + 1,
             _ => 0,
         }
+}
+
+/// Count the data copied by repeated callbacks, not just the outer array.
+pub(super) fn charge(used: &mut usize, value: &Value) -> bool {
+    *used += copy_size(value, 64);
+    *used <= MAX_BYTES
 }
 
 fn boolean(option: Option<&Value>, default: bool) -> Result<bool, &'static str> {
@@ -99,7 +113,133 @@ fn boolean(option: Option<&Value>, default: bool) -> Result<bool, &'static str> 
     }
 }
 
+pub(super) fn assign(
+    receiver: Option<&mut Value>,
+    key: Value,
+    value: Value,
+    insert: bool,
+) -> Result<Value, &'static str> {
+    match (receiver, key) {
+        (Some(Array(v)), Int(n)) => {
+            let i = index(v.len(), n)
+                .filter(|&i| i < v.len())
+                .ok_or("array index out of bounds")?;
+            v[i] = value;
+        }
+        (Some(Dict(d)), Str(k)) => {
+            if let Some((_, item)) = d.iter_mut().find(|(name, _)| name == &k) {
+                *item = value;
+            } else if insert {
+                d.push((k, value));
+            } else {
+                return Err("key not found in dictionary");
+            }
+        }
+        _ => return Err("expected local collection and a valid index or key"),
+    }
+    Ok(Value::None)
+}
+
+pub(super) fn dictionary(pairs: impl IntoIterator<Item = (String, Value)>) -> Value {
+    let mut indices = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for (k, value) in pairs {
+        let i = *indices.entry(k.clone()).or_insert(out.len());
+        if i == out.len() {
+            out.push((k, value));
+        } else {
+            out[i] = (k, value);
+        }
+    }
+    Dict(out)
+}
+
+fn zip(v: Vec<Value>, args: &[Arg]) -> Result<Value, &'static str> {
+    let mut columns = Vec::new();
+    let mut exact = None;
+    let mut len = v.len();
+    for arg in args {
+        match (arg.name.as_deref(), &arg.value) {
+            (None, Array(col)) => {
+                len = len.min(col.len());
+                columns.push(col);
+            }
+            (Some("exact"), Bool(b)) if exact.is_none() => exact = Some(*b),
+            _ => return Err(UNSUPPORTED),
+        }
+    }
+    if exact == Some(true) && columns.iter().any(|col| col.len() != v.len()) {
+        return Err("zip requires arrays of equal length with exact: true");
+    }
+    if len > LIMIT || len > MAX_BYTES / std::mem::size_of::<Value>() / (columns.len() + 1) {
+        return Err(TOO_LARGE);
+    }
+    array(v.into_iter().take(len).enumerate().map(|(i, x)| {
+        let mut row = Vec::with_capacity(1 + columns.len());
+        row.push(x);
+        row.extend(columns.iter().map(|c| c[i].clone()));
+        Array(row)
+    }))
+}
+
+pub(super) fn dedup(v: Vec<Value>, keys: Option<&[Value]>) -> Result<Value, &'static str> {
+    let (mut ints, mut strings) = (HashSet::new(), HashSet::new());
+    let mut out = Vec::new();
+    for (i, x) in v.into_iter().enumerate() {
+        let fresh = match keys.map_or(&x, |keys| &keys[i]) {
+            Int(n) => ints.insert(*n),
+            Str(s) => strings.insert(s.clone()),
+            _ => return Err(UNSUPPORTED),
+        };
+        if fresh {
+            out.push(x);
+        }
+    }
+    Ok(Array(out))
+}
+
+// Merge indices, not whole nested values. Unlike slice::sort_by this can
+// stop on callback errors and cannot panic on inconsistent user orderings.
+pub(super) fn sorted(
+    mut v: Vec<Value>,
+    keys: Option<&[Value]>,
+    mut le: impl FnMut(&Value, &Value) -> Option<bool>,
+) -> Option<Value> {
+    let keys = keys.unwrap_or(&v);
+    let mut order: Vec<_> = (0..v.len()).collect();
+    let mut scratch = vec![0; v.len()];
+    let mut width = 1;
+    while width < v.len() {
+        for (source, target) in order.chunks(2 * width).zip(scratch.chunks_mut(2 * width)) {
+            let (mut a, mut b) = source.split_at(width.min(source.len()));
+            for slot in target {
+                let next = if b.is_empty() || !a.is_empty() && le(&keys[a[0]], &keys[b[0]])? {
+                    &mut a
+                } else {
+                    &mut b
+                };
+                *slot = next[0];
+                *next = &next[1..];
+            }
+        }
+        std::mem::swap(&mut order, &mut scratch);
+        width *= 2;
+    }
+    Some(Array(
+        order
+            .into_iter()
+            .map(|i| std::mem::replace(&mut v[i], Value::None))
+            .collect(),
+    ))
+}
+
 pub(super) fn method(receiver: Value, method: &str, args: &[Arg]) -> Result<Value, &'static str> {
+    if method == "zip" {
+        let Array(v) = receiver else {
+            return Err(UNSUPPORTED);
+        };
+        return zip(v, args);
+    }
     let option = match method {
         "first" | "last" | "at" => Some("default"),
         "slice" | "replace" => Some("count"),
@@ -108,7 +248,7 @@ pub(super) fn method(receiver: Value, method: &str, args: &[Arg]) -> Result<Valu
         "trim" => Some("repeat"),
         _ => None,
     };
-    let mut pos = [&Value::None; 2];
+    let mut pos = [&Value::None; 3];
     let mut len = 0;
     let mut opt = None;
     for arg in args {
@@ -121,8 +261,33 @@ pub(super) fn method(receiver: Value, method: &str, args: &[Arg]) -> Result<Valu
             _ => return Err(UNSUPPORTED),
         }
     }
-    let args = &pos[..len];
+    let (receiver, args) = match (receiver, &pos[..len]) {
+        (Value::Type("bytes"), [Bytes(data), rest @ ..]) => (Bytes(data.clone()), rest),
+        pair => pair,
+    };
     match (receiver, method, args) {
+        (Bytes(data), "len", []) => Ok(Int(data.len() as i64)),
+        (Bytes(data), "at", [Int(n)]) => index(data.len(), *n)
+            .and_then(|i| data.get(i))
+            .map(|&b| Int(b.into()))
+            .or_else(|| opt.cloned())
+            .ok_or("byte index out of bounds"),
+        (Bytes(data), "slice", _) => {
+            // Typst 0.15.1 uses an explicit end in preference to count.
+            let count = match (args, opt) {
+                ([_, Int(_)], Some(Int(_))) => None,
+                _ => opt,
+            };
+            let (start, end) = slice(data.len(), args, count)?;
+            Ok(Bytes(data[start..end.max(start)].into()))
+        }
+        (Value::Type("str"), "to-unicode", [Str(s)]) => string(s, method, &[], None),
+        (Value::Type("str"), "to-unicode", [Value::Symbol(s)]) => string(s, method, &[], None),
+        (Value::Type("str"), "from-unicode", [Int(n)]) => u32::try_from(*n)
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| Str(c.to_string()))
+            .ok_or("invalid Unicode code point"),
         (Array(v), "len", []) => Ok(Int(v.len() as i64)),
         (Array(v), "first" | "last", []) => {
             let mut it = v.into_iter();
@@ -177,7 +342,7 @@ pub(super) fn method(receiver: Value, method: &str, args: &[Arg]) -> Result<Valu
         (Array(v), "split" | "contains", [sep]) => {
             if !matches!(
                 sep,
-                Str(_) | Int(_) | Value::Float(_) | Bool(_) | Value::None
+                Str(_) | Bytes(_) | Int(_) | Value::Float(_) | Bool(_) | Value::None
             ) {
                 return Err(UNSUPPORTED);
             }
@@ -223,23 +388,8 @@ pub(super) fn method(receiver: Value, method: &str, args: &[Arg]) -> Result<Valu
             }
             array(v.windows(n).map(|s| Array(s.to_vec())))
         }
-        (Array(v), "dedup", []) => {
-            let (mut ints, mut strings) = (HashSet::new(), HashSet::new());
-            let mut out = Vec::new();
-            for x in v {
-                let fresh = match &x {
-                    Int(n) => ints.insert(*n),
-                    Str(s) => strings.insert(s.clone()),
-                    _ => return Err(UNSUPPORTED),
-                };
-                if fresh {
-                    out.push(x);
-                }
-            }
-            Ok(Array(out))
-        }
+        (Array(v), "dedup", []) => dedup(v, None),
         (Array(v), "to-dict", []) => {
-            let mut indices = std::collections::HashMap::new();
             let mut out = Vec::new();
             for x in v {
                 let Array(pair) = x else {
@@ -248,14 +398,28 @@ pub(super) fn method(receiver: Value, method: &str, args: &[Arg]) -> Result<Valu
                 let [Str(k), value]: [Value; 2] = pair.try_into().map_err(|_| UNSUPPORTED)? else {
                     return Err(UNSUPPORTED);
                 };
-                let i = *indices.entry(k.clone()).or_insert(out.len());
-                if i == out.len() {
-                    out.push((k, value));
-                } else {
-                    out[i] = (k, value);
-                }
+                out.push((k, value));
             }
-            Ok(Dict(out))
+            Ok(dictionary(out))
+        }
+        (Value::Arguments(a), "len", []) => Ok(Int(a.len() as i64)),
+        (Value::Arguments(a), "pos", []) => {
+            array(a.into_iter().filter(|a| a.name.is_none()).map(|a| a.value))
+        }
+        (Value::Arguments(a), "named", []) => Ok(dictionary(
+            a.into_iter().filter_map(|a| Some((a.name?, a.value))),
+        )),
+        (Value::Arguments(a), "at", [Str(k)]) => template::named(&a, k)
+            .or(opt)
+            .cloned()
+            .ok_or("argument not found"),
+        (Value::Arguments(a), "at", [Int(n)]) => {
+            let len = a.iter().filter(|a| a.name.is_none()).count();
+            index(len, *n)
+                .and_then(|i| template::pos(&a, i))
+                .or(opt)
+                .cloned()
+                .ok_or("argument index out of bounds")
         }
         (Dict(d), "len", []) => Ok(Int(d.len() as i64)),
         (Dict(d), "at", [Str(key)]) => d

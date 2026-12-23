@@ -24,12 +24,12 @@ fn int(x: i128) -> Output {
     i64::try_from(x).map(Int).map_err(|_| OVERFLOW)
 }
 
-// Typst rejects both floating-point endpoints ±2^63 before casting.
+// Typst rejects both endpoints ±2^63 before casting, but lets NaN cast to 0.
 fn float_to_int(x: f64) -> Output {
-    if x.abs() < i64::MAX as f64 {
-        Ok(Int(x as i64))
-    } else {
+    if x.abs() >= i64::MAX as f64 {
         Err(OVERFLOW)
+    } else {
+        Ok(Int(x as i64))
     }
 }
 
@@ -155,6 +155,7 @@ pub(super) fn call(name: &str, args: &[Arg]) -> Result<Value, &'static str> {
                 (Int(x), Int(y)) => x.partial_cmp(y),
                 (Value::Str(x), Value::Str(y)) => x.partial_cmp(y),
                 (Value::Bool(x), Value::Bool(y)) => x.partial_cmp(y),
+                (Value::Version(x), Value::Version(y)) => x.partial_cmp(y),
                 (Value::Fraction(x), Value::Fraction(y))
                 | (Value::Percent(x), Value::Percent(y))
                 | (Value::Length(Pt(x)), Value::Length(Pt(y)))
@@ -397,6 +398,7 @@ mod tests {
         for (src, expected) in [
             ("#int(false)", "0"),
             ("#int(true)", "1"),
+            ("#int(float.nan)", "0"),
             ("#int(9223372036854775800)", "9223372036854775800"),
             ("#int(-2.75e1)", "−27"),
             (r#"#(int(3.8) + int("26"))"#, "29"),
@@ -469,14 +471,14 @@ mod tests {
             "#1.bit-rshift(4294967296)",
             "#1.bit-rshift(1, logical: 1)",
             "#1.bit-rshift(1, logical: false, logical: true)",
-            "#1.to-bytes()",
+            "#1.to-bytes(size: -1)",
         ] {
             let (nodes, mut diags) = crate::syntax::parse(src);
             assert!(diags.is_empty(), "{src}: {diags:?}");
             eval_plain(nodes, &mut diags, Path::new("."));
             assert!(!diags.is_empty(), "{src}");
         }
-        for f in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        for f in [f64::INFINITY, f64::NEG_INFINITY] {
             assert!(construct_int(&[pos(Float(f))]).is_err());
         }
     }

@@ -4,21 +4,10 @@ use super::*;
 use std::borrow::Cow;
 
 pub(super) fn is_style(node: &Node) -> bool {
-    matches!(node, Node::Expr(Expr::Set { target, .. }) if matches!(target.as_str(), "text" | "par" | "page"))
+    matches!(node, Node::Expr(Expr::Set { target, .. }) if matches!(target.as_str(), "text" | "smartquote" | "par" | "page"))
 }
 
 impl Ev<'_, '_> {
-    fn page_counter(&self, rhs: &Rhs) -> bool {
-        let Rhs::Call { name, args } = rhs else {
-            return false;
-        };
-        name == "counter"
-            && !self.scope.contains_key("counter")
-            && !self.scope.contains_key("page")
-            && matches!(args.as_slice(), [Arg { name: None, value: Value::Expr(r) }]
-                if matches!(&**r, Rhs::Var(v) if v == "page"))
-    }
-
     // Without counter updates, the page counter is the physical page number.
     fn current_page(&self, rhs: &Rhs) -> bool {
         let Rhs::Method {
@@ -41,7 +30,7 @@ impl Ev<'_, '_> {
                         name,
                         args,
                     },
-                ) => name == "get" && args.is_empty() && self.page_counter(receiver),
+                ) => name == "get" && args.is_empty() && self.counter(receiver, "page"),
                 _ => false,
             }
     }
@@ -52,9 +41,29 @@ impl Ev<'_, '_> {
         };
         let mut next = self.st.clone();
         let extras = Rc::make_mut(next.page_extras.get_or_insert_with(Rc::default));
-        for (value, slot) in pending.iter().zip([&mut extras.header, &mut extras.footer]) {
+        for (index, (value, slot)) in pending
+            .iter()
+            .zip([&mut extras.header, &mut extras.footer])
+            .enumerate()
+        {
             let Some(value) = value else { continue };
-            *slot = Some(self.margin(value));
+            self.in_margin = true;
+            let mut branches = self.margin(value);
+            self.in_margin = false;
+            if index == 0 {
+                // The page header inherits bottom alignment, including the
+                // body of an explicitly sized shape inside the margin.
+                for branch in &mut branches {
+                    if let [Inline::Box(shape)] = branch.content.as_mut_slice() {
+                        if let Some(body) = &mut shape.body {
+                            if !body.iter().any(|b| matches!(b, Block::VFraction(_))) {
+                                body.insert(0, Block::VFraction(1.));
+                            }
+                        }
+                    }
+                }
+            }
+            *slot = Some(branches);
         }
         self.change_style(next, out);
     }
@@ -68,9 +77,21 @@ impl Ev<'_, '_> {
         };
         let scope = std::mem::replace(&mut self.scope, c.scope.clone());
         let dir = std::mem::replace(&mut self.dir, c.dir.clone());
-        self.margin_context = true;
+        let context = self.enter_context(self.text);
         let mut branches = Vec::new();
-        if let [Node::Expr(Expr::If { arms, els })] = nodes.as_slice() {
+        // Style-only conditionals can run now. Only page tests need to
+        // retain their branches for pagination.
+        let page_test = match nodes.as_slice() {
+            [Node::Expr(Expr::If { arms, els })]
+                if arms
+                    .first()
+                    .is_some_and(|(test, _)| self.current_page(&test.lhs)) =>
+            {
+                Some((arms, els))
+            }
+            _ => None,
+        };
+        if let Some((arms, els)) = page_test {
             for (test, body) in arms {
                 if test.negated
                     || !self.current_page(&test.lhs)
@@ -95,7 +116,7 @@ impl Ev<'_, '_> {
         } else {
             branches.push(self.margin_branch(&Value::Content(nodes.clone()), None));
         }
-        self.margin_context = false;
+        self.context = context;
         self.scope = scope;
         self.dir = dir;
         branches
@@ -106,6 +127,7 @@ impl Ev<'_, '_> {
         blocks.retain(|block| !matches!(block, Block::Style(_)));
         let (align, content) = match (blocks.pop(), blocks.is_empty()) {
             (Some(Block::Paragraph { content, align }), true) => (align, content),
+            (Some(Block::Shape(shape)), true) => (shape.align, vec![Inline::Box(shape)]),
             (None, _) => (HAlign::Left, vec![]),
             _ => {
                 self.diag(
@@ -138,7 +160,7 @@ impl Ev<'_, '_> {
         else {
             return None;
         };
-        if name != "display" || !self.page_counter(receiver) {
+        if name != "display" || !self.counter(receiver, "page") {
             return None;
         }
         let args = self.arguments(args)?;

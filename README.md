@@ -7,7 +7,7 @@ Ordinary prose can use built-in font metrics without scanning system fonts.
 ```sh
 typrst build main.typ -o main.pdf     # compile to PDF (also: --svg out.svg)
 typrst build main.typ --timing        # per-stage timing breakdown
-typrst build main.typ --compat        # allow fallback to an installed Typst
+typrst build main.typ --compat        # allow Typst assistance on a native diagnostic
 typrst bench main.typ -n 100          # in-process micro-benchmark
 typrst fonts                          # list the indexed font families
 typrst supported                      # print the supported subset inventory
@@ -15,11 +15,33 @@ typrst supported                      # print the supported subset inventory
 
 `build` and its alias `compile` run natively by default. If compilation
 reports a diagnostic, typrst exits with an error and leaves existing exports
-alone. For documents that need more of Typst, pass **`--compat`**. On a
-native diagnostic, typrst reports why it switched and runs `typst compile`
-on the original file. Install Typst on `PATH` or set `TYPST` to its executable.
-This starts a separate compiler per format unless you run the optional
-worker below. `--compat` does not compare or replace successful renders.
+alone. **`--compat`** allows a second attempt on the original source. It
+reports the engine and reason on stderr. It does not compare or replace
+successful native renders.
+
+## Compile without an external Typst process
+
+Build the optional **paged** edition to handle documents outside the native
+subset without a Typst installation, Python, or a worker:
+
+```sh
+cargo paged --locked
+export TYPRST="$PWD/target/$(rustc --print host-tuple)/paged/typrst"
+unset TYPRST_COMPAT_SOCKET
+"$TYPRST" build main.typ --compat -o main.pdf
+```
+
+This edition links Typst 0.15.1 libraries for evaluation, layout and export.
+It shares a single layout across PDF and SVG, including page references and
+imported templates. A `compat: using paged` message means **Typst assisted
+the build**, even though no external compiler ran. Package downloads still
+require `curl` and `tar` when a package isn't cached.
+
+Use `cargo build --release` for the smaller, faster-starting native binary.
+It has no linked Typst libraries. In this edition only, `--compat` runs an
+installed `typst compile` once per format. Put Typst on `PATH` or set
+`TYPST` to its executable. In either edition, setting `TYPRST_COMPAT_SOCKET`
+explicitly selects the worker below for the second attempt.
 
 ## Try a résumé
 
@@ -86,10 +108,13 @@ attempt and PDF export.
   builds its quote, invoice and payment schedule natively at version 0.1.0.
   The [appreciated-letter starter](https://typst.app/universe/package/appreciated-letter/)
   at version 0.2.0 uses PT Sans and shows the sender on the first page only.
-- **Its own layout engine** — greedy line breaking with optional
-  justification, nested enumerations, term lists, numbered headings,
-  repeated page headers and footers, and tables with auto/fr/fixed
-  columns and atomic-row pagination.
+- **Native layout**: greedy line breaking with optional justification,
+  numbered lines, lists and headings, repeated leaders, directional stacks,
+  headers and footers, and tables with repeating header rows.
+- **Equations and drawings**: inline and display math, matrices, aligned
+  rows, fractions and accents use the OpenType tables in New CM Math Book.
+  Shapes, curves, transforms, gradients and text decorations render in
+  both PDF and SVG. See [the supported subset](SPEC.md) for limits.
 - **PDF and SVG**: clickable links follow wrapped text. PDF output includes
   heading bookmarks and optional title, authors, subject and keywords. Use
   `#title()` to display the document title. SVG is a preview and relies on
@@ -210,6 +235,7 @@ their usual runtime linkage.
 ```sh
 cargo test            # unit and CLI integration tests
 cargo build --release
+cargo test --features paged --target host-tuple  # includes the linked backend
 ```
 
 Fixture documents live in `fixtures/` and are valid input to both `typst`
@@ -218,27 +244,39 @@ and `typrst`, which is what makes the benchmark comparison honest.
 ### Check public documents against Typst
 
 With Typst 0.15.1 on `PATH`, install PyMuPDF in a virtual environment and
-point `TYPRST_FONT_PATHS` at New Computer Modern, Libertinus Serif, static
-Inter and PT Sans faces. Run the native starters or compare the pinned
+point `TYPRST_FONT_PATHS` at New Computer Modern, New CM Math Book
+(`NewCMMath-Book.otf`), Libertinus Serif, static Inter and PT Sans faces.
+Run the native starters or compare the pinned
 [CVs](scripts/cvs.tsv) and [documents](scripts/documents.tsv) with CLI fallback enabled:
 
 ```sh
 python -m pip install pymupdf
-python scripts/check-cvs.py basic-resume ats-friendly-resume signal-resume modern-jakarta-cv coral-cv
+python scripts/check-cvs.py basic-resume ats-friendly-resume signal-resume modern-jakarta-cv coral-cv simple-cv
 python scripts/check-cvs.py --manifest scripts/documents.tsv tidy-quote appreciated-letter
 python scripts/check-cvs.py --compat
 python scripts/check-cvs.py --manifest scripts/documents.tsv --compat
 python scripts/check-cvs.py --examples path/to/typst-checkout --compat
 ```
 
+To verify the paged build, set `TYPRST` as above and use `--in-process`
+instead of `--compat`. The script keeps the reference CLI available for
+generating comparison PDFs but disables it and the worker for typrst:
+
+```sh
+python scripts/check-cvs.py --in-process
+python scripts/check-cvs.py --manifest scripts/documents.tsv --in-process
+python scripts/check-cvs.py --examples path/to/typst-checkout --in-process
+```
+
 The script runs `typst init` for missing starters under `target/cvs` and
 reuses those sources on later runs. It compares normalized text, page
 count and sizes, link targets per page, outline, long horizontal rules and
 PDF metadata (title, author, subject and keywords). It reports words split
-across lines by discretionary soft hyphens separately. It does not check
-exact line breaks, font shapes or pixels.
-Omit `--compat` to see what still fails natively. A fallback match means
-Typst compiled the document.
+across lines by discretionary soft hyphens separately. A native match does
+not imply identical glyphs, line breaks or pixels. For paged output, the
+script also requires identical PDF bytes or identical rasterized pages at
+72 dpi (scaled down above 4096 pt). It counts `native`, `paged` and external
+`fallback` separately. Omit both flags to require independent native builds.
 
 To find more examples, query the Typst Universe index for recently updated
 templates outside the two pinned sets. Check the generated TSV before

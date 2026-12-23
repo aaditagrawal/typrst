@@ -189,6 +189,66 @@ impl<'a> Embedded<'a> {
         Ok(())
     }
 
+    /// CFF math alternates can share a Unicode scalar but differ by GID. Only
+    /// the first part maps to the scalar; ActualText describes the whole run.
+    pub fn show_math(
+        &mut self,
+        out: &mut Vec<u8>,
+        glyph: &crate::math::MathGlyph,
+        size: f64,
+    ) -> Result<(), String> {
+        if !self.cff {
+            return Err("math alternates require New CM Math CFF".into());
+        }
+        let assembly = glyph.parts.len() > 1;
+        if assembly {
+            out.extend_from_slice(b"/Span <</ActualText <FEFF");
+            for unit in glyph.symbol.encode_utf16(&mut [0; 2]) {
+                write!(out, "{unit:04X}").unwrap();
+            }
+            out.extend_from_slice(b">>> BDC ");
+        }
+        let mut pen = 0.;
+        for (i, &(gid, offset)) in glyph.parts.iter().enumerate() {
+            // Unencoded parts need an explicit non-character mapping in a
+            // named CFF font: otherwise readers infer another copy of the
+            // symbol from each .ex/.md/.rt glyph name.
+            let pair = (
+                if i == 0 {
+                    glyph.symbol
+                } else {
+                    char::REPLACEMENT_CHARACTER
+                },
+                gid,
+            );
+            let code = if let Some(j) = self.glyphs.iter().position(|&g| g == pair) {
+                j + 1
+            } else {
+                if self.glyphs.len() >= 255 {
+                    return Err("math face exceeds 255 distinct PDF glyphs".into());
+                }
+                self.glyphs.push(pair);
+                self.glyphs.len()
+            };
+            // Td is relative to the previous origin, independent of the
+            // glyph's advance. Retain precision across repeated extenders.
+            if i > 0 {
+                let step = (offset - pen) * size;
+                if glyph.vertical {
+                    write!(out, " 0 {step:.5} Td ").unwrap();
+                } else {
+                    write!(out, " {step:.5} 0 Td ").unwrap();
+                }
+            }
+            write!(out, "<{code:02X}> Tj").unwrap();
+            pen = offset;
+        }
+        if assembly {
+            out.extend_from_slice(b" EMC");
+        }
+        Ok(())
+    }
+
     pub fn write(
         &self,
         out: &mut Vec<u8>,
@@ -233,8 +293,8 @@ impl<'a> Embedded<'a> {
             begin(out, cid);
             write!(out, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /CIDToGIDMap {map} 0 R /W [1 [").unwrap();
         }
-        for &(c, _) in &self.glyphs {
-            push_num(out, m.char_width(c));
+        for &(_, gid) in &self.glyphs {
+            push_num(out, m.glyph_width(gid));
             out.push(b' ');
         }
         if !self.cff {

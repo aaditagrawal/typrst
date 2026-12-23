@@ -25,6 +25,24 @@ fn arg(value: Value) -> Arg {
     Arg { name: None, value }
 }
 
+fn joinable(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Str(_) | Value::Symbol(_) | Value::Bound(_) | Value::Content(_) | Value::Element(_)
+    )
+}
+
+fn push_content(output: &mut Value, node: Node) {
+    match output {
+        Value::Content(nodes) => nodes.push(node),
+        Value::None => *output = Value::Content(vec![node]),
+        _ => {
+            let prefix = std::mem::replace(output, Value::None);
+            *output = Value::Content(vec![Node::Expr(Expr::Lit(prefix)), node]);
+        }
+    }
+}
+
 fn content_repr(nodes: &[Node]) -> Option<String> {
     Some(match nodes {
         [] => "[]".into(),
@@ -35,45 +53,21 @@ fn content_repr(nodes: &[Node]) -> Option<String> {
     })
 }
 
-pub(super) fn rgb(s: &str) -> Option<[u8; 3]> {
-    let hex = s.strip_prefix('#').unwrap_or(s);
-    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
-    Some([r, g, b])
-}
-
 pub(super) fn constant(name: &str) -> Option<Value> {
     let s = match name {
         "int.min" => return Some(Value::Int(i64::MIN)),
         "int.max" => return Some(Value::Int(i64::MAX)),
+        "float.inf" | "calc.inf" => return Some(Value::Float(f64::INFINITY)),
+        "float.nan" => return Some(Value::Float(f64::NAN)),
         "calc.pi" => return Some(Value::Float(std::f64::consts::PI)),
         "calc.tau" => return Some(Value::Float(std::f64::consts::TAU)),
         "calc.e" => return Some(Value::Float(std::f64::consts::E)),
-        "left" => return Some(Value::Alignment(Some(HAlign::Left), None)),
-        "right" => return Some(Value::Alignment(Some(HAlign::Right), None)),
-        "center" => return Some(Value::Alignment(Some(HAlign::Center), None)),
-        "top" => return Some(Value::Alignment(None, Some(VAlign::Top))),
-        "bottom" => return Some(Value::Alignment(None, Some(VAlign::Bottom))),
-        "horizon" => return Some(Value::Alignment(None, Some(VAlign::Horizon))),
-        "blue" => "#0074d9",
-        "black" => "#000000",
-        "red" => "#ff4136",
-        "green" => "#2ecc40",
-        "white" => "#ffffff",
-        "gray" => "#aaaaaa",
-        "aqua" => "#7fdbff",
-        "fuchsia" => "#f012be",
-        "lime" => "#01ff70",
-        "maroon" => "#85144b",
-        "navy" => "#001f3f",
-        "olive" => "#3d9970",
-        "orange" => "#ff851b",
-        "purple" => "#b10dc9",
-        "silver" => "#dddddd",
-        "teal" => "#39cccc",
-        "yellow" => "#ffdc00",
+        // This is the Typst language target, not the typrst crate version.
+        "sys.version" => return Some(Value::Version(Version(Rc::from([0, 15, 1])))),
+        "ltr" | "rtl" | "ttb" | "btt" => return types::direction(name),
+        "start" | "left" | "center" | "right" | "end" | "top" | "horizon" | "bottom" => {
+            return types::side(name)
+        }
         "sym.arrow" | "sym.arrow.r" => "→",
         "sym.arrow.l" => "←",
         "sym.arrow.r.long" => "⟶",
@@ -90,12 +84,15 @@ pub(super) fn constant(name: &str) -> Option<Value> {
             const TYPES: &[&str] = &[
                 "alignment",
                 "angle",
+                "arguments",
                 "array",
                 "bool",
+                "bytes",
                 "color",
                 "content",
                 "datetime",
                 "dictionary",
+                "direction",
                 "duration",
                 "float",
                 "fraction",
@@ -104,29 +101,34 @@ pub(super) fn constant(name: &str) -> Option<Value> {
                 "label",
                 "length",
                 "ratio",
+                "relative",
                 "str",
                 "stroke",
                 "symbol",
                 "type",
+                "version",
             ];
             return TYPES
                 .iter()
                 .find(|&&ty| ty == name)
-                .map(|ty| Value::Type(ty));
+                .map(|ty| Value::Type(ty))
+                .or_else(|| colors::constant(name));
         }
     };
-    Some(match rgb(s) {
-        Some(color) => Value::Color(color),
-        None => Value::Symbol(s),
-    })
+    Some(Value::Symbol(s))
 }
 
 impl Ev<'_, '_> {
     pub(super) fn capture(&self, nodes: &[Node]) -> Value {
+        self.capture_owned(nodes.to_vec())
+    }
+
+    fn capture_owned(&self, nodes: Vec<Node>) -> Value {
         Value::Bound(Rc::new(Content {
-            nodes: nodes.to_vec(),
+            nodes,
             scope: self.scope.clone(),
             dir: self.dir.clone(),
+            context: self.context.clone(),
         }))
     }
 
@@ -148,6 +150,33 @@ impl Ev<'_, '_> {
         }
     }
 
+    pub(super) fn collection(&mut self, items: &[Arg], dict: bool) -> Option<Value> {
+        let mut values = Vec::new();
+        let mut pairs = Vec::new();
+        for a in items {
+            match (dict, a.name.as_deref(), self.value(&a.value)?) {
+                (_, Some(".."), Value::None) => (),
+                (false, Some(".."), Value::Array(v)) => values.extend(v),
+                (true, Some(".."), Value::Dict(d)) => pairs.extend(d),
+                (false, None, v) => values.push(v),
+                (true, Some(k), v) if k != ".." => pairs.push((k.to_owned(), v)),
+                _ => {
+                    self.diag(Severity::Error, "cannot mix array and dictionary items");
+                    return None;
+                }
+            }
+            if values.len() + pairs.len() > collections::LIMIT {
+                self.diag(Severity::Error, "collection result too large");
+                return None;
+            }
+        }
+        Some(if dict {
+            collections::dictionary(pairs)
+        } else {
+            Value::Array(values)
+        })
+    }
+
     pub(super) fn arguments(&mut self, args: &[Arg]) -> Option<Vec<Arg>> {
         let mut result = Vec::with_capacity(args.len());
         for a in args {
@@ -165,6 +194,7 @@ impl Ev<'_, '_> {
                     value,
                 })),
                 Value::Array(v) => result.extend(v.into_iter().map(arg)),
+                Value::Arguments(args) => result.extend(args),
                 Value::None => (),
                 _ => {
                     self.diag(Severity::Error, "expected a dictionary or array after ..");
@@ -184,14 +214,20 @@ impl Ev<'_, '_> {
                 }
                 let prev = std::mem::replace(&mut self.scope, c.scope.clone());
                 let dir = std::mem::replace(&mut self.dir, c.dir.clone());
+                let context = std::mem::replace(&mut self.context, c.context.clone());
                 self.calls += 1;
                 self.run_body(&c.nodes, inline, out);
                 self.calls -= 1;
+                self.context = context;
                 self.dir = dir;
                 self.scope = prev;
             }
             Value::Content(ns) => self.run_body(ns, inline, out),
             Value::Element(e) => self.render(&e.body, inline, out),
+            Value::TableHeader { .. } => self.diag(
+                Severity::NotImplemented,
+                "table.header must be a direct argument of table",
+            ),
             Value::None => (),
             Value::Str(s) if s.bytes().all(|b| b == b' ') => {
                 out.push(Inline::LiteralSpace {
@@ -207,25 +243,37 @@ impl Ev<'_, '_> {
                 Severity::NotImplemented,
                 "use .display() or a duration unit",
             ),
-            Value::Function(_) | Value::Expr(_) | Value::Alignment(..) | Value::Stroke(..) => {
-                self.diag(Severity::Error, "expected displayable content")
-            }
+            Value::Function(_)
+            | Value::Expr(_)
+            | Value::Stroke(..)
+            | Value::Gradient(_)
+            | Value::GradientStroke(..)
+            | Value::CurveStep(_) => self.diag(Severity::Error, "expected displayable content"),
             _ => {
                 let mut text = value_str(v);
                 let mut style = inline.unwrap_or(self.text);
-                if matches!(v, Value::Int(_) | Value::Float(_)) && text.starts_with('-') {
+                if matches!(v, Value::Int(_)) && text.starts_with('-') {
                     text.replace_range(..1, "−");
                 } else if matches!(
                     v,
                     Value::Array(_)
+                        | Value::Bytes(_)
                         | Value::Dict(_)
+                        | Value::Arguments(_)
                         | Value::Bool(_)
                         | Value::Type(_)
+                        | Value::Direction(_)
+                        | Value::Alignment(..)
                         | Value::Color(_)
+                        | Value::Channels(..)
+                        | Value::ColorSpace(_)
                         | Value::Auto
                 ) {
                     style.font = FontId::Mono;
-                    if matches!(v, Value::Type(_)) {
+                    if matches!(
+                        v,
+                        Value::Type(_) | Value::Direction(_) | Value::Alignment(..)
+                    ) {
                         style.size *= 0.8;
                     }
                     if text.contains('\n') {
@@ -246,56 +294,123 @@ impl Ev<'_, '_> {
         }
     }
 
-    /// Parameters with defaults are named. Trailing markup is a positional
-    /// argument even if it follows a list of named arguments.
-    fn bind(&mut self, params: &[Arg], args: &[Arg]) -> Option<()> {
-        let mut rest = args.to_vec();
-        let mut sink = None;
-        for p in params {
-            let (key, value) = match (&p.name, &p.value) {
-                (None, Value::Str(key)) => {
-                    let Some(i) = rest.iter().position(|a| a.name.is_none()) else {
-                        self.diag(
-                            Severity::Error,
-                            format!("missing positional argument '{key}'"),
-                        );
+    pub(super) fn destructure(
+        &mut self,
+        pattern: &Pattern,
+        value: Value,
+        assign: bool,
+    ) -> Option<()> {
+        match (pattern, value) {
+            (Pattern::Bind(key) | Pattern::Sink(key), v) => {
+                if key != "_" {
+                    let scope = Rc::make_mut(&mut self.scope);
+                    if assign {
+                        let Some(slot) = scope.get_mut(key) else {
+                            self.diag(Severity::Error, format!("not a local binding: {key}"));
+                            return None;
+                        };
+                        *slot = v;
+                    } else {
+                        scope.local.insert(key.clone(), v);
+                    }
+                }
+            }
+            (Pattern::At { base, key, insert }, v) => {
+                let key = self.value(key)?;
+                let receiver = Rc::make_mut(&mut self.scope).get_mut(base);
+                let result = collections::assign(receiver, key, v, *insert);
+                self.builtin("assignment", result)?;
+            }
+            (Pattern::Destructure(ps), Value::Array(items)) => {
+                let mut items = items.into_iter();
+                for (i, p) in ps.iter().enumerate() {
+                    let item = if matches!(p, Pattern::Sink(_)) {
+                        let n = items.len().saturating_sub(ps.len() - i - 1);
+                        Value::Array(items.by_ref().take(n).collect())
+                    } else if let Some(v) = items.next() {
+                        v
+                    } else {
+                        self.diag(Severity::Error, "not enough elements to destructure");
                         return None;
                     };
-                    (key, rest.remove(i).value)
+                    self.destructure(p, item, assign)?;
                 }
-                (Some(k), Value::Str(key)) if k == ".." => {
-                    sink = Some(key);
-                    continue;
+                if items.len() > 0 {
+                    self.diag(Severity::Error, "too many elements to destructure");
+                    return None;
                 }
-                (Some(key), default) => {
-                    let value = match rest.iter().position(|a| a.name.as_ref() == Some(key)) {
+            }
+            (Pattern::Destructure(ps), Value::Dict(mut items)) => {
+                let mut sink = None;
+                for p in ps {
+                    let (key, target) = match p {
+                        Pattern::Field(k, sub) => (k, &**sub),
+                        Pattern::Bind(k) if k != "_" => (k, p),
+                        Pattern::Sink(_) => {
+                            sink = Some(p);
+                            continue;
+                        }
+                        _ => {
+                            self.diag(Severity::Error, "expected a dictionary key");
+                            return None;
+                        }
+                    };
+                    let Some(i) = items.iter().position(|(k, _)| k == key) else {
+                        self.diag(Severity::Error, format!("missing dictionary key '{key}'"));
+                        return None;
+                    };
+                    self.destructure(target, items.remove(i).1, assign)?;
+                }
+                if let Some(p) = sink {
+                    self.destructure(p, Value::Dict(items), assign)?;
+                }
+            }
+            _ => {
+                self.diag(Severity::Error, "value does not match binding pattern");
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// Keep the usual positional callback path allocation-free apart from
+    /// the scope. A sink reserves enough arguments for subsequent parameters.
+    fn bind(&mut self, params: &[Param], args: &[Arg]) -> Option<()> {
+        let mut pos = args.iter().filter(|a| a.name.is_none());
+        let mut rest: Vec<_> = args.iter().filter(|a| a.name.is_some()).cloned().collect();
+        let mut sink = None;
+        for (i, p) in params.iter().enumerate() {
+            match p {
+                Param::Pos(p @ Pattern::Sink(_)) => {
+                    sink = Some(p);
+                    let after = params[i + 1..]
+                        .iter()
+                        .filter(|p| matches!(p, Param::Pos(_)))
+                        .count();
+                    let n = pos.clone().count().saturating_sub(after);
+                    rest.extend(pos.by_ref().take(n).cloned());
+                }
+                Param::Pos(p) => {
+                    let Some(a) = pos.next() else {
+                        self.diag(Severity::Error, "missing positional argument");
+                        return None;
+                    };
+                    self.destructure(p, a.value.clone(), false)?;
+                }
+                Param::Named(key, default) => {
+                    let value = match rest.iter().rposition(|a| a.name.as_ref() == Some(key)) {
                         Some(i) => rest.remove(i).value,
                         None => self.value(default)?,
                     };
-                    (key, value)
+                    Rc::make_mut(&mut self.scope)
+                        .local
+                        .insert(key.clone(), value);
                 }
-                _ => {
-                    self.diag(Severity::NotImplemented, "unsupported parameter pattern");
-                    return None;
-                }
-            };
-            Rc::make_mut(&mut self.scope).insert(key.clone(), value);
+            }
         }
-        if let Some(key) = sink {
-            let v = if rest.iter().all(|a| a.name.is_none()) {
-                Value::Array(rest.into_iter().map(|a| a.value).collect())
-            } else if rest.iter().all(|a| a.name.is_some()) {
-                Value::Dict(
-                    rest.into_iter()
-                        .map(|a| (a.name.unwrap(), a.value))
-                        .collect(),
-                )
-            } else {
-                self.diag(Severity::NotImplemented, "mixed argument sink");
-                return None;
-            };
-            Rc::make_mut(&mut self.scope).insert(key.clone(), v);
-        } else if !rest.is_empty() {
+        if let Some(p) = sink {
+            self.destructure(p, Value::Arguments(rest), false)?;
+        } else if !rest.is_empty() || pos.next().is_some() {
             self.diag(Severity::Error, "unexpected function argument");
             return None;
         }
@@ -307,12 +422,22 @@ impl Ev<'_, '_> {
             self.diag(Severity::Error, "function calls nested too deeply");
             return None;
         }
-        let prev = std::mem::replace(&mut self.scope, f.scope.clone());
+        let locals = Bindings {
+            local: std::collections::HashMap::with_capacity(f.params.len()),
+            outer: Some(f.scope.clone()),
+            block: false,
+        };
+        let prev = std::mem::replace(&mut self.scope, Rc::new(locals));
         let dir = std::mem::replace(&mut self.dir, f.dir.clone());
         self.calls += 1;
-        let result = self
-            .bind(&f.params, args)
-            .and_then(|_| self.rhs_val(&f.body));
+        let result = self.bind(&f.params, args).and_then(|_| {
+            let outer = std::mem::replace(&mut self.flow, Flow::Function);
+            let value = self.rhs_val(&f.body);
+            match std::mem::replace(&mut self.flow, outer) {
+                Flow::Return(Some(explicit)) => Some(explicit),
+                _ => value,
+            }
+        });
         self.calls -= 1;
         self.scope = prev;
         self.dir = dir;
@@ -323,66 +448,230 @@ impl Ev<'_, '_> {
         let Some((last, before)) = nodes.split_last() else {
             return Some(Value::None);
         };
-        if !before
-            .iter()
-            .all(|n| matches!(n, Node::Expr(Expr::Let { .. } | Expr::Function { .. })))
-        {
+        if !before.iter().all(|n| {
+            matches!(
+                n,
+                Node::Expr(Expr::Let { .. } | Expr::Destructure { .. } | Expr::Function { .. })
+            ) || matches!(n, Node::Expr(Expr::Lit(Value::Expr(r))) if matches!(&**r, Rhs::Assign { .. }))
+        }) {
             return Some(self.capture(nodes));
         }
-        let scope = self.scope.clone();
+        self.push_scope();
         for n in before {
             self.node(n, &mut Vec::new());
         }
-        let result = match last {
+        let result = self.statement_value(last, Self::code);
+        self.pop_scope();
+        result
+    }
+
+    fn statement_value(
+        &mut self,
+        node: &Node,
+        branch: impl FnOnce(&mut Self, &[Node]) -> Option<Value>,
+    ) -> Option<Value> {
+        match node {
             Node::Expr(Expr::Lit(v)) => self.value(v),
             Node::Expr(Expr::Var { name }) => self.rhs_val(&Rhs::Var(name.clone())),
             Node::Expr(Expr::Bin { lhs, op, rhs }) => self.bin_val(lhs, *op, rhs),
             Node::Expr(Expr::If { arms, els }) => {
-                let branch = arms
+                let selected = arms
                     .iter()
                     .find(|(c, _)| self.cmp_val(c))
                     .map(|(_, branch)| branch)
                     .or(els.as_ref());
-                match branch {
-                    Some(nodes) => self.code(nodes),
+                match selected {
+                    Some(nodes) => branch(self, nodes),
                     None => Some(Value::None),
                 }
             }
             Node::Expr(Expr::Func {
                 name,
                 args,
-                content: None,
-            }) => self
-                .arguments(args)
-                .and_then(|args| self.call_value(name, &args)),
-            _ => Some(self.capture(std::slice::from_ref(last))),
+                content,
+            }) => {
+                let mut args = self.arguments(args)?;
+                if let Some(body) = content {
+                    args.push(arg(self.capture(body)));
+                }
+                self.call_value(name, &args)
+            }
+            _ => Some(self.capture(std::slice::from_ref(node))),
+        }
+    }
+
+    /// Unlike ordinary lazy content, these blocks can exit their function.
+    /// Evaluate in source order, but keep output as values until `invoke`
+    /// decides whether to keep it (bare return) or replace it (explicit).
+    pub(super) fn flow_block(&mut self, nodes: &[Node], markup: bool) -> Option<Value> {
+        self.push_scope();
+        let mut output = if markup {
+            Value::Content(Vec::new())
+        } else {
+            Value::None
         };
-        self.scope = scope;
-        result
+        let status = nodes.iter().try_for_each(|node| {
+            match node {
+                Node::Expr(
+                    e @ (Expr::Let { .. }
+                    | Expr::Destructure { .. }
+                    | Expr::Function { .. }
+                    | Expr::Import { .. }),
+                ) => {
+                    self.expr(e, None, &mut Vec::new());
+                }
+                Node::Expr(Expr::Set {
+                    target,
+                    args,
+                    condition,
+                }) => {
+                    // Bind arguments now, but style only the retained output.
+                    if condition.as_ref().is_none_or(|c| self.cmp_val(c)) {
+                        push_content(
+                            &mut output,
+                            Node::Expr(Expr::Set {
+                                target: target.clone(),
+                                args: self.arguments(args)?,
+                                condition: None,
+                            }),
+                        );
+                    }
+                }
+                Node::Expr(Expr::For { vars, iter, body }) => {
+                    self.for_each(vars, iter, |ev| {
+                        let value = ev.flow_block(body, markup)?;
+                        ev.join_output(&mut output, value, markup)
+                    })?;
+                }
+                Node::Expr(Expr::Show { .. }) => push_content(&mut output, node.clone()),
+                Node::Expr(_) => {
+                    let value =
+                        self.statement_value(node, |ev, body| ev.flow_block(body, markup))?;
+                    self.join_output(&mut output, value, markup)?;
+                }
+                _ => push_content(&mut output, self.flow_markup(node.clone())?),
+            }
+            (!matches!(self.flow, Flow::Return(_))).then_some(())
+        });
+        let value = match output {
+            Value::Content(nodes) => self.capture_owned(nodes),
+            other => other,
+        };
+        self.pop_scope();
+        if !matches!(self.flow, Flow::Return(_)) {
+            status?;
+        }
+        Some(value)
+    }
+
+    /// Formatting and list items are not function boundaries either.
+    fn flow_markup(&mut self, mut node: Node) -> Option<Node> {
+        let mut bind = |body: &mut Vec<Node>| {
+            if matches!(self.flow, Flow::Return(_)) {
+                body.clear();
+            } else {
+                *body = vec![Node::Expr(Expr::Lit(self.flow_block(body, true)?))];
+            }
+            Some(())
+        };
+        match &mut node {
+            Node::Strong(body) | Node::Emph(body) | Node::Heading { body, .. } => bind(body)?,
+            Node::List { items, .. } => items.iter_mut().try_for_each(bind)?,
+            Node::Enumerated(items) => items.iter_mut().try_for_each(|(_, body)| bind(body))?,
+            Node::Terms(items) => items.iter_mut().try_for_each(|(term, desc)| {
+                bind(term)?;
+                bind(desc)
+            })?,
+            _ => (),
+        }
+        Some(node)
+    }
+
+    /// `none` is the identity. Keep joined content flat, in particular for
+    /// loops: nesting a capture for every iteration would hit the call limit.
+    fn join_output(&mut self, output: &mut Value, value: Value, markup: bool) -> Option<()> {
+        match (output, value) {
+            (_, Value::None) => (),
+            (slot @ Value::None, v) => *slot = v,
+            (Value::Str(a), Value::Str(b)) => a.push_str(&b),
+            (Value::Array(a), Value::Array(b)) => a.extend(b),
+            (Value::Dict(a), Value::Dict(b)) => {
+                for (key, val) in b {
+                    if let Some((_, old)) = a.iter_mut().find(|(k, _)| *k == key) {
+                        *old = val;
+                    } else {
+                        a.push((key, val));
+                    }
+                }
+            }
+            (a @ (Value::Str(_) | Value::Symbol(_)), b @ (Value::Str(_) | Value::Symbol(_))) => {
+                *a = self.arith(a, ArithOp::Add, &b)?;
+            }
+            (a, b) if markup || joinable(a) && joinable(&b) => {
+                push_content(a, Node::Expr(Expr::Lit(b)));
+            }
+            (a, b) => {
+                self.diag(
+                    Severity::Error,
+                    format!("cannot join {} with {}", kind(a), kind(&b)),
+                );
+                return None;
+            }
+        }
+        Some(())
     }
 
     pub(super) fn call_value(&mut self, name: &str, args: &[Arg]) -> Option<Value> {
-        if let Some(Value::Function(f)) = self.lookup(name) {
-            return self.invoke(&f.clone(), args);
+        match self.lookup(name) {
+            Some(Value::Function(f)) => return self.invoke(&f.clone(), args),
+            Some(Value::ColorSpace(s)) => return self.builtin(name, colors::construct(*s, args)),
+            _ => (),
         }
         if let Some(op) = name.strip_prefix("calc.") {
             return self.builtin(name, calc::call(op, args));
         }
+        if name == "gradient.linear" {
+            return self.builtin(name, shapes::linear_gradient(args));
+        }
+        if let Some(
+            base @ ("curve" | "polygon" | "polygon.regular" | "rect" | "square" | "circle"
+            | "ellipse" | "line" | "box" | "rotate" | "scale" | "move" | "skew"),
+        ) = name.strip_suffix(".with")
+        {
+            if !self.scope.contains_key(base.split('.').next().unwrap()) {
+                return Some(self.forward_builtin(base, args.to_vec()));
+            }
+        }
+        if let Some(op) = name.strip_prefix("curve.") {
+            if !self.scope.contains_key("curve") {
+                return self.builtin(name, shapes::curve_step(op, args));
+            }
+        }
         match (name, pos(args, 0)) {
+            ("math.mat", _) => return self.builtin(name, crate::math::from_args(args)),
+            ("table.header", _) if !self.scope.contains_key("table") => {
+                return self.table_header(args);
+            }
+            ("arguments", _) => return Some(Value::Arguments(args.to_vec())),
             ("type", Some(v)) if args.len() == 1 => return Some(Value::Type(kind(v))),
             ("label", Some(Value::Str(s))) if args.len() == 1 => {
                 return Some(Value::Label(s.clone()))
             }
             ("int", _) => return self.builtin(name, calc::construct_int(args)),
+            ("version", _) => return self.builtin(name, types::version(args)),
+            ("array", Some(Value::Version(v))) if args.len() == 1 => {
+                return Some(Value::Array(
+                    v.0.iter().map(|&n| Value::Int(n.into())).collect(),
+                ))
+            }
+            ("float" | "bytes" | "array" | "str", _) => {
+                return self.builtin(name, binary::construct(name, args))
+            }
             ("datetime" | "datetime.today" | "duration", _) => {
                 return self.builtin(name, calendar::call(name, args))
             }
             ("upper", Some(Value::Str(s))) => return Some(Value::Str(s.to_uppercase())),
             ("lower", Some(Value::Str(s))) => return Some(Value::Str(s.to_lowercase())),
-            ("str", Some(Value::Label(s))) if args.len() == 1 => {
-                return Some(Value::Str(s.clone()))
-            }
-            ("str", Some(v)) if args.len() == 1 => return Some(Value::Str(value_str(v))),
             ("repr", Some(Value::Bound(c))) if args.len() == 1 => {
                 if let Some(s) = content_repr(&c.nodes) {
                     return Some(Value::Str(s));
@@ -393,15 +682,12 @@ impl Ev<'_, '_> {
                 return None;
             }
             ("repr", Some(v)) if args.len() == 1 => return Some(Value::Str(repr(v))),
-            ("rgb", Some(Value::Str(s))) if args.len() == 1 => {
-                return self.builtin(
-                    name,
-                    rgb(s).map(Value::Color).ok_or("expected six hex digits"),
-                )
-            }
             ("range", _) => return self.builtin(name, collections::range(args)),
             ("lorem", Some(Value::Int(n))) if args.len() == 1 && (0..=1_000_000).contains(n) => {
                 return Some(Value::Str(lorem::generate(*n as usize)));
+            }
+            ("numbering", Some(Value::Function(f))) if args.iter().all(|a| a.name.is_none()) => {
+                return self.invoke(f, &args[1..]);
             }
             ("numbering", Some(Value::Str(p))) if args.len() > 1 => {
                 let nums = args[1..]
@@ -417,8 +703,12 @@ impl Ev<'_, '_> {
             }
             (
                 "upper" | "lower" | "text" | "emph" | "strong" | "link" | "underline" | "smallcaps"
-                | "title" | "block" | "line" | "place" | "align" | "pad" | "grid" | "table"
-                | "stack" | "list" | "enum" | "h" | "v" | "hide",
+                | "super" | "sub" | "overline" | "strike" | "highlight" | "title" | "block"
+                | "line" | "place" | "curve" | "polygon" | "polygon.regular" | "rect" | "square"
+                | "ellipse" | "rotate" | "scale" | "skew" | "circle" | "box" | "move" | "align"
+                | "pad" | "grid" | "table" | "stack" | "list" | "enum" | "h" | "v" | "hide"
+                | "linebreak" | "parbreak" | "pagebreak" | "heading" | "include" | "repeat"
+                | "smartquote",
                 _,
             ) => {
                 return Some(self.capture(&[Node::Expr(Expr::Func {
@@ -429,7 +719,30 @@ impl Ev<'_, '_> {
             }
             _ => (),
         }
+        if let Some(space) = colors::space(name) {
+            if self.resolve_var(name) == Some(Value::ColorSpace(space)) {
+                return self.builtin(name, colors::construct(space, args));
+            }
+        }
         if let Some((base, method)) = name.rsplit_once('.') {
+            if matches!(method, "insert" | "pop") && self.scope.contains_key(base) {
+                let receiver = Rc::make_mut(&mut self.scope).get_mut(base);
+                let result = match (method, args) {
+                    ("insert", [k, v])
+                        if k.name.is_none()
+                            && v.name.is_none()
+                            && matches!(receiver, Some(Value::Dict(_))) =>
+                    {
+                        collections::assign(receiver, k.value.clone(), v.value.clone(), true)
+                    }
+                    ("pop", []) => match receiver {
+                        Some(Value::Array(v)) => v.pop().ok_or("array is empty"),
+                        _ => Err("expected array"),
+                    },
+                    _ => Err("unsupported mutating method or arguments"),
+                };
+                return self.builtin(method, result);
+            }
             if let Some(receiver) = self.resolve_var(base) {
                 return self.method(receiver, method, args);
             }
@@ -441,22 +754,127 @@ impl Ev<'_, '_> {
         None
     }
 
-    pub(super) fn builtin(
-        &mut self,
-        name: &str,
-        result: Result<Value, &'static str>,
-    ) -> Option<Value> {
+    pub(super) fn builtin<T>(&mut self, name: &str, result: Result<T, &'static str>) -> Option<T> {
         result
             .map_err(|err| self.diag(Severity::NotImplemented, format!("{name}: {err}")))
             .ok()
     }
 
+    fn charge_callback(&mut self, used: &mut usize, v: &Value) -> Option<()> {
+        if !collections::charge(used, v) {
+            self.diag(
+                Severity::Error,
+                "collection result too large or deeply nested",
+            );
+            return None;
+        }
+        Some(())
+    }
+
     pub(super) fn method(&mut self, receiver: Value, method: &str, args: &[Arg]) -> Option<Value> {
         match (receiver, method, pos(args, 0)) {
+            (Value::Length(length), "to-absolute", _) if args.is_empty() => {
+                let Some(ctx) = self.context.as_ref() else {
+                    self.diag(Severity::Error, "to-absolute requires a context");
+                    return None;
+                };
+                let p = length.pt(ctx.size);
+                if !p.is_finite() {
+                    self.diag(Severity::NotImplemented, "non-finite absolute length");
+                    return None;
+                }
+                Some(Value::Length(Length::Pt(p)))
+            }
+            (v @ (Value::Type("float") | Value::Float(_)), _, _)
+            | (v @ (Value::Type("int") | Value::Int(_)), "to-bytes" | "from-bytes", _) => {
+                self.builtin(method, binary::method(v, method, args))
+            }
+            (Value::Type("color"), _, _) => {
+                self.builtin(method, colors::method(None, method, args))
+            }
+            (v @ (Value::Color(_) | Value::Channels(..)), _, _) => {
+                self.builtin(method, colors::method(Some(&v), method, args))
+            }
             (Value::Type("int"), _, _) => {
                 self.builtin(method, calc::int_method(None, method, args))
             }
+            (
+                Value::Type(ty @ ("str" | "array" | "dictionary" | "arguments" | "length")),
+                _,
+                Some(v),
+            ) if kind(v) == ty && args[0].name.is_none() => {
+                self.method(v.clone(), method, &args[1..])
+            }
             (Value::Int(n), _, _) => self.builtin(method, calc::int_method(Some(n), method, args)),
+            (Value::Array(v), "fold" | "reduce", _) => {
+                let mut iter = v.into_iter();
+                let (init, f) = match (method, pos(args, 0), pos(args, 1)) {
+                    ("fold", Some(init), Some(Value::Function(f))) if args.len() == 2 => {
+                        (init.clone(), f)
+                    }
+                    ("reduce", Some(Value::Function(f)), _) if args.len() == 1 => {
+                        let Some(first) = iter.next() else {
+                            return Some(Value::None);
+                        };
+                        (first, f)
+                    }
+                    _ => {
+                        self.diag(Severity::Error, format!("invalid {method} arguments"));
+                        return None;
+                    }
+                };
+                let mut used = 0;
+                iter.try_fold(init, |acc, item| {
+                    let next = self.invoke(f, &[arg(acc), arg(item)])?;
+                    self.charge_callback(&mut used, &next)?;
+                    Some(next)
+                })
+            }
+            (Value::Array(v), "sorted" | "dedup", _) => self.order_array(v, method, args),
+            (
+                receiver @ (Value::Arguments(_) | Value::Dict(_)),
+                "map" | "filter",
+                Some(Value::Function(f)),
+            ) if args.len() == 1 => {
+                let dict = matches!(receiver, Value::Dict(_));
+                let entries = match receiver {
+                    Value::Dict(d) => d
+                        .into_iter()
+                        .map(|(k, value)| Arg {
+                            name: Some(k),
+                            value,
+                        })
+                        .collect(),
+                    Value::Arguments(a) => a,
+                    _ => unreachable!(),
+                };
+                let mut out = Vec::with_capacity(entries.len());
+                let mut used = 0;
+                for mut entry in entries {
+                    let result = self.invoke(f, &[arg(entry.value.clone())])?;
+                    if method == "map" {
+                        self.charge_callback(&mut used, &result)?;
+                        entry.value = result;
+                    } else if let Value::Bool(keep) = result {
+                        if !keep {
+                            continue;
+                        }
+                    } else {
+                        self.diag(Severity::Error, "predicate must return a boolean");
+                        return None;
+                    }
+                    out.push(entry);
+                }
+                Some(if dict {
+                    Value::Dict(
+                        out.into_iter()
+                            .map(|a| (a.name.unwrap(), a.value))
+                            .collect(),
+                    )
+                } else {
+                    Value::Arguments(out)
+                })
+            }
             (Value::Array(v), "map", Some(Value::Type(name))) if args.len() == 1 => v
                 .into_iter()
                 .map(|item| self.call_value(name, &[arg(item)]))
@@ -465,6 +883,14 @@ impl Ev<'_, '_> {
             (v @ (Value::Date(_) | Value::Duration(_)), _, _) => {
                 self.builtin(method, calendar::method(&v, method, args))
             }
+            (
+                v @ (Value::Type("direction" | "alignment" | "version")
+                | Value::Direction(_)
+                | Value::Alignment(..)
+                | Value::Version(_)),
+                _,
+                _,
+            ) => self.builtin(method, types::method(&v, method, args)),
             (Value::Array(v), "sum" | "product", _) if args.is_empty() => {
                 let mut iter = v.into_iter();
                 let Some(first) = iter.next() else {
@@ -481,21 +907,26 @@ impl Ev<'_, '_> {
                 };
                 iter.try_fold(first, |acc, item| self.arith(&acc, op, &item))
             }
-            (Value::Array(v), "join", sep) if args.len() == usize::from(sep.is_some()) => {
+            (Value::Array(v), "join", sep)
+                if args.len()
+                    == usize::from(sep.is_some()) + usize::from(named(args, "last").is_some()) =>
+            {
                 if v.len() < 2 {
                     return Some(v.into_iter().next().unwrap_or(Value::None));
                 }
+                let last = named(args, "last").or(sep);
+                let end = v.len() - 1;
+                let separator = |i| if i == end { last } else { sep };
                 if matches!(sep, None | Some(Value::None | Value::Str(_)))
+                    && matches!(last, None | Some(Value::None | Value::Str(_)))
                     && v.iter().all(|item| matches!(item, Value::Str(_)))
                 {
-                    let separator = match sep {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "",
-                    };
                     let mut text = String::new();
                     for (index, item) in v.into_iter().enumerate() {
                         if index > 0 {
-                            text.push_str(separator);
+                            if let Some(Value::Str(s)) = separator(index) {
+                                text.push_str(s);
+                            }
                         }
                         if let Value::Str(s) = item {
                             text.push_str(&s);
@@ -503,10 +934,16 @@ impl Ev<'_, '_> {
                     }
                     return Some(Value::Str(text));
                 }
+                if matches!(sep, Some(Value::Bytes(_)))
+                    || matches!(last, Some(Value::Bytes(_)))
+                    || v.iter().any(|item| matches!(item, Value::Bytes(_)))
+                {
+                    return self.builtin(method, binary::join(&v, separator));
+                }
                 let mut ns = Vec::new();
                 for (i, item) in v.into_iter().enumerate() {
                     if i > 0 {
-                        if let Some(sep) = sep {
+                        if let Some(sep) = separator(i) {
                             ns.push(Node::Expr(Expr::Lit(sep.clone())));
                         }
                     }
@@ -520,9 +957,11 @@ impl Ev<'_, '_> {
                 Some(Value::Function(f)),
             ) if args.len() == 1 => {
                 let mut items = Vec::with_capacity(v.len());
+                let mut used = 0;
                 for (i, item) in v.into_iter().enumerate() {
                     let result = self.invoke(f, &[arg(item.clone())])?;
                     if method == "map" {
+                        self.charge_callback(&mut used, &result)?;
                         items.push(result);
                     } else if let Value::Bool(keep) = result {
                         match method {
@@ -548,6 +987,56 @@ impl Ev<'_, '_> {
         }
     }
 
+    fn order_array(&mut self, v: Vec<Value>, method: &str, args: &[Arg]) -> Option<Value> {
+        let (mut key, mut by) = (None, None);
+        for a in args {
+            match (a.name.as_deref(), &a.value) {
+                (Some("key"), f @ (Value::Function(_) | Value::Type(_))) if key.is_none() => {
+                    key = Some(f)
+                }
+                (Some("by"), Value::Function(f)) if method == "sorted" && by.is_none() => {
+                    by = Some(f)
+                }
+                _ => {
+                    self.diag(Severity::Error, format!("invalid {method} arguments"));
+                    return None;
+                }
+            }
+        }
+        let keys = if let Some(key) = key {
+            let mut keys = Vec::with_capacity(v.len());
+            let mut used = 0;
+            for item in &v {
+                let k = match key {
+                    Value::Function(f) => self.invoke(f, &[arg(item.clone())])?,
+                    Value::Type(name) => self.call_value(name, &[arg(item.clone())])?,
+                    _ => unreachable!(),
+                };
+                self.charge_callback(&mut used, &k)?;
+                keys.push(k);
+            }
+            Some(keys)
+        } else {
+            None
+        };
+        if method == "dedup" {
+            return self.builtin(method, collections::dedup(v, keys.as_deref()));
+        }
+        collections::sorted(v, keys.as_deref(), |l, r| {
+            if let Some(f) = by {
+                if let Value::Bool(b) = self.invoke(f, &[arg(l.clone()), arg(r.clone())])? {
+                    return Some(b);
+                }
+                self.diag(Severity::Error, "sort comparator must return a boolean");
+            } else if let Some(ord) = self.order(l, r) {
+                return Some(ord.is_le());
+            } else {
+                self.diag(Severity::Error, "incomparable sort keys");
+            }
+            None
+        })
+    }
+
     pub(super) fn add_rule(&mut self, selector: &str, level: Option<u8>, transform: &Expr) {
         if !matches!(selector, "link" | "heading" | "strong" | "emph" | "title") {
             self.diag(
@@ -562,6 +1051,7 @@ impl Ev<'_, '_> {
                 args,
                 condition,
             } if target == "text"
+                || selector == "heading" && target == "align"
                 || selector == "title" && matches!(target.as_str(), "align" | "block") =>
             {
                 if condition.as_ref().is_some_and(|c| !self.cmp_val(c)) {
@@ -646,7 +1136,12 @@ impl Ev<'_, '_> {
             Node::Heading { level, .. } => Some(*level),
             _ => None,
         };
-        let matches = |r: &Rule| r.selector == key && (r.level.is_none() || r.level == level);
+        let settings = self
+            .heading_call
+            .as_ref()
+            .unwrap_or(&self.numbering.heading);
+        let effective = level.and_then(|depth| settings.level(depth));
+        let matches = |r: &Rule| r.selector == key && (r.level.is_none() || r.level == effective);
         // Show-set rules style the replacement regardless of declaration order.
         let Some(i) = self
             .rules
@@ -659,8 +1154,27 @@ impl Ev<'_, '_> {
         // Mask this rule while rendering its replacement, including nested markup.
         let rule = self.rules.remove(i);
         match &rule.transform {
+            Expr::Set { target, args, .. } if target == "align" => match pos(args, 0) {
+                Some(Value::Alignment(Some(h), None)) if args.len() == 1 && inline.is_none() => {
+                    self.flush(out);
+                    let prev = std::mem::replace(&mut self.align, h.resolve());
+                    self.node(n, out);
+                    self.align = prev;
+                }
+                _ => self.diag(Severity::NotImplemented, "unsupported heading alignment"),
+            },
             Expr::Set { args, .. } => {
-                let st = text_style(args, inline.unwrap_or(self.text), self);
+                let mut base = inline.unwrap_or(self.text);
+                // Apply the built-in heading enlargement exactly once, before
+                // any author rules, including a relative `set text(size: ..)`.
+                let styled = self.heading_styled;
+                if let Some(level) = effective {
+                    if !styled {
+                        base.size *= heading_scale(level);
+                        self.heading_styled = true;
+                    }
+                }
+                let st = text_style(args, base, self);
                 if inline.is_some() {
                     inlines(std::slice::from_ref(n), st, out, self);
                 } else {
@@ -668,11 +1182,12 @@ impl Ev<'_, '_> {
                     self.node(n, out);
                     self.text = prev;
                 }
+                self.heading_styled = styled;
             }
             Expr::Lit(Value::Function(f)) => {
                 let element = Value::Element(Rc::new(Element {
                     body: self.capture(body),
-                    level: level.map(|l| Value::Int(l as i64)),
+                    level: effective.map(|l| Value::Int(l as i64)),
                 }));
                 if let Some(v) = self.invoke(f, &[arg(element)]) {
                     if let Some(level) = level {
@@ -723,7 +1238,7 @@ impl Ev<'_, '_> {
             match target.as_str() {
                 "text" => st = text_style(&args, st, self),
                 "align" => match pos(&args, 0) {
-                    Some(Value::Alignment(Some(h), None)) if args.len() == 1 => align = *h,
+                    Some(Value::Alignment(Some(h), None)) if args.len() == 1 => align = h.resolve(),
                     _ => self.diag(Severity::NotImplemented, "unsupported title alignment"),
                 },
                 "block" => {
@@ -741,8 +1256,7 @@ impl Ev<'_, '_> {
                 _ => unreachable!(),
             }
         }
-        let mut content = Vec::new();
-        self.render(&body, Some(st), &mut content);
+        let content = self.collect_inlines(|ev, c| ev.render(&body, Some(st), c));
         let inset = self.insets(&[], inset.as_ref(), st.size);
         self.blocks.push(Block::Frame {
             inset: Box::new(inset),
@@ -753,31 +1267,55 @@ impl Ev<'_, '_> {
         });
     }
 
-    fn show_heading(&mut self, level: u8, original: &[Node], replacement: &Value) {
-        let mut runs = Vec::new();
-        inlines(original, self.text, &mut runs, self);
-        let title = plain_text(&runs);
-        let normal = self.text;
-        let scale = match level {
-            1 => 1.4,
-            2 => 1.2,
-            _ => 1.0,
+    pub(super) fn call_heading(&mut self, args: &[Arg], out: &mut Vec<Inline>) {
+        let mut settings = self.numbering.heading.clone();
+        let body = match settings.apply(args) {
+            Ok(Some(value)) if joinable(value) || matches!(value, Value::None) => value,
+            Ok(_) => {
+                self.diag(Severity::Error, "#heading expects a content body");
+                return;
+            }
+            Err(err) => {
+                self.diag(Severity::NotImplemented, err);
+                return;
+            }
         };
+        // Markup supplies depth through its `=` signs; a call can inherit it.
+        let level = settings.depth.unwrap_or(1);
+        let prev = self.heading_call.replace(settings);
+        self.node(
+            &Node::Heading {
+                level,
+                body: vec![Node::Expr(Expr::Lit(body.clone()))],
+            },
+            out,
+        );
+        self.heading_call = prev;
+    }
+
+    fn show_heading(&mut self, depth: u8, original: &[Node], replacement: &Value) {
+        let Some(mut h) = self.heading_runs(depth, |ev, st, c| inlines(original, st, c, ev)) else {
+            return;
+        };
+        let (level, style) = (h.level, h.style);
+        let title = h.title.take();
+        let normal = std::mem::replace(&mut self.text, style);
+        let scale = heading_scale(level);
         self.text.font = self.vary(normal.font, Some(true), None, None);
-        self.text.size *= scale;
 
         // Give even a first-page heading its own style scope, so local
         // size and alignment changes don't become the page defaults.
         let start = self.blocks.len();
         self.blocks.push(Block::Bookmark { level, title });
-        let mut content = Vec::new();
-        self.render(replacement, None, &mut content);
+        let mut content = self.collect_inlines(|ev, c| ev.render(replacement, None, c));
         self.text = normal;
         if self.blocks.len() == start + 1 {
             let Some(Block::Bookmark { title, .. }) = self.blocks.pop() else {
                 unreachable!()
             };
-            self.heading(level, content, Some(title));
+            h.content = content;
+            h.title = title;
+            self.heading(h);
             return;
         }
 
@@ -787,7 +1325,7 @@ impl Ev<'_, '_> {
         // the default level-dependent enlargement factored out.
         let em = match &body[1] {
             Block::Style(st) => st.font_size / scale,
-            _ => normal.size,
+            _ => style.size / scale,
         };
         let above = em * if level == 1 { 1.8 } else { 1.44 };
         let mut heading = self.st.clone();
@@ -802,7 +1340,7 @@ impl Ev<'_, '_> {
         });
     }
 
-    fn paint(&mut self, st: &mut TextStyle, update: impl FnOnce(&mut Paint)) {
+    pub(super) fn paint(&mut self, st: &mut TextStyle, update: impl FnOnce(&mut Paint)) {
         let mut p = st
             .paint
             .checked_sub(1)
@@ -814,11 +1352,52 @@ impl Ev<'_, '_> {
     }
 
     pub(super) fn fill(&mut self, st: &mut TextStyle, fill: &Value) {
-        if let Value::Color(color) = fill {
-            self.paint(st, |p| p.fill = *color);
-        } else {
-            self.diag(Severity::NotImplemented, "unsupported text paint");
+        match colors::paint(fill) {
+            Ok(color) => self.paint(st, |p| p.fill = color),
+            Err(err) => self.diag(Severity::NotImplemented, err),
         }
+    }
+
+    pub(super) fn shift_style(&mut self, name: &str, args: &[Arg]) -> Option<Shift> {
+        let superscript = name == "super";
+        let mut shift = self
+            .shift_sets
+            .iter()
+            .rev()
+            .find(|s| s.superscript == superscript)
+            .copied()
+            .unwrap_or(Shift {
+                superscript,
+                typographic: true,
+                baseline: None,
+                size: None,
+            });
+        for (i, arg) in args.iter().enumerate() {
+            let Some(k) = arg.name.as_deref() else {
+                continue;
+            };
+            if named(&args[..i], k).is_some() {
+                self.diag(Severity::Error, format!("duplicate {name} argument '{k}'"));
+                return None;
+            }
+            match (k, &arg.value) {
+                ("typographic", Value::Bool(b)) => shift.typographic = *b,
+                ("baseline", Value::Auto) => shift.baseline = None,
+                ("size", Value::Auto) => shift.size = None,
+                ("baseline", Value::Length(l)) if l.pt(1.).is_finite() => shift.baseline = Some(*l),
+                ("size", Value::Length(l)) if l.pt(1.).is_finite() && l.pt(1.) > 0. => {
+                    shift.size = Some(*l)
+                }
+                _ => {
+                    self.diag(
+                        Severity::NotImplemented,
+                        format!("unsupported {name} argument '{k}'"),
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(shift)
     }
 
     pub(super) fn styled(
@@ -834,7 +1413,19 @@ impl Ev<'_, '_> {
             .rev()
             .find(|a| a.name.is_none())
             .map(|a| &a.value);
-        if name != "text" && args.iter().any(|a| a.name.is_some()) {
+        if matches!(name, "smallcaps" | "super" | "sub")
+            && (pos(args, 1).is_some()
+                || !body.is_some_and(|v| joinable(v) || matches!(v, Value::None)))
+        {
+            self.diag(
+                Severity::Error,
+                format!("#{name} expects one content argument"),
+            );
+            return;
+        }
+        if !matches!(name, "text" | "smallcaps" | "super" | "sub")
+            && args.iter().any(|a| a.name.is_some())
+        {
             self.diag(
                 Severity::NotImplemented,
                 format!("named arguments to #{name}"),
@@ -842,8 +1433,32 @@ impl Ev<'_, '_> {
             return;
         }
         match name {
-            "underline" => self.paint(&mut st, |p| p.underline = true),
-            "smallcaps" => self.paint(&mut st, |p| p.smallcaps = true),
+            "smallcaps" => {
+                let caps = match (args.len(), named(args, "all")) {
+                    (1, None) | (2, Some(Value::Bool(false))) => SmallCaps::Lowercase,
+                    (2, Some(Value::Bool(true))) => SmallCaps::All,
+                    _ => {
+                        self.diag(Severity::NotImplemented, "unsupported smallcaps argument");
+                        return;
+                    }
+                };
+                self.paint(&mut st, |p| p.smallcaps = Some(caps));
+            }
+            "super" | "sub" => {
+                let Some(mut shift) = self.shift_style(name, args) else {
+                    return;
+                };
+                if !st.size.is_finite() || st.size <= 0. {
+                    self.diag(Severity::Error, "script needs a positive text size");
+                    return;
+                }
+                // Explicit lengths are relative to the wrapper's em, even
+                // when a nested #text changes the rendered size.
+                for length in [&mut shift.size, &mut shift.baseline].into_iter().flatten() {
+                    *length = Length::Em(length.pt(st.size) / st.size);
+                }
+                self.paint(&mut st, |p| p.shift = Some(Rc::new(shift)));
+            }
             "hide" => self.paint(&mut st, |p| p.hidden = true),
             "strong" => st.font = self.vary(st.font, Some(true), None, None),
             "emph" => st.font = self.vary(st.font, None, Some(true), None),
@@ -865,12 +1480,19 @@ impl Ev<'_, '_> {
                     if self.rules[i].selector == "link" {
                         if let Expr::Set { args, .. } = self.rules[i].transform.clone() {
                             st = text_style(&args, st, self);
+                        } else if let Some(style) = self
+                            .decoration_sets
+                            .iter()
+                            .rev()
+                            .find(|d| d.kind == DecoKind::Underline)
+                        {
+                            self.apply_decoration(&mut st, style.clone());
                         } else {
                             self.paint(&mut st, |p| p.underline = true);
                         }
                     }
                 }
-                self.paint(&mut st, |p| p.link = Some(uri.clone()));
+                self.paint(&mut st, |p| p.link = Some(uri.as_str().into()));
                 body = pos(args, 1);
                 if body.is_none() {
                     let label = uri
@@ -904,9 +1526,10 @@ impl Ev<'_, '_> {
         let outer = std::mem::take(&mut self.blocks);
         let initial = self.initial.take();
         let next_enum = self.next_enum.take();
-        let mut content = Vec::new();
-        self.render(value, None, &mut content);
-        self.flush(&mut content);
+        self.collect_inlines(|ev, c| {
+            ev.render(value, None, c);
+            ev.flush(c);
+        });
         self.next_enum = next_enum;
         // A local set rule before the first child belongs to this frame,
         // not to the beginning of the surrounding document.
@@ -923,53 +1546,25 @@ impl Ev<'_, '_> {
         let em = self.text.size;
         let length = |key| named(args, key).and_then(|v| val_pt(v, em));
         let supported: &[&str] = match name {
-            "line" => &["length", "stroke"],
-            "block" => &["above", "below", "inset", "spacing"],
             "place" => &["dx", "dy"],
             "pad" => &["left", "right", "top", "bottom", "x", "y", "rest"],
-            "heading" => &["level"],
             _ => &[],
         };
         for a in args {
             if let Some(key) = a.name.as_deref() {
-                if name == "block" && key == "width" && a.value == Value::Percent(1.) {
-                    continue;
+                if matches!(a.value, Value::Float(x) if !x.is_finite()) {
+                    self.diag(Severity::NotImplemented, "non-finite container argument");
+                    return;
                 }
-                if !supported.contains(&key) {
+                if !supported.contains(&key)
+                    || (name == "place" && !matches!(a.value, Value::Length(_)))
+                {
                     self.diag(
                         Severity::NotImplemented,
                         format!("#{name} argument '{key}'"),
                     );
                 }
             }
-        }
-        if name == "line" {
-            let width = match named(args, "length") {
-                Some(Value::Percent(p)) => ColSpec::Fr(*p),
-                Some(Value::Length(l)) => ColSpec::Fixed(l.pt(em)),
-                None => ColSpec::Fixed(30.),
-                _ => {
-                    self.diag(Severity::NotImplemented, "unsupported line length");
-                    return;
-                }
-            };
-            let style = match named(args, "stroke") {
-                None => Some((1., [0; 3])),
-                Some(Value::Length(l)) => Some((l.pt(em), [0; 3])),
-                Some(Value::Stroke(l, color)) => Some((l.pt(em), *color)),
-                Some(Value::Color(color)) => Some((1., *color)),
-                _ => None,
-            };
-            let Some((stroke, color)) = style else {
-                self.diag(Severity::NotImplemented, "unsupported line stroke");
-                return;
-            };
-            self.blocks.push(Block::Line {
-                length: width,
-                stroke,
-                color,
-            });
-            return;
         }
         let Some(value) = args
             .iter()
@@ -980,29 +1575,45 @@ impl Ev<'_, '_> {
             self.diag(Severity::Error, format!("missing body for #{name}"));
             return;
         };
-        let (align, vertical) = match pos(args, 0) {
-            Some(Value::Alignment(h, v)) => (h.unwrap_or(HAlign::Left), *v),
-            _ if name == "align" => {
-                self.diag(Severity::Error, "#align expects an alignment");
+        let (align, vertical) = if matches!(name, "align" | "place") {
+            // An alignment can display in markup, but isn't a content argument.
+            if !matches!(
+                value,
+                Value::Bound(_)
+                    | Value::Content(_)
+                    | Value::Element(_)
+                    | Value::Str(_)
+                    | Value::Symbol(_)
+                    | Value::None
+            ) {
+                self.diag(Severity::Error, format!("#{name} expects a content body"));
                 return;
             }
-            _ => (HAlign::Left, None),
+            match pos(args, 0) {
+                Some(Value::Alignment(h, v)) if pos(args, 2).is_none() => {
+                    (h.map_or(HAlign::Left, XAlign::resolve), *v)
+                }
+                _ if name == "place" && pos(args, 1).is_none() => (HAlign::Left, None),
+                _ => {
+                    self.diag(
+                        Severity::Error,
+                        format!("#{name} expects an alignment and body"),
+                    );
+                    return;
+                }
+            }
+        } else {
+            (HAlign::Left, None)
         };
-        if name == "heading" {
-            let level = match named(args, "level") {
-                Some(Value::Int(n)) => (*n).clamp(1, 6) as u8,
-                _ => 1,
-            };
-            self.node(
-                &Node::Heading {
-                    level,
-                    body: vec![Node::Expr(Expr::Lit(value.clone()))],
-                },
-                out,
-            );
-            return;
+        // Absolute placement depends on the ink's width and cap height. Prefer
+        // the actual default face there without scanning fonts for plain prose.
+        let outer = self.text.font;
+        if name == "place" && self.cur_fam.is_none() && outer == FontId::Regular {
+            let family = self.fam_index("Libertinus Serif");
+            self.text.font = self.try_face(family, false, false, false).unwrap_or(outer);
         }
         let mut body = self.blocks_for(value);
+        self.text.font = outer;
         match name {
             "align" => {
                 for b in &mut body {
@@ -1010,6 +1621,9 @@ impl Ev<'_, '_> {
                         Block::Paragraph { align: a, .. }
                         | Block::Heading { align: a, .. }
                         | Block::Grid { align: a, .. } => *a = align,
+                        Block::Shape(shape) => shape.align = align,
+                        Block::Segment(line) => line.align = align,
+                        Block::Curve(curve) => curve.align = align,
                         Block::VSpace(_) | Block::WeakSpace(_) | Block::Style(_) => (),
                         _ => self.diag(Severity::NotImplemented, "unsupported block alignment"),
                     }
@@ -1030,13 +1644,12 @@ impl Ev<'_, '_> {
                 body,
             }),
             _ => {
-                let pad = if name == "pad" { args } else { &[] };
-                let inset = self.insets(pad, named(args, "inset"), em);
+                let inset = self.insets(args, None, em);
                 self.blocks.push(Block::Frame {
                     inset: Box::new(inset),
-                    auto_width: name == "block" && named(args, "width").is_none(),
-                    above: length("above").or(length("spacing")),
-                    below: length("below").or(length("spacing")),
+                    auto_width: false,
+                    above: None,
+                    below: None,
                     body,
                 });
             }
@@ -1050,7 +1663,7 @@ impl Ev<'_, '_> {
                 self.diag(Severity::NotImplemented, "unsupported inset");
                 return;
             };
-            if matches!(p, Rel::Ratio(_)) && !matches!(key, "x" | "left" | "right") {
+            if !matches!(p, Rel::Pt(_)) && !matches!(key, "x" | "left" | "right") {
                 self.diag(Severity::NotImplemented, "vertical percentage inset");
                 return;
             }

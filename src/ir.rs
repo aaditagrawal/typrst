@@ -1,6 +1,7 @@
 //! Shared intermediate representations — the contract between the parser
 //! (`syntax`), the evaluator (`eval`), the layout engine (`layout`) and the
 //! exporters (`pdf`, `svg`). Everything passes through these types.
+use crate::math::{Equation, Formula};
 
 /// Byte-offset span into the source file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +61,9 @@ pub enum Node {
     /// A run of literal text. Newlines inside a paragraph are already
     /// normalized to spaces by the parser.
     Text(String),
+    /// Byte offsets of unescaped ASCII quotes. Keep words like `don't` in
+    /// one run, without reserving sentinel characters in literal text.
+    Quoted { text: String, marks: Vec<usize> },
     /// A forced line break (`\` in markup, or `#linebreak()`).
     LineBreak,
     /// `*strong*`
@@ -95,10 +99,17 @@ pub enum Expr {
     },
     /// `#let name = value` where value is a literal, a variable
     /// reference, or a simple binary expression.
-    Let { name: String, value: Rhs },
+    Let {
+        name: String,
+        value: Rhs,
+    },
+    Destructure {
+        pattern: Pattern,
+        value: Box<Rhs>,
+    },
     Function {
         name: String,
-        params: Vec<Arg>,
+        params: Vec<Param>,
         body: std::rc::Rc<Rhs>,
     },
     Show {
@@ -107,9 +118,12 @@ pub enum Expr {
         transform: Box<Expr>,
     },
     /// `#name` — a bound variable reference.
-    Var { name: String },
+    Var {
+        name: String,
+    },
     /// `$dash.em$` uses the equation face, unlike `#sym.dash.em`.
     MathSymbol(String),
+    Equation(std::rc::Rc<Formula>),
     /// `#func(args)` with optional trailing `[content]`.
     Func {
         name: String,
@@ -130,7 +144,7 @@ pub enum Expr {
         arms: Vec<(Cmp, Vec<Node>)>,
         els: Option<Vec<Node>>,
     },
-    /// The page is only known after the body has been paginated.
+    /// Evaluate at placement, with the styles at the start of the body.
     Context(Vec<Node>),
     /// `#for x in expr [..]` — `vars` is 1 name, or 2 for `(k, v)` pairs.
     For {
@@ -157,17 +171,43 @@ pub enum Rhs {
         name: String,
         args: Vec<Arg>,
     },
+    Apply {
+        callee: Box<Rhs>,
+        args: Vec<Arg>,
+    },
+    Assign {
+        target: Pattern,
+        value: Box<Rhs>,
+    },
     Code(Vec<Node>),
+    /// A block with a possible non-local exit must run before content is rendered.
+    Flow {
+        nodes: Vec<Node>,
+        markup: bool,
+    },
+    /// A bare return keeps the accumulated output; `return none` discards it.
+    Return(Option<Box<Rhs>>),
     Condition(Box<Cmp>),
     Lambda {
-        param: String,
+        params: Vec<Param>,
         body: std::rc::Rc<Rhs>,
+    },
+    /// Keep spreads unevaluated. Plain literals still use Array and Dict.
+    Collection {
+        items: Vec<Arg>,
+        dict: bool,
+    },
+    Field {
+        receiver: Box<Rhs>,
+        name: String,
     },
     Method {
         receiver: Box<Rhs>,
         name: String,
         args: Vec<Arg>,
     },
+    /// A unary sign is not multiplication: `-` flips even a NaN's sign bit.
+    Signed(i64, Box<Rhs>),
     /// Binary operation: `a + b`, `n * 2`, ...
     Bin {
         lhs: Box<Rhs>,
@@ -191,6 +231,7 @@ pub enum CmpOp {
     Truthy,
     And,
     Or,
+    In,
     Eq,
     Ne,
     Lt,
@@ -208,7 +249,7 @@ impl CmpOp {
             Self::Le => order.is_le(),
             Self::Gt => order.is_gt(),
             Self::Ge => order.is_ge(),
-            Self::Truthy | Self::And | Self::Or => unreachable!(),
+            Self::Truthy | Self::And | Self::Or | Self::In => unreachable!(),
         }
     }
 }
@@ -228,6 +269,37 @@ pub struct Arg {
     pub value: Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorSpace {
+    Rgb,
+    Luma,
+    Cmyk,
+    LinearRgb,
+    Hsl,
+    Hsv,
+    Oklab,
+    Oklch,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Param {
+    Pos(Pattern),
+    Named(String, Value),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    Bind(String),
+    Destructure(Vec<Pattern>),
+    Field(String, Box<Pattern>),
+    Sink(String),
+    At {
+        base: String,
+        key: Box<Value>,
+        insert: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     None,
@@ -235,7 +307,11 @@ pub enum Value {
     Type(&'static str),
     Label(String),
     Symbol(&'static str),
+    Gradient(std::rc::Rc<Gradient>),
     Color([u8; 3]),
+    /// Non-byte channels retain their precision and space until painted.
+    Channels(ColorSpace, [f32; 4]),
+    ColorSpace(ColorSpace),
     Bool(bool),
     Int(i64),
     Float(f64),
@@ -243,28 +319,120 @@ pub enum Value {
     Date(i32),     // Days since the Unix epoch.
     Duration(i64), // Seconds.
     Length(Length),
+    // Resolve em at the use site and the ratio at layout time.
+    Relative {
+        ratio: f64,
+        pt: f64,
+        em: f64,
+    },
     Stroke(Length, [u8; 3]),
+    // Keep the uncommon compound stroke out of every argument and value.
+    GradientStroke(std::rc::Rc<(Length, std::rc::Rc<Gradient>)>),
+    CurveStep(std::rc::Rc<CurveStep>),
     Fraction(f64),
     Percent(f64),
-    Alignment(Option<HAlign>, Option<VAlign>),
+    Alignment(Option<XAlign>, Option<VAlign>),
+    Direction(Direction),
+    Version(Version),
     Expr(Box<Rhs>),
     Function(std::rc::Rc<Function>),
     Bound(std::rc::Rc<Content>),
+    /// Preserve cell boundaries and captured content until the surrounding
+    /// table supplies its column count and text style.
+    TableHeader {
+        cells: std::rc::Rc<[Value]>,
+        repeat: bool,
+    },
     /// A show rule can render the element itself or inspect its fields.
     Element(std::rc::Rc<Element>),
     /// String literal.
     Str(String),
+    /// Immutable binary data, shared across bindings and captures.
+    Bytes(std::rc::Rc<[u8]>),
     /// `[...]` markup passed as an argument.
     Content(Vec<Node>),
     /// `(1, 2, 3)` array literal.
     Array(Vec<Value>),
     /// `(a: 1, b: 2)` dictionary literal.
     Dict(Vec<(String, Value)>),
+    /// Arguments preserve the interleaving of positional and named values.
+    Arguments(Vec<Arg>),
 }
 
-/// Function and content captures share bindings until a local definition
-/// changes them. A CV's contact and experience arrays can be large.
-pub type Scope = std::rc::Rc<std::collections::HashMap<String, Value>>;
+/// A call only writes its local bindings. Copying the entire captured
+/// environment per callback would make `xs.map(...)` quadratic in xs.
+pub type Scope = std::rc::Rc<Bindings>;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Bindings {
+    pub local: std::collections::HashMap<String, Value>,
+    pub outer: Option<Scope>,
+    /// Assignments can cross a block boundary, but not a closure capture.
+    pub block: bool,
+}
+
+impl Bindings {
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.local
+            .get(key)
+            .or_else(|| self.outer.as_ref()?.get(key))
+    }
+
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        if let Some(value) = self.local.get_mut(key) {
+            return Some(value);
+        }
+        if !self.block {
+            return None;
+        }
+        std::rc::Rc::make_mut(self.outer.as_mut()?).get_mut(key)
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Ltr,
+    Rtl,
+    Ttb,
+    Btt,
+}
+
+/// `start` and `end` are distinct from physical sides until layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XAlign {
+    Start,
+    Left,
+    Center,
+    Right,
+    End,
+}
+
+/// Keep explicit zeros for display and indexing, but not for comparisons.
+#[derive(Debug, Clone)]
+pub struct Version(pub std::rc::Rc<[u32]>);
+
+impl Version {
+    fn significant(&self) -> &[u32] {
+        let len = self.0.iter().rposition(|&n| n != 0).map_or(0, |i| i + 1);
+        &self.0[..len]
+    }
+}
+
+impl PartialEq for Version {
+    fn eq(&self, other: &Self) -> bool {
+        self.significant() == other.significant()
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.significant().partial_cmp(other.significant())
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub struct Element {
@@ -274,20 +442,31 @@ pub struct Element {
 
 #[derive(Debug, PartialEq)]
 pub struct Function {
-    pub params: Vec<Arg>,
+    pub params: Vec<Param>,
     /// Closures keep the parsed body and capture their own bindings.
     pub body: std::rc::Rc<Rhs>,
     pub scope: Scope,
     pub dir: std::path::PathBuf,
 }
 
-/// Caller bindings travel with content passed to a template, while styles
-/// are inherited from the point where the template inserts it.
+/// The enclosing `context` stays fixed even if its body changes styles
+/// or contains more headings. A nested `context` takes a new snapshot.
+#[derive(Debug, PartialEq)]
+pub struct Context {
+    pub size: f64,
+    pub lang: &'static str,
+    pub headings: Vec<usize>,
+    pub numbering: Option<std::rc::Rc<str>>,
+}
+
+/// Caller bindings and lexical context travel with content passed to a
+/// template, while rendering styles come from where the template inserts it.
 #[derive(Debug, PartialEq)]
 pub struct Content {
     pub nodes: Vec<Node>,
     pub scope: Scope,
     pub dir: std::path::PathBuf,
+    pub context: Option<std::rc::Rc<Context>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -297,14 +476,35 @@ pub enum Length {
     Pt(f64),
     /// Font-relative; resolves against the current text size.
     Em(f64),
+    /// Do not resolve mixed lengths until their em base is known.
+    Mixed(f64, f64),
 }
 
 impl Length {
+    pub fn from_parts(pt: f64, em: f64) -> Self {
+        if em == 0. {
+            Self::Pt(pt)
+        } else if pt == 0. {
+            Self::Em(em)
+        } else {
+            Self::Mixed(pt, em)
+        }
+    }
+
+    pub fn parts(self) -> (f64, f64) {
+        match self {
+            Self::Pt(p) => (p, 0.),
+            Self::Em(e) => (0., e),
+            Self::Mixed(p, e) => (p, e),
+        }
+    }
+
     /// Resolve to points given the em base font size in pt.
     pub fn pt(&self, em_base: f64) -> f64 {
         match *self {
             Length::Pt(p) => p,
             Length::Em(e) => e * em_base,
+            Length::Mixed(p, e) => p + e * em_base,
         }
     }
 }
@@ -326,6 +526,7 @@ pub struct Styles {
     pub leading: Option<Length>, // Resolve em against the line's text size.
     pub par_spacing: f64,        // pt of vertical space between paragraphs
     pub justify: bool,
+    pub line_numbers: Option<std::rc::Rc<LineNumbers>>,
     /// Requested font family from `#set text(font: "..")`. `None` means
     /// the built-in base-14 serif stack (Times). A `Some` is resolved
     /// through the font database during eval.
@@ -349,9 +550,20 @@ impl Default for Styles {
             leading: None,
             par_spacing: 6.05, // measured block gap in typst output
             justify: false,
+            line_numbers: None,
             font_family: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineNumbers {
+    pub pattern: Option<String>,
+    pub style: TextStyle,
+    pub per_page: bool,
+    pub right: bool,
+    pub align: Option<HAlign>,
+    pub clearance: Option<Length>,
 }
 
 impl Styles {
@@ -392,6 +604,7 @@ pub struct MarginBranch {
 pub enum Rel {
     Pt(f64),
     Ratio(f64),
+    Mixed { ratio: f64, pt: f64 },
 }
 
 impl Rel {
@@ -399,6 +612,7 @@ impl Rel {
         match self {
             Self::Pt(v) => v,
             Self::Ratio(r) => r * base,
+            Self::Mixed { ratio, pt } => ratio * base + pt,
         }
     }
 }
@@ -418,7 +632,7 @@ pub enum VAlign {
     Bottom,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ListItem {
     pub content: Vec<Inline>,
     pub marker: String,
@@ -426,30 +640,198 @@ pub struct ListItem {
     pub depth: usize,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ListLayout {
     pub indent: Option<Length>,
     pub body_indent: Option<Length>,
     pub spacing: Option<Length>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShapeKind {
+    Rect,
+    Square,
+    Ellipse,
+    Circle,
+    Block,
+    Box,
+    Repeat { gap: f64, justify: bool },
+    Transform(Box<Transform>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transform {
+    pub op: TransformOp,
+    pub origin: (HAlign, VAlign),
+    pub reflow: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TransformOp {
+    Move([Rel; 2]),
+    Rotate(f64),
+    /// Ratios multiply the natural size, lengths specify a target size,
+    /// and `auto` (None) copies the factor on the other axis.
+    Scale([Option<Rel>; 2]),
+    Skew([f64; 2]),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stroke {
+    pub width: f64,
+    pub paint: Fill,
+    pub cap: LineCap,
+    pub join: LineJoin,
+    pub miter_limit: f64,
+    /// None entries are dots, sized to the final stroke thickness.
+    pub dash: Vec<Option<f64>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineCap {
+    Butt,
+    Round,
+    Square,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Segment {
+    pub start: [Rel; 2],
+    pub end: Option<[Rel; 2]>,
+    pub length: Rel,
+    pub angle: f64,
+    pub stroke: Stroke,
+    pub align: HAlign,
+    pub above: Option<f64>,
+    pub below: Option<f64>,
+}
+
+/// A segment can be created before a text size change and reused in several
+/// curves. Keep its em units until the curve itself is styled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Coordinate {
+    Length(Length),
+    Ratio(f64),
+}
+
+impl Coordinate {
+    pub fn at(self, em: f64) -> Rel {
+        match self {
+            Self::Length(l) => Rel::Pt(l.pt(em)),
+            Self::Ratio(r) => Rel::Ratio(r),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Control {
+    Auto,
+    None,
+    Point([Coordinate; 2]),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CurveStep {
+    Move([Coordinate; 2], bool),
+    Line([Coordinate; 2], bool),
+    Quad(Control, [Coordinate; 2], bool),
+    Cubic(Control, Option<[Coordinate; 2]>, [Coordinate; 2], bool),
+    Close { smooth: bool },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Curve {
+    pub steps: Vec<CurveStep>,
+    pub em: f64,
+    pub fill: Option<Fill>,
+    pub even_odd: bool,
+    pub stroke: Option<Stroke>,
+    pub align: HAlign,
+    pub above: Option<f64>,
+    pub below: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fill {
+    Solid([u8; 3]),
+    Cmyk([u8; 4]),
+    Linear(std::rc::Rc<Gradient>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gradient {
+    pub angle: f64,
+    pub colors: GradientColors,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GradientColors {
+    /// Equally spaced samples, interpolated before gamut clipping.
+    Rgb(Vec<[u8; 3]>),
+    /// Two ink endpoints. PDF interpolates directly in DeviceCMYK.
+    Cmyk([[u8; 4]; 2]),
+}
+
+impl Gradient {
+    pub fn axis(&self, x: f64, y: f64, w: f64, h: f64) -> [f64; 4] {
+        let (dy, dx) = self.angle.sin_cos();
+        let len = dx.abs() * w + dy.abs() * h;
+        let x = x + (w - len * dx) / 2.;
+        let y = y + (h - len * dy) / 2.;
+        [x, y, x + dx * len, y + dy * len]
+    }
+}
+
+/// Boxed in both flows. Sizes are relative to the parent, insets to the
+/// resulting frame, and outsets affect only the ink. Sides are clockwise
+/// from top; radii are clockwise from top-left.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shape {
+    pub kind: ShapeKind,
+    pub width: Option<Rel>,
+    pub height: Option<Rel>,
+    pub fraction: f64,
+    pub baseline: Rel,
+    pub align: HAlign,
+    pub inset: [Rel; 4],
+    pub outset: [Rel; 4],
+    pub radius: [Rel; 4],
+    pub fill: Option<Fill>,
+    pub stroke: [Option<Stroke>; 4],
+    pub above: Option<f64>,
+    pub below: Option<f64>,
+    pub breakable: bool,
+    /// A shape with no body has a default size, unlike an empty body `[]`.
+    pub body: Option<Vec<Block>>,
+}
+
 /// Block-level evaluated content, ready for layout.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Block {
     Paragraph {
         content: Vec<Inline>,
         align: HAlign,
     },
+    Equation(Box<Equation>),
     Heading {
         level: u8,
+        /// Size for block spacing, excluding the built-in heading scale.
+        em: f64,
         content: Vec<Inline>,
         align: HAlign,
-        /// Plain title before a show rule changes its appearance.
+        /// Plain title before a show rule changes its appearance, or None if hidden.
         title: Option<String>,
     },
     Bookmark {
         level: u8,
-        title: String,
+        title: Option<String>,
     },
     List {
         items: Vec<ListItem>,
@@ -464,6 +846,9 @@ pub enum Block {
     WeakSpace(f64),
     VFraction(f64),
     Style(Box<Styles>),
+    Shape(Box<Shape>),
+    Segment(Box<Segment>),
+    Curve(Box<Curve>),
     Line {
         length: ColSpec,
         stroke: f64,
@@ -496,6 +881,9 @@ pub enum Block {
         cells: Vec<Vec<Block>>,
         gutter: [f64; 2],
         align: HAlign,
+        /// A stack is a single row or column in source order. Direction
+        /// affects the positions of the cells, never their drawing order.
+        stack: Option<Direction>,
     },
     /// `#table(..)` / `#grid(..)` evaluated to rows of cells.
     /// Cells are row-major inline content; `columns` describes each
@@ -503,10 +891,18 @@ pub enum Block {
     Table {
         columns: Vec<ColSpec>,
         cells: Vec<Vec<Inline>>,
+        header: Option<TableHeader>,
         gutter: [f64; 2],
         inset: f64,
         stroke: Option<(f64, [u8; 3])>,
     },
+}
+
+/// Complete leading rows within the table's ordinary row-major cells.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableHeader {
+    pub rows: usize,
+    pub repeat: bool,
 }
 
 /// Column width spec for `Block::Table`.
@@ -542,6 +938,8 @@ pub enum Inline {
     },
     /// Contextual page margins only. Resolved before line breaking.
     PageNumber(Box<PageNumber>),
+    Equation(Box<Equation>),
+    Box(Box<Shape>),
     LineBreak,
     /// Explicit horizontal space in pt (`#h(..)`).
     HSpace(f64),
@@ -558,6 +956,40 @@ pub fn plain_text(runs: &[Inline]) -> String {
             _ => " ",
         })
         .collect()
+}
+
+/// Bookmark text uses the plain spelling of smart quotes, not the glyphs
+/// chosen for the page. Collapse markup spaces within a run, but retain
+/// the separate gap between a number and a body that starts with space.
+pub fn heading_title(runs: &[Inline], quotes: &[(usize, String)]) -> String {
+    let mut title = String::new();
+    let mut quotes = quotes.iter().peekable();
+    for (i, run) in runs.iter().enumerate() {
+        match run {
+            Inline::Text { text, .. } => {
+                let text = quotes
+                    .next_if(|(idx, _)| *idx == i)
+                    .map_or(text, |(_, plain)| plain);
+                if !text.contains("  ") {
+                    title.push_str(text);
+                    continue;
+                }
+                let mut space = false;
+                for ch in text.chars() {
+                    if ch != ' ' || !space {
+                        title.push(ch);
+                    }
+                    space = ch == ' ';
+                }
+            }
+            Inline::LiteralSpace { text, .. } => title.push_str(text),
+            _ => title.push(' '),
+        }
+    }
+    if title.is_empty() {
+        title.push(' ');
+    }
+    title
 }
 
 /// Font identities. The six base variants map to PDF base-14 faces;
@@ -594,13 +1026,147 @@ pub struct TextStyle {
     pub paint: u32,
 }
 
+impl TextStyle {
+    #[inline(always)]
+    pub fn spacing(self, paints: &[Paint]) -> Option<&TextSpacing> {
+        paints[self.paint.checked_sub(1)? as usize]
+            .spacing
+            .as_deref()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Paint {
     pub fill: [u8; 3],
-    pub link: Option<String>,
+    pub link: Option<Box<str>>,
+    /// None is the default, English. Keep ordinary text runs compact.
+    pub lang: Option<&'static str>,
+    /// A stack shared by nested text styles. Plain text still needs no paint.
+    pub decoration: Option<std::rc::Rc<Decoration>>,
+    /// The simple `show link: underline` exporter shorthand.
     pub underline: bool,
-    pub smallcaps: bool,
+    pub smallcaps: Option<SmallCaps>,
+    pub baseline: Option<Length>,
+    /// Resolve em and percentage values against the final run size and face.
+    pub spacing: Option<Box<TextSpacing>>,
+    /// Resolved per text run, once the actual font and characters are known.
+    pub shift: Option<std::rc::Rc<Shift>>,
     pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextSpacing {
+    pub tracking: Length,
+    pub words: Coordinate,
+}
+
+impl Default for TextSpacing {
+    fn default() -> Self {
+        Self {
+            tracking: Length::Pt(0.),
+            words: Coordinate::Ratio(1.),
+        }
+    }
+}
+
+impl TextSpacing {
+    pub fn resolve(self, size: f64, space: f64) -> Advances {
+        Advances {
+            tracking: self.tracking.pt(size),
+            word_extra: self.words.at(size).resolve(space) - space,
+        }
+    }
+}
+
+/// Extra advances in points. Tracking belongs between glyphs, not after a run.
+#[derive(Clone, Copy, Default)]
+pub struct Advances {
+    pub tracking: f64,
+    pub word_extra: f64,
+}
+
+impl Advances {
+    pub fn after(self, c: char) -> f64 {
+        self.tracking
+            + if matches!(c, ' ' | '\u{a0}') {
+                self.word_extra
+            } else {
+                0.
+            }
+    }
+
+    pub fn extra(self, text: &str) -> f64 {
+        if text.is_empty() {
+            return 0.;
+        }
+        text.chars().map(|c| self.after(c)).sum::<f64>() - self.tracking
+    }
+
+    pub fn run_extra(self, text: &InlineStr) -> f64 {
+        self.extra(text)
+            + if matches!(text.store, InlineStore::Wrapped(_)) {
+                self.tracking
+            } else {
+                0.
+            }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SmallCaps {
+    Lowercase,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shift {
+    pub superscript: bool,
+    pub typographic: bool,
+    pub baseline: Option<Length>,
+    pub size: Option<Length>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DecoKind {
+    Underline,
+    Overline,
+    Strike,
+    Highlight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HighlightEdge {
+    Ascender,
+    CapHeight,
+    XHeight,
+    Baseline,
+    Descender,
+    Length(Length),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HighlightFill {
+    Default,
+    Color([u8; 3]),
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decoration {
+    pub outer: Option<std::rc::Rc<Self>>,
+    pub kind: DecoKind,
+    /// Explicit line lengths resolve at the wrapper, not at nested font changes.
+    pub em: f64,
+    pub extent: Length,
+    pub thickness: Option<Length>,
+    pub color: Option<[u8; 3]>,
+    pub offset: Option<Length>,
+    pub background: bool,
+    pub evade: bool,
+    pub fill: HighlightFill,
+    pub top: HighlightEdge,
+    pub bottom: HighlightEdge,
+    pub radius: Length,
 }
 
 /// A discovered font face registered during evaluation. `FontId::Ext(i)`
@@ -657,6 +1223,8 @@ const INLINE_CAP: usize = 23;
 enum InlineStore {
     Inl([u8; INLINE_CAP], u8),
     Heap(String),
+    /// A tracked line retains the advance before the discarded break space.
+    Wrapped(String),
 }
 
 #[derive(Clone)]
@@ -674,21 +1242,27 @@ impl InlineStr {
     pub fn as_str(&self) -> &str {
         match &self.store {
             InlineStore::Inl(buf, n) => std::str::from_utf8(&buf[..*n as usize]).unwrap(),
-            InlineStore::Heap(s) => s.as_str(),
+            InlineStore::Heap(s) | InlineStore::Wrapped(s) => s.as_str(),
         }
+    }
+
+    pub fn mark_wrapped(&mut self) {
+        self.store = InlineStore::Wrapped(match &mut self.store {
+            InlineStore::Heap(s) | InlineStore::Wrapped(s) => std::mem::take(s),
+            InlineStore::Inl(..) => self.as_str().to_owned(),
+        });
     }
 
     pub fn push_str(&mut self, s: &str) {
         if s.is_empty() {
             return;
         }
-        if let InlineStore::Heap(h) = &mut self.store {
-            h.push_str(s);
-            return;
-        }
-        let len = match &self.store {
+        let len = match &mut self.store {
             InlineStore::Inl(_, n) => *n as usize,
-            InlineStore::Heap(_) => return,
+            InlineStore::Heap(h) | InlineStore::Wrapped(h) => {
+                h.push_str(s);
+                return;
+            }
         };
         if len + s.len() <= INLINE_CAP {
             if let InlineStore::Inl(buf, n) = &mut self.store {
@@ -776,8 +1350,54 @@ pub struct Page {
 #[derive(Debug, Clone)]
 pub struct Bookmark {
     pub level: u8,
-    pub title: String,
+    /// Hidden headings close preceding sections but have no PDF entry.
+    pub title: Option<String>,
     pub y: f64,
+}
+
+/// Coordinates relative to the item's origin, positive y downwards. Both
+/// exporters consume exactly the same path, including the Bezier controls.
+#[derive(Debug, Clone)]
+pub enum Edge {
+    Move([f64; 2]),
+    Line([f64; 2]),
+    Cubic([f64; 2], [f64; 2], [f64; 2]),
+    Close,
+}
+
+#[derive(Debug, Clone)]
+pub struct Path {
+    pub start: [f64; 2],
+    pub edges: Vec<Edge>,
+    pub closed: bool,
+    pub even_odd: bool,
+    pub fill: Option<Fill>,
+    pub stroke: Option<Stroke>,
+}
+
+impl Path {
+    /// Pattern IDs in both exporters are assigned in fill, then stroke order.
+    pub fn gradients(&self) -> impl Iterator<Item = &Gradient> {
+        self.fill
+            .iter()
+            .chain(self.stroke.iter().map(|s| &s.paint))
+            .filter_map(|paint| match paint {
+                Fill::Linear(g) => Some(g.as_ref()),
+                Fill::Solid(_) | Fill::Cmyk(_) => None,
+            })
+    }
+}
+
+/// Six affine coefficients in SVG order. Layout translates a whole frame,
+/// including its children, so apply this local matrix about its final corner.
+#[derive(Debug, Clone, Copy)]
+pub struct Affine(pub [f64; 6]);
+
+impl Affine {
+    pub fn at(self, x: f64, y: f64) -> Self {
+        let [a, b, c, d, dx, dy] = self.0;
+        Self([a, b, c, d, dx + x - a * x - c * y, dy + y - b * x - d * y])
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -791,6 +1411,31 @@ pub enum DrawItem {
         paint: u32,
         text: InlineStr,
     },
+    /// A single selectable symbol with explicitly positioned font glyphs.
+    MathGlyph {
+        x: f64,
+        y: f64,
+        w: f64,
+        size: f64,
+        color: [u8; 3],
+        glyph: std::rc::Rc<crate::math::MathGlyph>,
+    },
+    Path {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        path: Box<Path>,
+    },
+    /// Paired markers keep text visible to font collection, hiding and
+    /// decoration without adding a transform field to ordinary draw items.
+    Transform {
+        x: f64,
+        y: f64,
+        w: f64,
+        matrix: Box<Affine>,
+    },
+    Restore,
     /// A filled rectangle at (x, y) with size (w, h) — used for table
     /// borders and rules.
     Rule {
@@ -800,9 +1445,41 @@ pub enum DrawItem {
         h: f64,
         color: [u8; 3],
     },
+    /// Added only after line wrapping, placement, and pagination.
+    TextMark {
+        x: f64,
+        y: f64,
+        w: f64,
+        mark: TextMark,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum TextMark {
+    Line {
+        thickness: f64,
+        color: [u8; 3],
+    },
+    Highlight {
+        height: f64,
+        radius: f64,
+        fill: HighlightFill,
+        stroke: Option<[u8; 3]>,
+        thickness: f64,
+    },
 }
 
 // ------------------------- Font metrics -------------------------
+
+/// Distances in em. Line pairs are (offset below baseline, thickness).
+#[derive(Debug, Clone, Copy)]
+pub struct DecorationMetrics {
+    pub ascender: f64,
+    pub descender: f64,
+    pub x_height: f64,
+    pub underline: [f64; 2],
+    pub strike: [f64; 2],
+}
 
 /// Width metrics in 1/1000 em (AFM convention). Implementations must be
 /// cheap to construct — no file I/O, no fontdb scanning. This is where our
@@ -836,6 +1513,20 @@ pub trait FontMetrics {
         s.chars().map(|c| self.char_width(font, c)).sum::<f64>() * size / 1000.0
     }
 
+    fn advances(&self, style: TextStyle, paints: &[Paint]) -> Option<Advances> {
+        let spec = style.spacing(paints)?;
+        let space = self.char_width(style.font, ' ') * style.size / 1000.;
+        Some(spec.resolve(style.size, space))
+    }
+
+    fn run_width(&self, style: TextStyle, paints: &[Paint], text: &str) -> f64 {
+        let width = self.str_width(style.font, style.size, text);
+        match self.advances(style, paints) {
+            Some(a) => width + a.extra(text),
+            None => width,
+        }
+    }
+
     /// Typographic ascent in 1/1000 em.
     fn ascent(&self, _font: FontId) -> f64 {
         718.0
@@ -846,6 +1537,16 @@ pub trait FontMetrics {
     /// Typographic descent in 1/1000 em (positive number).
     fn descent(&self, _font: FontId) -> f64 {
         207.0
+    }
+    fn decoration_metrics(&self, _font: FontId) -> DecorationMetrics {
+        // The base-14 serif stack approximates Typst's Libertinus Serif.
+        DecorationMetrics {
+            ascender: 0.894,
+            descender: 0.246,
+            x_height: 0.429,
+            underline: [0.078, 0.04],
+            strike: [-0.257, 0.04],
+        }
     }
 }
 

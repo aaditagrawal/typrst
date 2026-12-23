@@ -42,13 +42,16 @@ pub(super) fn write(
 ) {
     let mut tree = Vec::with_capacity(1 + pages.iter().map(|p| p.bookmarks.len()).sum::<usize>());
     tree.push(Entry::default());
+    let mut parent = 0;
     for (i, page) in pages.iter().enumerate() {
         for mark in &page.bookmarks {
-            let id = tree.len();
-            let mut parent = id - 1;
             while parent != 0 && tree[parent].level >= mark.level {
                 parent = tree[parent].parent;
             }
+            // Even a hidden sibling ends the preceding branch. Its children
+            // attach to the closest remaining visible ancestor.
+            let Some(title) = &mark.title else { continue };
+            let id = tree.len();
             let prev = tree[parent].last;
             if prev != 0 {
                 tree[prev].next = id;
@@ -58,13 +61,14 @@ pub(super) fn write(
             tree[parent].last = id;
             tree.push(Entry {
                 level: mark.level,
-                title: mark.title.trim(),
+                title,
                 page: 3 + 2 * i,
                 y: page.height - mark.y,
                 parent,
                 prev,
                 ..Entry::default()
             });
+            parent = id;
         }
     }
     for i in (1..tree.len()).rev() {

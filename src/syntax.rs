@@ -1,5 +1,7 @@
 //! Markup parser: source text -> Vec<Node> (see ir.rs / SPEC.md).
-use crate::ir::{Arg, ArithOp, Cmp, CmpOp, Diag, Expr, Length, Node, Rhs, Severity, Span, Value};
+use crate::ir::{
+    Arg, ArithOp, Cmp, CmpOp, Diag, Expr, Length, Node, Param, Pattern, Rhs, Severity, Span, Value,
+};
 
 // Counts nested content, calls, groups and code blocks together.
 const MAX_DEPTH: u32 = 64;
@@ -7,7 +9,6 @@ const MAX_DEPTH: u32 = 64;
 #[derive(Clone, Copy, PartialEq)]
 enum Args {
     Call,
-    Params,
     Group,
 }
 
@@ -27,7 +28,7 @@ pub fn parse(src: &str) -> (Vec<Node>, Vec<Diag>) {
         pos: 0,
         diags: Vec::new(),
         depth: 0,
-        quotes: [0; 2],
+        returns: 0,
     };
     let nodes = p.body(false, 0);
     (nodes, p.diags)
@@ -39,8 +40,8 @@ struct P<'a> {
     pos: usize,
     diags: Vec<Diag>,
     depth: u32,
-    /// Open single and double quotes in the current paragraph.
-    quotes: [u8; 2],
+    /// Count exits in the current function, so ordinary blocks stay lazy.
+    returns: usize,
 }
 
 /// Bytes that can end a `*...*` / `_..._` scan, not counting the marker
@@ -142,7 +143,31 @@ fn chunk_has_special(w: u64, m: u8) -> bool {
 
 fn flush(out: &mut Vec<Node>, text: &mut String) {
     if !text.is_empty() {
-        out.push(Node::Text(std::mem::take(text)));
+        if let Some(Node::Quoted { text: run, .. }) = out.last_mut() {
+            run.push_str(text);
+            text.clear();
+        } else {
+            out.push(Node::Text(std::mem::take(text)));
+        }
+    }
+}
+
+/// Only quoted runs need a side table. Keep the original ASCII mark so a
+/// disabled smartquote style can use the entire string unchanged.
+#[inline(never)]
+fn smart_quote(out: &mut Vec<Node>, text: &mut String, c: u8) {
+    if let Some(Node::Quoted { text: run, marks }) = out.last_mut() {
+        run.push_str(text);
+        text.clear();
+        marks.push(run.len());
+        run.push(c as char);
+    } else {
+        let offset = text.len();
+        text.push(c as char);
+        out.push(Node::Quoted {
+            text: std::mem::take(text),
+            marks: vec![offset],
+        });
     }
 }
 
@@ -168,6 +193,43 @@ fn rhs_value(r: Rhs) -> Value {
         Rhs::Lit(v) => v,
         other => Value::Expr(Box::new(other)),
     }
+}
+
+// A group only becomes a parameter list once we see `=>`. Convert the
+// already parsed expressions instead of scanning ahead and parsing twice.
+fn pattern(value: Value) -> Option<Pattern> {
+    let fields = match value {
+        Value::Array(items) => items.into_iter().map(pattern).collect::<Option<Vec<_>>>()?,
+        Value::Dict(items) => items
+            .into_iter()
+            .map(|(k, v)| Some(Pattern::Field(k, Box::new(pattern(v)?))))
+            .collect::<Option<_>>()?,
+        Value::Expr(r) => match *r {
+            Rhs::Var(name) if !name.contains('.') => return Some(Pattern::Bind(name)),
+            Rhs::Collection { items, .. } => items
+                .into_iter()
+                .map(|a| {
+                    let p = pattern(a.value)?;
+                    Some(match a.name {
+                        None => p,
+                        Some(k) if k == ".." => {
+                            let Pattern::Bind(name) = p else { return None };
+                            Pattern::Sink(name)
+                        }
+                        Some(k) => Pattern::Field(k, Box::new(p)),
+                    })
+                })
+                .collect::<Option<_>>()?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (fields
+        .iter()
+        .filter(|p| matches!(p, Pattern::Sink(_)))
+        .count()
+        <= 1)
+        .then_some(Pattern::Destructure(fields))
 }
 
 /// A bare test and an explicit comparison with `none` are distinct.
@@ -373,7 +435,6 @@ impl<'a> P<'a> {
     /// List bodies use the same markup as content blocks, but leave the
     /// enclosing `]` and the gap before a dedented line to their caller.
     fn markup(&mut self, in_bracket: bool, item_indent: Option<usize>) -> Vec<Node> {
-        let outer_quotes = std::mem::take(&mut self.quotes);
         let mut out: Vec<Node> = Vec::new();
         let mut text = String::with_capacity(if item_indent.is_some() { 0 } else { 128 });
         let mut in_para = false;
@@ -381,17 +442,19 @@ impl<'a> P<'a> {
         loop {
             let gap = self.pos;
             let nls = self.gap();
-            // A horizontal space inside a content literal can separate two
-            // inline values, e.g. `contacts.join([ #sym.dot.c ])`.
+            // Spaces on either side of an inline content literal can
+            // separate successive values, including loop iterations.
             if first
                 && in_bracket
                 && item_indent.is_none()
-                && nls == 0
-                && matches!(self.bytes.get(gap), Some(b' ' | b'\t'))
+                && (nls == 1 || nls == 0 && matches!(self.bytes.get(gap), Some(b' ' | b'\t')))
             {
                 text.push(' ');
             }
             if self.eof() || (in_bracket && self.peek() == Some(b']')) {
+                if in_bracket && item_indent.is_none() && nls == 1 && in_para {
+                    pad(&mut text, &out);
+                }
                 break;
             }
             if nls > 0 && item_indent.is_some_and(|indent| self.indent() <= indent) {
@@ -402,7 +465,6 @@ impl<'a> P<'a> {
             first = false;
             let cont = in_para && nls == 1 && !self.starts_block();
             if nls >= 2 {
-                self.quotes = [0; 2];
                 flush(&mut out, &mut text);
                 if !out.is_empty() && !matches!(out.last(), Some(Node::Parbreak)) {
                     out.push(Node::Parbreak);
@@ -413,7 +475,6 @@ impl<'a> P<'a> {
             in_para = false;
             // `cont` already proved this line is not a block start.
             if line_start && !cont && self.block(&mut out, &mut text, in_bracket, item_indent) {
-                self.quotes = [0; 2];
                 continue;
             }
             self.inline(&mut out, &mut text, in_bracket, None);
@@ -424,6 +485,7 @@ impl<'a> P<'a> {
                     out.last(),
                     Some(Node::Expr(
                         Expr::Let { .. }
+                            | Expr::Destructure { .. }
                             | Expr::Function { .. }
                             | Expr::Show { .. }
                             | Expr::Set { .. }
@@ -432,7 +494,6 @@ impl<'a> P<'a> {
                 )
                 || self.bytes[self.pos - 1] == b';';
         }
-        self.quotes = outer_quotes;
         flush(&mut out, &mut text);
         out
     }
@@ -447,7 +508,6 @@ impl<'a> P<'a> {
     ) -> bool {
         match self.peek() {
             Some(b'=') if self.starts_block() => {
-                self.quotes = [0; 2];
                 let mut n = 0u8;
                 while self.peek() == Some(b'=') {
                     n += 1;
@@ -457,6 +517,9 @@ impl<'a> P<'a> {
                 let mut body = Vec::new();
                 let mut t = String::new();
                 self.inline(&mut body, &mut t, in_bracket, None);
+                // Unlike spaces inside `#heading[...]`, trailing whitespace
+                // on a markup heading isn't part of its bookmark title.
+                t.truncate(t.trim_end_matches(' ').len());
                 flush(&mut body, &mut t);
                 flush(out, text);
                 out.push(Node::Heading { level: n, body });
@@ -550,7 +613,6 @@ impl<'a> P<'a> {
         self.depth += 1;
         loop {
             let indent = self.indent();
-            self.quotes = [0; 2];
             self.pos = marker.end;
             self.skip_hspace();
             if marker.kind == b'/' {
@@ -675,12 +737,15 @@ impl<'a> P<'a> {
                 b'\\' => self.escape(out, text),
                 b'#' => self.hash(out, text),
                 b'$' => {
-                    if let Some(symbol) = self.math_symbol() {
+                    if let Some(symbol) = self.equation() {
                         flush(out, text);
                         out.push(symbol);
                     }
                 }
-                b'"' | b'\'' => self.smart_quote(c, out, text),
+                b'"' | b'\'' => {
+                    smart_quote(out, text, c);
+                    self.pos += 1;
+                }
                 b'~' => {
                     text.push('\u{a0}');
                     self.pos += 1;
@@ -731,63 +796,6 @@ impl<'a> P<'a> {
                 }
             }
         }
-    }
-
-    /// English quotes nest across inline markup, but not into code or other
-    /// content blocks. Contractions don't close an enclosing single quote.
-    #[inline(never)]
-    fn smart_quote(&mut self, c: u8, out: &[Node], text: &mut String) {
-        let double = c == b'"';
-        let depth = &mut self.quotes[double as usize];
-        let prev = text.chars().next_back();
-        let after_word = prev.map_or_else(
-            || {
-                matches!(
-                    out.last(),
-                    Some(
-                        Node::Emph(_)
-                            | Node::Strong(_)
-                            | Node::Raw { block: false, .. }
-                            | Node::Expr(Expr::Var { .. } | Expr::Func { .. } | Expr::Lit(_))
-                    )
-                )
-            },
-            char::is_alphabetic,
-        );
-        self.pos += 1;
-        let ch = if !double
-            && after_word
-            && (*depth == 0
-                || self.src[self.pos..]
-                    .chars()
-                    .next()
-                    .is_some_and(char::is_alphabetic))
-        {
-            '’'
-        } else if prev.is_some_and(|c| c.is_ascii_digit()) && *depth == 0 {
-            if double {
-                '″'
-            } else {
-                '′'
-            }
-        } else if *depth == 0
-            || prev.is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{'))
-        {
-            *depth = depth.saturating_add(1);
-            if double {
-                '“'
-            } else {
-                '‘'
-            }
-        } else {
-            *depth -= 1;
-            if double {
-                '”'
-            } else {
-                '’'
-            }
-        };
-        text.push(ch);
     }
 
     /// Given a slash after a plain run, recognize a literal web link.
@@ -1084,28 +1092,49 @@ impl<'a> P<'a> {
         char::REPLACEMENT_CHARACTER
     }
 
-    /// A standalone dotted symbol uses the same lookup as `#sym.dash.em`.
-    /// Never interpret a larger equation as plain text.
-    fn math_symbol(&mut self) -> Option<Node> {
+    fn equation(&mut self) -> Option<Node> {
         let a = self.pos;
         self.pos += 1;
-        if let Some(name) = self.dotted() {
-            if name.contains('.') && self.peek() == Some(b'$') {
-                self.pos += 1;
-                return Some(Node::Expr(Expr::MathSymbol(format!("sym.{name}"))));
-            }
-        }
+        let mut quoted = false;
         while let Some(c) = self.peek() {
-            if c == b'$' {
+            if c == b'$' && !quoted {
+                let body = &self.src[a + 1..self.pos];
                 self.pos += 1;
-                break;
+                // Existing single-symbol CVs don't require a math font.
+                if matches!(
+                    body,
+                    "dash.em"
+                        | "dash.en"
+                        | "dot.c"
+                        | "arrow.r"
+                        | "arrow.l"
+                        | "arrow.r.long"
+                        | "arrow.l.r"
+                        | "arrow.r.double"
+                        | "arrow.tr"
+                ) {
+                    return Some(Node::Expr(Expr::MathSymbol(format!("sym.{body}"))));
+                }
+                return match crate::math::parse(body) {
+                    Ok(eq) => Some(Node::Expr(Expr::Equation(eq.into()))),
+                    Err(why) => {
+                        self.diag(
+                            Severity::NotImplemented,
+                            a,
+                            format!("unsupported math: {why}"),
+                        );
+                        None
+                    }
+                };
             }
-            if c == b'\n' {
-                break;
+            if c == b'"' {
+                quoted = !quoted;
+            } else if c == b'\\' && self.at(1).is_some() {
+                self.pos += 1;
             }
             self.adv();
         }
-        self.diag(Severity::NotImplemented, a, "math is not implemented");
+        self.diag(Severity::Error, a, "unclosed math equation");
         None
     }
 
@@ -1170,11 +1199,13 @@ impl<'a> P<'a> {
             Some("show") => self.parse_show(a),
             Some("import") => self.parse_import(a),
             Some("include") => self.parse_include(a),
-            Some("if") => self.parse_if(a),
-            Some("for") => self.parse_for(a),
+            Some("if") => self.parse_if(a, !markup),
+            Some("for") => self.parse_for(a, !markup),
+            Some("context") if markup => self.parse_context(a, true),
+            Some("return") => self.parse_return(a).map(rhs_expr),
             Some(
-                word @ ("context" | "while" | "else" | "in" | "not" | "and" | "or" | "return"
-                | "break" | "continue" | "as"),
+                word @ ("while" | "else" | "in" | "not" | "and" | "or" | "break" | "continue"
+                | "as"),
             ) if markup || word != "not" => {
                 self.diag(
                     Severity::NotImplemented,
@@ -1186,8 +1217,8 @@ impl<'a> P<'a> {
             Some(n) if markup && matches!(self.peek(), Some(b'(' | b'[')) => {
                 let (args, content) = self.call_args(!matches!(n, "table" | "grid"));
                 let name = n.into();
-                if self.starts_field() {
-                    self.methods(Rhs::Call { name, args }).map(rhs_expr)
+                if self.starts_field() || (content.is_none() && self.peek() == Some(b'(')) {
+                    self.methods(Rhs::Call { name, args }, false).map(rhs_expr)
                 } else {
                     Some(Expr::Func {
                         name,
@@ -1202,7 +1233,7 @@ impl<'a> P<'a> {
                 "auto" => Expr::Lit(Value::Auto),
                 _ => Expr::Var { name: n.into() },
             }),
-            _ if markup => self.rhs_term().map(rhs_expr),
+            _ if markup => self.rhs_term(false).map(rhs_expr),
             _ => {
                 self.pos = start;
                 self.rhs(false).map(rhs_expr)
@@ -1219,7 +1250,7 @@ impl<'a> P<'a> {
             return None;
         };
 
-        if !markup || matches!(name, Some("let" | "set" | "show" | "import")) {
+        if !markup || matches!(name, Some("let" | "set" | "show" | "import" | "return")) {
             self.skip_inline_ws();
             if !matches!(self.peek(), None | Some(b';' | b'\n' | b']' | b'}')) {
                 // Don't apply e.g. an unsupported conditional set rule
@@ -1256,22 +1287,33 @@ impl<'a> P<'a> {
             Vec::new()
         };
         while self.peek() == Some(b'[') {
-            let body = self.content();
+            let value = rhs_value(self.block_value());
             if keep_last && self.peek() != Some(b'[') && !self.starts_field() {
-                return (args, Some(body));
+                if let Value::Content(body) = value {
+                    return (args, Some(body));
+                }
             }
-            args.push(Arg {
-                name: None,
-                value: Value::Content(body),
-            });
+            args.push(Arg { name: None, value });
         }
         (args, None)
     }
 
-    fn content(&mut self) -> Vec<Node> {
-        let start = self.pos;
-        self.pos += 1;
-        self.body(true, start)
+    fn block_value(&mut self) -> Rhs {
+        let before = self.returns;
+        let markup = self.peek() == Some(b'[');
+        let nodes = if markup {
+            self.pos += 1;
+            self.body(true, self.pos - 1)
+        } else {
+            self.code()
+        };
+        if self.returns != before {
+            Rhs::Flow { nodes, markup }
+        } else if markup {
+            Rhs::Lit(Value::Content(nodes))
+        } else {
+            Rhs::Code(nodes)
+        }
     }
 
     fn code(&mut self) -> Vec<Node> {
@@ -1405,11 +1447,15 @@ impl<'a> P<'a> {
         })
     }
 
-    fn branch(&mut self) -> Option<Vec<Node>> {
+    fn branch(&mut self, as_value: bool) -> Option<Vec<Node>> {
         self.skip_ws();
         match self.peek() {
-            Some(b'[') => Some(self.content()),
-            Some(b'{') => Some(self.code()),
+            Some(b'[' | b'{') => Some(match self.block_value() {
+                Rhs::Code(nodes) => nodes,
+                Rhs::Lit(Value::Content(nodes)) if !as_value => nodes,
+                // A content-valued arm like `[#n]` must not turn into `n`.
+                block => vec![Node::Expr(rhs_expr(block))],
+            }),
             _ => {
                 self.diag(
                     Severity::Error,
@@ -1422,11 +1468,11 @@ impl<'a> P<'a> {
     }
 
     /// `#if cond [..] else if cond [..] else [..]`.
-    fn parse_if(&mut self, a: usize) -> Option<Expr> {
+    fn parse_if(&mut self, a: usize, as_value: bool) -> Option<Expr> {
         let mut arms = Vec::new();
         let mut els = None;
         loop {
-            arms.push((*self.cmp()?, self.branch()?));
+            arms.push((*self.cmp()?, self.branch(as_value)?));
             let save = self.pos;
             self.gap();
             if self.ident() != Some("else") {
@@ -1441,14 +1487,14 @@ impl<'a> P<'a> {
                 self.diag(Severity::Error, a, "expected a block or `if` after `else`");
                 return None;
             }
-            els = Some(self.branch()?);
+            els = Some(self.branch(as_value)?);
             break;
         }
         Some(Expr::If { arms, els })
     }
 
     /// `#for x in expr [..]` / `#for (k, v) in expr [..]`.
-    fn parse_for(&mut self, a: usize) -> Option<Expr> {
+    fn parse_for(&mut self, a: usize, as_value: bool) -> Option<Expr> {
         self.skip_hspace();
         let mut vars = Vec::new();
         if self.peek() == Some(b'(') {
@@ -1492,12 +1538,66 @@ impl<'a> P<'a> {
             self.diag(Severity::Error, a, "expected an expression after `in`");
             return None;
         };
-        let body = self.branch()?;
+        let body = self.branch(as_value)?;
         Some(Expr::For {
             vars,
             iter: Box::new(iter),
             body,
         })
+    }
+
+    fn parse_return(&mut self, start: usize) -> Option<Rhs> {
+        self.returns += 1;
+        self.skip_inline_ws();
+        if matches!(
+            self.peek(),
+            None | Some(b';' | b'\n' | b'}' | b']' | b')' | b',')
+        ) {
+            return Some(Rhs::Return(None));
+        }
+        if self.depth >= MAX_DEPTH {
+            self.diag(Severity::Error, start, "return nested too deeply");
+            return None;
+        }
+        self.depth += 1;
+        let value = self.rhs(false);
+        self.depth -= 1;
+        Some(Rhs::Return(Some(Box::new(value?))))
+    }
+
+    fn function_body(&mut self, multiline: bool) -> Option<Rhs> {
+        let outer = self.returns;
+        let body = self.rhs(multiline);
+        self.returns = outer;
+        body
+    }
+
+    /// In markup only the next atom is contextual. In code the whole
+    /// expression, including any arithmetic, is deferred until placement.
+    fn parse_context(&mut self, start: usize, markup: bool) -> Option<Expr> {
+        if self.depth >= MAX_DEPTH {
+            self.diag(Severity::Error, start, "context nested too deeply");
+            return None;
+        }
+        self.skip_ws();
+        self.depth += 1;
+        let outer = self.returns;
+        let body = if self.keyword("if") {
+            self.parse_if(start, false).map(|e| vec![Node::Expr(e)])
+        } else {
+            let value = if markup {
+                self.rhs_term(false)
+            } else {
+                self.rhs(false)
+            };
+            value.map(|r| match r {
+                Rhs::Lit(Value::Content(nodes)) | Rhs::Code(nodes) => nodes,
+                other => vec![Node::Expr(rhs_expr(other))],
+            })
+        };
+        self.returns = outer;
+        self.depth -= 1;
+        body.map(Expr::Context)
     }
 
     fn cmp(&mut self) -> Option<Box<Cmp>> {
@@ -1507,20 +1607,92 @@ impl<'a> P<'a> {
             self.diag(Severity::Error, start, "expected a condition after `if`");
             return None;
         };
-        if self.keyword("in") || self.keyword("not") {
-            self.diag(
-                Severity::NotImplemented,
-                start,
-                "membership tests are not implemented",
-            );
-            return None;
-        }
         // Do not apply a rule using a partially recovered condition.
         (self.diags.len() == before).then(|| condition(value))
     }
 
     fn rhs(&mut self, multiline: bool) -> Option<Rhs> {
-        self.logical(multiline, true)
+        let lhs = self.logical(multiline, true)?;
+        if self.peek() != Some(b'=') {
+            return Some(lhs);
+        }
+        if self.depth >= MAX_DEPTH {
+            self.diag(Severity::Error, self.pos, "expressions nested too deeply");
+            return None;
+        }
+        if self.at(1) != Some(b'>') {
+            let target = match lhs {
+                Rhs::Var(k) if k.contains('.') => {
+                    let (base, field) = k.rsplit_once('.')?;
+                    Pattern::At {
+                        base: base.into(),
+                        key: Box::new(Value::Str(field.into())),
+                        insert: true,
+                    }
+                }
+                Rhs::Call { name, mut args }
+                    if name.ends_with(".at") && args.len() == 1 && args[0].name.is_none() =>
+                {
+                    Pattern::At {
+                        base: name.strip_suffix(".at")?.into(),
+                        key: Box::new(args.pop()?.value),
+                        insert: false,
+                    }
+                }
+                value => pattern(rhs_value(value))?,
+            };
+            self.pos += 1;
+            self.depth += 1;
+            let value = self.rhs(multiline);
+            self.depth -= 1;
+            return Some(Rhs::Assign {
+                target,
+                value: Box::new(value?),
+            });
+        }
+        let params = match lhs {
+            Rhs::Var(name) if !name.contains('.') => vec![Param::Pos(Pattern::Bind(name))],
+            Rhs::Collection { items, .. } => self.parameters(items)?,
+            _ => {
+                self.diag(Severity::Error, self.pos, "invalid closure parameters");
+                return None;
+            }
+        };
+        self.pos += 2;
+        self.depth += 1;
+        let body = self.function_body(multiline);
+        self.depth -= 1;
+        Some(Rhs::Lambda {
+            params,
+            body: body?.into(),
+        })
+    }
+
+    fn parameters(&mut self, items: Vec<Arg>) -> Option<Vec<Param>> {
+        let mut sink = false;
+        let mut params = Vec::with_capacity(items.len());
+        for a in items {
+            params.push(match a.name {
+                Some(k) if k != ".." => Param::Named(k, a.value),
+                name => {
+                    let Some(mut p) = pattern(a.value) else {
+                        self.diag(Severity::Error, self.pos, "invalid parameter pattern");
+                        return None;
+                    };
+                    if name.is_some() {
+                        let Pattern::Bind(k) = p else { return None };
+                        if sink {
+                            self.diag(Severity::Error, self.pos, "multiple argument sinks");
+                            return None;
+                        }
+                        sink = true;
+                        p = Pattern::Sink(k);
+                    }
+                    Param::Pos(p)
+                }
+            });
+        }
+        Some(params)
     }
 
     /// `and` binds more tightly than `or`. The recursive call parses
@@ -1571,6 +1743,16 @@ impl<'a> P<'a> {
             Some(b'>') if self.at(1) == Some(b'=') => (CmpOp::Ge, 2),
             Some(b'<') => (CmpOp::Lt, 1),
             Some(b'>') => (CmpOp::Gt, 1),
+            _ if self.keyword("in") => (CmpOp::In, 0),
+            _ if self.keyword("not") => {
+                self.skip_ws();
+                if !self.keyword("in") {
+                    self.diag(Severity::Error, self.pos, "expected `in` after `not`");
+                    return None;
+                }
+                negated = !negated;
+                (CmpOp::In, 0)
+            }
             _ if negated => {
                 let mut c = condition(lhs);
                 c.negated = !c.negated;
@@ -1600,7 +1782,7 @@ impl<'a> P<'a> {
             self.pos += 1;
             self.skip_ws();
         }
-        let mut lhs = self.rhs_term()?;
+        let mut lhs = self.rhs_term(true)?;
         // A sign in code applies after method calls: -2.bit-not() is 3.
         // Fold literals directly so a signed em length stays relative.
         if let Some(sign) = sign {
@@ -1613,13 +1795,7 @@ impl<'a> P<'a> {
                     | Value::Percent(n)
                     | Value::Length(Length::Pt(n) | Length::Em(n)),
                 ) => *n *= sign as f64,
-                _ => {
-                    lhs = Rhs::Bin {
-                        lhs: Box::new(Rhs::Lit(Value::Int(sign))),
-                        op: ArithOp::Mul,
-                        rhs: Box::new(lhs),
-                    };
-                }
+                _ => lhs = Rhs::Signed(sign, Box::new(lhs)),
             }
         }
         let mut ops = 0;
@@ -1659,14 +1835,13 @@ impl<'a> P<'a> {
     }
 
     /// One operand, starting exactly at the cursor (also used after `#`).
-    fn rhs_term(&mut self) -> Option<Rhs> {
+    fn rhs_term(&mut self, code: bool) -> Option<Rhs> {
         let value = match self.peek()? {
-            b'(' => self.paren_value(),
+            b'(' => self.paren_value(code),
             b'<' => Some(Rhs::Lit(Value::Label(self.label()?.to_owned()))),
-            b'$' => Some(Rhs::Lit(Value::Content(vec![self.math_symbol()?]))),
+            b'$' => Some(Rhs::Lit(Value::Content(vec![self.equation()?]))),
             b'"' => Some(Rhs::Lit(Value::Str(self.string(self.pos)))),
-            b'[' => Some(Rhs::Lit(Value::Content(self.content()))),
-            b'{' => Some(Rhs::Code(self.code())),
+            b'[' | b'{' => Some(self.block_value()),
             c if c.is_ascii_digit()
                 || (c == b'.' && self.at(1).is_some_and(|d| d.is_ascii_digit())) =>
             {
@@ -1676,7 +1851,12 @@ impl<'a> P<'a> {
                 let name = self.dotted()?;
                 Some(match name {
                     "and" | "or" | "not" => return None,
-                    "if" | "context" => {
+                    "return" => return self.parse_return(self.pos - name.len()),
+                    "context" => {
+                        let expr = self.parse_context(self.pos - name.len(), false)?;
+                        Rhs::Lit(Value::Content(vec![Node::Expr(expr)]))
+                    }
+                    "if" => {
                         let start = self.pos - name.len();
                         if self.depth >= MAX_DEPTH {
                             self.diag(Severity::Error, start, "condition nested too deeply");
@@ -1684,19 +1864,9 @@ impl<'a> P<'a> {
                         }
                         self.skip_ws();
                         self.depth += 1;
-                        let body = if name == "if" || self.keyword("if") {
-                            self.parse_if(start).map(|branch| vec![Node::Expr(branch)])
-                        } else if matches!(self.peek(), Some(b'[' | b'{')) {
-                            self.branch()
-                        } else {
-                            self.rhs_term().map(|rhs| vec![Node::Expr(rhs_expr(rhs))])
-                        };
+                        let branch = self.parse_if(start, true);
                         self.depth -= 1;
-                        if name == "context" {
-                            Rhs::Lit(Value::Content(vec![Node::Expr(Expr::Context(body?))]))
-                        } else {
-                            Rhs::Code(body?)
-                        }
+                        Rhs::Code(vec![Node::Expr(branch?)])
                     }
                     _ if matches!(self.peek(), Some(b'(' | b'[')) => Rhs::Call {
                         name: name.into(),
@@ -1709,7 +1879,7 @@ impl<'a> P<'a> {
                 })
             }
         }?;
-        self.methods(value)
+        self.methods(value, code)
     }
 
     fn starts_field(&self) -> bool {
@@ -1720,26 +1890,45 @@ impl<'a> P<'a> {
                 .is_some_and(|c| c == '_' || c.is_alphabetic())
     }
 
-    /// A dotted name is a single variable or callee. A method after a
-    /// call or group instead needs the preceding value as its receiver.
-    fn methods(&mut self, mut receiver: Rhs) -> Option<Rhs> {
+    /// Fields and methods after a call or group need the preceding value
+    /// as their receiver. Plain dotted names stay a single variable or callee.
+    fn methods(&mut self, mut receiver: Rhs, code: bool) -> Option<Rhs> {
         let mut count = 0;
-        while self.starts_field() {
+        loop {
+            let end = self.pos;
+            let apply = self.peek() == Some(b'(');
+            if code && !apply && matches!(self.peek(), Some(b'\n' | b'\r' | b' ' | b'\t' | b'/')) {
+                self.skip_ws();
+            }
+            if !apply && !self.starts_field() {
+                self.pos = end;
+                break;
+            }
             count += 1;
             if count > MAX_DEPTH {
-                self.diag(Severity::Error, self.pos, "method calls nested too deeply");
+                self.diag(Severity::Error, self.pos, "field access nested too deeply");
                 return None;
             }
-            let start = self.pos;
+            if apply {
+                receiver = Rhs::Apply {
+                    callee: Box::new(receiver),
+                    args: self.call_args(false).0,
+                };
+                continue;
+            }
             self.pos += 1;
             let name = self.ident()?;
             if !matches!(self.peek(), Some(b'(' | b'[')) {
-                self.diag(
-                    Severity::NotImplemented,
-                    start,
-                    "field access after an expression is not implemented",
-                );
-                return None;
+                if let Rhs::Var(ref mut root) = receiver {
+                    root.push('.');
+                    root.push_str(name);
+                    continue;
+                }
+                receiver = Rhs::Field {
+                    receiver: Box::new(receiver),
+                    name: name.into(),
+                };
+                continue;
             }
             receiver = Rhs::Method {
                 receiver: Box::new(receiver),
@@ -1752,20 +1941,27 @@ impl<'a> P<'a> {
 
     /// `( a, b, ... )` literal: dict if any item is `name: value`, array
     /// if >1 items or a trailing comma, otherwise a plain group.
-    fn paren_value(&mut self) -> Option<Rhs> {
-        let (mut items, trailing) = self.args(Args::Group);
-        if items.iter().any(|a| a.name.is_some()) {
-            let mut ps = Vec::new();
-            for a in items {
-                match a.name {
-                    Some(k) => ps.push((k, a.value)),
-                    None => {
-                        self.diag(Severity::Error, self.pos, "positional item in dictionary");
-                        return None;
-                    }
-                }
-            }
-            Some(Rhs::Lit(Value::Dict(ps)))
+    fn paren_value(&mut self, code: bool) -> Option<Rhs> {
+        let (mut items, trailing, colon) = self.args(Args::Group);
+        let dict = colon
+            || items
+                .iter()
+                .any(|a| matches!(&a.name, Some(k) if k != ".."));
+        // Keep the outer group of `((x, y)) => ...`: that's one argument
+        // with a pair pattern, not two arguments as in `(x, y) => ...`.
+        if (code && self.bytes[self.pos..].trim_ascii_start().starts_with(b"=>"))
+            || items
+                .iter()
+                .any(|a| a.name.as_deref() == Some("..") || dict && a.name.is_none())
+        {
+            Some(Rhs::Collection { items, dict })
+        } else if dict {
+            Some(Rhs::Lit(Value::Dict(
+                items
+                    .into_iter()
+                    .map(|a| (a.name.unwrap(), a.value))
+                    .collect(),
+            )))
         } else if items.len() == 1 && !trailing {
             Some(match items.pop().unwrap().value {
                 Value::Expr(r) => *r,
@@ -1780,32 +1976,51 @@ impl<'a> P<'a> {
 
     fn parse_let(&mut self, a: usize) -> Option<Expr> {
         self.skip_hspace();
+        if self.peek() == Some(b'(') {
+            let Some(pattern) = pattern(rhs_value(self.paren_value(false)?)) else {
+                self.diag(Severity::Error, a, "invalid binding pattern");
+                return None;
+            };
+            return Some(Expr::Destructure {
+                pattern,
+                value: Box::new(self.initializer(a, false)?),
+            });
+        }
         let Some(name) = self.ident() else {
             self.diag(Severity::Error, a, "expected a name after `#let`");
             return None;
         };
-        let params = (self.peek() == Some(b'(')).then(|| self.args(Args::Params).0);
+        if self.peek() == Some(b'(') {
+            let items = self.args(Args::Group).0;
+            return Some(Expr::Function {
+                name: name.into(),
+                params: self.parameters(items)?,
+                body: self.initializer(a, true)?.into(),
+            });
+        }
+        Some(Expr::Let {
+            name: name.into(),
+            value: self.initializer(a, false)?,
+        })
+    }
+
+    fn initializer(&mut self, a: usize, function: bool) -> Option<Rhs> {
         self.skip_hspace();
         if self.peek() != Some(b'=') {
             self.diag(Severity::Error, a, "expected `=` in `#let`");
             return None;
         }
         self.pos += 1;
-        let Some(value) = self.rhs(false) else {
+        let value = if function {
+            self.function_body(false)
+        } else {
+            self.rhs(false)
+        };
+        let Some(value) = value else {
             self.diag(Severity::Error, a, "expected a value in `#let`");
             return None;
         };
-        Some(match params {
-            Some(params) => Expr::Function {
-                name: name.into(),
-                params,
-                body: value.into(),
-            },
-            None => Expr::Let {
-                name: name.into(),
-                value,
-            },
-        })
+        Some(value)
     }
 
     fn parse_set(&mut self, a: usize) -> Option<Expr> {
@@ -1881,16 +2096,13 @@ impl<'a> P<'a> {
             self.parse_set(a)?
         } else if !name.contains('.') && self.bytes[self.pos..].starts_with(b"=>") {
             self.pos += 2;
-            let Some(body) = self.rhs(false) else {
+            let Some(body) = self.function_body(false) else {
                 self.diag(Severity::Error, a, "expected a transform body after `=>`");
                 return None;
             };
             Expr::Function {
                 name: String::new(),
-                params: vec![Arg {
-                    name: None,
-                    value: Value::Str(name.into()),
-                }],
+                params: vec![Param::Pos(Pattern::Bind(name.into()))],
                 body: body.into(),
             }
         } else if name.ends_with(".with") && self.peek() == Some(b'(') {
@@ -1956,17 +2168,22 @@ impl<'a> P<'a> {
 
     /// Calls, function parameters and parenthesized values share the same
     /// comma syntax. A trailing comma distinguishes `(x,)` from `(x)`.
-    fn args(&mut self, kind: Args) -> (Vec<Arg>, bool) {
+    fn args(&mut self, kind: Args) -> (Vec<Arg>, bool, bool) {
         let open = self.pos;
         self.pos += 1;
         if self.depth >= MAX_DEPTH {
             self.diag(Severity::Error, open, "arguments nested too deeply");
             self.skip_balanced(b'(', b')');
-            return (Vec::new(), false);
+            return (Vec::new(), false, false);
         }
         self.depth += 1;
         let mut args = Vec::new();
         let mut trailing = false;
+        self.skip_ws();
+        let colon = kind == Args::Group && self.peek() == Some(b':');
+        if colon {
+            self.pos += 1;
+        }
         loop {
             self.skip_ws();
             match self.peek() {
@@ -1986,25 +2203,11 @@ impl<'a> P<'a> {
             match arg {
                 Some(arg) if matches!(self.peek(), Some(b',' | b')')) => args.push(arg),
                 _ => {
-                    if self.bytes[self.pos..].starts_with(b"=>") {
-                        self.diag(
-                            Severity::NotImplemented,
-                            start,
-                            "only single-parameter closures in call arguments are supported",
-                        );
-                    } else if kind == Args::Group && self.bytes[start..].starts_with(b"..") {
-                        self.diag(
-                            Severity::NotImplemented,
-                            start,
-                            "spreads in collections are not implemented",
-                        );
-                    } else {
-                        self.diag(
-                            Severity::Error,
-                            start,
-                            "expected an argument followed by `,` or `)`",
-                        );
-                    }
+                    self.diag(
+                        Severity::Error,
+                        start,
+                        "expected an argument followed by `,` or `)`",
+                    );
                     self.recover_until(b",)]};");
                 }
             }
@@ -2014,23 +2217,20 @@ impl<'a> P<'a> {
             }
         }
         self.depth -= 1;
-        (args, trailing)
+        (args, trailing, colon)
     }
 
     fn arg(&mut self, kind: Args) -> Option<Arg> {
         let start = self.pos;
         let mut name = None;
         if self.bytes[start..].starts_with(b"..") {
-            if kind == Args::Group {
-                return None;
-            }
             self.pos += 2;
             self.skip_ws();
             name = Some("..".into());
-            if kind == Args::Params {
+            if kind == Args::Group && matches!(self.peek(), Some(b',' | b')')) {
                 return Some(Arg {
                     name,
-                    value: Value::Str(self.ident()?.into()),
+                    value: rhs_value(Rhs::Var("_".into())),
                 });
             }
         } else if let Some(n) = self.ident() {
@@ -2038,27 +2238,21 @@ impl<'a> P<'a> {
             if self.peek() == Some(b':') {
                 self.pos += 1;
                 name = Some(n.into());
-            } else if kind == Args::Params {
-                return Some(Arg {
-                    name: None,
-                    value: Value::Str(n.into()),
-                });
             } else {
                 self.pos = start;
             }
-        } else if kind == Args::Params {
-            return None;
         }
+        let before = self.returns;
         let mut value = self.rhs(true)?;
-        if kind == Args::Call && self.bytes[self.pos..].starts_with(b"=>") {
-            let Rhs::Var(param) = value else { return None };
-            if param.contains('.') {
-                return None;
-            }
-            self.pos += 2;
-            value = Rhs::Lambda {
-                param,
-                body: self.rhs(true)?.into(),
+        if kind == Args::Group
+            && name.is_some()
+            && self.returns != before
+            && !matches!(value, Rhs::Flow { .. })
+        {
+            // A default can exit the defining function, not the callee.
+            value = Rhs::Flow {
+                nodes: vec![Node::Expr(rhs_expr(value))],
+                markup: false,
             };
         }
         Some(Arg {
@@ -2245,8 +2439,9 @@ impl<'a> P<'a> {
             "%" => Value::Percent(v / 100.0),
             "pt" => Value::Length(Length::Pt(v)),
             "em" => Value::Length(Length::Em(v)),
-            "mm" => Value::Length(Length::Pt(v * 2.83465)),
-            "cm" => Value::Length(Length::Pt(v * 28.3465)),
+            // Keep the full scale for comparisons after to-absolute().
+            "mm" => Value::Length(Length::Pt(v * (72.0 / 25.4))),
+            "cm" => Value::Length(Length::Pt(v * 10.0 * (72.0 / 25.4))),
             "in" => Value::Length(Length::Pt(v * 72.0)),
             "fr" => Value::Fraction(v),
             "deg" => Value::Angle(v.to_radians()),
@@ -2529,12 +2724,18 @@ mod tests {
         assert_eq!(d[0].severity, Severity::Error);
         assert!(d[0].message.contains("colon"));
         assert_eq!(n[1], t(" outside: ok"));
-        for src in ["- a\n  3. $x$", "/ T: $x$"] {
+        for src in ["- a\n  3. $hat(x)$", "/ T: $hat(x)$"] {
+            assert!(parse(src).1.is_empty());
+        }
+        for src in [
+            "- a\n  3. $hat(x, size: #120%)$",
+            "/ T: $hat(x, size: #120%)$",
+        ] {
             let (_, d) = parse(src);
             assert_eq!(d.len(), 1, "{d:?}");
             assert_eq!(d[0].severity, Severity::NotImplemented);
             let span = d[0].span.unwrap();
-            assert_eq!(&src[span.start..span.end], "$x$");
+            assert_eq!(&src[span.start..span.end], "$hat(x, size: #120%)$");
         }
         let deep = format!("{}end", "3. / T: ".repeat(100));
         assert!(parse(&deep)
@@ -2544,23 +2745,20 @@ mod tests {
     }
 
     #[test]
-    fn english_smart_quotes() {
+    fn smart_quotes_are_distinct_from_literal_text() {
         assert_eq!(
-            nodes(r#""Work" and 'don't' aren't 5'6"."#),
-            vec![t("“Work” and ‘don’t’ aren’t 5′6″.")]
-        );
-        assert_eq!(nodes(r#""He said 'go'...""#), vec![t("“He said ‘go’…”")]);
-        assert_eq!(
-            nodes(r#""*Work*""#),
-            vec![t("“"), Node::Strong(vec![t("Work")]), t("”")]
-        );
-        assert_eq!(
-            nodes(r#"*"Work"---now...*"#),
-            vec![Node::Strong(vec![t("“Work”—now…")])]
-        );
-        assert_eq!(
-            nodes("\"unclosed\n\n\"Next\""),
-            vec![t("“unclosed"), Node::Parbreak, t("“Next”")]
+            nodes(r#"“a” \"\'\u{22} *"Work"---now...* don't"#),
+            vec![
+                t("“a” \"'\" "),
+                Node::Strong(vec![Node::Quoted {
+                    text: "\"Work\"—now…".into(),
+                    marks: vec![0, 5],
+                }]),
+                Node::Quoted {
+                    text: " don't".into(),
+                    marks: vec![4],
+                },
+            ]
         );
     }
 
@@ -2584,9 +2782,10 @@ mod tests {
         );
         assert_eq!(
             nodes(r#"#["x"~--...]"#),
-            vec![Node::Expr(Expr::Lit(Value::Content(vec![t(
-                "“x”\u{a0}–…"
-            )])))]
+            vec![Node::Expr(Expr::Lit(Value::Content(vec![Node::Quoted {
+                text: "\"x\"\u{a0}–…".into(),
+                marks: vec![0, 2],
+            }])))]
         );
     }
 
@@ -2684,7 +2883,7 @@ mod tests {
                     },
                     Arg {
                         name: Some("margin".into()),
-                        value: Value::Length(Length::Pt(2.0 * 28.3465)),
+                        value: Value::Length(Length::Pt(20.0 * (72.0 / 25.4))),
                     },
                 ],
             })]
@@ -2811,7 +3010,10 @@ mod tests {
             args[0].value,
             Value::Dict(vec![
                 ("x".into(), Value::Length(Length::Pt(72.0))),
-                ("top".into(), Value::Length(Length::Pt(2.0 * 28.3465))),
+                (
+                    "top".into(),
+                    Value::Length(Length::Pt(20.0 * (72.0 / 25.4)))
+                ),
             ])
         );
     }
@@ -3070,18 +3272,9 @@ mod tests {
         assert_eq!(
             params,
             &[
-                Arg {
-                    name: None,
-                    value: Value::Str("body".into())
-                },
-                Arg {
-                    name: Some("size".into()),
-                    value: Value::Length(Length::Pt(11.0))
-                },
-                Arg {
-                    name: Some("..".into()),
-                    value: Value::Str("opts".into())
-                },
+                Param::Pos(Pattern::Bind("body".into())),
+                Param::Named("size".into(), Value::Length(Length::Pt(11.0))),
+                Param::Pos(Pattern::Sink("opts".into())),
             ]
         );
         let Rhs::Code(code) = &**body else {
@@ -3134,7 +3327,7 @@ mod tests {
             panic!()
         };
         assert!(name.is_empty());
-        assert_eq!(params[0].value, Value::Str("it".into()));
+        assert_eq!(params[0], Param::Pos(Pattern::Bind("it".into())));
         let Rhs::Call { name, args } = &**body else {
             panic!()
         };
@@ -3182,16 +3375,28 @@ mod tests {
         let Value::Expr(f) = &args[0].value else {
             panic!()
         };
-        let Rhs::Lambda { param, body } = &**f else {
+        let Rhs::Lambda { params, body } = &**f else {
             panic!()
         };
-        assert_eq!(param, "x");
+        assert_eq!(params, &[Param::Pos(Pattern::Bind("x".into()))]);
         let Rhs::Condition(c) = &**body else { panic!() };
         assert_eq!(c.lhs, Rhs::Var("x".into()));
         assert_eq!(c.op, CmpOp::Ne);
         assert_eq!(c.rhs, Rhs::Lit(Value::None));
         assert!(matches!(&n[1], Node::Expr(Expr::Lit(Value::Expr(v))) if **v == *value));
         assert_eq!(n[2], t("."));
+
+        // The receiver's type (and therefore the available fields) is only
+        // known at evaluation time. Don't treat the suffix as literal text.
+        let (n, d) = parse("#items.filter(x => x).field");
+        assert!(d.is_empty(), "{d:?}");
+        let [Node::Expr(Expr::Lit(Value::Expr(rhs)))] = n.as_slice() else {
+            panic!("{n:?}");
+        };
+        assert!(
+            matches!(&**rhs, Rhs::Field { receiver, name } if name == "field"
+            && matches!(&**receiver, Rhs::Call { name, .. } if name == "items.filter"))
+        );
     }
 
     #[test]
@@ -3267,25 +3472,62 @@ mod tests {
     }
 
     #[test]
-    fn not_implemented() {
-        let (n, d) = parse("$x^2$");
-        assert!(n.is_empty());
+    fn math_boundaries_and_recovery() {
+        let (n, d) = parse("first $x^2$\n$\n (alpha + y) / 2\n$ end");
+        assert!(d.is_empty(), "{d:?}");
+        let equations: Vec<_> = n
+            .iter()
+            .filter_map(|node| match node {
+                Node::Expr(Expr::Equation(eq)) => Some(eq.display),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(equations, [false, true]);
+        for source in [
+            "$a_$",
+            "$x^^2$",
+            "$frac(a)$",
+            "$x/$",
+            "$a/b/c$",
+            "$x+unknown(a)$",
+            "$#x$",
+            "$ x & = y $",
+            "$x",
+        ] {
+            assert!(!parse(source).1.is_empty(), "{source}");
+        }
+        let deep = format!("${}x{}$", "(".repeat(1000), ")".repeat(1000));
+        assert!(parse(&deep).1[0].message.contains("deeply"));
+        let (n, d) = parse("$ mat(1,\n 2; 3) $ after");
         assert_eq!(d.len(), 1);
-        assert_eq!(d[0].severity, Severity::NotImplemented);
+        assert_eq!(n, [t(" after")]);
+    }
 
+    #[test]
+    fn context_preserves_markup_suffix_and_rejects_missing_or_deep_operands() {
+        assert!(matches!(nodes("#context text.size + 2pt").as_slice(),
+            [Node::Expr(Expr::Context(body)), Node::Text(t)] if t == " + 2pt"
+                && matches!(body.as_slice(), [Node::Expr(Expr::Var {name})] if name == "text.size")));
+        assert!(!parse("#context").1.is_empty());
+        let deep = format!("#{}text.size", "context ".repeat(1000));
+        assert!(parse(&deep).1[0].message.contains("deeply"));
+    }
+
+    #[test]
+    fn not_implemented() {
         for (src, what) in [
-            ("#context text.size", "context"),
             ("#while true {}", "while"),
-            ("#if true in items [yes] else [no]", "membership"),
             ("<lbl>", "labels"),
             ("@lbl", "references"),
-            ("#items.filter(x => x).field", "field after a call"),
             ("#show heading.where(level: n): upper", "dynamic selector"),
             (
                 "#show heading.where(level: 2, other: true): upper",
                 "multiple filters",
             ),
-            ("$dash.em + 1$", "compound math"),
+            (
+                "$cancel(x, background: #true) + 1$",
+                "unsupported math option",
+            ),
         ] {
             let (n, d) = parse(src);
             assert!(n.is_empty(), "{src}: {n:?}");
@@ -3312,10 +3554,14 @@ mod tests {
         }
         for src in [
             "#f(x => )",
-            "#f((x,y) => x)",
+            "#f((x, 3) => x)",
+            "#f((..x, ..y) => x)",
+            "#let (a, ..x, ..y) = (1, 2)",
             "#if a and or b [yes]",
             "#{a and}",
             "#{a ==}",
+            "#let f() = { return 1 + }",
+            "#let f() = { return if true }",
         ] {
             assert!(!parse(src).1.is_empty(), "{src}");
         }
@@ -3325,7 +3571,9 @@ mod tests {
         for deep in [
             lists,
             format!("#f(){}", ".g()".repeat(2000)),
+            format!("#let f = {}x", "x => ".repeat(2000)),
             format!("#if {}x [yes]", "x or ".repeat(2000)),
+            format!("#let f() = {}1", "return ".repeat(2000)),
         ] {
             assert!(parse(&deep)
                 .1

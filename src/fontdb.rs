@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::{env, fs, thread};
 
+pub(crate) mod math;
 mod smallcaps;
+pub(crate) mod spacing;
 
 // ---------- big-endian readers (shared with pdf.rs) ----------
 
@@ -532,7 +534,7 @@ fn classify_path(path: &Path, out: &mut Vec<FaceEntry>) {
 
 // ---------- disk cache ----------
 
-fn cache_file() -> Option<PathBuf> {
+pub(crate) fn cache_file() -> Option<PathBuf> {
     let base = env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| Path::new(&h).join(".cache")))?;
@@ -875,6 +877,14 @@ pub struct FaceMetrics {
     pub ascent: i16,         // hhea ascent, font units
     pub descent: i16,        // hhea descent, font units (negative)
     cap_height: Option<i16>, // OS/2 sCapHeight, font units
+    pub typo_ascent: i16,
+    pub typo_descent: i16,
+    pub x_height: i16,
+    /// (position above baseline, thickness), in font units.
+    pub underline: [i16; 2],
+    pub strike: [i16; 2],
+    /// OS/2 [height, vertical offset] for subscripts and superscripts.
+    pub scripts: [[i16; 2]; 2],
     pub bbox: [i16; 4],
     pub italic_angle: i32, // post.italicAngle, 16.16 fixed
     widths: Vec<u16>,      // hmtx advances, numGlyphs entries
@@ -885,7 +895,7 @@ pub struct FaceMetrics {
     ascii_gid: [u16; 128],
     cmap4: Option<Vec<u8>>,
     cmap12: Option<Vec<u8>>,
-    small_caps: Option<Box<[u16]>>, // original GID -> smcp GID, only on request
+    substitutions: Option<Box<[u16]>>, // original GID -> styled GID, only on request
 }
 
 impl FaceMetrics {
@@ -905,7 +915,7 @@ impl FaceMetrics {
 
     fn lookup(&self, cp: u32) -> u32 {
         let gid = self.cmap_glyph(cp);
-        match &self.small_caps {
+        match &self.substitutions {
             Some(map) => map[gid as usize] as u32,
             None => gid,
         }
@@ -975,6 +985,11 @@ impl FaceMetrics {
     /// base-14 tables; a missing '?' falls back to .notdef, then 500.
     pub fn char_width(&self, c: char) -> f64 {
         self.advance_units(c) as f64 * 1000.0 / self.upm.max(1) as f64
+    }
+
+    /// Advance of an already resolved glyph (including unencoded math parts).
+    pub(crate) fn glyph_width(&self, gid: u16) -> f64 {
+        f64::from(self.widths[usize::from(gid)]) * 1000. / f64::from(self.upm)
     }
 
     pub(crate) fn str_width(&self, size: f64, s: &str) -> f64 {
@@ -1109,9 +1124,8 @@ fn metrics_from_slice(d: &[u8], base: usize) -> Option<FaceMetrics> {
     for g in 0..num_g {
         widths.push(u16be(hmtx, 4 * g.min(num_h - 1))?);
     }
-    let italic_angle = table(&d, base, b"post")
-        .and_then(|t| i32be(t, 4))
-        .unwrap_or(0);
+    let post = table(d, base, b"post").unwrap_or_default();
+    let italic_angle = i32be(post, 4).unwrap_or(0);
 
     // Pick the best cmap subtable of each format we support.
     let (mut c4, mut c12, mut s4, mut s12) = (None, None, 0, 0);
@@ -1147,14 +1161,32 @@ fn metrics_from_slice(d: &[u8], base: usize) -> Option<FaceMetrics> {
             }
         }
     }
+    let os2 = table(d, base, b"OS/2").unwrap_or_default();
+    let version = u16be(os2, 0).unwrap_or_default();
+    let height = |offset| i16be(os2, offset).filter(|&h| version >= 2 && h > 0);
+    let ascent = i16be(hhea, 4)?;
+    let descent = i16be(hhea, 6)?;
+    let typo_ascent = i16be(os2, 68).filter(|&n| n > 0).unwrap_or(ascent);
+    let underline_width = i16be(post, 10).filter(|&n| n > 0);
+    let strike_width = i16be(os2, 26).filter(|&n| n > 0);
+    let fallback = (0.06 * upm as f64).round() as i16;
     let mut face = FaceMetrics {
         upm,
-        ascent: i16be(hhea, 4)?,
-        descent: i16be(hhea, 6)?,
-        cap_height: table(d, base, b"OS/2")
-            .filter(|t| u16be(t, 0).is_some_and(|v| v >= 2))
-            .and_then(|t| i16be(t, 88))
-            .filter(|&h| h > 0),
+        ascent,
+        descent,
+        cap_height: height(88),
+        typo_ascent,
+        typo_descent: i16be(os2, 70).filter(|&n| n < 0).unwrap_or(descent),
+        x_height: height(86).unwrap_or(typo_ascent),
+        underline: [
+            i16be(post, 8).unwrap_or(-((upm / 5) as i16)),
+            underline_width.or(strike_width).unwrap_or(fallback),
+        ],
+        strike: [
+            i16be(os2, 28).unwrap_or((upm / 4) as i16),
+            strike_width.or(underline_width).unwrap_or(fallback),
+        ],
+        scripts: [12, 20].map(|i| [i16be(os2, i).unwrap_or(0), i16be(os2, i + 4).unwrap_or(0)]),
         bbox,
         italic_angle,
         widths,
@@ -1162,7 +1194,7 @@ fn metrics_from_slice(d: &[u8], base: usize) -> Option<FaceMetrics> {
         ascii_gid: [0; 128],
         cmap4: c4,
         cmap12: c12,
-        small_caps: None,
+        substitutions: None,
     };
     face.cache_ascii();
     Some(face)
@@ -1393,6 +1425,34 @@ mod tests {
             assert_eq!(load_metrics(&p, 0).unwrap().cap_height(), expected);
         }
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn decoration_metrics_use_typographic_edges_and_signed_line_positions() {
+        use crate::font::DbMetrics;
+        use crate::ir::FontMetrics;
+        let mut tables = synth_tables("Test", "Regular", "Test-Regular", 400, false, false);
+        let os2 = &mut tables.iter_mut().find(|t| t.0 == b"OS/2").unwrap().1;
+        os2.resize(96, 0);
+        for (i, n) in [
+            (0, 2i16),
+            (26, 38),
+            (28, 253),
+            (68, 843),
+            (70, -182),
+            (86, 511),
+        ] {
+            os2[i..i + 2].copy_from_slice(&n.to_be_bytes());
+        }
+        let post = &mut tables.iter_mut().find(|t| t.0 == b"post").unwrap().1;
+        post[8..10].copy_from_slice(&(-99i16).to_be_bytes());
+        post[10..12].copy_from_slice(&47i16.to_be_bytes());
+        let mut db = DbMetrics::new(&[]);
+        db.ext.push(metrics_from_slice(&synth_ttf(&tables), 0));
+        let m = db.decoration_metrics(FontId::Ext(0));
+        assert_eq!([m.ascender, m.descender, m.x_height], [0.843, 0.182, 0.511]);
+        assert_eq!(m.underline, [0.099, 0.047]);
+        assert_eq!(m.strike, [-0.253, 0.038]);
     }
 
     #[test]

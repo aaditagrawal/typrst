@@ -3,16 +3,20 @@
 
     cargo build --release
     python3 -m pip install pymupdf  # dev only
-    export TYPRST_FONT_PATHS="$PWD/newcm:$PWD/libertinus:$PWD/inter:$PWD/ptsans"
+    export TYPRST_FONT_PATHS="$PWD/newcm:$PWD/libertinus:$PWD/inter:$PWD/ptsans:$PWD/math"
     python3 scripts/check-cvs.py [--work target/cvs] [--compat] [basic-resume ...]
     python3 scripts/check-cvs.py --manifest scripts/documents.tsv [--compat]
     python3 scripts/check-cvs.py --recent 10 > target/recent.tsv
     python3 scripts/check-cvs.py --manifest target/recent.tsv
     python3 scripts/check-cvs.py --examples path/to/typst-checkout [--compat]
 
+    cargo paged --locked
+    export TYPRST="target/$(rustc --print host-tuple)/paged/typrst"
+    python3 scripts/check-cvs.py --in-process
+
 Use Typst 0.15.1 on PATH (or set TYPST) and target/release/typrst (or set
-TYPRST). Supply New Computer Modern, Libertinus Serif, static Inter and PT Sans
-for native builds; the same paths go to Typst. The default scripts/cvs.tsv
+TYPRST). Supply New Computer Modern, New CM Math Book, Libertinus Serif, static
+Inter and PT Sans for native builds. The same paths go to Typst. The default scripts/cvs.tsv
 reuses --work/<name>. Explicit manifests use --work/<name>-<version>.
 Missing starters are initialized with typst init. Omit names to run all.
 
@@ -21,6 +25,12 @@ the most recently updated release per template, excluding versions already
 in scripts/cvs.tsv or scripts/documents.tsv. Use --index for a saved snapshot.
 --examples reads fenced examples from a checkout of github.com/typst/typst.
 Examples that need external assets or a newer Typst may fail in the reference.
+
+--in-process enables --compat but removes the worker and disables the Typst
+executable for the candidate only. Paged builds use Typst libraries and are
+reported separately from both independent native builds and external fallback.
+For paged builds also check that the PDF is byte-identical or has the same
+pixels at 72 dpi (downsampled for pages larger than 4096 pt).
 
 Match means NFKC text with collapsed whitespace, page count and sizes
 (0.1 pt), per-page link targets including duplicates, outline, title, author,
@@ -32,6 +42,7 @@ Exit 1 on failures or differences.
 """
 import argparse
 from collections import Counter
+import filecmp
 import json
 import os
 from pathlib import Path
@@ -165,10 +176,26 @@ def inspect(path):
                                              ("title", "author", "subject", "keywords")})
 
 
-def run(*cmd):
+def same_render(ref, out):
+    import pymupdf
+
+    if filecmp.cmp(ref, out, shallow=False):
+        return True
+    with pymupdf.open(ref) as expected, pymupdf.open(out) as actual:
+        if len(expected) != len(actual):
+            return False
+        for a, b in zip(expected, actual):
+            scale = 4096 / max(4096, a.rect.width, a.rect.height, b.rect.width, b.rect.height)
+            matrix = pymupdf.Matrix(scale, scale)
+            if a.get_pixmap(matrix=matrix).digest != b.get_pixmap(matrix=matrix).digest:
+                return False
+    return True
+
+
+def run(*cmd, env=None):
     start = time.perf_counter()
     with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                          text=True, errors="replace", start_new_session=True) as proc:
+                          text=True, errors="replace", start_new_session=True, env=env) as proc:
         try:
             _, stderr = proc.communicate(timeout=60)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
@@ -191,6 +218,7 @@ def main():
     )
     parser.add_argument("--work", type=Path, default=Path("target/cvs"))
     parser.add_argument("--compat", action="store_true", help="allow Typst fallback")
+    parser.add_argument("--in-process", action="store_true", help="allow paged but forbid external fallback")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--manifest", type=Path, help="compare starters from this TSV")
     source.add_argument("--recent", type=int, metavar="N", help="list N new templates as TSV")
@@ -200,8 +228,8 @@ def main():
     args = parser.parse_args()
     try:
         if args.recent is not None:
-            if args.recent <= 0 or args.names or args.compat:
-                parser.error("--recent requires a positive count and no names or --compat")
+            if args.recent <= 0 or args.names or args.compat or args.in_process:
+                parser.error("--recent requires a positive count and no names or build options")
             pinned = {(n, v) for path in (CVS, DOCUMENTS) for n, (v, _) in manifest(path).items()}
             with args.index.open("rb") if args.index else urlopen(INDEX, timeout=30) as stream:
                 index = json.loads(stream.read(16 * 1024 * 1024))
@@ -227,10 +255,14 @@ def main():
     typrst = os.getenv("TYPRST", "target/release/typrst")
     paths = os.getenv("TYPRST_FONT_PATHS", "").split(os.pathsep)
     fonts = [part for path in paths if path for part in ("--font-path", path)]
-    compat = ["--compat"] if args.compat else []
+    compat = ["--compat"] if args.compat or args.in_process else []
+    candidate = os.environ.copy()
+    if args.in_process:
+        candidate.pop("TYPRST_COMPAT_SOCKET", None)
+        candidate["TYPST"] = os.devnull
     args.work.mkdir(parents=True, exist_ok=True)
     noun = "documents" if args.manifest or args.examples else "CVs"
-    rows = {"native": [], "fallback": []}
+    rows = {"native": [], "paged": [], "fallback": []}
     failures = Counter()
     print(f"{'template':26} {'engine':10} {'typst':>8} {'typrst':>8}  links  differences")
     with tempfile.TemporaryDirectory(dir=args.work) as tmp:
@@ -256,17 +288,23 @@ def main():
                 ref_ms, _ = run(typst, "compile", *fonts, src, ref)
                 expected = inspect(ref)
                 stage = "build"
-                ms, stderr = run(typrst, "build", src, "-o", out, *compat)
+                ms, stderr = run(typrst, "build", src, "-o", out, *compat, env=candidate)
                 actual = inspect(out)
+                engine = "native"
+                for line in stderr.splitlines():
+                    if line.startswith("compat: using "):
+                        engine = "paged" if line.startswith("compat: using paged ") else "fallback"
+                        break
+                render_diff = engine == "paged" and not same_render(ref, out)
             except Exception as e:  # MuPDF can raise several unrelated exceptions on malformed PDFs.
                 failures[stage] += 1
                 print(f"{name:26} {stage} failed: {e}", flush=True)
                 continue
-            fallback = any(line.startswith("compat: using ") for line in stderr.splitlines())
-            engine = "fallback" if fallback else "native"
             diffs = [k for k in expected if k not in ("rules", "wraps") and expected[k] != actual[k]]
             if not rules_match(expected["rules"], actual["rules"]):
                 diffs.append("rules")
+            if render_diff:
+                diffs.append("pixels")
             note = "soft hyphens only" if expected["wraps"] != actual["wraps"] else "-"
             ref_links, links = (sum(doc["links"].values()) for doc in (expected, actual))
             rows[engine].append((ref_ms, ms, ref_links, links, diffs))
@@ -287,7 +325,9 @@ def main():
         print(f"{engine}: {len(results)} built, {matched} matched; links={sum(ref_links)}/{sum(links)}; "
               f"differing {noun}: {dict(counts) or 'none'}; "
               f"median ms: typst={median(refs):.1f} typrst={median(times):.1f}")
-    return matches != len(names)
+    print(f"Typst-assisted builds: {len(rows['paged']) + len(rows['fallback'])} "
+          f"({len(rows['paged'])} linked, {len(rows['fallback'])} external)")
+    return matches != len(names) or (args.in_process and bool(rows["fallback"]))
 
 
 if __name__ == "__main__":

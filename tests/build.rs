@@ -30,6 +30,447 @@ impl Drop for Project {
 }
 
 #[test]
+fn native_shapes_fold_scoped_styles_and_paint_in_local_coordinates() {
+    let project = Project::new(
+        "shapes",
+        r#"
+#set page(width: 160pt, height: 180pt, margin: 10pt)
+#set block(spacing: 0pt)
+#set rect(width: 40% + 14pt, height: 30pt, fill: red, stroke: 2pt + blue)
+#rect(stroke: green)[#place(right + bottom, square(size: 8pt, fill: black))]
+#[#set rect(fill: none)
+  #rect(radius: 6pt)]
+#rect()
+#box(width: 1fr, height: 16pt, inset: 2pt, fill: yellow)[#link("https://example.org")[A]]#box(width: 20pt, height: 16pt, fill: blue)
+#line(end: (40pt, 10pt), stroke: (paint: red, thickness: 2pt, cap: "round", dash: (3pt, 4pt)))
+#ellipse(width: 40pt, height: 20pt, fill: gradient.linear(red, blue))
+"#,
+    );
+    let output = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    let paths: Vec<_> = svg.lines().filter(|s| s.starts_with("<path ")).collect();
+    assert_eq!(paths.len(), 8, "{paths:?}");
+    assert!(paths[0].contains("M10 10 L80 10 L80 40 L10 40"));
+    assert!(paths[0].contains("fill=\"#ff4136\" stroke=\"#2ecc40\" stroke-width=\"2\""));
+    // The nested square aligns against the rect's 5pt inset, not the page.
+    assert!(paths[1].contains("M67 27 L75 27 L75 35 L67 35"));
+    assert!(paths[2].contains("M15 40 L75 40 C"));
+    assert!(paths[2].contains("fill=\"none\" stroke=\"#0074d9\""));
+    assert!(paths[3].contains("fill=\"#ff4136\" stroke=\"#0074d9\""));
+    // A fractional box gets the remainder and uses its body's first baseline.
+    assert!(paths[4].contains("M10 106.76 L130 106.76"));
+    assert!(paths[5].contains("M130 100 L150 100"));
+    assert!(paths[6].contains("M10 122.76 L50 132.76"));
+    assert!(paths[6].contains("stroke-linecap=\"round\" stroke-dasharray=\"3 4\""));
+    assert_eq!(paths[7].matches(" C").count(), 4);
+    assert!(paths[7].contains("fill=\"url(#g1)\""));
+    assert!(svg.contains("<stop offset=\"0\" stop-color=\"#ff4136\""));
+    assert!(svg.contains("<stop offset=\"1\" stop-color=\"#0074d9\""));
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&pdf);
+    for expected in [
+        "/URI (https://example.org)",
+        "/ShadingType 2",
+        "/FunctionType 0",
+    ] {
+        assert!(pdf.contains(expected), "{expected}");
+    }
+}
+
+#[test]
+fn native_shapes_keep_cmyk_inks_in_pdf_and_preview_them_in_svg() {
+    let project = Project::new(
+        "shape-cmyk",
+        r#"
+#set page(width: 160pt, height: 120pt, margin: 10pt)
+#set block(spacing: 0pt)
+#square(fill: cmyk(0%, 100%, 0%, 0%), stroke: color.cmyk(30%, 50%, 70%, 20%))
+#let ramp = gradient.linear(space: cmyk, angle: 90deg,
+  (cmyk(0%, 0%, 0%, 0%), 0%), (cmyk(0%, 0%, 0%, 100%), 100%))
+#rect(width: 100%, fill: ramp, stroke: gradient.linear(red, blue))
+"#,
+    );
+    let output = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&pdf);
+    for expected in [
+        "0 1 0 0 k\n0.3019608 0.5019608 0.7019608 0.2 K",
+        "/Pattern cs /G0 scn\n/Pattern CS /G1 SCN",
+        "/ColorSpace /DeviceCMYK /Coords [80 80 80 50 ",
+        "/FunctionType 2 /Domain [0 1] /C0 [0 0 0 0 ] /C1 [0 0 0 1 ] /N 1",
+        "/ColorSpace /DeviceRGB",
+        "/FunctionType 0",
+    ] {
+        assert!(pdf.contains(expected), "{expected}");
+    }
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    assert!(svg.contains("fill=\"#ec008c\""));
+    assert!(svg.contains("fill=\"url(#g1)\" stroke=\"url(#g2)\""));
+    // 50% K is neither transparent nor the midpoint of the two sRGB colors.
+    assert!(svg.contains("offset=\"0.5\" stop-color=\"#929497\""));
+    assert!(svg.contains("offset=\"1\" stop-color=\"#231f20\""));
+}
+
+#[test]
+fn repeat_distributes_only_the_gaps_that_fit_in_the_frame() {
+    let project = Project::new(
+        "repeat",
+        r#"#set page(width: 60pt, margin: 10pt)
+#let tile = rect(width: 8pt, height: 4pt, fill: red)
+#set repeat(gap: 2pt)
+#box(width: 1fr, repeat(tile))
+
+#repeat(justify: false, tile)
+#box(width: 7pt, repeat(tile))
+#repeat[]"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    let starts: Vec<_> = svg
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("<path d=\"M")?
+                .split_once(' ')
+                .map(|p| p.0)
+        })
+        .collect();
+    assert_eq!(
+        starts,
+        ["10", "20.67", "31.33", "42", "10", "20", "30", "40"]
+    );
+}
+
+#[test]
+#[ignore = "requires Libertinus Serif regular and bold in TYPRST_FONT_PATHS"]
+fn fractional_leaders_follow_kerned_text_and_keep_date_columns_aligned() {
+    let project = Project::new(
+        "leaders",
+        r#"#set text(font: "Libertinus Serif")
+#let row(title, date, note: []) = block({
+  if type(date) == datetime { date = date.display() }
+  strong(title) + h(0.5em) + box(width: 1fr, repeat[·]) + h(0.5em) + date
+  if note != [] { [extra] }
+})
+#row([Sun Yat-Sen University], datetime(year: 2023, month: 9, day: 1))
+#row([Software Development Intern], "2023-09-01")"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    assert!(!svg.contains("extra"));
+    let mut rows = svg.split(">2023-09-01</text>");
+    // These two title widths exercise both kerning and the ft ligature.
+    for expected in ["190.61", "223.33"] {
+        let row = rows.next().unwrap();
+        let start = row
+            .lines()
+            .find(|line| line.ends_with(">·</text>"))
+            .unwrap();
+        assert!(start.contains(&format!("x=\"{expected}\"")), "{start}");
+        assert!(row.lines().last().unwrap().contains("x=\"476.05\""));
+    }
+    assert!(rows.next().is_some());
+}
+
+fn matrix_values(values: &str) -> [f64; 6] {
+    values
+        .split_whitespace()
+        .map(|v| v.parse().unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap()
+}
+
+#[test]
+fn native_transforms_reflow_bounds_and_preserve_the_move_footprint() {
+    let project = Project::new(
+        "transform-bounds",
+        r#"
+#set page(width: 120pt, height: 140pt, margin: 10pt)
+#set block(spacing: 0pt)
+#let rect = rect.with(width: 20pt, height: 10pt)
+#let tile = rect(fill: red)
+#rotate(2 * 45deg, reflow: true, tile)
+#scale(x: -50%, y: 200%, reflow: true, tile)
+#skew(ax: 45deg, ay: -45deg, reflow: true, tile)
+#move(dx: 10%, dy: 25%, tile)
+#tile
+"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    let matrices: Vec<_> = svg
+        .lines()
+        .filter_map(|s| s.strip_prefix("<g transform=\"matrix("))
+        .map(|s| matrix_values(s.split_once(')').unwrap().0))
+        .collect();
+    // The transformed corners include the translation that brings negative
+    // extents back to the frame origin. Move percentages use the page region.
+    assert_eq!(matrices.len(), 4);
+    for (actual, expected) in matrices.iter().zip([
+        [0., 1., -1., 0., 30., 0.],
+        [-0.5, 0., 0., 2., 25., -30.],
+        [1., -1., 1., 1., -50., 30.],
+        [1., 0., 0., 1., 10., 30.],
+    ]) {
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 1e-8),
+            "{actual:?}"
+        );
+    }
+    assert!(svg.contains("</g>\n<path d=\"M10 90 L30 90"), "{svg}");
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&pdf);
+    assert!(pdf.contains("0 -1 1 0 -110 140 cm\n"));
+    assert_eq!(pdf.matches(" cm\n").count(), 4);
+}
+
+#[test]
+fn native_transforms_keep_origins_page_offsets_and_nested_pdf_resources() {
+    let project = Project::new(
+        "transform-groups",
+        r#"
+#set page(width: 120pt, height: 140pt, margin: 10pt)
+#set text(font: "Times")
+#set block(spacing: 0pt)
+#set rotate(90deg, origin: top + left)
+#let tile = rect(width: 20pt, height: 10pt, fill: red)
+#box(rotate(tile))#box(width: 4pt, height: 10pt, fill: blue) \
+#box(scale(x: 10pt, y: auto, origin: bottom + right, tile))#box(width: 4pt, height: 10pt, fill: blue)
+#pagebreak()
+#move(dx: 10pt, dy: 5pt, scale(200%, origin: top + left,
+  rect(width: 30pt, height: 10pt, fill: gradient.linear(red, blue), inset: 0pt)[#link("https://example.org")[X]]))
+End
+"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    // No reflow: the adjacent boxes still start 20pt from the margin.
+    assert!(svg.contains("matrix(0 1 -1 0 20 0)"));
+    assert!(svg.contains("matrix(0.5 0 0 0.5 15 18.575)"));
+    assert_eq!(svg.matches("</g>\n<path d=\"M30 ").count(), 2);
+    // SVG page 2 starts at y=150. PDF starts over in bottom-up page space.
+    assert!(svg.contains("matrix(2 0 0 2 -10 -160)"));
+    assert!(svg.contains("</g>\n</g>\n<text "));
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&pdf);
+    let (_, pattern) = pdf.split_once("/Matrix [").unwrap();
+    assert_eq!(
+        matrix_values(pattern.split_once(']').unwrap().0),
+        [2., 0., 0., 2., 0., -135.]
+    );
+    assert!(pdf.contains("/Rect [20 105.02 35.88 124.71 "));
+    assert!(pdf.contains("(X) Tj ET\nQ\nQ\nBT"));
+}
+
+#[test]
+fn native_transforms_wrap_in_the_pretransform_region() {
+    let project = Project::new(
+        "transform-wrap",
+        r#"
+#set page(width: 80pt, height: 180pt, margin: 10pt)
+#set text(font: "Courier", size: 10pt)
+#set block(spacing: 0pt)
+#scale(200%, reflow: true)[AA BB CC DD]
+#scale(50%, reflow: true)[AA BB CC DD]
+#rotate(90deg, reflow: true)[AA BB CC DD]
+"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    // The 66pt line only fits intact in the downscaled and rotated regions.
+    assert_eq!(svg.matches(">AA BB</text>").count(), 1, "{svg}");
+    assert_eq!(svg.matches(">CC DD</text>").count(), 1, "{svg}");
+    assert_eq!(svg.matches(">AA BB CC DD</text>").count(), 2, "{svg}");
+}
+
+#[test]
+fn native_transforms_diagnose_invalid_or_unsupported_frames() {
+    for (source, reason) in [
+        ("#move(reflow: true)[X]", "unsupported #move"),
+        ("#rotate(1deg, origin: 3pt)[X]", "unsupported #rotate"),
+        ("#scale(x: auto, y: auto)[X]", "unsupported #scale"),
+        ("#scale(0%)[X]", "singular"),
+        ("#skew(ax: 90deg)[X]", "undefined skew"),
+        ("#skew(ax: 45deg, ay: 45deg)[X]", "singular"),
+        ("#rotate(45deg)[A#pagebreak()B]", "page break"),
+    ] {
+        let project = Project::new("bad-transform", source);
+        let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+        assert!(!result.status.success(), "{source}");
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(err.contains(reason), "{err}");
+        assert!(!project.0.join("main.pdf").exists());
+        assert!(!project.0.join("out.svg").exists());
+    }
+}
+
+#[test]
+fn native_shapes_stay_inside_table_cells() {
+    let project = Project::new(
+        "table-shapes",
+        r#"
+#set page(width: 120pt, height: 90pt, margin: 10pt)
+#table(columns: (50pt, 50pt), stroke: none, inset: 2pt,
+  [A], box(width: 100%, rect(width: 100%, height: 10pt, fill: green)),
+  box(width: 100%, height: 8pt, fill: blue), [B])
+"#,
+    );
+    let output = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    assert!(svg.contains("M62 12 L108 12 L108 22 L62 22"), "{svg}");
+    assert!(svg.contains("M12 26 L58 26 L58 34 L12 34"), "{svg}");
+}
+
+#[test]
+fn native_curves_size_by_extrema_and_resolve_reused_segments() {
+    let project = Project::new(
+        "curve-size",
+        r#"
+#set page(width: 120pt, height: 180pt, margin: 10pt)
+#set block(spacing: 0pt)
+#set curve(stroke: (paint: blue, thickness: 2pt, join: "round"))
+#curve(curve.quad((30pt, 60pt), (60pt, 0pt)))
+#set polygon(stroke: red, fill: yellow)
+#polygon((0pt, 0pt), (75%, 0pt), (0pt, 20pt))
+#polygon.regular(vertices: 4, size: 20pt)
+#let step = curve.line((25%, -1em), relative: true)
+#set text(size: 10pt)
+#curve(curve.move((0pt, 20pt)), step, step,
+  curve.cubic(none, (10pt, 0pt), (20pt, 20pt), relative: true),
+  curve.cubic(auto, none, (90pt, 20pt)))
+"#,
+    );
+    let output = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    let paths: Vec<_> = svg.lines().filter(|s| s.starts_with("<path ")).collect();
+    assert_eq!(paths.len(), 4, "{paths:?}");
+    assert!(paths[0].contains("M10 10 C30 50 50 50 70 10"));
+    assert!(paths[0].contains("stroke-width=\"2\" stroke-linejoin=\"round\""));
+    // The quadratic is only 30pt high despite its control point being at 60pt.
+    assert!(paths[1].contains("M10 40 L85 40 L10 60 Z"));
+    assert!(paths[2].contains("M24.14 74.14 L10 74.14 L10 60 L24.14 60 L24.14 74.14 Z"));
+    assert!(paths[2].contains("fill=\"#ffdc00\" stroke=\"#ff4136\""));
+    assert!(paths[3].contains(
+        "M10 94.14 L35 84.14 L60 74.14 C60 74.14 70 74.14 80 94.14 C90 114.14 100 94.14 100 94.14"
+    ));
+}
+
+#[test]
+fn native_curves_keep_subpaths_and_gradient_paints_together() {
+    let project = Project::new(
+        "curve-paint",
+        r#"
+#set page(width: 150pt, height: 180pt, margin: 10pt)
+#let draw = curve.with(
+  fill: gradient.linear(red, yellow), stroke: 3pt + gradient.linear(blue, green),
+  curve.line((60pt, 0pt)), curve.cubic(none, (50pt, 60pt), (30pt, 60pt)),
+  curve.close(), curve.move((20pt, 10pt)), curve.line((40pt, 10pt)),
+  curve.line((30pt, 25pt)), curve.close(mode: "straight"))
+#draw(fill-rule: "even-odd")
+#set square(stroke: (join: "bevel"))
+#square()
+"#,
+    );
+    let output = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    assert!(svg.contains("C20 70 10 10 10 10 Z M30 20 L50 20 L40 35 Z"));
+    assert!(svg.contains("fill=\"url(#g1)\" fill-rule=\"evenodd\" stroke=\"url(#g2)\""));
+    assert!(svg.contains("stroke-linejoin=\"bevel\""));
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&pdf);
+    assert_eq!(pdf.matches("/ShadingType 2").count(), 2);
+    for expected in [
+        "/Pattern cs /G0 scn",
+        "/Pattern CS /G1 SCN",
+        "h\nB*\n",
+        "2 j\n",
+    ] {
+        assert!(pdf.contains(expected), "{expected}");
+    }
+}
+
+#[test]
+fn native_shapes_reject_unsupported_paint_and_clipping() {
+    for (source, diagnostic) in [
+        (
+            "#set square(stroke: (join: \"arcs\"))\n#square()",
+            "unsupported set square",
+        ),
+        ("#curve(curve.line((12pt,)))", "curve.line"),
+        ("#curve(curve.close(mode: \"unknown\"))", "curve.close"),
+        ("#curve(curve.cubic(none, auto, (0pt, 0pt)))", "curve.cubic"),
+        ("#polygon((2pt, 4pt), (1pt, false))", "unsupported #polygon"),
+        (
+            "#polygon.regular(vertices: 100000000)",
+            "unsupported #polygon.regular",
+        ),
+        ("#box(clip: true)[content]", "unsupported #box"),
+        ("#rect(fill: gradient.radial(red, blue))", "gradient.radial"),
+    ] {
+        let project = Project::new("bad-shape", source);
+        let output = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+        assert!(!output.status.success(), "{source}");
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains(diagnostic), "{err}");
+        assert!(!project.0.join("out.svg").exists());
+        assert!(!project.0.join("main.pdf").exists());
+    }
+}
+
+#[test]
 fn imported_template_keeps_definition_and_caller_bindings_separate() {
     let project = Project::new(
         "template",
@@ -229,6 +670,111 @@ Plain
         2
     );
     assert_eq!(pdf.matches("/Subtype /Link").count(), 2);
+}
+
+#[test]
+fn decorations_keep_text_searchable_and_mark_both_exports() {
+    let project = Project::new(
+        "marks",
+        r#"
+#set underline(stroke: 2pt + blue, evade: false)
+#show link: underline
+#highlight(stroke: red, radius: 3pt)[#link("https://example.org")[visible]]
+#hide[#strike[secret]]
+"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    let bytes = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(pdf.matches("(visible) Tj").count(), 1);
+    assert_eq!(pdf.matches("/Subtype /Link").count(), 1);
+    assert!(pdf.contains("/ca 0.631373") && pdf.contains("/HL gs"));
+    assert!(pdf.contains("c h B Q") && pdf.contains("l S Q"));
+    assert!(svg.contains("rx=\"3\" fill=\"#fffd11\" fill-opacity=\"0.631373\" stroke=\"#ff4136\""));
+    assert!(svg.contains("stroke=\"#0074d9\" stroke-width=\"2\""));
+    assert_eq!(svg.matches("<line ").count(), 1);
+    assert!(svg.find("fill-opacity").unwrap() < svg.find(">visible<").unwrap());
+    assert!(svg.find(">visible<").unwrap() < svg.find("<line ").unwrap());
+    assert!(!svg.contains("secret") && !pdf.contains("secret"));
+}
+
+#[test]
+fn heading_bookmarks_distinguish_typed_quotes_from_localized_marks() {
+    let project = Project::new(
+        "quoted-headings",
+        r#"#set text(lang: "de")
+= "Start"
+#set smartquote(quotes: "[]")
+#heading["Two *parts*"]
+#show heading: it => upper(it.body)
+= #smartquote()End#smartquote()
+= “Literal”"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    assert!(svg.contains("„Start“") && svg.contains("[END]"), "{svg}");
+    let bytes = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&bytes);
+    for title in ["Start", "Two parts", "End"] {
+        assert!(pdf.contains(&format!("/Title (\"{title}\")")), "{title}");
+    }
+    // Literal curly punctuation stays Unicode in the outline.
+    assert!(pdf.contains(r"/Title (\376\377 \034\000L"));
+}
+
+#[test]
+fn hidden_headings_advance_counters_and_close_outline_branches() {
+    let project = Project::new(
+        "hidden-headings",
+        r#"#set heading(numbering: "1.1")
+= Start
+#heading(bookmarked: false)[Hidden]
+#heading(depth: 2)[Child]
+#set heading(outlined: false)
+== Omitted
+#heading(depth: 3, bookmarked: true)[Forced]
+#set heading(outlined: true, bookmarked: false)
+#show heading: it => upper(it.body)
+= Secret
+#heading(bookmarked: auto)[Restored]"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    for text in ["2 Hidden", "2.1 Child", "2.2 Omitted", "SECRET", "RESTORED"] {
+        assert!(svg.contains(text), "{svg}");
+    }
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&pdf);
+    assert_eq!(pdf.matches("/Title (").count(), 4);
+    let root = pdf
+        .split_once("/Outlines ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    for title in ["1 Start", "2.1 Child", "2.2.1 Forced", "4 Restored"] {
+        assert!(
+            pdf.contains(&format!("/Title ({title}) /Parent {root} 0 R")),
+            "{title}"
+        );
+    }
 }
 
 #[test]
@@ -496,6 +1042,30 @@ Third
 }
 
 #[test]
+fn margin_context_combines_placement_styles_with_late_page_numbers() {
+    let project = Project::new(
+        "margin-context",
+        r#"#set page(header: context if text.lang == "fr" [Bonjour],
+            footer: context [#text.lang: #counter(page).display("1/1", both: true)])
+        #set text(lang: "fr")
+        First
+        #pagebreak()
+        Second"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    assert_eq!(svg.matches("Bonjour").count(), 2, "{svg}");
+    for label in ["fr: 1/2", "fr: 2/2"] {
+        assert!(svg.contains(label), "{svg}");
+    }
+}
+
+#[test]
 fn type_tests_distinguish_values_from_their_text() {
     let project = Project::new(
         "types",
@@ -569,8 +1139,282 @@ After
 }
 
 #[test]
+fn native_text_spacing_wraps_whole_words_and_keeps_linked_runs_selectable() {
+    let project = Project::new(
+        "text-spacing",
+        r#"
+#set page(width: 70pt, height: 110pt, margin: 10pt)
+#set text(font: "mono", size: 10pt)
+#text(tracking: 0.1em, spacing: 200%)[#link("https://example.org")[AB CD EF]]!
+
+#text(tracking: -0.5pt, spacing: 3pt)[é f]X
+
+#text(tracking: 1pt)[a #("bc") d]Y
+"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    // Eight regular Courier glyphs fit 50pt, but the adjusted run must wrap.
+    // The 12pt word space has tracking on both sides, not after the final F.
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    let check = |word: &str, x: &str| {
+        let line = svg
+            .lines()
+            .find(|line| line.ends_with(&format!(">{word}</text>")))
+            .unwrap();
+        assert!(line.contains(&format!("x=\"{x}\"")), "{line}");
+    };
+    check("AB CD", "10 17 24 37 44");
+    check("EF", "10 17");
+    check("!", "23");
+    check("é f", "10 15.5 18");
+    check("X", "24");
+    check("a bc d", "10 17 24 31 38 45");
+    check("Y", "51");
+    assert_eq!(svg.matches("<a href=\"https://example.org\">").count(), 2);
+
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&pdf);
+    assert!(pdf.contains("[(A)-100(B)-100( )-700(C)-100(D)] TJ"));
+    assert!(pdf.contains("[(E)-100(F)] TJ"));
+    assert!(pdf.contains(r"[(\351)50( )350(f)] TJ"));
+    assert_eq!(pdf.matches("/URI (https://example.org)").count(), 2);
+    let widths: Vec<f64> = pdf
+        .split("/Rect [")
+        .skip(1)
+        .map(|rect| {
+            let coords: Vec<f64> = rect
+                .split_whitespace()
+                .take(4)
+                .map(|v| v.parse().unwrap())
+                .collect();
+            coords[2] - coords[0]
+        })
+        .collect();
+    // The first line keeps tracking up to the trimmed break space.
+    assert_eq!(widths, [41., 13.]);
+}
+
+#[test]
+fn native_text_shifts_keep_the_source_and_restore_the_baseline() {
+    let project = Project::new(
+        "text-shifts",
+        "#set text(size: 10pt)\n#set super(typographic: false, baseline: -0.4em)\n\
+         A#text(baseline: 3pt)[low]B#super[up]C#sub(typographic: false)[down]D",
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&pdf);
+    let y = |word: &str| {
+        let line = svg
+            .lines()
+            .find(|line| line.ends_with(&format!(">{word}</text>")))
+            .unwrap();
+        line.split_once(" y=\"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+            .parse::<f64>()
+            .unwrap()
+    };
+    let base = y("A");
+    for (word, delta) in [("low", 3.), ("up", -4.), ("down", 0.75), ("D", 0.)] {
+        assert!((y(word) - base - delta).abs() < 0.01, "{svg}");
+        assert!(pdf.contains(&format!("({word})")));
+    }
+    assert_eq!(svg.matches("font-size=\"6\"").count(), 2);
+}
+
+#[test]
+#[ignore = "requires NewCMMath-Book.otf in TYPRST_FONT_PATHS"]
+fn native_math_has_selectable_glyphs_and_distinct_baselines() {
+    let project = Project::new(
+        "equations",
+        "Before $x_i^2$ after.\n\n$ sum_(k=1)^n k = (n(n+1))/2 $\n\n\
+         #set par(spacing: 4pt)\nStart\n$ x $\nEnd",
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    let baseline = |glyph: &str| {
+        svg.lines()
+            .find(|line| line.ends_with(&format!(">{glyph}</text>")))
+            .unwrap()
+            .split_once(" y=\"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert_eq!(baseline("Before "), baseline("𝑥"));
+    assert_eq!(baseline(" after."), baseline("𝑥"));
+    assert!(baseline("𝑖") > baseline("𝑥") && baseline("2") < baseline("𝑥"));
+    // New CM Book, 11pt. The tall display stacks both limits above/below
+    // the sum, and reserves the whole numerator rather than a slash glyph.
+    assert!(
+        (baseline("∑") - baseline("𝑥") - 29.32).abs() < 0.02,
+        "{svg}"
+    );
+    assert!((baseline("∑") - baseline("𝑛") - 12.73).abs() < 0.02);
+    assert!((baseline("𝑘") - baseline("∑") - 12.13).abs() < 0.02);
+    // Display spacing replaces leading on both sides, even with base-14 text.
+    assert!((baseline("End") - baseline("Start") - 20.22).abs() < 0.02);
+    assert!(svg.contains("width=\"40.7\" height=\"0.53\""));
+    assert!(svg.contains("font-size=\"7.7\""));
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&pdf);
+    assert!(pdf.contains("/NewCMMath-Book") && pdf.contains("<D835DC65>"));
+    assert!(pdf.contains("/summation.v1") && pdf.contains("/two.st"));
+    assert_eq!(pdf.matches("/Subtype /Type1C").count(), 1);
+}
+
+#[test]
+#[ignore = "requires NewCMMath-Book.otf in TYPRST_FONT_PATHS"]
+fn native_math_accents_select_variants_and_preserve_source_symbols() {
+    let project = Project::new(
+        "accents",
+        r#"$ overbrace(0 + 1 + dots.c + n, n + 1 "numbers") $
+
+$hat(i) + hat(dotless: #false, i) + arrow(A B C)$
+
+$ underbracket(x, a) $"#,
+    );
+    let result = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    // 11pt New CM Book: the wide brace spans the body, and the annotation
+    // uses the smaller script size with a real space before the quoted word.
+    let glyph = |c: char| {
+        svg.lines()
+            .find(|line| line.ends_with(&format!(">{c}</text>")))
+            .unwrap()
+    };
+    assert!(glyph('⏞').contains("textLength=\"66.48\""));
+    assert!(glyph('⏞').contains("y=\"88.4\""));
+    assert!(glyph('n').contains("x=\"292.46\" y=\"76.21\""));
+    assert!(glyph('n').contains("font-size=\"7.7\""));
+    assert_eq!(svg.matches(">𝑖</text>").count(), 2);
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&pdf);
+    assert!(pdf.contains("/u1D6A4") && pdf.contains("/u1D456"));
+    assert!(pdf.contains("/uni23B5.h1"));
+    assert!(pdf.contains("/uni23DE.md") && pdf.contains("/uni20D7.ex"));
+    assert_eq!(pdf.matches("/ActualText <FEFF23DE>").count(), 1);
+    assert_eq!(pdf.matches("/ActualText <FEFF20D7>").count(), 1);
+    assert_eq!(pdf.matches("<D835DC56>").count(), 2);
+    assert_eq!(pdf.matches("/Subtype /Type1C").count(), 1);
+}
+
+#[test]
+#[ignore = "requires NewCMMath-Book.otf in TYPRST_FONT_PATHS"]
+fn native_math_matrix_rules_positions_and_assemblies() {
+    let project = Project::new(
+        "matrices",
+        r#"
+#let data = ((1, 2), (3, 4))
+#let entries = math.mat(..data)
+#set math.mat(delim: "[", column-gap: 1em)
+$ entries $
+#set math.vec(align: right)
+$ vec(-5, 6, -7) $
+#[#set math.cases(reverse: true)
+$ cases(a, b) $]
+$ cases(c, d) $
+"#,
+    );
+    let output = project.run(&["build", "main.typ", "--svg", "out.svg"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    let glyphs: String = svg
+        .lines()
+        .filter_map(|line| {
+            line.strip_suffix("</text>")?
+                .rsplit_once('>')?
+                .1
+                .chars()
+                .next()
+        })
+        .collect();
+    // Reading order, right-only cases inside a scope, then left-only again.
+    assert_eq!(glyphs, "[1324]⎝⎜⎜⎛−56−7⎠⎟⎟⎞𝑎𝑏}{𝑐𝑑");
+    let position = |glyph: char| {
+        let line = svg
+            .lines()
+            .find(|l| l.ends_with(&format!(">{glyph}</text>")))
+            .unwrap();
+        let mut fields = line.split('"');
+        let x = fields.nth(1).unwrap().parse::<f64>().unwrap();
+        let y = fields.nth(1).unwrap().parse::<f64>().unwrap();
+        (x, y)
+    };
+    assert!((position('2').0 - position('1').0 - 16.5).abs() < 0.01);
+    assert!((position('3').1 - position('1').1 - 13.156).abs() < 0.01);
+    assert_eq!(position('5').0, position('6').0);
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    let pdf = String::from_utf8_lossy(&pdf);
+    assert!(pdf.contains("/uni239D") && pdf.contains("/uni239C") && pdf.contains("/uni239B"));
+    // Each four-piece parenthesis is one selectable character, including
+    // all three continuations within its ActualText span.
+    for span in ["/ActualText <FEFF0028>", "/ActualText <FEFF0029>"] {
+        assert_eq!(pdf.matches(span).count(), 1);
+        let (_, rest) = pdf.split_once(span).unwrap();
+        let (body, _) = rest.split_once(" EMC").unwrap();
+        assert_eq!(body.matches(" Tj").count(), 4);
+    }
+    assert_eq!(pdf.matches("/Subtype /Type1C").count(), 1);
+}
+
+#[test]
+fn native_math_rejects_unknown_matrix_options_and_bindings() {
+    let project = Project::new("bad-matrix", "");
+    for input in [
+        "#set math.mat(augment: 1)",
+        "#set math.cases(align: center)",
+        "#set math.vec(delim: \"!\")",
+        "#let entries = math.mat((1, 2), (3,))",
+        "$x+unknown$",
+    ] {
+        fs::write(project.0.join("main.typ"), input).unwrap();
+        let output = project.run(&["build", "main.typ"]);
+        assert!(!output.status.success(), "{input}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("math"),
+            "{input}"
+        );
+        assert!(!project.0.join("main.pdf").exists());
+    }
+}
+
+#[test]
 fn unsupported_input_preserves_previous_exports_and_cannot_be_benchmarked() {
-    let project = Project::new("failure", "Before $a^2$ after");
+    let project = Project::new("failure", "Before @missing after");
     for file in ["main.pdf", "out.svg"] {
         fs::write(project.0.join(file), "keep").unwrap();
     }
@@ -583,12 +1427,57 @@ fn unsupported_input_preserves_previous_exports_and_cannot_be_benchmarked() {
         assert!(!result.status.success());
         assert!(result.stdout.is_empty());
         let err = String::from_utf8_lossy(&result.stderr);
-        assert!(err.contains("math"), "{err}");
-        assert_eq!(err.contains("cannot run typst"), args.contains(&"--compat"));
+        assert!(err.contains("references"), "{err}");
+        assert_eq!(
+            err.contains("cannot run typst"),
+            args.contains(&"--compat") && !cfg!(feature = "paged")
+        );
+        if cfg!(feature = "paged") && args.contains(&"--compat") {
+            assert!(
+                err.contains("missing") && err.contains("main.typ:1:8"),
+                "{err}"
+            );
+        }
         for file in ["main.pdf", "out.svg"] {
             assert_eq!(fs::read_to_string(project.0.join(file)).unwrap(), "keep");
         }
     }
+}
+
+#[cfg(feature = "paged")]
+#[test]
+fn paged_resolves_forward_references_and_imports_without_an_executable() {
+    let project = Project::new(
+        "paged",
+        r#"#import "theme.typ": wrap
+#show: wrap
+#set heading(numbering: "1.")
+See @end.
+#pagebreak()
+= Last <end>
+#context assert.eq(here().page(), 2)
+#context assert.eq(counter(heading).get(), (1,))
+"#,
+    );
+    fs::write(
+        project.0.join("theme.typ"),
+        "#let wrap(body) = { set page(width: 150pt, height: 220pt); body }",
+    )
+    .unwrap();
+    let result = project.run(&["build", "main.typ", "--compat", "--svg", "out.svg"]);
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        result.status.success() && err.contains("compat: using paged "),
+        "{err}"
+    );
+    let pdf = fs::read(project.0.join("main.pdf")).unwrap();
+    assert!(pdf.starts_with(b"%PDF-") && pdf.trim_ascii_end().ends_with(b"%%EOF"));
+    let svg = fs::read_to_string(project.0.join("out.svg")).unwrap();
+    assert!(
+        svg.contains("viewBox=\"0 0 150 450\""),
+        "{}",
+        &svg[..svg.len().min(200)]
+    );
 }
 
 #[cfg(unix)]
@@ -597,7 +1486,7 @@ fn truncated_worker_svg_does_not_replace_either_export() {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
 
-    let project = Project::new("worker", "$a^2$");
+    let project = Project::new("worker", "#context here().page()");
     for file in ["main.pdf", "out.svg"] {
         fs::write(project.0.join(file), "keep").unwrap();
     }

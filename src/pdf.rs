@@ -6,7 +6,10 @@ mod outline;
 
 use crate::font::{base14_name, winansi_code, Afm};
 use crate::fontdb::{self, u16be, u32be, FaceMetrics};
-use crate::ir::{DrawItem, FontId, FontMetrics, FontUse, Metadata, Page, Paint};
+use crate::ir::{
+    Advances, Affine, DecoKind, DrawItem, Edge, Fill, FontId, FontMetrics, FontUse, GradientColors,
+    HighlightFill, LineCap, LineJoin, Metadata, Page, Paint, TextMark,
+};
 use embed::Embedded;
 use std::io::Write;
 use std::path::Path;
@@ -51,6 +54,28 @@ fn push_num(out: &mut Vec<u8>, v: f64) {
     let mut buf = [0u8; 24];
     let n = write_num(&mut buf, 0, v).unwrap();
     out.extend_from_slice(&buf[..n]);
+}
+
+/// Adjacent rules share edges. Keep four decimals so rounding both the
+/// origin and the extent doesn't leave seams in a grid.
+fn push_rule_num(out: &mut Vec<u8>, v: f64) {
+    let scaled = (v * 10_000.).round() as i64;
+    if scaled < 0 {
+        out.push(b'-');
+    }
+    let mag = scaled.unsigned_abs();
+    push_uint(out, mag / 10_000);
+    let mut frac = (mag % 10_000) as u16;
+    if frac != 0 {
+        out.push(b'.');
+        for place in [1000, 100, 10, 1] {
+            out.push(b'0' + (frac / place) as u8);
+            frac %= place;
+            if frac == 0 {
+                break;
+            }
+        }
+    }
 }
 
 /// Write `v` at `i` with the same digits as [`push_num`]. `None` if it
@@ -163,10 +188,8 @@ fn push_lit(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// One text-showing operator, written in a stack buffer so the page stream
-/// grows by a single copy. Falls back to the streaming writer when the
-/// literal does not fit (a long escaped string).
-fn write_text_op(
+/// Embedded runs and long escaped literals stream directly into the page.
+fn stream_text_op(
     out: &mut Vec<u8>,
     font: u64,
     size: f64,
@@ -175,22 +198,7 @@ fn write_text_op(
     text: &str,
     embedded: Option<&mut Embedded>,
 ) -> Result<(), String> {
-    if embedded.is_none() {
-        let mut buf = [0u8; 256];
-        if let Some(n) = fill_text_op(&mut buf, font, size, x, y, text) {
-            out.extend_from_slice(&buf[..n]);
-            return Ok(());
-        }
-    }
-    out.extend_from_slice(b"BT /F");
-    push_uint(out, font);
-    out.push(b' ');
-    push_num(out, size);
-    out.extend_from_slice(b" Tf 1 0 0 1 ");
-    push_num(out, x);
-    out.push(b' ');
-    push_num(out, y);
-    out.extend_from_slice(b" Tm ");
+    text_matrix(out, font, size, x, y);
     if let Some(face) = embedded {
         face.show(out, text)?;
     } else {
@@ -200,13 +208,83 @@ fn write_text_op(
     Ok(())
 }
 
-fn fill_text_op(buf: &mut [u8], font: u64, size: f64, x: f64, y: f64, text: &str) -> Option<usize> {
+fn text_matrix(out: &mut Vec<u8>, font: u64, size: f64, x: f64, y: f64) {
+    out.extend_from_slice(b"BT /F");
+    push_uint(out, font);
+    out.push(b' ');
+    push_num(out, size);
+    out.extend_from_slice(b" Tf 1 0 0 1 ");
+    push_num(out, x);
+    out.push(b' ');
+    push_num(out, y);
+    out.extend_from_slice(b" Tm ");
+}
+
+/// Keep the actual space glyph and its Unicode mapping. `Tw` would only
+/// affect code 32, which is not necessarily a space in an embedded font.
+#[cold]
+fn show_spaced(
+    out: &mut Vec<u8>,
+    text: &str,
+    size: f64,
+    advances: Advances,
+    mut embedded: Option<&mut Embedded>,
+) -> Result<(), String> {
+    if size <= 0. {
+        return Err("text spacing needs a positive font size".into());
+    }
+    out.push(b'[');
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        let delta = advances.after(c);
+        if delta == 0. && end < text.len() {
+            continue;
+        }
+        if let Some(face) = &mut embedded {
+            face.show(out, &text[start..end])?;
+        } else {
+            push_lit(out, &text[start..end])?;
+        }
+        if end < text.len() {
+            push_num(out, -delta * 1000. / size);
+        }
+        start = end;
+    }
+    out.extend_from_slice(b"] TJ ET\n");
+    Ok(())
+}
+
+/// Adjacent runs in a line share the same baseline, including the matrix suffix.
+struct Baseline {
+    y: f64,
+    bytes: [u8; 32],
+    len: usize,
+}
+
+impl Baseline {
+    fn suffix(&mut self, y: f64) -> &[u8] {
+        if self.y != y {
+            self.y = y;
+            self.bytes[0] = b' ';
+            let end = write_num(&mut self.bytes, 1, y).unwrap();
+            self.len = write_slice(&mut self.bytes, end, b" Tm ").unwrap();
+        }
+        &self.bytes[..self.len]
+    }
+}
+
+fn fill_text_op(
+    buf: &mut [u8],
+    font: u64,
+    size: f64,
+    x: f64,
+    baseline: &[u8],
+    text: &str,
+) -> Option<usize> {
     let mut i = write_prefix(buf, font, size)?;
     i = write_num(buf, i, x)?;
-    *buf.get_mut(i)? = b' ';
-    i += 1;
-    i = write_num(buf, i, y)?;
-    i = write_slice(buf, i, b" Tm ")?;
+    i = write_slice(buf, i, baseline)?;
     i = write_lit(buf, i, text)?;
     write_slice(buf, i, b" Tj ET\n")
 }
@@ -368,17 +446,23 @@ pub fn extract_ttc_face(path: &Path, idx: u32) -> Option<Vec<u8>> {
     extract_ttc(&std::fs::read(path).ok()?, idx)
 }
 
-/// All faces referenced by the display list: base-14 first (in
-/// `FontId::ALL` order), then Ext indices ascending.
-fn used_fonts(pages: &[Page]) -> Vec<FontId> {
+/// Collect used faces and estimate the output size in a single pass.
+/// Base-14 faces come first, then Ext indices ascending.
+fn resources(pages: &[Page]) -> (Vec<FontId>, usize) {
     let mut base = [false; 6];
     let mut exts: Vec<u16> = Vec::new();
+    let mut capacity = 512;
     for p in pages {
+        // Page dictionary and stream, then a text matrix or drawing operator
+        // per item. Long runs cost their actual bytes, not one fixed allowance.
+        capacity += 256 + p.items.len() * 56;
         for i in &p.items {
             if let DrawItem::Text { font, text, .. } = i {
+                capacity += text.len();
                 match font {
                     FontId::Ext(e) => {
                         if !text.is_empty() {
+                            capacity += text.len() * 3; // Hexadecimal CIDs.
                             exts.push(*e);
                         }
                     }
@@ -388,17 +472,20 @@ fn used_fonts(pages: &[Page]) -> Vec<FontId> {
                         }
                     }
                 }
+            } else if let DrawItem::MathGlyph { glyph, .. } = i {
+                exts.push(glyph.font);
             }
         }
     }
     exts.sort_unstable();
     exts.dedup();
-    FontId::ALL
+    let fonts = FontId::ALL
         .iter()
         .zip(base)
         .filter_map(|(&f, u)| u.then_some(f))
         .chain(exts.into_iter().map(FontId::Ext))
-        .collect()
+        .collect();
+    (fonts, capacity)
 }
 
 struct FMap {
@@ -457,6 +544,11 @@ fn write_link(out: &mut Vec<u8>, uri: &str, rect: [f64; 4]) {
 }
 
 fn push_rgb(content: &mut Vec<u8>, rgb: [u8; 3]) {
+    push_channels(content, rgb);
+    content.extend_from_slice(b"rg\n");
+}
+
+fn push_channels(content: &mut Vec<u8>, rgb: [u8; 3]) {
     for channel in rgb {
         match channel {
             0 => content.extend_from_slice(b"0 "),
@@ -464,7 +556,214 @@ fn push_rgb(content: &mut Vec<u8>, rgb: [u8; 3]) {
             c => write!(content, "{:.5} ", c as f64 / 255.0).unwrap(),
         }
     }
-    content.extend_from_slice(b"rg\n");
+}
+
+fn push_inks(content: &mut Vec<u8>, inks: [u8; 4]) {
+    // Keep enough precision to recover every ink byte when rasterizing to CMYK.
+    for ink in inks {
+        write!(content, "{} ", ink as f32 / 255.).unwrap();
+    }
+}
+
+fn write_mark(out: &mut Vec<u8>, x: f64, y: f64, w: f64, mark: TextMark) {
+    // Keep opacity, fill and stroke local to the mark. `y` is already in PDF space.
+    out.extend_from_slice(b"q ");
+    let (stroke, thickness) = match mark {
+        TextMark::Line { color, thickness } => (Some(color), thickness),
+        TextMark::Highlight {
+            fill,
+            stroke,
+            thickness,
+            ..
+        } => {
+            match fill {
+                HighlightFill::Default => {
+                    out.extend_from_slice(b"/HL gs ");
+                    push_rgb(out, [255, 253, 17]);
+                }
+                HighlightFill::Color(c) => push_rgb(out, c),
+                HighlightFill::None => (),
+            }
+            (stroke, thickness)
+        }
+    };
+    if let Some(color) = stroke {
+        push_channels(out, color);
+        out.extend_from_slice(b"RG ");
+        push_num(out, thickness);
+        out.extend_from_slice(b" w ");
+    }
+    let mut path = |points: &[f64], op: &[u8]| {
+        for &v in points {
+            push_num(out, v);
+            out.push(b' ');
+        }
+        out.extend_from_slice(op);
+    };
+    match mark {
+        TextMark::Line { .. } => {
+            path(&[x, y], b"m ");
+            path(&[x + w, y], b"l S");
+        }
+        TextMark::Highlight {
+            height,
+            radius: r,
+            fill,
+            ..
+        } => {
+            let b = y - height;
+            if r == 0. {
+                path(&[x, b, w, height], b"re ");
+            } else {
+                // Cubic approximation to a quarter circle at each corner.
+                let k = r * (1. - 0.5522847498307936);
+                let a = x + w;
+                path(&[x, y - r], b"m ");
+                path(&[x, y - k, x + k, y, x + r, y], b"c ");
+                path(&[a - r, y], b"l ");
+                path(&[a - k, y, a, y - k, a, y - r], b"c ");
+                path(&[a, b + r], b"l ");
+                path(&[a, b + k, a - k, b, a - r, b], b"c ");
+                path(&[x + r, b], b"l ");
+                path(&[x + k, b, x, b + k, x, b + r], b"c h ");
+            }
+            out.push(match (fill, stroke) {
+                (HighlightFill::None, _) => b'S',
+                (_, Some(_)) => b'B',
+                (_, None) => b'f',
+            });
+        }
+    }
+    out.extend_from_slice(b" Q\n");
+}
+
+fn draw_path(out: &mut Vec<u8>, x: f64, y: f64, path: &crate::ir::Path, pattern: usize) {
+    // Keep the current text fill and the PDF stroke state local to this item.
+    out.extend_from_slice(b"q\n");
+    match &path.fill {
+        Some(Fill::Solid(fill)) => push_rgb(out, *fill),
+        Some(Fill::Cmyk(inks)) => {
+            push_inks(out, *inks);
+            out.extend_from_slice(b"k\n");
+        }
+        Some(Fill::Linear(_)) => writeln!(out, "/Pattern cs /G{pattern} scn").unwrap(),
+        None => (),
+    }
+    if let Some(stroke) = &path.stroke {
+        match &stroke.paint {
+            Fill::Solid(color) => {
+                push_channels(out, *color);
+                out.extend_from_slice(b"RG\n");
+            }
+            Fill::Cmyk(inks) => {
+                push_inks(out, *inks);
+                out.extend_from_slice(b"K\n");
+            }
+            Fill::Linear(_) => {
+                let id = pattern + usize::from(matches!(path.fill, Some(Fill::Linear(_))));
+                writeln!(out, "/Pattern CS /G{id} SCN").unwrap();
+            }
+        }
+        push_num(out, stroke.width);
+        out.extend_from_slice(b" w\n");
+        match stroke.join {
+            LineJoin::Miter => {
+                push_num(out, stroke.miter_limit);
+                out.extend_from_slice(b" M\n");
+            }
+            LineJoin::Round => out.extend_from_slice(b"1 j\n"),
+            LineJoin::Bevel => out.extend_from_slice(b"2 j\n"),
+        }
+        match stroke.cap {
+            LineCap::Round => out.extend_from_slice(b"1 J\n"),
+            LineCap::Square => out.extend_from_slice(b"2 J\n"),
+            LineCap::Butt => (),
+        }
+        if !stroke.dash.is_empty() {
+            out.push(b'[');
+            for d in &stroke.dash {
+                push_num(out, d.unwrap_or(stroke.width));
+                out.push(b' ');
+            }
+            out.extend_from_slice(b"] 0 d\n");
+        }
+    }
+    let point = |out: &mut Vec<u8>, [dx, dy]: [f64; 2]| {
+        push_num(out, x + dx);
+        out.push(b' ');
+        push_num(out, y - dy);
+        out.push(b' ');
+    };
+    point(out, path.start);
+    out.extend_from_slice(b"m\n");
+    for edge in &path.edges {
+        match *edge {
+            Edge::Move(p) => {
+                point(out, p);
+                out.extend_from_slice(b"m\n");
+            }
+            Edge::Close => out.extend_from_slice(b"h\n"),
+            Edge::Line(p) => {
+                point(out, p);
+                out.extend_from_slice(b"l\n");
+            }
+            Edge::Cubic(a, b, c) => {
+                point(out, a);
+                point(out, b);
+                point(out, c);
+                out.extend_from_slice(b"c\n");
+            }
+        }
+    }
+    if path.closed {
+        out.extend_from_slice(b"h\n");
+    }
+    out.push(match (path.fill.is_some(), path.stroke.is_some()) {
+        (true, true) => b'B',
+        (true, false) => b'f',
+        (false, true) => b'S',
+        _ => b'n',
+    });
+    if path.fill.is_some() && path.even_odd {
+        out.push(b'*');
+    }
+    out.extend_from_slice(b"\nQ\n");
+}
+
+impl Affine {
+    // Annotations and shading patterns use page space, independent of the
+    // content stream's graphics state. Keep the cumulative matrix for them.
+    fn concat(self, child: Self) -> Self {
+        let [a, b, c, d, e, f] = self.0;
+        let [u, v, w, z, x, y] = child.0;
+        Self([
+            a * u + c * v,
+            b * u + d * v,
+            a * w + c * z,
+            b * w + d * z,
+            a * x + c * y + e,
+            b * x + d * y + f,
+        ])
+    }
+
+    fn rect(self, [x, y, right, top]: [f64; 4]) -> [f64; 4] {
+        let [a, b, c, d, e, f] = self.0;
+        let (x0, x1, y0, y1) = (a * x, a * right, c * y, c * top);
+        let (u0, u1, v0, v1) = (b * x, b * right, d * y, d * top);
+        [
+            x0.min(x1) + y0.min(y1) + e,
+            u0.min(u1) + v0.min(v1) + f,
+            x0.max(x1) + y0.max(y1) + e,
+            u0.max(u1) + v0.max(v1) + f,
+        ]
+    }
+
+    fn write(self, out: &mut Vec<u8>) {
+        // Rounding a matrix coefficient to two decimals (as for positions)
+        // would displace ink several points across a page.
+        let [a, b, c, d, e, f] = self.0;
+        write!(out, "{a} {b} {c} {d} {e} {f}").unwrap();
+    }
 }
 
 /// `faces[i]` is the metrics layout already loaded for `FontId::Ext(i)`.
@@ -475,12 +774,11 @@ pub fn write_pdf(
     paints: &[Paint],
     metadata: &Metadata,
 ) -> Result<Vec<u8>, String> {
-    let used = used_fonts(pages);
+    let (used, mut capacity) = resources(pages);
     let fmap = font_map(&used);
     let mut obj = 3 + 2 * pages.len();
     let mut ids = Vec::with_capacity(used.len());
     let mut embedded = Vec::with_capacity(fmap.ext.len());
-    let mut capacity = 512 + pages.iter().map(|p| p.items.len() * 96).sum::<usize>();
     for font in &used {
         ids.push(obj);
         if let FontId::Ext(i) = *font {
@@ -514,7 +812,11 @@ pub fn write_pdf(
         .any(|(_, value)| value.is_some())
         .then_some(obj);
     obj += usize::from(info.is_some());
-    let marks = pages.iter().map(|p| p.bookmarks.len()).sum::<usize>();
+    let marks = pages
+        .iter()
+        .flat_map(|p| &p.bookmarks)
+        .filter(|m| m.title.is_some())
+        .count();
     let outline = (marks > 0).then_some(obj);
     if outline.is_some() {
         obj += 1 + marks;
@@ -564,18 +866,52 @@ pub fn write_pdf(
         }
         res.extend_from_slice(b">> ");
     }
+    if paints.iter().any(|p| {
+        p.decoration
+            .as_ref()
+            .is_some_and(|d| d.kind == DecoKind::Highlight && d.fill == HighlightFill::Default)
+    }) {
+        res.extend_from_slice(b"/ExtGState << /HL << /ca 0.631373 >> >> ");
+    }
     res.extend_from_slice(b">>");
 
     // Keep a single stream buffer across pages. The extra space covers
     // the text matrices and avoids a reallocation on typical prose pages.
     let mut content = Vec::new();
+    let mut text_op = [0u8; 256];
+    let mut baseline = Baseline {
+        y: f64::NAN,
+        bytes: [0; 32],
+        len: 0,
+    };
     for (i, page) in pages.iter().enumerate() {
         content.clear();
         content.reserve(page.items.len() * 96 + 16);
         let first_link = obj;
+        let mut gradients = Vec::new();
         let mut fill = [0; 3];
+        let mut stack: Vec<(Affine, [u8; 3])> = Vec::new();
         for item in &page.items {
             match item {
+                DrawItem::Transform { x, y, matrix, .. } => {
+                    // Conjugate by the PDF y-axis flip about the frame corner.
+                    let [a, b, c, d, dx, dy] = matrix.0;
+                    let local = Affine([a, -b, -c, d, dx, -dy]).at(*x, page.height - y);
+                    let total = stack
+                        .last()
+                        .map_or(local, |(parent, _)| parent.concat(local));
+                    if !total.0.into_iter().all(f64::is_finite) {
+                        return Err("non-finite nested transform".into());
+                    }
+                    stack.push((total, fill));
+                    content.extend_from_slice(b"q\n");
+                    local.write(&mut content);
+                    content.extend_from_slice(b" cm\n");
+                }
+                DrawItem::Restore => {
+                    fill = stack.pop().unwrap().1;
+                    content.extend_from_slice(b"Q\n");
+                }
                 DrawItem::Text {
                     x,
                     y,
@@ -584,7 +920,8 @@ pub fn write_pdf(
                     paint,
                     text,
                 } => {
-                    let text = text.as_str();
+                    let run = text;
+                    let text = run.as_str();
                     if text.is_empty() {
                         continue;
                     }
@@ -596,18 +933,25 @@ pub fn write_pdf(
                         None
                     };
                     if *paint != 0 || fill != [0; 3] {
-                        let (rgb, link, underline) = if *paint == 0 {
-                            ([0; 3], None, false)
+                        let (rgb, link, underline, spacing) = if *paint == 0 {
+                            ([0; 3], None, false, None)
                         } else {
                             let p = paints
                                 .get(*paint as usize - 1)
                                 .ok_or_else(|| format!("unknown text paint {paint}"))?;
-                            (p.fill, p.link.as_deref(), p.underline)
+                            (p.fill, p.link.as_deref(), p.underline, p.spacing.as_deref())
                         };
                         if fill != rgb {
                             push_rgb(&mut content, rgb);
                             fill = rgb;
                         }
+                        let advances = spacing.map(|spec| {
+                            let space = match &face {
+                                Some(e) => e.metrics.char_width(' '),
+                                None => Afm.char_width(*font, ' '),
+                            };
+                            spec.resolve(*size, space * size / 1000.)
+                        });
                         if link.is_some() || underline {
                             let (width, asc, desc) = if let Some(e) = &face {
                                 let m = e.metrics;
@@ -619,6 +963,7 @@ pub fn write_pdf(
                                     Afm.descent(*font),
                                 )
                             };
+                            let width = width + advances.map_or(0., |a| a.run_extra(run));
                             if underline {
                                 for v in [*x, y - 0.1 * size, width, 0.04 * size] {
                                     push_num(&mut content, v);
@@ -634,12 +979,64 @@ pub fn write_pdf(
                                     x + width,
                                     y + asc * size / 1000.0,
                                 ];
+                                let rect =
+                                    stack.last().map_or(rect, |(matrix, _)| matrix.rect(rect));
                                 write_link(&mut out, uri, rect);
                                 obj += 1;
                             }
                         }
+                        if let Some(advances) = advances {
+                            text_matrix(&mut content, num, *size, *x, y);
+                            show_spaced(&mut content, text, *size, advances, face)?;
+                            continue;
+                        }
                     }
-                    write_text_op(&mut content, num, *size, *x, y, text, face)?;
+                    if face.is_none() {
+                        if let Some(n) =
+                            fill_text_op(&mut text_op, num, *size, *x, baseline.suffix(y), text)
+                        {
+                            content.extend_from_slice(&text_op[..n]);
+                            continue;
+                        }
+                    }
+                    stream_text_op(&mut content, num, *size, *x, y, text, face)?;
+                }
+                DrawItem::MathGlyph {
+                    x,
+                    y,
+                    size,
+                    color,
+                    glyph,
+                    ..
+                } => {
+                    if fill != *color {
+                        push_rgb(&mut content, *color);
+                        fill = *color;
+                    }
+                    let num = fnum(&fmap, FontId::Ext(glyph.font));
+                    let face = &mut embedded[num as usize - 1 - first_ext];
+                    write!(content, "BT /F{num} ").unwrap();
+                    push_num(&mut content, *size);
+                    content.extend_from_slice(b" Tf 1 0 0 1 ");
+                    push_num(&mut content, *x);
+                    content.push(b' ');
+                    push_num(&mut content, page.height - y);
+                    content.extend_from_slice(b" Tm ");
+                    face.show_math(&mut content, glyph, *size)?;
+                    content.extend_from_slice(b" ET\n");
+                }
+                DrawItem::TextMark { x, y, w, mark } => {
+                    write_mark(&mut content, *x, page.height - y, *w, *mark);
+                }
+                DrawItem::Path { x, y, w, h, path } => {
+                    draw_path(&mut content, *x, page.height - y, path, gradients.len());
+                    for g in path.gradients() {
+                        gradients.push((
+                            g.axis(*x, *y, *w, *h),
+                            &g.colors,
+                            stack.last().map(|s| s.0),
+                        ));
+                    }
                 }
                 DrawItem::Rule { x, y, w, h, color } => {
                     fill = *color;
@@ -648,14 +1045,32 @@ pub fn write_pdf(
                     } else {
                         push_rgb(&mut content, fill);
                     }
-                    push_num(&mut content, *x);
-                    content.push(b' ');
-                    push_num(&mut content, page.height - y - h);
-                    content.push(b' ');
-                    push_num(&mut content, *w);
-                    content.push(b' ');
-                    push_num(&mut content, *h);
-                    content.extend_from_slice(b" re f\n");
+                    for v in [*x, page.height - y - h, *w, *h] {
+                        push_rule_num(&mut content, v);
+                        content.push(b' ');
+                    }
+                    content.extend_from_slice(b"re f\n");
+                }
+            }
+        }
+        let last_link = obj;
+        // Shading patterns work with the same fill and stroke operators as
+        // solid colors. Function objects are not part of the link ID range.
+        for (_, colors, _) in &gradients {
+            begin(&mut out, obj);
+            obj += 1;
+            match colors {
+                GradientColors::Rgb(samples) => {
+                    writeln!(out,"<< /FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [{}] /BitsPerSample 8 /Length {} >>\nstream", samples.len(), samples.len()*3).unwrap();
+                    out.extend_from_slice(samples.as_flattened());
+                    out.extend_from_slice(b"\nendstream\nendobj\n");
+                }
+                GradientColors::Cmyk([start, end]) => {
+                    out.extend_from_slice(b"<< /FunctionType 2 /Domain [0 1] /C0 [");
+                    push_inks(&mut out, *start);
+                    out.extend_from_slice(b"] /C1 [");
+                    push_inks(&mut out, *end);
+                    out.extend_from_slice(b"] /N 1 >>\nendobj\n");
                 }
             }
         }
@@ -665,10 +1080,36 @@ pub fn write_pdf(
         out.push(b' ');
         push_num(&mut out, page.height);
         out.push(b']');
-        out.extend_from_slice(&res);
-        if obj != first_link {
+        if gradients.is_empty() {
+            out.extend_from_slice(&res);
+        } else {
+            out.extend_from_slice(&res[..res.len() - 2]);
+            out.extend_from_slice(b"/Pattern << ");
+            for (j, ([x0, y0, x1, y1], colors, matrix)) in gradients.into_iter().enumerate() {
+                write!(out, "/G{j} << /Type /Pattern /PatternType 2 ").unwrap();
+                if let Some(matrix) = matrix {
+                    out.extend_from_slice(b"/Matrix [");
+                    matrix.write(&mut out);
+                    out.extend_from_slice(b"] ");
+                }
+                out.extend_from_slice(b"/Shading << /ShadingType 2 /ColorSpace ");
+                out.extend_from_slice(match colors {
+                    GradientColors::Rgb(_) => b"/DeviceRGB /Coords [",
+                    GradientColors::Cmyk(_) => b"/DeviceCMYK /Coords [",
+                });
+                for v in [x0, page.height - y0, x1, page.height - y1] {
+                    push_num(&mut out, v);
+                    out.push(b' ');
+                }
+                out.extend_from_slice(b"] /Extend [true true] /Function ");
+                reference(&mut out, last_link + j);
+                out.extend_from_slice(b" >> >> ");
+            }
+            out.extend_from_slice(b">> >>");
+        }
+        if last_link != first_link {
             out.extend_from_slice(b" /Annots [");
-            for link in first_link..obj {
+            for link in first_link..last_link {
                 reference(&mut out, link);
                 out.push(b' ');
             }
@@ -1100,6 +1541,11 @@ mod tests {
         ] {
             v.clear();
             push_num(&mut v, x);
+            assert_eq!(v, want.as_bytes());
+        }
+        for (x, want) in [(-0.00506, "-0.0051"), (7.99999, "8"), (90.012, "90.012")] {
+            v.clear();
+            push_rule_num(&mut v, x);
             assert_eq!(v, want.as_bytes());
         }
     }

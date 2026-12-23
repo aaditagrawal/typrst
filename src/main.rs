@@ -6,7 +6,10 @@ mod fontdb;
 mod glyphs;
 mod ir;
 mod layout;
+mod math;
 mod package;
+#[cfg(feature = "paged")]
+mod paged;
 mod pdf;
 mod svg;
 mod syntax;
@@ -27,7 +30,7 @@ USAGE:
     typrst supported
     typrst --help
 
-    --compat   Allow fallback to Typst for unsupported input (requires Typst).
+    --compat   Allow the paged backend, or external Typst in a native-only build.
 ";
 
 fn main() -> ExitCode {
@@ -111,7 +114,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let compat = args.iter().any(|a| a == "--compat");
     let build = match compile(path, &src, &OnceCell::new(), svg_path.is_some()) {
         Ok(build) => build,
-        Err(diags) if compat => match reference(path, svg_path.is_some(), &diags[0].message) {
+        Err(diags) if compat => match extended(path, src, svg_path.is_some(), &diags[0].message) {
             Ok(build) => build,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -158,9 +161,15 @@ struct Build {
     pages: usize,
 }
 
-/// Capture output so a failed reference build cannot truncate an existing document.
-fn reference(path: &str, svg: bool, reason: &str) -> Result<Build, String> {
+/// Capture both formats before replacing any previous exports.
+fn extended(path: &str, src: String, svg: bool, reason: &str) -> Result<Build, String> {
     let socket = std::env::var_os("TYPRST_COMPAT_SOCKET");
+    #[cfg(feature = "paged")]
+    if socket.is_none() {
+        eprintln!("compat: using paged (Typst libraries; {reason})");
+        return paged::render(path, src, svg);
+    }
+    drop(src);
     let engine = if socket.is_some() {
         "Typst worker"
     } else {
@@ -253,7 +262,7 @@ fn compile(
     let t_pdf = t.elapsed();
     Ok(Build {
         pdf,
-        svg: svg.then(|| svg::render(&pages, &doc.fonts, &doc.paints).into_bytes()),
+        svg: svg.then(|| svg::render(&pages, &doc.fonts, &doc.paints, &metrics).into_bytes()),
         times: Some([t_parse, t_eval, t_layout, t_pdf]),
         pages: pages.len(),
     })

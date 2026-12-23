@@ -75,19 +75,23 @@ fn typrst_cache() -> Option<PathBuf> {
 
 fn resolve_package(rest: &str) -> Result<PathBuf, String> {
     let (ns, name, ver) = parse_spec(rest)?;
+    let dir = package_dir(ns, name, ver)?;
+    entrypoint(&dir, name, ver)
+}
+
+pub fn package_dir(ns: &str, name: &str, ver: &str) -> Result<PathBuf, String> {
     for r in roots() {
         let dir = r.join(ns).join(name).join(ver);
         if dir.is_dir() {
-            return entrypoint(&dir, name, ver);
+            return Ok(dir);
         }
     }
     if ns != "preview" {
         return Err(format!(
-            "package '@{rest}' not found (only @preview packages are downloadable)"
+            "package '@{ns}/{name}:{ver}' not found (only @preview packages are downloadable)"
         ));
     }
-    let dir = download(ns, name, ver)?;
-    entrypoint(&dir, name, ver)
+    download(ns, name, ver)
 }
 
 /// Fetch `https://packages.typst.org/<ns>/<name>-<ver>.tar.gz` into the

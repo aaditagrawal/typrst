@@ -2,7 +2,7 @@
 //! `FontId::Ext` faces via `fontdb`. Zero I/O at startup for `Afm`.
 //! Serif faces map to Times to visually match typst's Libertinus default.
 use crate::fontdb::{self, FaceMetrics};
-use crate::ir::{FontId, FontMetrics, FontUse};
+use crate::ir::{DecorationMetrics, FontId, FontMetrics, FontUse};
 
 pub struct Afm;
 
@@ -370,6 +370,23 @@ impl FontMetrics for DbMetrics {
             }
         }
         self.base.cap_height(font)
+    }
+
+    fn decoration_metrics(&self, font: FontId) -> DecorationMetrics {
+        if let FontId::Ext(i) = font {
+            if let Some(Some(m)) = self.ext.get(i as usize) {
+                let em = |n: i16| f64::from(n) / f64::from(m.upm);
+                let line = |[pos, width]: [i16; 2]| [-em(pos), em(width)];
+                return DecorationMetrics {
+                    ascender: em(m.typo_ascent),
+                    descender: -em(m.typo_descent),
+                    x_height: em(m.x_height),
+                    underline: line(m.underline),
+                    strike: line(m.strike),
+                };
+            }
+        }
+        self.base.decoration_metrics(font)
     }
 
     fn descent(&self, font: FontId) -> f64 {
