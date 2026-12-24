@@ -1,0 +1,720 @@
+namespace typrst
+
+@derive(Copy)
+struct BadImage {}
+struct Raster {
+    path: str
+    // Raw inputs keep the original pixels for identity and SVG export.
+    raw: bool = false
+    caller: SourcePath = SourcePath {}
+    spec: str = ""
+    // JPEG shares one stream. Alpha PNG and vector images retain
+    // their validated source for the preview and separate PDF data.
+    // Opaque, non-indexed PNG references the original IDAT chunks.
+    png_start: u64 = 0
+    png_size: u64 = 0
+    vector: Option<VectorImage> = .None
+    preview: Vec<u8>
+    packed: Vec<u8>
+    mask: Option<Vec<u8>> = .None
+    // A JPEG may contain a complete RGB matrix profile in an APP2
+    // segment. Its bytes are a subrange of the original packed stream.
+    profile_at: u64 = 0
+    profile_size: u64 = 0
+    width: u64
+    height: u64
+    channels: u64
+    dpi: f64
+}
+
+fn Raster.original(raster: Raster) -> view Vec<u8> {
+    if raster.preview.is_empty() { raster.packed } else { raster.preview }
+}
+
+fn Raster.payload_size(raster: Raster) -> u64 {
+    if raster.png_start == 0 { raster.packed.len() } else { raster.png_size }
+}
+
+fn check_image_size(width: u64, height: u64, limit: u64) fails { BadImage } {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 || width * height > limit {
+        fail BadImage {}
+    }
+}
+
+fn png_plane(data: [u8], level: u8, mut scratch: std.compress.deflate.CompressScratch) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(data, level, mut scratch, mut out)
+    // DEFLATE reserves half the input length. Release oversized storage
+    // before keeping a highly compressible plane for the whole document.
+    if data.len() > out.len() * 4 + 32768 { return out.slice(0, out.len()) }
+    out
+}
+
+// Each PNG predictor uses samples from just one channel. Splitting the
+// filtered rows therefore preserves all five predictors, including Paeth.
+// Compact color in place and give the mask the same filter byte per row.
+fn png_alpha(move data: Vec<u8>, width: u64, height: u64, channels: u64, level: u8) -> (Vec<u8>, Vec<u8>) {
+    let alpha = Vec.zeroed_u8((width + 1) * height)
+    let src: u64 = 0
+    let dst: u64 = 0
+    let a: u64 = 0
+    for y in 0..height {
+        let filter = data[src]
+        data[dst] = filter
+        alpha[a] = filter
+        src += 1
+        dst += 1
+        a += 1
+        if channels == 3 {
+            // dst <= src, so the high two bytes written with each
+            // RGB pair are overwritten before use or outside the slice.
+            for x in 0..width / 2 {
+                let pair = std.bytes.load_u64_le(data, src)
+                data.put_u64_le(dst, (pair & 0xffffff) | ((pair >> 8) & 0xffffff000000))
+                alpha.put_u16_le(a, (((pair >> 24) & 255) | ((pair >> 48) & 0xff00)).to_u16())
+                src += 8
+                dst += 6
+                a += 2
+            }
+            if width & 1 != 0 {
+                let rgba = std.bytes.load_u32_le(data, src)
+                data.put_u32_le(dst, rgba)
+                alpha[a] = (rgba >> 24).to_u8()
+                src += 4
+                dst += 3
+                a += 1
+            }
+        } else {
+            for x in 0..width {
+                data[dst] = data[src]
+                alpha[a] = data[src + 1]
+                src += 2
+                dst += 1
+                a += 1
+            }
+        }
+    }
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let color = png_plane(data[..dst], level, mut scratch)
+    let mask = png_plane(alpha, level, mut scratch)
+    (move color, move mask)
+}
+
+// Stored DEFLATE blocks already contain complete scanline bytes.
+// Check their checksums, exact length and filter positions directly.
+// Mixed block types still go through the ordinary zlib decoder.
+fn png_stored(stream: [u8], stride: u64, height: u64) -> bool fails { BadImage } {
+    let expected = stride * height
+    if stream.len() <= expected || stream.len() < 11 || stream[0] != 0x78 ||
+       (stream[1] != 1 && stream[1] != 94 && stream[1] != 156 && stream[1] != 218) {
+        return false
+    }
+    let end = stream.len() - 4
+    let pos: u64 = 2
+    let total: u64 = 0
+    let filter: u64 = 0
+    let check: u32 = 1
+    for _ in 0..16384 {
+        if pos >= end { fail BadImage {} }
+        let tag = stream[pos]
+        if tag > 1 { return false }
+        if pos + 5 > end { fail BadImage {} }
+        let n = std.bytes.load_u16_le(stream, pos + 1)
+        if n != ~std.bytes.load_u16_le(stream, pos + 3) { fail BadImage {} }
+        pos += 5
+        let stop = pos + n.to_u64()
+        let next = total + n.to_u64()
+        if stop > end || next > expected { fail BadImage {} }
+        check = std.compress.deflate.adler32_from(check, stream[pos..stop])
+        while filter < next {
+            if stream[pos + filter - total] > 4 { fail BadImage {} }
+            filter += stride
+        }
+        total = next
+        pos = stop
+        if tag == 1 {
+            if pos != end || total != expected || check != std.bytes.load_u32_be(stream, end) { fail BadImage {} }
+            return true
+        }
+    }
+    fail BadImage {}
+}
+
+// A PNG zlib stream already uses the filter bytes for PDF predictor 15.
+// Verify the complete stream before retaining its compressed bytes.
+fn png(move path: str, move bytes: Vec<u8>) -> Raster fails { BadImage } {
+    if bytes.len() < 45 || bytes.len() > 8388608 ||
+       std.bytes.cmp(bytes[..8], b"\x89PNG\r\n\x1a\n") != .Equal {
+        fail BadImage {}
+    }
+    let width: u64 = 0
+    let height: u64 = 0
+    let channels: u64 = 0
+    let dpi = 72.0
+    let density = false
+    let alpha = false
+    let srgb = false
+    let gamma = false
+    let chromaticities = false
+    let depth: u64 = 0
+    let palette_at: u64 = 0
+    let palette_size: u64 = 0
+    let trans_at: u64 = 0
+    let trans_size: u64 = 0
+    let parts: u64 = 0
+    let png_start: u64 = 0
+    let png_size: u64 = 0
+    let packed = std.bytes.Bytes.new()
+    let pos: u64 = 8
+    let chunks: u64 = 0
+    loop {
+        chunks += 1
+        if chunks > 1024 || pos + 12 > bytes.len() { fail BadImage {} }
+        let size = std.bytes.load_u32_be(bytes, pos).to_u64()
+        let kind = std.bytes.load_u32_be(bytes, pos + 4)
+        let end = pos + 8 + size
+        if end + 4 > bytes.len() || std.hash.crc32(bytes[pos + 4..end]) != std.bytes.load_u32_be(bytes, end) {
+            fail BadImage {}
+        }
+        let data = bytes[pos + 8..end]
+        if pos == 8 {
+            if kind != 0x49484452 || size != 13 || data[10] != 0 || data[11] != 0 || data[12] != 0 {
+                fail BadImage {}
+            }
+            if data[9] == 3 {
+                depth = data[8].to_u64()
+                if depth != 1 && depth != 2 && depth != 4 && depth != 8 { fail BadImage {} }
+            } else if data[8] != 8 || (data[9] & 0xf9) != 0 { fail BadImage {} }
+            width = std.bytes.load_u32_be(data, 0).to_u64()
+            height = std.bytes.load_u32_be(data, 4).to_u64()
+            check_image_size(width, height, 8388608)?
+            channels = if data[9] & 2 == 0 { 1 } else { 3 }
+            alpha = data[9] & 4 != 0
+        } else if kind == 0x504c5445 { // PLTE
+            if depth == 0 || parts != 0 || palette_size != 0 || size == 0 ||
+               size % 3 != 0 || size > (3u64 << depth) { fail BadImage {} }
+            palette_at = pos + 8
+            palette_size = size
+        } else if kind == 0x74524e53 { // tRNS for indexed color
+            if parts != 0 || trans_size != 0 || size == 0 || size > palette_size / 3 { fail BadImage {} }
+            trans_at = pos + 8
+            trans_size = size
+        } else if kind == 0x73524742 { // sRGB rendering intent
+            if parts != 0 || palette_size != 0 || srgb || size != 1 || data[0] > 3 { fail BadImage {} }
+            srgb = true
+        } else if kind == 0x67414d41 { // gAMA, only when paired with sRGB
+            if parts != 0 || palette_size != 0 || gamma || size != 4 || std.bytes.load_u32_be(data, 0) != 45455 {
+                fail BadImage {}
+            }
+            gamma = true
+        } else if kind == 0x6348524d { // cHRM, standard sRGB white and primaries
+            if parts != 0 || palette_size != 0 || chromaticities || size != 32 { fail BadImage {} }
+            let xy: [u32; 8] = [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000]
+            for i in 0..8 {
+                if std.bytes.load_u32_be(data, 4 * i) != xy[i] { fail BadImage {} }
+            }
+            chromaticities = true
+        } else if kind == 0x70485973 { // pHYs, square pixels only
+            if parts != 0 || density || size != 9 { fail BadImage {} }
+            let x = std.bytes.load_u32_be(data, 0)
+            let y = std.bytes.load_u32_be(data, 4)
+            if x == 0 || x != y || data[8] > 1 { fail BadImage {} }
+            if data[8] == 1 { dpi = x.to_f64() * 0.0254 }
+            density = true
+        } else if kind == 0x49444154 { // IDAT
+            // The inflater needs contiguous bytes. A single IDAT
+            // already has them. Join multiple chunks only for validation.
+            if parts == 0 { png_start = pos }
+            else {
+                if parts == 1 {
+                    packed = std.bytes.Bytes.with_capacity(bytes.len())
+                    packed.push_bytes(bytes[png_start + 8..pos - 4])
+                }
+                packed.push_bytes(data)
+            }
+            png_size += size
+            parts += 1
+        } else if kind == 0x49454e44 { // IEND
+            if size != 0 || parts == 0 || end + 4 != bytes.len() { fail BadImage {} }
+            break
+        } else {
+            // This also excludes profiles, APNG and EXIF orientation.
+            fail BadImage {}
+        }
+        pos = end + 4
+    }
+    if !srgb && (gamma || chromaticities) { fail BadImage {} }
+    if depth != 0 && palette_size == 0 { fail BadImage {} }
+    let stride = if depth != 0 { 1 + (width * depth + 7) / 8 }
+                 else { 1 + width * (if alpha { channels + 1 } else { channels }) }
+    let stream = if parts == 1 { bytes[png_start + 8..png_start + 8 + png_size] } else { packed.view_of() }
+    if depth == 0 && !alpha && png_stored(stream, stride, height)? {
+        return Raster { path: move path, preview: move bytes, packed: Vec.new(), png_start, png_size,
+                        width, height, channels, dpi }
+    }
+    let decoded = try { std.compress.deflate.inflate_into_exact(stream, stride * height, 16384)? } catch {
+        _ => fail BadImage {},
+    }
+    for i in 0..height {
+        if decoded[i * stride] > 4 { fail BadImage {} }
+    }
+    if depth != 0 {
+        let (color, mask) = png_indexed(move decoded, width, height, depth,
+                                        bytes[palette_at..palette_at + palette_size], bytes[trans_at..trans_at + trans_size])?
+        return Raster { path: move path, preview: move bytes, packed: move color, mask: move mask,
+                        width, height, channels, dpi }
+    }
+    if alpha {
+        // When IDAT is already larger than its input, use stored blocks.
+        let level: u8 = if png_size >= decoded.len() { 0 } else { 1 }
+        let (color, mask) = png_alpha(move decoded, width, height, channels, level)
+        return Raster { path: move path, preview: move bytes, packed: move color, mask: .Some(move mask),
+                        width, height, channels, dpi }
+    }
+    Raster { path: move path, preview: move bytes, packed: Vec.new(), png_start, png_size, width, height, channels, dpi }
+}
+
+fn image_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, BadImage } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let file = std.sys.Fs.stat_fd(fd)?
+    if file.kind != .File || file.len > 8388608 { fail BadImage {} }
+    if file.len == 0 { return Vec.new() }
+    let vector = (std.path.extension(path) ?? "").eq_ignore_ascii_case("svg")
+    if vector && file.len > 524288 { fail BadImage {} }
+    let bytes = std.bytes.Bytes.with_capacity(file.len)
+    if std.sys.Fs.read_at(fd, 0, file.len, mut bytes)? != file.len { fail BadImage {} }
+    bytes.into_vec()
+}
+
+fn read_image(move path: str) -> Raster needs { std.sys.Fs } fails { std.sys.IoError, BadImage } {
+    let bytes = image_file(path)?
+    if bytes.len() < 45 { fail BadImage {} }
+    let ext = std.path.extension(path) ?? ""
+    if ext.eq_ignore_ascii_case("svg") { return import_svg(move path, move bytes)? }
+    if ext.eq_ignore_ascii_case("png") { return png(move path, move bytes)? }
+    jpeg(move path, move bytes)?
+}
+
+fn Document.image_id(mut doc: Document, mut ctx: Context, move spec: str, at: u64) -> u64
+    needs { std.sys.Fs } fails { Unsupported } {
+    // This document already owns the checked image bytes. An identical
+    // source reference from the same file can skip filesystem resolution.
+    // Keep the quick scan short until an image beyond the first eight
+    // actually repeats. A missed match only costs a canonical lookup.
+    let limit: u64 = if doc.many_image_refs { 256 } else { 8 }
+    if !ctx.path.file.is_empty() && ctx.imports.len() < 32 {
+        for i in 0..std.num.min(doc.images.len(), limit) {
+            let source = doc.images[i]
+            if source.spec == spec && source.caller == ctx.path &&
+               !ctx.imports.contains(source.path) { return i }
+        }
+    }
+    let path = ctx.resolve(spec, at)?.file
+    for i in 0..doc.images.len() {
+        if doc.images[i].path == path {
+            if i >= limit { doc.many_image_refs = true }
+            return i
+        }
+    }
+    if doc.images.len() >= 256 { fail Unsupported { at, reason: "too many images" } }
+    let raster = match doc.refs.previous_image(path) {
+        .Some(image) => move image,
+        .None => try { read_image(move path)? } catch {
+            BadImage {} => fail Unsupported { at, reason: "invalid or unsupported PNG, JPEG or SVG" },
+            std.sys.IoError { .. } => fail Unsupported { at, reason: "cannot read image" },
+        },
+    }
+    raster.caller = ctx.path.clone()
+    raster.spec = move spec
+    doc.images.push(move raster)
+    doc.images.len() - 1
+}
+
+fn Document.image(mut doc: Document, mut ctx: Context, args: Vec<Arg>, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if (doc.in_cell && !doc.cell_graphics()) || doc.list != 0 || doc.heading != 0 || style.size != doc.cfg.em() {
+        fail Unsupported { at, reason: "image in a nested layout" }
+    }
+    if doc.in_cell { doc.check_cell_graphic(args, at)? }
+    let room = doc.paper.height - doc.paper.top - doc.paper.bottom
+    let image = doc.prepare_image(mut ctx, args, style.size, doc.width(), room, false, at)?
+    let width = image.width
+    let height = image.height
+    // The image ends the current paragraph even when adjacent to text.
+    doc.finish()
+    let gap = doc.gap_before_block(doc.cfg.above())
+    let n = doc.runs.len()
+    // A vertical gap already consumed on the preceding page does not
+    // travel with an image that wraps. Keep deliberate page-top gaps.
+    let new_page = doc.lines.is_empty() || doc.lines[doc.lines.len() - 1].page_break
+    if new_page && doc.extra + height > room + 0.000001 {
+        fail Unsupported { at, reason: "image follows an oversized page-top gap" }
+    }
+    doc.lines.push(Line {
+        first: n, end: n, ascent: 0.0, depth: height, width,
+        gap: gap + doc.extra, explicit: if new_page { doc.extra } else { 0.0 },
+        image: image.image, image_detail: image.image_detail, align: doc.cfg.align, align_y: doc.cfg.align_y,
+    })
+    doc.start = doc.lines.len()
+    doc.extra = 0.0
+    doc.after = doc.cfg.below()
+    doc.previous_gap = doc.cfg.par_gap()
+}
+
+fn Context.check_image_description(mut ctx: Context, text: str, at: u64) fails { Unsupported } {
+    if text.len() > 4096 {
+        fail Unsupported { at, reason: "image description limit" }
+    }
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        let cp = extended_scalar(bytes, mut i)?
+        if cp < 32 || cp == 0xfffe || cp == 0xffff {
+            fail Unsupported { at, reason: "control character in image description" }
+        }
+    }
+    ctx.expand(text.len() * 6, at)?
+}
+
+fn Document.image_options(doc: Document, mut ctx: Context, args: Vec<Arg>, em: f64,
+                          available: f64, room: f64, at: u64) -> (ImageSource, f64, f64, ImageDetail, ImageFit)
+    fails { Unsupported } {
+    if available <= 0.0 || room <= 0.0 { fail Unsupported { at, reason: "empty image region" } }
+    let source = ImageSource {}
+    let width = -1.0
+    let height = -1.0
+    let detail = ImageDetail {}
+    let fit = ImageFit.Cover
+    let defaults = Vec.new<Arg>()
+    if doc.cfg.shape_rules != 0 { doc.inherit_shape("image", mut defaults, at)? }
+    for i in 0..(args.len() + defaults.len()) {
+        let arg: view Arg = if i < args.len() { args[i] } else { defaults[i-args.len()] }
+        if i >= args.len() && lookup(args, arg.key) is .Some(_) { continue }
+        if arg.key == "" && source.path.is_empty() && source.index is .None && i < args.len() {
+            if arg.val is .Text(name) && !name.is_empty() { source.path = name.clone() }
+            else if arg.val is .Bytes(_) { source.index = .Some(i) }
+            else { fail Unsupported { at, reason: "invalid image source" } }
+        } else if arg.key == "format" {
+            source.encoding = image_encoding(arg.val, at)?
+        } else if arg.key == "alt" {
+            if arg.val is .None { continue }
+            let .Text(text) = arg.val else { fail Unsupported { at, reason: "expected image description" } }
+            ctx.check_image_description(text, at)?
+            detail.alt = .Some(text.clone())
+        } else if arg.key == "fit" {
+            fit = image_fit(arg.val, at)?
+        } else if arg.key == "width" || arg.key == "height" {
+            if arg.val is .Name(keyword) && keyword == "auto" { continue }
+            let basis = if arg.key == "width" { available } else { room }
+            let value = arg.val.relative(basis, em, at)?
+            if value <= 0.0 { fail Unsupported { at, reason: "image dimension" } }
+            if arg.key == "width" { width = value } else { height = value }
+        } else {
+            fail Unsupported { at, reason: "unsupported image argument" }
+        }
+    }
+    if source.index is .None {
+        if source.path.is_empty() { fail Unsupported { at, reason: "missing image source" } }
+        let ext = std.path.extension(source.path) ?? ""
+        let kind: ImageEncoding = if ext.eq_ignore_ascii_case("png") { .Png }
+            else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") { .Jpeg }
+            else if ext.eq_ignore_ascii_case("svg") { .Svg }
+            else { fail Unsupported { at, reason: "image format" } }
+        if source.encoding != .Auto && source.encoding != kind {
+            fail Unsupported { at, reason: "image format override" }
+        }
+    }
+    ctx.check(at)?
+    (move source, width, height, move detail, fit)
+}
+
+// An image value reads the file at construction. Typst does not decode
+// the image until it is used, so malformed bytes in an unused value are
+// immaterial. A rendered value still goes through image_id in full.
+fn Document.check_image_file(doc: Document, mut ctx: Context, args: Vec<Arg>, at: u64)
+    needs { std.sys.Fs } fails { Unsupported } {
+    let (source, _, _, _, _) = doc.image_options(mut ctx, args, doc.cfg.em(), doc.width(),
+                                              doc.paper.height - doc.paper.top - doc.paper.bottom, at)?
+    if source.index is .Some(_) { return }
+    let path = ctx.resolve(source.path, at)?
+    try { let _ = image_file(path.file)? } catch {
+        BadImage {} => fail Unsupported { at, reason: "unsupported image file" },
+        std.sys.IoError { .. } => fail Unsupported { at, reason: "cannot read image" },
+    }
+}
+
+fn Document.prepare_image(mut doc: Document, mut ctx: Context, args: Vec<Arg>, em: f64,
+                          available: f64, room: f64, clipped: bool, at: u64) -> Rectangle
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let (source, width, height, detail, fit) = doc.image_options(mut ctx, args, em, available, room, at)?
+    let id = if source.index is .Some(i) {
+        try { doc.byte_image(args[i].val, source.encoding)? } catch {
+            BadImage {} => fail Unsupported { at, reason: "invalid or unsupported image bytes" },
+        }
+    } else { doc.image_id(mut ctx, move source.path, at)? }
+    let image = doc.images[id]
+    // Bound repeated expansion as well as unique compressed files. Each
+    // placement embeds the complete file in the standalone SVG preview.
+    let cost = std.num.max(image.original().len(), image.packed.len())
+    if image.mask is .Some(mask) { cost = std.num.max(cost, image.packed.len() + mask.len()) }
+    if image.raw { cost += image.height + cost / 8 + 256 }
+    cost += image.profile_size
+    let w = image.width.to_f64()
+    let h = image.height.to_f64()
+    if image.vector is .Some(size) {
+        if size.faces != 0 && (doc.cfg.text.face != 0 || !bundled_fonts_only()) {
+            fail Unsupported { at, reason: "SVG text requires bundled fonts" }
+        }
+        w = size.width
+        h = size.height
+        cost = std.num.max(cost, image.packed.len() + size.layer_bytes)
+    }
+    ctx.expand(cost, at)?
+    // One forced dimension can still make the other hit a region
+    // boundary. Reserve that bounded size before fitting the image.
+    let ratio = w / h
+    if width < 0.0 && height < 0.0 {
+        let scale = (72.0 / image.dpi).min(available / w).min(room / h)
+        width = w * scale
+        height = h * scale
+    } else if height < 0.0 { height = room.min(width / ratio) }
+    else if width < 0.0 { width = available.min(height * ratio) }
+    let outside = width > available + 0.000001 || height > room + 0.000001
+    if width < 0.01 || height < 0.01 || (outside && !clipped) {
+        fail Unsupported { at, reason: "oversized or empty image" }
+    }
+    let vector = image.vector is .Some(_)
+    detail.fit(width, height, w, h, fit, vector, at)?
+    if detail.dx < -0.000001 || detail.dy < -0.000001 {
+        detail.clip_width = width
+        detail.clip_height = height
+    }
+    let r = Rectangle { image: (id + 1).to_u16(), width, height, stroke: 0.0 }
+    if detail.alt is .Some(_) || detail.dx != 0.0 || detail.dy != 0.0 || clipped {
+        if doc.image_details.len() >= 65535 { fail Unsupported { at, reason: "image placement limit" } }
+        doc.image_details.push(move detail)
+        r.image_detail = doc.image_details.len().to_u16()
+    }
+    r
+}
+
+fn Document.image_position(doc: Document, line: Line, index: u64) -> (f64, f64, f64) {
+    let space = doc.width() - doc.page.step * (doc.page.columns - 1).to_f64() - line.width
+    let x = doc.column_left(index) + (if line.align == 1 { space / 2.0 } else if line.align == 2 { space } else { 0.0 })
+    let k = doc.first_placement(index)
+    if k < doc.placements.len() && doc.placements[k].line == index {
+        let p = doc.placements[k]
+        x += p.dx
+        if p.anchor is .Shifted(h) { return (x, line.y + p.dy, h) }
+    }
+    (x, line.y, line.depth)
+}
+
+// Image IDs follow the font objects. All placements of a source share
+// one PDF object and, where present, one soft mask or RGB profile.
+fn Pdf.image_resources(mut p: Pdf, images: Vec<Raster>, first: u64) {
+    p.out.push_str(">> /XObject << ")
+    let id = first
+    for i in 0..images.len() {
+        p.out.push_str("/I${i + 1} ")
+        ref_id(mut p.out, id)
+        if images[i].vector is .Some(v) { id += 1 + v.layers.len() }
+        else { id += if images[i].mask is .Some(_) || images[i].profile_size != 0 { 2 } else { 1 } }
+    }
+}
+
+fn Pdf.image_plane(mut p: Pdf, id: u64, raster: Raster, data: [u8], channels: u64, mask: u64, profile: u64) {
+    let space = if channels == 3 { "DeviceRGB" } else { "DeviceGray" }
+    p.object(id)
+    p.out.push_str("<< /Type /XObject /Subtype /Image /Width ${raster.width} /Height ${raster.height} /ColorSpace ")
+    if raster.profile_size != 0 || profile != 0 {
+        p.out.push_str("[/ICCBased ")
+        ref_id(mut p.out, if profile != 0 { profile } else { id + 1 })
+        p.out.push_byte(']')
+    } else { p.out.push_str("/${space}") }
+    p.out.push_str(" /BitsPerComponent 8 /Filter ")
+    if raster.preview.is_empty() { p.out.push_str("/DCTDecode") }
+    else {
+        p.out.push_str("/FlateDecode /DecodeParms << /Predictor 15 /Columns ${raster.width} /Colors ${channels} /BitsPerComponent 8 >>")
+    }
+    if mask != 0 { p.out.push_str(" /SMask "); ref_id(mut p.out, mask) }
+    let length = if raster.png_start == 0 { data.len() } else { raster.png_size }
+    p.out.push_str(" /Length ${length} >>\nstream\n")
+    if raster.png_start == 0 { p.out.push_bytes(data) }
+    else {
+        // Validation allows only IDAT chunks here up to the final IEND.
+        let source = raster.preview
+        let pos = raster.png_start
+        while pos < source.len() - 12 {
+            let n = std.bytes.load_u32_be(source, pos).to_u64()
+            p.out.push_bytes(source[pos + 8..pos + 8 + n])
+            pos += n + 12
+        }
+    }
+    p.out.push_str("\nendstream")
+    p.close()
+}
+
+fn Pdf.image_objects(mut p: Pdf, images: Vec<Raster>, first: u64, profiles: u64, fonts: u64) -> u64 {
+    let id = first
+    for raster in images {
+        if raster.vector is .Some(size) {
+            p.vector_object(id, size, raster.packed, profiles, fonts)
+            id += 1 + size.layers.len()
+        } else if raster.mask is .Some(mask) {
+            p.image_plane(id, raster, raster.packed, raster.channels, id + 1, 0)
+            p.image_plane(id + 1, raster, mask, 1, 0, 0)
+            id += 2
+        } else {
+            p.image_plane(id, raster, raster.packed, raster.channels, 0, 0)
+            id += 1
+            if raster.profile_size != 0 {
+                let start = raster.profile_at
+                let size = raster.profile_size
+                p.object(id)
+                p.out.push_str("<< /N 3 /Length ${size} >>\nstream\n")
+                p.out.push_bytes(raster.packed[start..start + size])
+                p.out.push_str("\nendstream")
+                p.close()
+                id += 1
+            }
+        }
+    }
+    id
+}
+
+// Rounding a scaled image to text precision can move a pixel across a
+// sampling boundary. Emit fractional transforms at single-float precision.
+fn image_number(mut out: std.bytes.Bytes, value: f64) {
+    // PDF real literals cannot use scientific notation.
+    if value.abs() < 0.001 || value == value.to_i64().to_f64() {
+        pdf_spacing(mut out, milli(value * 100.0))
+        return
+    }
+    let number = ""
+    std.text.push_f32_shortest(mut number, value.to_f32())
+    out.push_str(number)
+}
+
+fn Document.image_rect(doc: Document, line: Line, index: u64) -> Rectangle {
+    let (x, y, height) = doc.image_position(line, index)
+    Rectangle { x, y, height, width: line.width, image: line.image, image_detail: line.image_detail }
+}
+
+fn Rectangle.on_line(r: Rectangle, doc: Document, index: u64) -> Rectangle {
+    let placed = r
+    placed.x += doc.paper.left
+    placed.y += doc.lines[index].y
+    placed
+}
+
+fn Pdf.paint_image(mut p: Pdf, doc: Document, line: Line, index: u64) {
+    p.out.push_str("ET\n")
+    p.draw_image(doc, doc.image_rect(line, index))
+    p.out.push_str("BT\n")
+}
+
+fn Pdf.draw_image(mut p: Pdf, doc: Document, slot: Rectangle) {
+    let r = slot
+    let marked = false
+    p.out.push_str("q ")
+    if slot.image_detail != 0 {
+        let d = doc.image_details[slot.image_detail.to_u64()-1]
+        if d.clip_width > 0.0 { d.pdf_clip(mut p.out, doc.paper.height, slot) }
+        if d.alt is .Some(text) {
+            p.out.push_str("/Figure <</Alt ")
+            bookmark_title(mut p.out, text)
+            p.out.push_str(">> BDC\n")
+            marked = true
+        }
+        r = d.fitted(slot)
+    }
+    let w = r.width
+    let h = r.height
+    let x = r.x
+    let y = doc.paper.height.to_f32() - (r.y.to_f32() + h.to_f32())
+    let raster = doc.images[r.image.to_u64() - 1]
+    if raster.vector is .Some(size) {
+        if !size.labels.is_empty() { p.out.push_str("q ") }
+        // Fuse placement, page flip and viewBox in f32 before the viewer
+        // applies its own zoom. Rounding after zoom shifts thin outlines.
+        let sx = w.to_f32() / size.width.to_f32()
+        let sy = h.to_f32() / size.height.to_f32()
+        w = (sx * size.scale).to_f64()
+        h = -(sy * size.scale).to_f64()
+        x = (r.x.to_f32() + sx * size.x).to_f64()
+        y = doc.paper.height.to_f32() - r.y.to_f32() - sy * size.y
+    } else if raster.profile_size == 0 {
+        // Share the same default ICC calibration as text and drawing
+        // operators. An embedded JPEG profile takes precedence.
+        p.profiles |= if raster.channels == 3 { 2 } else { 1 }
+    }
+    image_number(mut p.out, w)
+    p.out.push_str(" 0 0 ")
+    image_number(mut p.out, h)
+    p.out.push_byte(' ')
+    image_number(mut p.out, x)
+    p.out.push_byte(' ')
+    image_number(mut p.out, y.to_f64())
+    p.out.push_str(" cm ")
+    p.out.push_str("/I${r.image} Do ")
+    if raster.vector is .Some(size) && !size.labels.is_empty() {
+        p.out.push_str("Q\n")
+        p.svg_labels(size, r, doc.paper.height.to_f32())
+    }
+    if marked { p.out.push_str("EMC ") }
+    p.out.push_str("Q\n")
+}
+
+fn svg_image(mut out: std.bytes.Bytes, doc: Document, slot: Rectangle, top: f64,
+             mut encoded: Vec<(u64, u64)>) {
+    let r = slot
+    let cropped = false
+    if slot.image_detail != 0 {
+        let d = doc.image_details[slot.image_detail.to_u64()-1]
+        r = d.fitted(slot)
+        if d.clip_width > 0.0 {
+            let w = svg_number(d.clip_width)
+            let h = svg_number(d.clip_height)
+            out.push_str("<svg x=\"${svg_number(slot.x + d.clip_x)}\" y=\"${svg_number(top + slot.y + d.clip_y)}\" width=\"${w}\" height=\"${h}\" overflow=\"hidden\">")
+            r.x = d.dx - d.clip_x
+            r.y = d.dy - d.clip_y
+            cropped = true
+        }
+    }
+    let x = svg_number(r.x)
+    let y = svg_number(if cropped { r.y } else { top + r.y })
+    let i = r.image.to_u64() - 1
+    let raster = doc.images[i]
+    let kind = if raster.vector is .Some(_) { "svg+xml" }
+               else if raster.preview.is_empty() { "jpeg" } else { "png" }
+    out.push_str("<image x=\"${x}\" y=\"${y}\" width=\"${svg_number(r.width)}\" height=\"${svg_number(r.height)}\"")
+    if r.image_detail != 0 && doc.image_details[r.image_detail.to_u64()-1].alt is .Some(label) {
+        out.push_str(" role=\"img\" aria-label=\"")
+        let text: [u8] = label
+        for ch in text {
+            match ch {
+                '&' => out.push_str("&amp;"), '"' => out.push_str("&quot;"),
+                '<' => out.push_str("&lt;"), '>' => out.push_str("&gt;"),
+                _ => out.push_byte(ch),
+            }
+        }
+        out.push_byte('"')
+    }
+    out.push_str(" preserveAspectRatio=\"none\" href=\"data:image/${kind};base64,")
+    // Offsets remain valid if the output grows. Reuse a previously
+    // written payload without another base64 allocation or SVG ID.
+    let (start, size) = encoded[i]
+    let mark = out.len()
+    if size == 0 {
+        if raster.raw { out.push_str(std.enc.base64_str(raster.pixel_preview(), .Standard)) }
+        else { out.push_str(std.enc.base64_str(raster.original()[..], .Standard)) }
+        encoded[i] = (mark, out.len() - mark)
+    } else {
+        out.resize(mark + size, 0)
+        out.copy_within(mark, start, size)
+    }
+    out.push_str("\"/>\n")
+    if cropped { out.push_str("</svg>\n") }
+}

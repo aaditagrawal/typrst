@@ -1,0 +1,581 @@
+namespace typrst
+
+// A closed set of static SVG elements and presentation attributes.
+// Parse all values before accepting a source for the standalone preview.
+// Neither the XML parser nor the PDF writer resolves URLs or entities.
+@derive(Copy)
+struct VectorSize {
+    width: f64
+    height: f64
+}
+
+@derive(Copy)
+struct SvgPaint {
+    shaded: bool = false
+    fill: Option<u32> = .Some(0)
+    stroke: Option<u32> = .None
+    weight: f64 = 1.0
+    cap: u64 = 0
+    join: u64 = 0
+    miter: f64 = 4.0
+    even: bool = false
+    alpha: SvgAlpha = SvgAlpha {}
+}
+
+@derive(Copy, Eq)
+enum SvgKind { Root, Group, Rect, Circle, Ellipse, Line, Polygon, Polyline, Path, Title, Desc, Defs }
+
+@derive(Copy)
+struct SvgElement {
+    kind: SvgKind
+    paint: SvgPaint
+    matrix: SvgTransform = SvgTransform {}
+    opacity: f32 = 1.0
+    empty: bool = false
+    mask: u64 = 0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    width: f64 = 0.0
+    height: f64 = 0.0
+    x2: f64 = 0.0
+    y2: f64 = 0.0
+    rx: f64 = 0.0
+    ry: f64 = 0.0
+    bounds: Option<VectorSize> = .None
+    lo: u64 = 0
+    hi: u64 = 0
+}
+
+fn Cursor.svg_take(mut c: Cursor, token: [u8]) -> bool {
+    if !std.bytes.starts_with(c.src[c.pos..], token) { return false }
+    c.pos += token.len()
+    true
+}
+
+fn Cursor.svg_skip(mut c: Cursor) fails { BadImage } {
+    c.svg_ws()
+    while c.svg_take(b"<!--") {
+        while !c.svg_take(b"--") {
+            if c.pos == c.src.len() { fail BadImage {} }
+            c.pos += 1
+        }
+        if !c.take('>') { fail BadImage {} }
+        c.svg_ws()
+    }
+}
+
+fn svg_ascii(value: [u8]) -> str fails { BadImage } {
+    if value.len() > 64 { fail BadImage {} }
+    try { std.bytes.to_str_ascii(value)? } catch { std.Malformed { .. } => fail BadImage {} }
+}
+
+fn Cursor.svg_name(mut c: Cursor) -> str fails { BadImage } {
+    let start = c.pos
+    if !letter(c.peek()) { fail BadImage {} }
+    while letter(c.peek()) || digit(c.peek()) || c.peek() == '-' || c.peek() == ':' { c.pos += 1 }
+    svg_ascii(c.src[start..c.pos])?
+}
+
+fn svg_length(bytes: [u8]) -> f64 fails { BadImage } {
+    // The reference SVG length parser treats trailing whitespace as an
+    // unknown unit. Avoid accepting a length it would reset to its default.
+    if bytes.is_empty() || bytes[bytes.len()-1] <= 32 { fail BadImage {} }
+    let c = Cursor { src: std.bytes.trim_ascii_start(bytes) }
+    let n = c.svg_num()?
+    let unit = c.src[c.pos..]
+    if unit.is_empty() { return n }
+    if !digit(c.src[c.pos - 1]) { fail BadImage {} }
+    let scale = match svg_ascii(unit)? {
+        "px" => 1.0, "pt" => 96.0/72.0, "in" => 96.0,
+        "cm" => 96.0/2.54, "mm" => 96.0/25.4,
+        _ => fail BadImage {},
+    }
+    if (n * scale).abs() > 100000.0 { fail BadImage {} }
+    n * scale
+}
+
+fn svg_dimension(bytes: [u8], root: bool) -> f64 fails { BadImage } {
+    if root && std.bytes.eq(bytes, b"100%") { return 0.0 }
+    let value = svg_length(bytes)?
+    if value < 0.001 { fail BadImage {} }
+    value
+}
+
+// Typst maps neutral SVG colors to its gray profile, including hex
+// triplets. Equal RGB coordinates have a different transfer curve.
+fn svg_paint(rgb: u32) -> Option<u32> {
+    let gray = rgb & 255
+    if gray * 0x010101 == rgb { return .Some(luma_color(gray)) }
+    .Some(rgb)
+}
+
+fn svg_ink(bytes: [u8]) -> Option<u32> fails { BadImage } {
+    let name = svg_ascii(std.bytes.trim_ascii(bytes))?
+    if name == "none" { return .None }
+    if name.starts_with("#") {
+        let value = try { rgb_hex(name, 0)? } catch { Unsupported { .. } => fail BadImage {} }
+        return svg_paint(value)
+    }
+    // CSS colors differ from Typst's named palette.
+    let rgb: u32 = match name {
+        "black" => 0, "white" => 0xffffff, "gray" | "grey" => 0x808080,
+        "red" => 0xff0000, "blue" => 0x0000ff, "green" => 0x008000,
+        "lime" => 0x00ff00, "navy" => 0x000080, "orange" => 0xffa500,
+        "yellow" => 0xffff00, "olive" => 0x808000, "teal" => 0x008080,
+        "maroon" => 0x800000, "silver" => 0xc0c0c0, "purple" => 0x800080,
+        "cyan" | "aqua" => 0x00ffff, "magenta" | "fuchsia" => 0xff00ff,
+        _ => fail BadImage {},
+    }
+    svg_paint(rgb)
+}
+
+fn svg_alpha(value: [u8]) -> f32 fails { BadImage } {
+    let c = Cursor { src: value }
+    let n = c.svg_num()?
+    if c.pos != value.len() || (n != 0.0 && n < 0.001) || n > 1.0 { fail BadImage {} }
+    n.to_f32()
+}
+
+const SVG_TRANSFORM: u64 = 29
+const SVG_CLASS: u64 = 30
+const SVG_CLIP: u64 = 49
+
+fn SvgElement.attribute(mut e: SvgElement, key: str, value: [u8], offset: u64, target: str) fails { BadImage } {
+    let root = e.kind == .Root
+    let round = e.kind == .Circle || e.kind == .Ellipse
+    let bit: u64 = match key {
+        "xmlns" if root && std.bytes.eq(value, b"http://www.w3.org/2000/svg") => 0,
+        "xmlns:xlink" if root && std.bytes.eq(value, b"http://www.w3.org/1999/xlink") => 1,
+        "xmlns:dc" if root && std.bytes.eq(value, b"http://purl.org/dc/elements/1.1/") => 41,
+        "xmlns:cc" if root && std.bytes.eq(value, b"http://creativecommons.org/ns#") => 42,
+        "xmlns:rdf" if root && std.bytes.eq(value, b"http://www.w3.org/1999/02/22-rdf-syntax-ns#") => 43,
+        "xmlns:inkscape" if root && std.bytes.eq(value, b"http://www.inkscape.org/namespaces/inkscape") => 44,
+        "xmlns:sodipodi" if root && std.bytes.eq(value, b"http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd") => 45,
+        "xmlns:xhtml" if root && std.bytes.eq(value, b"http://www.w3.org/1999/xhtml") => 48,
+        "sodipodi:docname" if root && !value.is_empty() => 46,
+        "inkscape:version" if root && !value.is_empty() => 47,
+        "version" if root && (std.bytes.eq(value, b"1.0") || std.bytes.eq(value, b"1.1")) => 2,
+        "id" if !value.is_empty() => 3,
+        "viewBox" if root => {
+            let c = Cursor { src: std.bytes.trim_ascii(value) }
+            e.x = c.svg_num()?
+            e.y = c.svg_num()?
+            let width = c.svg_num()?
+            let height = c.svg_num()?
+            if c.pos != c.src.len() || width <= 0.0 || height <= 0.0 { fail BadImage {} }
+            e.bounds = .Some(VectorSize { width, height })
+            4
+        },
+        "width" if root || e.kind == .Rect => { e.width = svg_dimension(value, root)?; 5 },
+        "height" if root || e.kind == .Rect => { e.height = svg_dimension(value, root)?; 6 },
+        "x" if e.kind == .Rect => { e.x = svg_length(value)?; 7 },
+        "y" if e.kind == .Rect => { e.y = svg_length(value)?; 8 },
+        "x1" if e.kind == .Line => { e.x = svg_length(value)?; 9 },
+        "y1" if e.kind == .Line => { e.y = svg_length(value)?; 10 },
+        "x2" if e.kind == .Line => { e.x2 = svg_length(value)?; 11 },
+        "y2" if e.kind == .Line => { e.y2 = svg_length(value)?; 12 },
+        "cx" if round => { e.x = svg_length(value)?; 13 },
+        "cy" if round => { e.y = svg_length(value)?; 14 },
+        "r" if e.kind == .Circle => { e.rx = svg_length(value)?; e.ry = e.rx; 15 },
+        "rx" if e.kind == .Ellipse => { e.rx = svg_length(value)?; 16 },
+        "ry" if e.kind == .Ellipse => { e.ry = svg_length(value)?; 17 },
+        "d" if e.kind == .Path => { e.lo = offset; e.hi = offset + value.len(); 18 },
+        "points" if e.kind == .Polygon || e.kind == .Polyline => {
+            e.lo = offset
+            e.hi = offset + value.len()
+            19
+        },
+        "class" if !value.is_empty() => SVG_CLASS,
+        "x" | "y" if root => {
+            if svg_length(value)? != 0.0 { fail BadImage {} }
+            if key == "x" { 38 } else { 39 }
+        },
+        "enable-background" if root => { svg_background(value)?; 40 },
+        "data-name" if !value.is_empty() => 31,
+        "xml:space" if std.bytes.eq(value, b"preserve") || std.bytes.eq(value, b"default") => 32,
+        "xmlns:svg" if root && std.bytes.eq(value, b"http://www.w3.org/2000/svg") => 33,
+        "opacity" => { e.opacity = svg_alpha(value)?; SVG_CSS_OPACITY },
+        "stroke-opacity" => { e.paint.alpha.stroke = svg_alpha(value)?; SVG_CSS_STROKE_ALPHA },
+        "fill-opacity" => { e.paint.alpha.fill = svg_alpha(value)?; SVG_CSS_FILL_ALPHA },
+        "stroke-dasharray" if std.bytes.eq(value, b"none") => 37,
+        "clip-path" if e.kind == .Group => {
+            if value.len() < 7 || !std.bytes.starts_with(value, b"url(#") ||
+               value[value.len() - 1] != ')' { fail BadImage {} }
+            e.lo = offset + 5
+            e.hi = offset + value.len() - 1
+            SVG_CLIP
+        },
+        "transform" if !root => { e.matrix = svg_transform(value)?; SVG_TRANSFORM },
+        "stroke" => { e.paint.stroke = svg_ink(value)?; SVG_CSS_STROKE },
+        "fill" => {
+            e.paint.shaded = !target.is_empty() && std.bytes.eq(value, target)
+            e.paint.fill = if e.paint.shaded { .None } else { svg_ink(value)? }
+            SVG_CSS_FILL
+        },
+        "stroke-width" => { e.paint.weight = svg_length(value)?; SVG_CSS_WEIGHT },
+        "stroke-linecap" => {
+            e.paint.cap = match svg_ascii(value)? {
+                "butt" => 0, "round" => 1, "square" => 2, _ => fail BadImage {},
+            }
+            SVG_CSS_CAP
+        },
+        "stroke-linejoin" => {
+            e.paint.join = match svg_ascii(value)? {
+                "miter" => 0, "round" => 1, "bevel" => 2, _ => fail BadImage {},
+            }
+            SVG_CSS_JOIN
+        },
+        "stroke-miterlimit" => {
+            let c = Cursor { src: value }
+            e.paint.miter = c.svg_num()?
+            if c.pos != value.len() || e.paint.miter < 1.0 { fail BadImage {} }
+            SVG_CSS_MITER
+        },
+        "fill-rule" => {
+            if std.bytes.eq(value, b"evenodd") { e.paint.even = true }
+            else if std.bytes.eq(value, b"nonzero") { e.paint.even = false }
+            else { fail BadImage {} }
+            SVG_CSS_EVEN
+        },
+        "clip-rule" if std.bytes.eq(value, b"evenodd") || std.bytes.eq(value, b"nonzero") => 27,
+        "preserveAspectRatio" if root && (std.bytes.eq(value, b"xMidYMid") ||
+            std.bytes.eq(value, b"xMidYMid meet")) => 28,
+        _ => fail BadImage {},
+    }
+    let flag = 1u64 << bit
+    if e.mask & flag != 0 { fail BadImage {} }
+    e.mask |= flag
+}
+
+fn Cursor.svg_kind(mut c: Cursor) -> SvgKind fails { BadImage } {
+    match c.svg_name()? {
+        "svg" => .Root, "g" => .Group, "rect" => .Rect, "line" => .Line,
+        "polygon" => .Polygon, "polyline" => .Polyline, "circle" => .Circle,
+        "ellipse" => .Ellipse, "path" => .Path,
+        "title" => .Title, "desc" => .Desc, "defs" => .Defs, _ => fail BadImage {},
+    }
+}
+
+// Only static declarations for the same closed set of presentation
+// attributes. Styles override attributes regardless of XML source order.
+fn SvgElement.inline_style(mut e: SvgElement, bytes: [u8], target: str) fails { BadImage } {
+    let mask = e.mask
+    e.mask = 0
+    let c = Cursor { src: bytes }
+    c.svg_ws()
+    while c.pos < bytes.len() {
+        let pos = c.pos
+        while letter(c.peek()) || c.peek() == '-' { c.pos += 1 }
+        let name = svg_ascii(bytes[pos..c.pos])?
+        match name {
+            "fill" | "stroke" | "stroke-width" | "stroke-linecap" | "stroke-linejoin" |
+            "stroke-miterlimit" | "fill-rule" | "clip-rule" | "opacity" | "stroke-opacity" |
+            "fill-opacity" | "stroke-dasharray" | "enable-background" => {},
+            _ => fail BadImage {},
+        }
+        c.svg_ws()
+        if !c.take(':') { fail BadImage {} }
+        let start = c.pos
+        while c.pos < bytes.len() && c.peek() != ';' { c.pos += 1 }
+        e.attribute(name, std.bytes.trim_ascii(bytes[start..c.pos]), 0, target)?
+        if c.take(';') { c.svg_ws() }
+    }
+    e.mask |= mask
+}
+
+// The cursor remains on the closing quote so callers can borrow the attribute without copying.
+fn Cursor.svg_attribute(mut c: Cursor) -> (str, u64) fails { BadImage } {
+    let key = c.svg_name()?
+    c.svg_ws()
+    if !c.take('=') { fail BadImage {} }
+    c.svg_ws()
+    let quote = c.peek()
+    if quote != '"' && quote != '\'' { fail BadImage {} }
+    c.pos += 1
+    let start = c.pos
+    while c.peek() != quote {
+        if c.peek() == 0 || c.peek() == '<' || c.peek() == '&' { fail BadImage {} }
+        c.pos += 1
+    }
+    (key, start)
+}
+
+fn Cursor.svg_start(mut c: Cursor, paint: SvgPaint, rules: Vec<SvgClass>, target: str) -> SvgElement fails { BadImage } {
+    if !c.take('<') { fail BadImage {} }
+    let element = SvgElement { kind: c.svg_kind()?, paint }
+    let style: u64 = 0
+    let end: u64 = 0
+    let class_begin: u64 = 0
+    let class_end: u64 = 0
+    loop {
+        let mark = c.pos
+        c.svg_ws()
+        element.empty = c.take('/')
+        if c.take('>') { break }
+        if element.empty || c.pos == mark { fail BadImage {} }
+        let (key, start) = c.svg_attribute()?
+        if key == "style" {
+            if style != 0 { fail BadImage {} }
+            style = start
+            end = c.pos
+        } else {
+            let value = c.src[start..c.pos]
+            element.attribute(key, value, start, target)?
+            if key == "class" { class_begin = start; class_end = c.pos }
+        }
+        c.pos += 1
+    }
+    if class_begin != 0 && !rules.is_empty() {
+        element.class_style(c.src[class_begin..class_end], rules)?
+    }
+    if style != 0 { element.inline_style(c.src[style..end], target)? }
+    if element.opacity != 1.0 && element.kind == .Root { fail BadImage {} }
+    let width = element.paint.weight
+    if width < 0.0 || (width > 0.0 && width < 0.001) { fail BadImage {} }
+    element
+}
+
+fn SvgElement.viewport(e: SvgElement) -> (VectorSize, SvgTransform) fails { BadImage } {
+    if e.kind != .Root || e.mask & 1 == 0 { fail BadImage {} }
+    let width = e.width
+    let height = e.height
+    if width == 0.0 && height == 0.0 && e.bounds is .Some(bounds) {
+        width = bounds.width
+        height = bounds.height
+    }
+    if width < 1.0 || height < 1.0 || width > 8192.0 || height > 8192.0 { fail BadImage {} }
+    // Center the viewBox with uniform scaling (xMidYMid meet).
+    // Match the reference viewport's single precision arithmetic.
+    let w = width.to_f32()
+    let h = height.to_f32()
+    let matrix = SvgTransform {}
+    if e.bounds is .Some(v) {
+        let scale = (w / v.width.to_f32()).min(h / v.height.to_f32())
+        if scale < 0.001 || scale > 1000.0 { fail BadImage {} }
+        let x = (w - v.width.to_f32() * scale) / 2.0 - e.x.to_f32() * scale
+        let y = (h - v.height.to_f32() * scale) / 2.0 - e.y.to_f32() * scale
+        if x.abs() > 100000.0 || y.abs() > 100000.0 { fail BadImage {} }
+        matrix = SvgTransform { a: scale.to_f64(), d: scale.to_f64(), x: x.to_f64(), y: y.to_f64() }
+        if (x.abs() + w) / scale > 100000.0 || (y.abs() + h) / scale > 100000.0 { fail BadImage {} }
+    }
+    (VectorSize { width: w.to_f64(), height: h.to_f64() }, matrix)
+}
+
+fn SvgElement.draw(e: SvgElement, bytes: [u8], mut out: std.bytes.Bytes) -> u8 fails { BadImage } {
+    let profiles: u8 = 0
+    let paint = e.paint
+    let fill = (paint.shaded || paint.fill is .Some(_)) && e.kind != .Line
+    let stroke = paint.stroke is .Some(_) && paint.weight > 0.0
+    if paint.shaded {
+        profiles |= 2
+        out.push_str("/Pattern cs /G scn\n")
+    } else if fill && paint.fill is .Some(color) {
+        profiles |= color_profile_bit(color)
+        pdf_color(mut out, color)
+    }
+    if stroke && paint.stroke is .Some(color) {
+        profiles |= color_profile_bit(color)
+        pdf_stroke_color(mut out, color)
+        image_number(mut out, paint.weight)
+        out.push_str(" w ")
+        pdf_uint(mut out, paint.cap)
+        out.push_str(" J ")
+        pdf_uint(mut out, paint.join)
+        out.push_str(" j ")
+        image_number(mut out, paint.miter)
+        out.push_str(" M\n")
+    }
+    let first = out.len()
+    e.trace(bytes, mut out)?
+    if fill && stroke && paint.alpha.stroke != 1.0 {
+        // With a translucent stroke the underlying fill must remain
+        // visible. Replay the checked geometry instead of using PDF B.
+        let count = out.len() - first
+        out.push_str(if paint.even { "f*\n" } else { "f\n" })
+        let end = out.len()
+        if end + count > 4194304 { fail BadImage {} }
+        out.resize(end + count, 0)
+        out.copy_within(end, first, count)
+        out.push_byte('S')
+    } else if fill {
+        out.push_byte(if stroke { 'B' } else { 'f' })
+        if paint.even { out.push_byte('*') }
+    } else { out.push_byte(if stroke { 'S' } else { 'n' }) }
+    out.push_byte('\n')
+    profiles
+}
+
+// Emit the same validated geometry for painting and clipping.
+fn SvgElement.trace(e: SvgElement, bytes: [u8], mut out: std.bytes.Bytes) fails { BadImage } {
+    let p = SvgPoint { x: e.x, y: e.y }
+    match e.kind {
+        .Rect => {
+            if e.width <= 0.0 || e.height <= 0.0 { fail BadImage {} }
+            p.emit(mut out, " ")
+            let size = SvgPoint { x: e.width, y: e.height }
+            size.emit(mut out, " re\n")
+        },
+        .Circle | .Ellipse => svg_ellipse(mut out, e.x, e.y, e.rx, e.ry)?,
+        .Line => {
+            if e.x == e.x2 && e.y == e.y2 { fail BadImage {} }
+            p.emit(mut out, " m\n")
+            let q = SvgPoint { x: e.x2, y: e.y2 }
+            q.emit(mut out, " l\n")
+        },
+        .Path => svg_path(mut out, bytes[e.lo..e.hi])?,
+        .Polygon | .Polyline => {
+            let c = Cursor { src: std.bytes.trim_ascii(bytes[e.lo..e.hi]) }
+            let first = c.svg_point(SvgPoint {})?
+            first.emit(mut out, " m\n")
+            let moved = false
+            while c.pos < c.src.len() {
+                let next = c.svg_point(SvgPoint {})?
+                if next.x != first.x || next.y != first.y { moved = true }
+                next.emit(mut out, " l\n")
+            }
+            if !moved { fail BadImage {} }
+            if e.kind == .Polygon { out.push_str("h\n") }
+        },
+        _ => fail BadImage {},
+    }
+}
+
+fn svg_stream(bytes: [u8]) -> (VectorImage, Vec<u8>, u64, u64) fails { BadImage } {
+    // Non-ASCII text is inert (e.g. layer names). Validate UTF-8 and
+    // reject forbidden XML scalars even inside ignored metadata.
+    let i: u64 = 0
+    while i < bytes.len() {
+        let ch = bytes[i]
+        if ch >= 128 {
+            let cp = try { extended_scalar(bytes, mut i)? } catch { Unsupported { .. } => fail BadImage {} }
+            if cp == 0xfffe || cp == 0xffff { fail BadImage {} }
+            continue
+        }
+        if ch < 32 && !horizontal(ch) && ch != '\n' && ch != '\r' { fail BadImage {} }
+        i += 1
+    }
+    let c = Cursor { src: bytes }
+    let _ = c.svg_take(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>") ||
+            c.svg_take(b"<?xml version=\"1.0\" encoding=\"utf-8\"?>") ||
+            c.svg_take(b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>") ||
+            c.svg_take(b"<?xml version=\"1.0\"?>")
+    c.svg_skip()?
+    let dtd = c.pos
+    c.svg_doctype()?
+    let end = c.pos
+    if end != dtd { c.svg_skip()? }
+    let root = c.svg_start(SvgPaint {}, Vec.new<SvgClass>(), "")?
+    if (root.mask & (1u64 << 46) != 0 && root.mask & (1u64 << 45) == 0) ||
+       (root.mask & (1u64 << 47) != 0 && root.mask & (1u64 << 44) == 0) { fail BadImage {} }
+    let clip = SvgClip { path: Vec.new<u8>() }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let (size, viewport) = root.viewport()?
+    let image = VectorImage {
+        labels: Vec.new<SvgTextRun>(),
+        width: size.width, height: size.height, states: Vec.new<SvgAlpha>(), layers: Vec.new<SvgLayer>(),
+        scale: viewport.a.to_f32(), x: viewport.x.to_f32(), y: viewport.y.to_f32(),
+    }
+    let (classes, target) = c.svg_classes(root, mut image)?
+    let shaded = false
+    let in_layer = false
+    let stack = Vec.new<SvgGroup>()
+    if !root.empty { stack.push(SvgGroup { paint: root.paint, matrix: viewport }) }
+    let count: u64 = 0
+    while !stack.is_empty() {
+        c.svg_skip()?
+        let parent = stack[stack.len()-1]
+        if c.svg_take(b"</") {
+            if stack.len() == 1 {
+                if !c.svg_take(b"svg") { fail BadImage {} }
+            } else if !c.take('g') { fail BadImage {} }
+            c.svg_ws()
+            if !c.take('>') { fail BadImage {} }
+            if parent.opacity != 1.0 {
+                image.layer(mut out, parent.start, parent.opacity, parent.matrix)?
+                in_layer = false
+            }
+            if parent.saved { out.push_str("Q\n") }
+            stack.truncate(stack.len() - 1)
+            continue
+        }
+        count += 1
+        if count > 8192 || stack.len() > 32 { fail BadImage {} }
+        if stack.len() == 1 && root.mask & SVG_INFO != 0 && c.svg_info(root.mask, mut count)? { continue }
+        if c.svg_take(b"<text") {
+            if in_layer || !classes.is_empty() { fail BadImage {} }
+            c.svg_label(mut image, mut out, parent.paint, stack.len() == 1)?
+            if out.len() + image.layer_bytes > 4194304 { fail BadImage {} }
+            continue
+        }
+        if !image.labels.is_empty() { fail BadImage {} }
+        let e = c.svg_start(parent.paint, classes, target)?
+        let saved = e.mask & (1u64 << SVG_TRANSFORM) != 0
+        let matrix = if saved { parent.matrix.concat(e.matrix)? } else { parent.matrix }
+        let layer = e.opacity != 1.0
+        if layer && in_layer { fail BadImage {} }
+        if e.kind == .Group {
+            let clipped = e.mask & (1u64 << SVG_CLIP) != 0
+            if clipped && (clip.path.is_empty() || !std.bytes.eq(bytes[e.lo..e.hi], bytes[clip.lo..clip.hi])) {
+                fail BadImage {}
+            }
+            if !e.empty {
+                if saved { e.matrix.save(mut out) }
+                else if layer || clipped { out.push_str("q\n") }
+                if clipped { out.push_bytes(clip.path) }
+                if layer { in_layer = true }
+                stack.push(SvgGroup { paint: e.paint, matrix, saved: saved || layer || clipped,
+                                      start: out.len(), opacity: e.opacity })
+            }
+        } else {
+            if !e.empty {
+                if e.kind == .Title || e.kind == .Desc {
+                    c.svg_text_only()?
+                }
+                c.svg_skip()?
+                if e.kind == .Defs && c.svg_take(b"<clipPath") {
+                    if stack.len() != 1 || !classes.is_empty() || !clip.path.is_empty() ||
+                       root.mask & (1u64 << 27) != 0 || e.mask & ~(1u64 << 3) != 0 { fail BadImage {} }
+                    count += 2
+                    if count > 8192 { fail BadImage {} }
+                    c.svg_clip(mut clip)?
+                    c.svg_skip()?
+                }
+                if !c.svg_take(b"</") || c.svg_kind()? != e.kind { fail BadImage {} }
+                c.svg_ws()
+                if !c.take('>') { fail BadImage {} }
+            }
+            if e.kind == .Title || e.kind == .Desc || e.kind == .Defs { continue }
+            let fade = e.paint.alpha.fill != 1.0 || e.paint.alpha.stroke != 1.0
+            if fade && (in_layer || layer) { fail BadImage {} }
+            if e.paint.shaded {
+                if fade || layer || in_layer || e.kind == .Line || matrix.a != viewport.a || matrix.b != 0.0 ||
+                   matrix.c != 0.0 || matrix.d != viewport.d || matrix.x != viewport.x || matrix.y != viewport.y {
+                    fail BadImage {}
+                }
+                shaded = true
+            }
+            if saved { e.matrix.save(mut out) }
+            else if fade || layer { out.push_str("q\n") }
+            let start = out.len()
+            if fade { image.alpha(e.paint.alpha, mut out)? }
+            image.profiles |= e.draw(bytes, mut out)?
+            if layer { image.layer(mut out, start, e.opacity, matrix)? }
+            if saved || fade || layer { out.push_str("Q\n") }
+        }
+        if out.len() + image.layer_bytes > 4194304 { fail BadImage {} }
+    }
+    c.svg_skip()?
+    if !shaded { image.gradient = .None }
+    else if image.gradient is .Some(g) { image.layer_bytes += 512 + 160 * g.view().stops.len() }
+    if c.pos != bytes.len() || out.len() + image.layer_bytes > 4194304 { fail BadImage {} }
+    (move image, out.into_vec(), dtd, end)
+}
+
+fn import_svg(move path: str, move bytes: Vec<u8>) -> Raster fails { BadImage } {
+    let (size, data, dtd, end) = svg_stream(bytes)?
+    // The standard Illustrator header is inert. Do not expose an external
+    // DTD to preview readers. Keep all other bytes (and offsets) unchanged.
+    for i in dtd..end { bytes[i] = ' ' }
+    Raster { path: move path, preview: move bytes, packed: move data, vector: .Some(move size),
+             width: 0, height: 0, channels: 0, dpi: 96.0 }
+}

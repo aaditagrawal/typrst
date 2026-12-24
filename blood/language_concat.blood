@@ -1,0 +1,131 @@
+namespace typrst
+
+// Arrays and dictionaries share the same storage, but differ for empty
+// values and during merging. Materialize a lazy range only once, when
+// the caller is about to change its elements or append to them.
+fn collection_rows(move previous: Value, at: u64) -> (Vec<Arg>, bool) fails { Unsupported } {
+    let dict = previous is .EmptyDict ||
+               (previous is .Tuple(fields) && !fields.is_empty() && !fields[0].key.is_empty())
+    let rows = match move previous {
+        .EmptyDict => Vec.new<Arg>(),
+        .Tuple(items) => move items,
+        .Range(r) => {
+            let items = Vec.with_capacity<Arg>(r.count)
+            for i in 0..r.count { items.push(Arg { key: "", val: r.item(i) }) }
+            items
+        },
+        _ => fail Unsupported { at, reason: "expected an array or dictionary" },
+    }
+    (rows, dict)
+}
+
+fn concat_collections(move left: Value, move right: Value, at: u64) -> Value fails { Unsupported } {
+    let (a, dict) = collection_rows(move left, at)?
+    let (b, other) = collection_rows(move right, at)?
+    if dict != other { fail Unsupported { at, reason: "cannot combine an array with a dictionary" } }
+    let n = a.len() + b.len()
+    if n > 65536 || (dict && n > 4096) { fail Unsupported { at, reason: "joined collection too large" } }
+    if dict && n == 0 { return .EmptyDict }
+    a.reserve(b.len())
+    for entry in move b {
+        // Overwriting an existing key leaves its position unchanged.
+        let index = a.len()
+        if dict {
+            for i in 0..a.len() {
+                if a[i].key == entry.key { index = i; break }
+            }
+        }
+        if index == a.len() { a.push(move entry) }
+        else { a[index] = move entry }
+    }
+    .Tuple(a)
+}
+
+fn content_part(v: Value) -> bool {
+    v is .CaseBody { .. } | .CaseText(_) | .TextLeaf { .. } | .Bound { .. } | .Joined(_) | .FigureBody { .. } |
+         .PageDisplay { .. } | .Metadata(_) | .Update { .. } | .Contextual { .. }
+}
+
+fn structural_sum(left: Value, right: Value) -> bool {
+    left is .None | .Tuple(_) | .Range(_) | .EmptyDict | .Bytes(_) ||
+    right is .None || content_part(left) || (string_part(left) && content_part(right))
+}
+
+// In a code block, successive expressions join. An explicit '+' also
+// supports this operation, but arithmetic on numbers is never implicit.
+fn concatenate(move left: Value, move right: Value, at: u64) -> Value fails { Unsupported } {
+    if left is .None { return move right }
+    if right is .None { return move left }
+    if left is .Tuple(_) | .Range(_) | .EmptyDict {
+        return concat_collections(move left, move right, at)?
+    }
+    if left is .Bytes(_) {
+        let .Bytes(a) = move left else { fail Unsupported { at, reason: "expected bytes" } }
+        let .Bytes(b) = move right else { fail Unsupported { at, reason: "expected bytes" } }
+        if a.len() + b.len() > 1048576 { fail Unsupported { at, reason: "byte array too long" } }
+        a.push_bytes(b.view_range(0, b.len()))
+        return .Bytes(a)
+    }
+    if string_part(left) && string_part(right) { return apply_op(left, "+", right, at)? }
+    if (!string_part(left) && !content_part(left)) || (!string_part(right) && !content_part(right)) {
+        fail Unsupported { at, reason: "incompatible joined values" }
+    }
+    let fields = match move left {
+        .Joined(items) => move items,
+        other => {
+            let rows = Vec.with_capacity<Arg>(2)
+            rows.push(Arg { key: "", val: move other })
+            rows
+        },
+    }
+    match move right {
+        .Joined(items) => {
+            if fields.len() + items.len() > 65536 { fail Unsupported { at, reason: "joined content too large" } }
+            fields.reserve(items.len())
+            for arg in move items { fields.push(move arg) }
+        },
+        other => {
+            if fields.len() >= 65536 { fail Unsupported { at, reason: "joined content too large" } }
+            fields.push(Arg { key: "", val: move other })
+        },
+    }
+    .Joined(fields)
+}
+
+fn Cursor.block_tail(mut c: Cursor, ctx: Context, move first: Value, depth: u64, at: u64,
+                     writable: u64, returns: bool) -> Value needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let result = move first
+    loop {
+        c.statement_gap()?
+        if c.take('}') { return move result }
+        if c.frame is .Returned {
+            c.return_suffix(ctx, depth, at)?
+            return move result
+        }
+        if ctx.checking || result is .None {
+            if returns && c.keyword("return")? { return c.tail_return(ctx, depth)? }
+            if (returns && c.template_start(ctx)?) || (ctx.checking && c.style_declaration()?) {
+                return c.template_value(ctx, depth, at)?
+            }
+            let declared = c.local_start()?
+            if declared || ((writable > 0 || ctx.checking) && c.starts_write()?) {
+                return c.local_value(ctx, writable, declared, depth + 1, at, returns)?
+            }
+        }
+        if c.local_start()? {
+            // A later declaration scopes the remainder of this block.
+            // Freeze the prior result before any binding can shadow it.
+            let before = ctx.freeze_owned(move result, at)?
+            let tail = c.local_value(ctx, writable, true, depth + 1, at, false)?
+            return concatenate(move before, move tail, at)?
+        }
+        let next = c.statement(ctx, depth + 1, returns)?
+        if ctx.checking { continue }
+        if c.frame is .Returned && !(result is .None) {
+            fail Unsupported { at, reason: "return after an accumulated value" }
+        }
+        if result is .Content(_) { result = ctx.freeze_owned(move result, at)? }
+        if next is .Content(_) { next = ctx.freeze_owned(move next, at)? }
+        result = concatenate(move result, move next, at)?
+    }
+}

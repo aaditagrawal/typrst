@@ -1,0 +1,177 @@
+namespace typrst
+
+struct PackageId {
+    scope: str
+    name: str
+    version: str
+}
+
+// Package versions need three u32 components. A manifest compiler bound
+// may omit trailing components and must be met by the target Typst 0.15.1.
+fn package_version(text: str, compiler: bool, at: u64) fails { Unsupported } {
+    let c = Cursor { src: text }
+    let older = false
+    for i in 0..3 {
+        if !digit(c.peek()) { fail Unsupported { at, reason: "missing package version component" } }
+        let start = c.pos
+        let n: u64 = 0
+        while digit(c.peek()) {
+            n = n * 10 + (c.peek() - '0').to_u64()
+            c.pos += 1
+            if n > 4294967295 || (c.pos > start + 1 && c.src[start] == '0') {
+                fail Unsupported { at, reason: "noncanonical package version" }
+            }
+        }
+        if compiler && !older {
+            if n > TYPST_VERSION[i] { fail Unsupported { at, reason: "package requires newer Typst" } }
+            older = n < TYPST_VERSION[i]
+        }
+        if c.pos == text.len() && (compiler || i == 2) { return }
+        c.require('.')?
+    }
+    fail Unsupported { at, reason: "too many package version components" }
+}
+
+fn package_id(spec: str, at: u64) -> PackageId fails { Unsupported } {
+    if spec.len() > 512 { fail Unsupported { at, reason: "package name too long" } }
+    let c = Cursor { src: spec }
+    c.require('@')?
+    let scope = c.id()?
+    c.require('/')?
+    let name = c.id()?
+    c.require(':')?
+    let version = spec[c.pos..].clone()
+    package_version(version, false, at)?
+    PackageId { scope, name, version }
+}
+
+fn package_env(name: str, at: u64) -> Option<str> needs { std.sys.Env } fails { Unsupported } {
+    try { std.sys.Env.var_strict(name)? } catch {
+        std.Malformed { .. } => fail Unsupported { at, reason: "non-UTF-8 package path" }
+    }
+}
+
+fn package_base(cache: bool, at: u64) -> str needs { std.sys.Env, std.sys.Fs } fails { Unsupported } {
+    let variable = if cache { "TYPST_PACKAGE_CACHE_PATH" } else { "TYPST_PACKAGE_PATH" }
+    if package_env(variable, at)? is .Some(path) {
+        if path.is_empty() { fail Unsupported { at, reason: "empty package path" } }
+        if path.starts_with("/") { return path.clone() }
+        let cwd = try { std.sys.Fs.resolve(".")? } catch {
+            std.sys.IoError { .. } => fail Unsupported { at, reason: "unknown package base" }
+        }
+        return std.path.join(cwd, path)
+    }
+    // Typst uses platform-specific system folders. Only Linux has
+    // these XDG defaults. Elsewhere require an explicit directory.
+    if !(std.os.target() is .Linux) { fail Unsupported { at, reason: "unknown system package directory" } }
+    let xdg = if cache { "XDG_CACHE_HOME" } else { "XDG_DATA_HOME" }
+    if package_env(xdg, at)? is .Some(base) && base.starts_with("/") {
+        return std.path.join(base, "typst/packages")
+    }
+    if package_env("HOME", at)? is .Some(home) && home.starts_with("/") {
+        return std.path.join(home, if cache { ".cache/typst/packages" } else { ".local/share/typst/packages" })
+    }
+    fail Unsupported { at, reason: "unknown system package path" }
+}
+
+// Search the same local directories as Typst, in order. An existing but
+// malformed installation must shadow the cache. The native engine never
+// installs or downloads packages.
+fn package_directory(id: PackageId, at: u64) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { Unsupported } {
+    for cache in [false, true] {
+        let base = package_base(cache, at)?
+        let path = std.path.join(base, "${id.scope}/${id.name}/${id.version}")
+        let info = try { std.sys.Fs.stat(path)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => fail Unsupported { at, reason: "cannot inspect package path" }
+        }
+        let actual = try { std.sys.Fs.resolve(path)? } catch {
+            std.sys.IoError { .. } => fail Unsupported { at, reason: "cannot resolve package path" }
+        }
+        if info.kind != .Dir || actual != std.path.normalize(path) {
+            fail Unsupported { at, reason: "noncanonical package path" }
+        }
+        return actual
+    }
+    fail Unsupported { at, reason: "package unavailable locally" }
+}
+
+// Validate declarations even if they do not affect evaluation. A malformed
+// manifest is an error in Typst, including invalid optional template fields.
+fn package_entry(text: str, id: PackageId, at: u64) -> str fails { Unsupported } {
+    let .Tuple(sections) = toml_data(text, at)? else { fail Unsupported { at, reason: "empty package manifest" } }
+    let entry = ""
+    for section in sections {
+        // Typst accepts third-party options in named tables under [tool].
+        // They never affect the package's evaluator or entrypoint.
+        if section.key == "tool" {
+            if section.val is .EmptyDict { continue }
+            let .Tuple(tools) = section.val else { fail Unsupported { at, reason: "expected a tool table" } }
+            if tools.is_empty() { fail Unsupported { at, reason: "expected a tool table" } }
+            for item in tools {
+                if item.key.is_empty() || (!(item.val is .EmptyDict) &&
+                   !(item.val is .Tuple(entries) && !entries.is_empty() && !entries[0].key.is_empty())) {
+                    fail Unsupported { at, reason: "invalid tool declaration" }
+                }
+            }
+            continue
+        }
+        let .Tuple(fields) = section.val else { fail Unsupported { at, reason: "expected a manifest table" } }
+        if section.key == "template" {
+            for arg in fields {
+                if !(arg.val is .Text(_)) || (arg.key != "path" && arg.key != "entrypoint" && arg.key != "thumbnail") {
+                    fail Unsupported { at, reason: "unsupported template declaration" }
+                }
+            }
+            if lookup(fields, "path") is .None || lookup(fields, "entrypoint") is .None {
+                fail Unsupported { at, reason: "incomplete template manifest" }
+            }
+            continue
+        }
+        if section.key != "package" { fail Unsupported { at, reason: "unsupported manifest section" } }
+        if !(lookup(fields, "name") is .Some(.Text(name)) && name == id.name) ||
+           !(lookup(fields, "version") is .Some(.Text(version)) && version == id.version) {
+            fail Unsupported { at, reason: "package name or version mismatch" }
+        }
+        for arg in fields {
+            match arg.key {
+                "authors" | "keywords" | "categories" | "disciplines" | "exclude" => {
+                    let .Tuple(items) = arg.val else { fail Unsupported { at, reason: "expected an array" } }
+                    for item in items {
+                        if !item.key.is_empty() || !(item.val is .Text(_)) {
+                            fail Unsupported { at, reason: "expected a string in manifest array" }
+                        }
+                    }
+                },
+                "name" | "version" | "entrypoint" | "compiler" | "license" | "description" |
+                "homepage" | "repository" => {
+                    let .Text(value) = arg.val else { fail Unsupported { at, reason: "expected a manifest string" } }
+                    if arg.key == "entrypoint" { entry = value.clone() }
+                    if arg.key == "compiler" { package_version(value, true, at)? }
+                },
+                _ => fail Unsupported { at, reason: "unsupported package declaration" },
+            }
+        }
+    }
+    if entry.is_empty() { fail Unsupported { at, reason: "missing package entrypoint" } }
+    entry
+}
+
+fn Context.resolve_package(mut ctx: Context, spec: str, at: u64) -> (SourcePath, str)
+    needs { std.sys.Env, std.sys.Fs } fails { Unsupported } {
+    let id = try { package_id(spec, at)? } catch {
+        Unsupported { .. } => fail Unsupported { at, reason: "invalid or unsupported package identifier" }
+    }
+    let root = package_directory(id, at)?
+    let manifest = ctx.resolve_file("typst.toml", root, root, 65536, at)?
+    let text = try { std.sys.Fs.read_text(manifest)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Unsupported { at, reason: "cannot read package manifest" }
+    }
+    ctx.expand(text.len(), at)?
+    let entry = try { package_entry(text, id, at)? } catch {
+        Unsupported { reason, .. } => fail Unsupported { at, reason: "${spec} manifest: ${reason}" }
+    }
+    let file = ctx.resolve_file(entry, root, root, 16777216, at)?
+    (SourcePath { file, root_len: root.len() }, id.name.clone())
+}

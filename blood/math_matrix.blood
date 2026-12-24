@@ -1,0 +1,292 @@
+namespace typrst
+
+const MATRIX: u16 = 1
+const VECTOR: u16 = 2
+const CASES: u16 = 3
+const BINOM: u16 = 4
+const SCALED_PAIR: u16 = 5
+
+// Parenthesized calls can contain commas and semicolons of their own.
+// Split only at the current nesting level. The ordinary math parser
+// will then validate and measure each complete cell in denominator style.
+fn Cursor.math_cell(mut c: Cursor, at: u64) -> (MathPart, u8) fails { Unsupported } {
+    let level: u64 = 0
+    let lo = c.pos
+    while c.pos < c.src.len() {
+        let ch = c.peek()
+        c.pos += 1
+        if ch == '"' { let _ = c.quoted_math()?; continue }
+        if level == 0 && (ch == ',' || ch == ';' || ch == ')') {
+            return (MathPart { lo, hi: c.pos - 1 }, ch)
+        }
+        if ch == '(' { level += 1 }
+        if ch == ')' { level -= 1 }
+    }
+    fail Unsupported { at, reason: "unclosed math argument" }
+}
+
+// Recover the raw height of a glyph or a scripted glyph. Typst constructs
+// a frame from ascent and descent, then recovers descent by subtraction.
+// The difference matters when a delimiter just reaches its requested size.
+fn Equation.cell_bounds(eq: Equation, raw: f64) -> (f64, f64) {
+    let top = eq.top / 1000.0 * raw
+    let bottom = eq.bottom / 1000.0 * raw
+    for g in eq.glyphs {
+        let k = g.code.to_u64() + 256 * g.optical().to_u64()
+        let scale = math_scale(g.script)
+        let size = scale * raw
+        let y = g.y / 1000.0 * raw
+        let a = MATH_TOP[eq.metrics + k].to_f64()
+        let b = MATH_BOTTOM[eq.metrics + k].to_f64()
+        let ascent = a / 1000.0 * size
+        if a * scale - g.y == eq.top { top = ascent - y }
+        if b * scale + g.y == eq.bottom {
+            bottom = (ascent + b / 1000.0 * size) - ascent + y
+            if g.y != 0.0 { bottom = (top + bottom) - top }
+        }
+    }
+    (top, bottom)
+}
+
+fn Cursor.matrix(mut c: Cursor, ctx: Context, mode: MathStyle, mut cfg: MatrixStyle, at: u64) -> (Equation, f64)
+    fails { Unsupported } {
+    let inner = MathStyle { alphabet: mode.alphabet, dotless: mode.dotless, measured: mode.measured,
+                            script: if mode.display { 0 } else { mode.smaller() },
+                            inner: true, cramped: true, depth: mode.depth + 1 }
+    let kind = cfg.kind
+    let min_scale = math_scale(inner.script)
+    let paren = 40 + inner.script.to_u64() * 256
+    let top = MATH_TOP[paren].to_f64() * min_scale
+    let bottom = MATH_BOTTOM[paren].to_f64() * min_scale
+    let ascents = [0.0f64; 32]
+    let depths = [0.0f64; 32]
+    let widths = [0.0f64; 32]
+    let rows: u64 = 0
+    let cols: u64 = 0
+    let column: u64 = 0
+    let cells: Vec<Equation> = Vec.new()
+    let count: u64 = 0
+    let scale = math_scale(mode.script)
+    let row_gap = scale * cfg.row
+    let col_gap = scale * cfg.column
+    let height: f64 = 0.0
+    // Stretching compares raw lengths after summing rows and then
+    // adding all gutters. Avoid rounding through normalized em units.
+    let raw: f64 = 0.0
+    let em = ctx.math_em * min_scale
+    let min_top = MATH_TOP[paren].to_f64() / 1000.0 * em
+    let min_bottom = (min_top + MATH_BOTTOM[paren].to_f64() / 1000.0 * em) - min_top
+    let row_top = min_top
+    let row_bottom = min_bottom
+    let saw_delimiter = false
+    loop {
+        while horizontal(c.peek()) || newline(c.peek()) { c.pos += 1 }
+        if c.pos + 6 <= c.src.len() && std.bytes.eq(c.src[c.pos..c.pos+6], b"delim:") {
+            // Only a literal string is accepted here, e.g. vec(1, 2, delim: "[").
+            if saw_delimiter { fail Unsupported { at, reason: "duplicate matrix delimiter" } }
+            saw_delimiter = true
+            c.pos += 6
+            c.skip()
+            let value = c.string()?
+            cfg.delim(value, at)?
+            c.skip()
+            let comma = c.take(',')
+            if comma { c.skip() }
+            if c.take(')') {
+                if rows == 0 || column != 0 { fail Unsupported { at, reason: "empty or partial matrix" } }
+                break
+            }
+            if !comma || !cells.is_empty() { fail Unsupported { at, reason: "matrix argument order" } }
+        }
+        if rows >= 32 || column >= 32 || cells.len() >= 256 {
+            fail Unsupported { at, reason: "large math matrix" }
+        }
+        let (part, sep) = c.math_cell(at)?
+        let cell = part.measure(c.src, ctx, inner)?
+        if sep == ';' && kind != MATRIX {
+            fail Unsupported { at, reason: "unexpected vector separator" }
+        }
+        ascents[rows] = ascents[rows].max(top).max(cell.top)
+        depths[rows] = depths[rows].max(bottom).max(cell.bottom)
+        if cell.top > top || cell.bottom > bottom {
+            let (a, b) = cell.cell_bounds(ctx.math_em)
+            row_top = row_top.max(a)
+            row_bottom = row_bottom.max(b)
+        }
+        widths[column] = widths[column].max(cell.width)
+        count += cell.glyphs.len()
+        if count > 4096 { fail Unsupported { at, reason: "large math matrix" } }
+        cells.push(move cell)
+        column += 1
+        let done = sep == ')'
+        if !done {
+            while horizontal(c.peek()) || newline(c.peek()) { c.pos += 1 }
+            done = c.take(')')
+        }
+        if done || sep == ';' || kind != MATRIX {
+            if rows == 0 { cols = column }
+            if cols != column { fail Unsupported { at, reason: "unequal matrix rows" } }
+            height += ascents[rows] + depths[rows]
+            raw += row_top + row_bottom
+            row_top = min_top
+            row_bottom = min_bottom
+            if rows != 0 { height += row_gap }
+            rows += 1
+            column = 0
+        }
+        if done { break }
+    }
+    let body = Equation { metrics: ctx.math_metrics, glyphs: Vec.with_capacity(count), rules: Vec.new(),
+                          top: height * 0.5 + 250.0 * scale, bottom: height * 0.5 - 250.0 * scale }
+    // Matrix cells paint down each column. Center the whole frame on the
+    // math axis, preserving the distinct heights above and below each row.
+    for j in 0..cols {
+        let y = -body.top
+        let widest: f64 = 0.0
+        for i in 0..rows {
+            let item = cells[i * cols + j]
+            if mode.measured { widest = widest.max(item.mark_width(ctx.math_em, inner.script)) }
+            y += ascents[i]
+            let pad = match cfg.align {
+                0 => 0.0, 1 => (widths[j] - item.width) * 0.5, _ => widths[j] - item.width,
+            }
+            body.place(item, body.width + pad, y)
+            y += depths[i] + row_gap
+        }
+        body.width += widths[j]
+        if j + 1 < cols { body.width += col_gap }
+        if mode.measured {
+            body.raw_width += widest
+            if kind == MATRIX { body.raw_width += cfg.column / 1000.0 * (scale * ctx.math_em) }
+        }
+    }
+    if mode.measured && kind == MATRIX { body.raw_width -= cfg.column / 1000.0 * (scale * ctx.math_em) }
+    raw += cfg.row / 1000.0 * (scale * ctx.math_em) * (rows - 1).to_f64()
+    (move body, raw)
+}
+
+fn Cursor.binomial(mut c: Cursor, ctx: Context, mode: MathStyle, at: u64) -> Equation
+    fails { Unsupported } {
+    let lo = c.pos
+    let comma = c.math_end(',', at)?
+    let end = c.math_end(0, at)?
+    let numerator = MathPart { lo, hi: comma }
+    let denominator = MathPart { lo: comma + 1, hi: end }
+    let inner = MathStyle { alphabet: mode.alphabet, dotless: mode.dotless, script: if mode.display { 0 } else { mode.smaller() },
+                            cramped: mode.cramped, inner: true, depth: mode.depth + 1 }
+    let num = numerator.measure(c.src, ctx, inner)?
+    inner.cramped = true
+    let denom = denominator.measure(c.src, ctx, inner)?
+    // A binomial uses the stack constants, with no intervening rule.
+    // Split any gap deficit evenly between numerator and denominator.
+    let size = math_scale(mode.script)
+    let up = (if mode.display { 677.0 } else { 444.0 }) * size
+    let down = (if mode.display { 686.0 } else { 345.0 }) * size
+    let gap = (if mode.display { 280.0 } else { 120.0 }) * size
+    let extra = (gap + num.bottom + denom.top - up - down).max(0.0) * 0.5
+    let body = Equation.empty()
+    body.width = num.width.max(denom.width) + 200.0 * size
+    body.place(num, (body.width - num.width) * 0.5, -up - extra)
+    body.place(denom, (body.width - denom.width) * 0.5, down + extra)
+    body
+}
+
+fn Cursor.fenced_call(mut c: Cursor, mut eq: Equation, sym: Symbol, ctx: Context,
+                      mode: MathStyle, at: u64) fails { Unsupported } {
+    let left: u16 = 40
+    let right: u16 = 41
+    let body = Equation.empty()
+    let target: f64 = 0.0
+    let exact: f64 = 0.0
+    if sym.role == .Fence {
+        left = sym.code
+        right = match left {
+            FLOOR_L => FLOOR_R, CEIL_L => CEIL_R, ANGLE_L => ANGLE_R,
+            ABS_BAR | NORM_BAR => left,
+            _ => { left = FLOOR_L; CEIL_R },
+        }
+        let args = c.math_arguments("size", false, at)?
+        let size = args.size ?? ctx.matrix_style(SCALED_PAIR).size
+        let arg = args.body
+        if sym.code == SCALED_PAIR {
+            let (l, r) = arg.take_delimiters(c.src, at)?
+            left = l
+            right = r
+        }
+        let inner = mode
+        inner.depth += 1
+        inner.inner = true
+        body = arg.measure(c.src, ctx, inner)?
+        let axis = arg.axis(c.src, ctx, mode)?
+        target = (body.top - axis).max(body.bottom + axis) * 2.0
+        if body.raw_height > 0.0 {
+            let center = axis / 1000.0 * ctx.math_em
+            let baseline = (body.raw_height + 2.0 * center) * 0.5
+            let raw = (baseline - center).max((body.raw_height - baseline) + center) * 2.0
+            if (raw - target / 1000.0 * ctx.math_em).abs() < 0.000001 { exact = raw }
+        }
+        if size.ratio != 1.0 || size.em != 0.0 || size.raw != 0.0 {
+            target = size.fence_height(target, math_scale(mode.script), ctx.math_em, at)?
+            exact = target / 1000.0 * ctx.math_em
+        }
+    } else if sym.code == BINOM {
+        c.require('(')?
+        body = c.binomial(ctx, mode, at)?
+        target = body.top + body.bottom
+    } else {
+        c.require('(')?
+        let cfg = ctx.matrix_style(sym.code)
+        let (matrix, raw) = c.matrix(ctx, mode, mut cfg, at)?
+        body = move matrix
+        exact = raw * 1.1
+        left = cfg.left
+        right = cfg.right
+        if sym.code == CASES {
+            if cfg.reverse { left = 0 } else { right = 0 }
+        }
+        target = (body.top + body.bottom) * 1.1
+    }
+    // In very tall constructions Typst 0.15.1 can hit its assembly
+    // repeat limit rather than the smallest fitting part count. Keep
+    // those on the reference path to preserve overlapping-edge ink.
+    if (left != 0 || right != 0) && target > 5800.0 * math_scale(mode.script) {
+        fail Unsupported { at, reason: "tall math assembly" }
+    }
+    let first = eq.glyphs.len()
+    if left == 0 || left == ANGLE_L || left == ANGLE_R {
+        // Without a left delimiter, the first painted cell need not
+        // start on the frame's edge. Angle brackets also have no
+        // extenders and can be shorter than the enclosing frame.
+        eq.rules.push(MathRule { first, x: eq.width, inset: 0.0, width: 0.0, thickness: 0.0,
+                                 ascent: body.top, y: body.bottom })
+    }
+    eq.delimiter(left, target, mode, ctx.math_em, exact, at)?
+    let left_end = eq.glyphs.len()
+    eq.place(body, eq.width, 0.0)
+    eq.width += body.width
+    let right_start = eq.glyphs.len()
+    eq.delimiter(right, target, mode, ctx.math_em, exact, at)?
+    if mode.measured && first == 0 && left_end <= 1 && eq.glyphs.len() <= right_start + 1 {
+        let left_width = if left_end == 1 { eq.glyphs[0].raw_advance(ctx.math_em) } else { 0.0 }
+        let right_width = if right_start < eq.glyphs.len() { eq.glyphs[right_start].raw_advance(ctx.math_em) } else { 0.0 }
+        eq.raw_width = left_width + body.mark_width(ctx.math_em, mode.script) + right_width
+    }
+    if sym.role == .Matrix || body.extended || eq.glyphs[first].code != left { eq.extended = true }
+    if c.postscript() {
+        eq.extended = true
+        let scripts = c.scripts(ctx, mode)?
+        let top = body.top
+        let bottom = body.bottom
+        let plain = sym.role == .Fence && body.rules.is_empty()
+        for i in first..eq.glyphs.len() {
+            let g = eq.glyphs[i]
+            let idx = g.code.to_u64() + g.optical().to_u64() * 256
+            let scale = math_scale(g.script)
+            top = top.max(MATH_TOP[eq.metrics + idx].to_f64() * scale - g.y)
+            bottom = bottom.max(MATH_BOTTOM[eq.metrics + idx].to_f64() * scale + g.y)
+            if g.y != 0.0 || g.script != mode.script { plain = false }
+        }
+        if plain && eq.glyphs[first].code == left { top = 0.0; bottom = 0.0 }
+        eq.side_scripts(0, scripts, c.src, ctx, mode, top, bottom)?
+    }
+}

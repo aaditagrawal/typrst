@@ -1,0 +1,782 @@
+namespace typrst
+
+// In markup #n + 1 ends the code expression after n. Parentheses, arguments,
+// let and control-flow tests take a full expression, including unary operators.
+fn Cursor.expr(mut c: Cursor, ctx: Context, depth: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    c.binary(ctx, depth, 1, false)?
+}
+
+fn Cursor.binary(mut c: Cursor, ctx: Context, depth: u64, min: u8, grouped: bool) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if depth > 48 { fail Unsupported { at: c.pos, reason: "nested expression limit" } }
+    let lhs = c.atom(ctx, depth, false)?
+    while c.pos < c.src.len() {
+        let saved = c.pos
+        if grouped { c.trivia()? } else { c.inline_trivia()? }
+        let start = c.pos
+        let ch = c.peek()
+        let priority: u8 = match ch {
+            'o' => 1, 'a' => 2, 'i' | 'n' | '=' | '!' | '<' | '>' => 3,
+            '+' | '-' => 4, '*' | '/' => 5, _ => 0,
+        }
+        if priority < min { c.pos = saved; break }
+        let op = ""
+        if letter(ch) {
+            let candidate = c.id()?
+            if candidate == "not" {
+                if grouped { c.trivia()? } else { c.inline_trivia()? }
+                if !c.keyword("in")? { fail Unsupported { at: start, reason: "expected in" } }
+                op = "not in"
+            } else if candidate == "in" || candidate == "and" || candidate == "or" {
+                op = move candidate
+            } else { c.pos = saved; break }
+        } else {
+            c.pos += 1
+            // In code, < immediately followed by an identifier character
+            // starts a label. A comparison can use "a < b" or "a< b".
+            if ch == '<' {
+                let next = c.peek()
+                if letter(next) || digit(next) || next == '_' || next == '-' || next >= 128 {
+                    fail Unsupported { at: start, reason: "label in expression" }
+                }
+            }
+            if priority == 3 && !c.take('=') && (ch == '=' || ch == '!') {
+                fail Unsupported { at: start, reason: "unexpected assignment or negation" }
+            }
+            op = c.string_from(start)?
+        }
+        if grouped { c.trivia()? } else { c.inline_trivia()? }
+        if lhs is .Bool(b) && ((op == "and" && !b) || (op == "or" && b)) {
+            // An unused operand must still parse, but has no effects.
+            let check = ctx.child(true, start)?
+            let _ = c.binary(check, depth + 1, priority + 1, grouped)?
+            continue
+        }
+        let rhs = c.binary(ctx, depth + 1, priority + 1, grouped)?
+        if !ctx.checking {
+            // An equality test against none may discard a content block.
+            // Evaluate its contents before replacing it with a boolean.
+            if lhs is .Content(_) { lhs = ctx.freeze(lhs, start)? }
+            if rhs is .Content(_) { rhs = ctx.freeze(rhs, start)? }
+            if op == "+" && structural_sum(lhs, rhs) {
+                lhs = concatenate(move lhs, move rhs, start)?
+            } else { lhs = apply_op(lhs, op, rhs, start)? }
+        }
+    }
+    lhs
+}
+
+// Code can put successive fields on indented lines inside a group.
+// In markup a space or newline ends the embedded atomic expression.
+@inline
+fn Cursor.next_field(mut c: Cursor, display_now: bool) -> bool fails { Unsupported } {
+    if c.has_field() { return true }
+    if display_now || (!horizontal(c.peek()) && !newline(c.peek())) { return false }
+    let probe = c
+    if c.multiline_fields { probe.trivia()? } else { probe.inline_trivia()? }
+    if !probe.has_field() { return false }
+    c.pos = probe.pos
+    true
+}
+
+// A visible wrapper such as #show: doc => report(doc) returns its
+// entire call directly. Pass the display flag through only at the
+// beginning and end of that expression. Operators, stored values and
+// unused arguments still validate their content eagerly.
+@inline
+fn Cursor.direct_call(c: Cursor, start: u64, display_now: bool) -> bool {
+    (display_now && !c.has_field()) || (c.frame is .Direct(_) && start == 0 && c.pos == c.src.len())
+}
+
+fn Cursor.atom(mut c: Cursor, ctx: Context, depth: u64, display_now: bool) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let at = c.pos
+    if depth > 48 { fail Unsupported { at, reason: "nested expression limit" } }
+    ctx.check(at)?
+    let ch = c.peek()
+    let val: Value = .None
+    let chain: u64 = 0
+    if ch == '-' || ch == '+' {
+        c.pos += 1
+        c.inline_trivia()?
+        let v = c.atom(ctx, depth + 1, false)?
+        if ctx.checking { return .None }
+        return signed_operand(v, ch, at)?
+    }
+    if ch == '"' { val = .Text(c.string()?) }
+    else if ch == '<' {
+        c.pos += 1
+        if c.peek() == '.' || c.peek() == ':' { fail Unsupported { at, reason: "invalid label start" } }
+        val = .Label(c.label_name(false, at)?)
+    } else if ch == '[' {
+        let body = c.content()?
+        if ctx.checking { ctx.validate(body, at)? }
+        val = .Content(body)
+    } else if ch == '`' {
+        let _ = c.raw()?
+        val = .Content(c.string_from(at)?)
+    } else if ch == '$' {
+        // Math expressions are content, including when passed directly
+        // as a cell argument. Preserve their delimiters so the layout
+        // context determines the font size and inline/display metrics.
+        let end = c.src.find_byte(at + 1, c.src.len(), '$')
+        if end == c.src.len() || end == at + 1 || end - at > 8193 {
+            fail Unsupported { at, reason: "unclosed, empty or oversized equation" }
+        }
+        c.pos = end + 1
+        let body = c.string_from(at)?
+        if ctx.checking { ctx.validate(body, at)? }
+        val = .Content(body)
+    } else if ch == '(' {
+        let probe = c
+        probe.pos += 1
+        probe.trivia()?
+        if probe.take(':') {
+            probe.trivia()?
+            probe.require(')')?
+            c.pos = probe.pos
+            val = .EmptyDict
+        } else {
+            let tuple_syntax = false
+            let fields = c.arguments(ctx, depth, true, mut tuple_syntax, "")?
+            if !tuple_syntax && fields.len() == 1 && fields[0].key == "" {
+                val = std.mem.replace(mut fields[0].val, Value.None)
+            } else {
+                check_tuple(fields, at)?
+                val = .Tuple(fields)
+            }
+        }
+    } else if ch == '{' {
+        val = c.block_expr(ctx, depth + 1, at)?
+    } else if digit(ch) || ch == '.' { val = c.number()? }
+    else {
+        let id = c.id()?
+        if id == "not" {
+            c.inline_trivia()?
+            let v = c.binary(ctx, depth + 1, 3, false)?
+            if ctx.checking { return .None }
+            return .Bool(!v.boolean(at)?)
+        }
+        if id == "context" { return c.margin_context(ctx, depth + 1, at)? }
+        if id == "for" { return c.loop_expr(ctx, depth + 1, at)? }
+        if id == "if" {
+            return c.select(ctx, depth + 1, at, display_now)?
+        }
+        if id == "_" || (reserved(id) && id != "none" && id != "auto" && id != "true" && id != "false") {
+            fail Unsupported { at, reason: "unsupported keyword ${id}" }
+        }
+        if c.peek() == '(' || c.peek() == '[' {
+            if ctx.query.heading_query && !ctx.checking && id == "query" &&
+               lookup(ctx.bindings, id) is .None && ctx.margin is .Some(index) {
+                val = c.heading_results(ctx, index.view(), depth, at)?
+            } else if ctx.query.heading_query && !ctx.checking && id == "counter" &&
+               lookup(ctx.bindings, id) is .None && c.page_counter_call()? {
+                val = c.page_at_heading(ctx, depth, at)?
+            } else if ctx.query.physical != 0 && !ctx.checking && (id == "here" || id == "query") &&
+               lookup(ctx.bindings, id) is .None {
+                val = c.margin_query(ctx, id, depth, at)?
+            } else if id == "counter" && ctx.query.current != 0 && !ctx.checking &&
+               lookup(ctx.bindings, id) is .None && c.page_counter_call()? {
+                let method = c.page_method(ctx, at)?
+                if method == "display" {
+                    let (pattern, both) = page_options(c.args(ctx, depth)?, at)?
+                    val = .PageDisplay { pattern: move pattern, both }
+                } else {
+                    c.empty_args()?
+                    if method != "get" && method != "final" {
+                        fail Unsupported { at, reason: "page counter value" }
+                    }
+                    val = counter_tuple(if method == "get" { ctx.query.current } else { ctx.query.total })
+                }
+            } else if ctx.rendering_ref && !ctx.checking && (id == "link" || id == "counter") &&
+                      lookup(ctx.bindings, id) is .None {
+                let args = c.call_args(ctx, depth)?
+                val = ref_action(id, args, at)?
+            } else if !ctx.checking && figure_element(id) && lookup(ctx.bindings, id) is .None {
+                val = c.element_value(ctx, id, depth, at)?
+            } else if !ctx.checking && (id == "align" || id == "text" || id == "strong" || id == "emph" ||
+                       id == "sub" || id == "super" || id == "smallcaps" || id == "quote" || id == "link" ||
+                       id == "underline" || id == "strike" || id == "overline" || id == "highlight" ||
+                       id == "divider" || id == "linebreak" || id == "pagebreak") &&
+               lookup(ctx.bindings, id) is .None {
+                val = c.bind_call(ctx, id, at)?
+            } else {
+                let args = c.call_args(ctx, depth)?
+                if !ctx.checking {
+                    val = call_value(id, move args, ctx, depth, at, c.direct_call(at, display_now))?
+                }
+            }
+        } else if !ctx.checking {
+            val = match id {
+                "none" => .None, "true" => .Bool(true), "false" => .Bool(false),
+                _ => {
+                    if lookup(ctx.bindings, id) is .Some(v) {
+                        // The first field or method only needs a shared
+                        // receiver. Do not clone a whole table to read a cell.
+                        if c.next_field(display_now)? {
+                            c.access(v, ctx, depth, at, display_now, mut chain)?
+                        } else { v.to_owned() }
+                    } else if id == "math" && c.peek() == '.' { .Name(id) }
+                    else if named_color(id) is .Some(rgb) { .Color(rgb) }
+                    else if id == "center" || id == "left" || id == "right" || id == "auto" ||
+                            id == "start" || id == "end" || id == "top" || id == "bottom" || id == "horizon" ||
+                            id == "std" || id == "sys" || id == "calc" || id == "json" || id == "sym" || id == "emoji" || direction_name(id) ||
+                            callback_name(id) || type_name(id) || markup_call(id) {
+                        .Name(id)
+                    } else {
+                        fail Unsupported { at, reason: "unknown identifier: ${id}" }
+                    }
+                },
+            }
+        }
+    }
+    loop {
+        while c.next_field(display_now)? {
+            if !ctx.checking && val is .Tuple(_) {
+                val = c.take_field(move val, ctx, depth, at, mut chain)?
+            } else {
+                val = c.access(val, ctx, depth, at, display_now, mut chain)?
+            }
+        }
+        if c.peek() != '(' && c.peek() != '[' { break }
+        // A function returned by another call keeps its own lexical scope.
+        // Count both kinds of postfix operations against the same limit.
+        chain += 1
+        if chain > 24 { fail Unsupported { at, reason: "call nesting limit" } }
+        ctx.check(at)?
+        let args = c.call_args(ctx, depth)?
+        if !ctx.checking {
+            val = invoke(val, mut args, ctx, depth, at, display_now && !c.has_field())?
+        }
+    }
+    if ctx.checking { return .None }
+    val
+}
+
+fn Cursor.field_name(mut c: Cursor, ctx: Context, at: u64, mut chain: u64)
+    -> str fails { Unsupported } {
+    chain += 1
+    if chain > 24 { fail Unsupported { at, reason: "method nesting limit" } }
+    ctx.check(at)?
+    c.pos += 1
+    let name = c.id()?
+    if name == "_" { fail Unsupported { at, reason: "expected field" } }
+    name
+}
+
+fn Cursor.access(mut c: Cursor, receiver: Value, ctx: Context, depth: u64, at: u64,
+                 display_now: bool, mut chain: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let name = c.field_name(ctx, at, mut chain)?
+    if c.peek() == '(' || c.peek() == '[' {
+        let args = c.call_args(ctx, depth)?
+        if ctx.checking { return .None }
+        if name == "with" && receiver.user_function() {
+            return ctx.partial(receiver, move args, at)?
+        }
+        if receiver is .Reference { kind, part } {
+            return ref_method(kind, part, name, args, at)?
+        }
+        if receiver is .Name(module) && module == "math" { return math_element(name, args, at)? }
+        if name == "fields" && args.is_empty() && plain_content(receiver) {
+            return content_fields(receiver, at)?
+        }
+        if name == "has" && plain_content(receiver) {
+            let .Text(key) = single(args, at)? else { fail Unsupported { at, reason: "expected field name" } }
+            return content_field(receiver, key, true, at)?
+        }
+        if name == "at" && plain_content(receiver) {
+            let fallback = index_fallback(name, args, at)?
+            let .Text(key) = args[0].val else { fail Unsupported { at, reason: "expected field name" } }
+            if fallback is .Some(v) && content_field(receiver, key, true, at)? is .Bool(false) {
+                return v.to_owned()
+            }
+            return content_field(receiver, key, false, at)?
+        }
+        if receiver is .HeadingRecord { page, label, .. } && name == "location" && args.is_empty() {
+            return .HeadingPosition { page, label: label.clone() }
+        }
+        if receiver is .HeadingPosition { page, .. } && name == "page" && args.is_empty() {
+            return integer(page)
+        }
+        if receiver is .PageMatch { page, .. } && name == "location" && args.is_empty() {
+            c.page_accessor(at)?
+            return integer(page)
+        }
+        if receiver is .Reading { counter, value } && ctx.query.em > 0.0 {
+            if name == "get" && args.is_empty() { return value.view().to_owned() }
+            if counter && name == "display" { return display_counter(value.view(), args, at)? }
+            fail Unsupported { at, reason: "unsupported state snapshot operation" }
+        }
+        if receiver is .State { .. } | .Counter(_) { return state_action(receiver, name, args, ctx, at)? }
+        if receiver is .Module(fields) {
+            let .Some(f) = lookup(fields, name) else {
+                fail Unsupported { at, reason: "missing function: ${name}" }
+            }
+            return invoke(f, mut args, ctx, depth, at, c.direct_call(at, display_now))?
+        }
+        if receiver is .Tuple(items) && (name == "at" || name == "first" || name == "last") &&
+           depth < 24 && c.next_field(display_now)? {
+            if tuple_index(items, name, args, at)? is .Some(i) {
+                return c.access(items[i].val, ctx, depth + 1, at, display_now, mut chain)?
+            }
+        }
+        if receiver is .Measure(m) && args.is_empty() {
+            if name == "to-absolute" && m.kind == .Length && ctx.query.em > 0.0 {
+                return Measure { raw: m.raw + m.em * (ctx.query.em * 127.0) }.checked(at)?
+            }
+            return m.convert(name, at)?
+        }
+        if receiver is .Color(color) { return color.call(name, args, at)? }
+        if receiver is .Spot(ink) { return ink.call(name, args, at)? }
+        if receiver is .Gradient(value) {
+            if name == "repeat" { return value.view().repeat(args, at)? }
+            if name == "sharp" { return value.view().sharp(args, at)? }
+        }
+        if receiver is .Name(kind) {
+            if kind == "gradient" { return make_gradient(name, args, at)? }
+            if kind == "color" { return make_color(name, args, at)? }
+            if name == "with" && (path_shape(kind) || closed_shape(kind) || kind == "line" || kind == "block") {
+                ctx.bind_element_args(mut args, at)?
+                return .ShapePreset { kind: kind.clone(), args: move args }
+            }
+            if kind == "curve" { return curve_part(name, args, at)? }
+            if kind == "polygon" && name == "regular" { return regular_polygon(args, ctx, at)? }
+            if (kind == "table" || kind == "grid") && name == "cell" {
+                // Validate even a discarded constructor. Freeze content
+                // before it leaves the caller's lexical scope.
+                let plan = CellSlots { cells: Vec.new(), strokes: Vec.new(), order: Vec.new() }
+                let _ = plan.register(args, 0, 11.0, at)?
+                ctx.bind_element_args(mut args, at)?
+                return .TableElement { grid: kind == "grid", kind: name, args: move args }
+            }
+            if (kind == "table" || kind == "grid") && (name == "hline" || name == "vline") {
+                // Validate discarded lines too. Resolve em lengths again
+                // at the actual table, under its surrounding text style.
+                let _ = line_options(args, name == "hline", 0, Border {}, 11.0, at)?
+                return .TableElement { grid: kind == "grid", kind: name, args: move args }
+            }
+            if kind == "std" && standard_member(name) { return checked_builtin(name, args, ctx, at)? }
+            if kind == "alignment" || kind == "direction" { return axis_call(kind, name, args, at)? }
+            if args.is_empty() {
+                if direction_name(kind) { return direction_method(kind, name, at)? }
+                if alignment_name(kind) { return alignment_method(kind, name, at)? }
+            }
+            if kind == "datetime" && name == "today" { return today(args, at)? }
+            if kind == "calc" { return calculate(name, args, at)? }
+            if kind == "assert" && (name == "eq" || name == "ne") { return assertion(name, args, at)? }
+            if kind == "json" && name == "encode" { return json_encode(args, at)? }
+            if kind == "array" || kind == "dictionary" || kind == "str" ||
+               kind == "int" || kind == "float" || kind == "bytes" || kind == "arguments" {
+                return static_method(kind, name, move args, ctx, depth, at)?
+            }
+        }
+        return method(receiver, name, args, ctx, depth, at)?
+    }
+    if ctx.checking { return .None }
+    match receiver {
+        .Stroke { .. } | .StrokeSpec(_) => stroke_field(receiver, name, at)?,
+        .Reference { kind, part: .Original } if name == "element" =>
+            .Reference { kind: kind.clone(), part: .Element },
+        .PageMatch { level, title, .. } | .HeadingRecord { level, title, .. } if level > 0 => {
+            if name == "level" { return integer(level) }
+            if name == "outlined" && receiver is .HeadingRecord { .. } { return .Bool(true) }
+            if name == "body" && !title.is_empty() { return .Content(title.clone()) }
+            fail Unsupported { at, reason: "unsupported heading field in page context" }
+        },
+        .Tuple(fields) | .Module(fields) | .Arguments(fields) | .HeadingMatch(fields) => {
+            let .Some(v) = lookup(fields, name) else {
+                fail Unsupported { at, reason: "missing field: ${name}" }
+            }
+            // Chained data access such as catalog.rows.at(i) borrows
+            // the selected subtree while the next method runs.
+            if depth < 24 && c.next_field(display_now)? {
+                return c.access(v, ctx, depth + 1, at, display_now, mut chain)?
+            }
+            v.to_owned()
+        },
+        value if plain_content(value) => content_field(value, name, false, at)?,
+        .Measure(m) => m.field(name, at)?,
+        .Version(parts) => version_element(parts, name, at)?,
+        .Name(kind) if kind == "par" && name == "leading" && ctx.query.leading >= 0.0 => {
+            Measure { raw: ctx.query.leading * 127.0, em: ctx.query.leading_em }.checked(at)?
+        },
+        .Name(kind) if kind == "text" && ctx.query.em > 0.0 => ctx.query.read(name, at)?,
+        .Name(kind) if kind == "page" && name == "width" && ctx.query.page_width > 0.0 =>
+            measure_literal(ctx.query.page_width, "pt", at)?,
+        .Name(kind) if kind == "page" && name == "height" && ctx.query.page_height > 0.0 =>
+            measure_literal(ctx.query.page_height, "pt", at)?,
+        .Name(kind) if kind == "math" && name == "equation" => .Name("math.equation"),
+        .Name(kind) if kind == "sym" => sym_value(name, at)?,
+        .Name(kind) if kind == "emoji" => sym_value("emoji.${name}", at)?,
+        .Symbol { key, .. } => sym_value("${key}.${name}", at)?,
+        .Name(kind) if kind == "color" => {
+            if named_color(name) is .Some(c) { .Color(c) }
+            else if name == "map" && c.has_field() { .Name("color.map") }
+            else if color_space(name) is .Some(space) { .Name(space.constructor()) }
+            else { fail Unsupported { at, reason: "unknown color member" } }
+        },
+        .Name(kind) if kind == "color.map" => color_map(name, at)?,
+        .Name(kind) if kind == "std" && standard_member(name) => {
+            if named_color(name) is .Some(rgb) { .Color(rgb) }
+            else { .Name(name) }
+        },
+        .Name(kind) if kind == "sys" && name == "version" => compiler_version(),
+        .Name(kind) if kind == "sys" && name == "inputs" => {
+            // Treat the read-only dictionary like any other field receiver.
+            // Copy only when the entire dictionary escapes the expression.
+            if depth < 24 && c.next_field(display_now)? {
+                return c.access(ctx.inputs, ctx, depth + 1, at, display_now, mut chain)?
+            }
+            ctx.inputs.clone()
+        },
+        .MatchedBody(false) if name == "body" => .MatchedBody(true),
+        .Name(kind) if kind == "direction" && direction_name(name) => .Name(name),
+        .Name(kind) if kind == "alignment" && alignment_name(name) => .Name(name),
+        .Name(kind) if (name == "x" || name == "y") && alignment_name(kind) => alignment_field(kind, name),
+        .Name(kind) if kind == "calc" => calc_field(name, at)?,
+        .Name(kind) if kind == "int" && name == "min" => .Wide(std.i64.MIN),
+        .Name(kind) if kind == "int" && name == "max" => .Wide(std.i64.MAX),
+        .Name(kind) if kind == "float" && name == "nan" => .Special(.Nan),
+        .Name(kind) if kind == "float" && name == "inf" => .Special(.Positive),
+        .Name(kind) if kind == "str" && unary_string(name) => .Name("str.${name}"),
+        _ => fail Unsupported { at, reason: "field on a non-dictionary" },
+    }
+}
+
+// The first let keyword has already been consumed.
+// Keep the keyword in the source slice saved by loops. Their iterations
+// reuse the same declaration parser as ordinary code blocks.
+fn Cursor.local_start(c: Cursor) -> bool fails { Unsupported } {
+    let ch = c.peek()
+    if ch != 'l' && ch != 'i' { return false }
+    let p = c
+    if ch == 'l' { p.keyword("let")? } else { p.keyword("import")? }
+}
+
+fn Cursor.local_bindings(mut c: Cursor, mut scope: Context, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let floor = scope.bindings.len()
+    c.local_bindings_from(mut scope, floor, at)?
+}
+
+fn Cursor.local_bindings_from(mut c: Cursor, mut scope: Context, floor: u64, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    // A statement can consume the next newline in markup. Inside a code
+    // block it must not consume whitespace after the enclosing expression.
+    let suppress = c.suppress_space
+    loop {
+        if c.peek() == 'l' && c.keyword("let")? { c.let_rule(mut scope, floor, at)? }
+        else if c.peek() == 'i' && c.keyword("import")? { c.import_rule(mut scope, at)? }
+        else { break }
+        c.trivia()?
+    }
+    c.suppress_space = suppress
+}
+
+// A dot can continue a code expression across lines in a block. Restore
+// the surrounding mode before reading markup after the closing brace.
+fn Cursor.block_expr(mut c: Cursor, ctx: Context, depth: u64, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let before = c.multiline_fields
+    let frame = c.frame
+    let root = c.pos == 0 && (frame is .Stored(_) | .Direct(_))
+    let slots = match frame {
+        .Stored(n) | .Direct(n) if root => n.to_u64(),
+        _ => 0u64,
+    }
+    // A plain nested expression cannot return on behalf of its enclosing
+    // function. Standalone branch statements share the surrounding frame.
+    c.frame = .None
+    c.multiline_fields = true
+    let value = c.block_value(ctx, depth, at, slots, root || frame is .Check)?
+    c.frame = frame
+    if root && c.pos != c.src.len() &&
+       (slots != 0 || std.bytes.find(c.src, 0, c.pos, b"return") < c.pos) {
+        // An expression after the block can observe a changed parameter,
+        // while the temporary block frame has already been discarded.
+        fail Unsupported { at, reason: "expression after a function block" }
+    }
+    c.multiline_fields = before
+    value
+}
+
+// Local declarations precede either a value expression or a sequence
+// of style rules and content expressions.
+fn Cursor.block_value(mut c: Cursor, ctx: Context, depth: u64, at: u64, parameters: u64,
+                      returns: bool) -> Value needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    c.require('{')?
+    c.block_contents(ctx, depth, at, parameters, returns)?
+}
+
+fn Cursor.block_contents(mut c: Cursor, ctx: Context, depth: u64, at: u64, parameters: u64,
+                         returns: bool) -> Value needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    c.trivia()?
+    if c.take('}') { return .None }
+    if parameters > ctx.bindings.len() { fail Unsupported { at, reason: "missing argument frame" } }
+    let declared = c.local_start()?
+    if declared || ((parameters > 0 || ctx.checking) && c.starts_write()?) {
+        return c.local_value(ctx, parameters, declared, depth, at, returns)?
+    }
+    if returns && c.keyword("return")? { return c.tail_return(ctx, depth)? }
+    if c.template_start(ctx)? { return c.template_value(ctx, depth, at)? }
+    let body = c.statement(ctx, depth, returns)?
+    c.block_tail(ctx, move body, depth, at, parameters, returns)?
+}
+
+fn Cursor.local_value(mut c: Cursor, ctx: Context, parameters: u64, declared: bool, depth: u64,
+                      at: u64, returns: bool) -> Value needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if depth > 48 { fail Unsupported { at, reason: "nested local blocks" } }
+    let scope = ctx.child(ctx.checking, at)?
+    // Captures precede arguments in the call frame. The ordinary filtered
+    // frame can change that order, so preserve the boundary when needed.
+    scope.bindings = if parameters > 0 { ctx.bindings.clone() }
+                     else { ctx.local_frame(c.src[c.pos..], b"", at)? }
+    let floor = scope.bindings.len() - parameters
+    let pending = declared
+    loop {
+        if c.local_statements(mut scope, floor, pending, depth, at)? is .Some(result) {
+            if !returns { fail Unsupported { at, reason: "return outside a function" } }
+            if !c.take('}') { c.return_suffix(scope, depth, at)? }
+            c.frame = .Returned
+            return result.get()
+        }
+        if c.peek() != 'w' || !c.keyword("while")? { break }
+        let looped = c.while_loop(mut scope, floor, depth + 1, at)?
+        c.statement_gap()?
+        if c.take('}') { return move looped }
+        if !(looped is .None) { fail Unsupported { at, reason: "multiple loop results" } }
+        pending = c.local_start()?
+    }
+    if c.take('}') { return .None }
+    let result = if returns && c.keyword("return")? {
+        c.tail_return(scope, depth)?
+    } else {
+        if c.template_start(scope)? { return c.template_value(scope, depth, at)? }
+        let body = c.statement(scope, depth, returns)?
+        c.block_tail(scope, move body, depth, at, scope.bindings.len() - floor, returns)?
+    }
+    if ctx.checking { return .None }
+    return scope.freeze_owned(move result, at)?
+}
+
+fn Cursor.call_args(mut c: Cursor, ctx: Context, depth: u64) -> Vec<Arg>
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let args = if c.peek() == '(' { c.args(ctx, depth)? } else { Vec.new<Arg>() }
+    c.content_args(ctx, mut args)?
+    args
+}
+
+fn check_tuple(args: Vec<Arg>, at: u64) fails { Unsupported } {
+    if args.len() < 2 { return }
+    let named = args[0].key != ""
+    for a in args {
+        if (a.key != "") != named {
+            fail Unsupported { at, reason: "mixed dictionary and array entries" }
+        }
+    }
+}
+
+fn invoke(f: Value, mut args: Vec<Arg>, ctx: Context, depth: u64, at: u64, display_now: bool) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if f is .ShapePreset { kind, args: defaults } {
+        let fields = prefix_arguments(f, defaults, mut args, at)?
+        ctx.check(at)?
+        return ctx.shape_value(kind, move fields, at)?
+    }
+    if f is .Name(name) && callback_name(name) { return checked_builtin(name, args, ctx, at)? }
+    invoke_function(f, mut args, ctx, depth, at, display_now, .None)?
+}
+
+// A show's final argument owns its captured environment. Hand it directly
+// to the corresponding positional parameter instead of cloning every row.
+fn invoke_function(f: Value, mut args: Vec<Arg>, ctx: Context, depth: u64, at: u64,
+                   display_now: bool, move tail: Value) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if f is .FunctionPreset { base, args: defaults } {
+        let fields = prefix_arguments(base.view(), defaults, mut args, at)?
+        return invoke_function(base.view(), mut fields, ctx, depth, at, display_now, move tail)?
+    }
+    let .Function { params, body, captures, origin } = f else {
+        fail Unsupported { at, reason: "called a non-function" }
+    }
+    let count = if tail is .None { args.len() } else { args.len() + 1 }
+    if depth > 24 || count > 4096 {
+        fail Unsupported { at, reason: "function arity or nesting" }
+    }
+    let inner = ctx.child(false, at)?
+    let definition = origin.get()
+    inner.path = move definition.path
+    inner.bindings = captures.clone()
+    // Install a finite copy of the original closure, with no self-cycle.
+    // This slot is immutable and precedes the actual parameters.
+    if definition.recursive {
+        inner.bindings.push(Arg { key: move definition.name, val: f.clone() })
+    }
+    let prefix = inner.bindings.len()
+    inner.bindings.reserve(params.len())
+    let pos: u64 = 0
+    let used: u64 = 0
+    for param in params {
+        inner.check(at)?
+        let argument: Value = .None
+        if param.sink {
+            let rest = capture_arguments(params, mut args, mut pos, count, mut tail, ctx, at)?
+            used += rest.len()
+            if !param.key.is_empty() {
+                inner.bindings.push(Arg { key: param.key.clone(), val: .Arguments(move rest) })
+            }
+            continue
+        }
+        if param.fallback is .Some(default_value) {
+            let i: u64 = 0
+            while i < args.len() && args[i].key != param.key { i += 1 }
+            if i < args.len() {
+                used += 1
+                argument = take_argument(mut args, i, ctx, at)?
+            } else { argument = default_value.clone() }
+        } else {
+            argument = next_positional(mut args, mut pos, count, mut tail, ctx, at)?
+            used += 1
+        }
+        if param.pattern is .Some(p) { inner.bind_pattern(p, argument, at)? }
+        else if param.key != "_" { inner.bindings.push(Arg { key: param.key.clone(), val: argument }) }
+    }
+    if used != count { fail Unsupported { at, reason: "unexpected function argument" } }
+    if count > args.len() && inner.take_terminal(body) is .Some(v) { return move v }
+    let slots = inner.bindings.len() - prefix
+    if slots > 128 { fail Unsupported { at, reason: "too many parameter bindings" } }
+    let frame: FunctionFrame = if display_now { .Direct(slots.to_u8()) } else { .Stored(slots.to_u8()) }
+    let c = Cursor { src: body, multiline_fields: true, frame }
+    // A directly displayed template can run once against the real
+    // document. The declaration already checked the entire source.
+    if display_now && c.template_start(inner)? {
+        return .Bound { body: body.clone(), bindings: move inner.bindings,
+                        path: move inner.path, show_bit: 0, code: true, site: 0 }
+    }
+    if display_now && body.ends_with("}") && c.take('{') {
+        c.trivia()?
+        if c.template_start(inner)? || c.leading_update(inner, at)? {
+            return .Bound { body: body[c.pos..body.len()-1].clone(), bindings: move inner.bindings,
+                            path: move inner.path, show_bit: 0, code: true, site: 0 }
+        }
+        c.pos = 0
+    }
+    // Declaration parsing already delimited this single expression.
+    // A grouped callback can have a line break after a binary operator.
+    let result = if body.contains("=>") { c.value_expr(inner, depth + 1, true)? }
+                 else { c.binary(inner, depth + 1, 1, true)? }
+    c.trivia()?
+    if c.pos != c.src.len() { fail Unsupported { at, reason: "unsupported function body" } }
+    // A direct markup call immediately renders the body against its scope.
+    // Hand the frame to emit instead of laying out that content twice.
+    if display_now && result is .Content(text) {
+        return .Bound { body: text.clone(), bindings: move inner.bindings, path: move inner.path, show_bit: 0, code: false, site: 0 }
+    }
+    // Typst evaluates the result even if the caller doesn't display it.
+    // Validate content here before an array method can discard the value.
+    if result is .Content(_) | .Tuple(_) { return inner.freeze_owned(move result, at)? }
+    result
+}
+
+fn call_value(name: str, move args: Vec<Arg>, ctx: Context, depth: u64, at: u64, display_now: bool) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if lookup(ctx.bindings, name) is .Some(v) { return invoke(v, mut args, ctx, depth, at, display_now)? }
+    if name == "arguments" {
+        // The call already owns the entries. Freeze literal content in
+        // place before returning them, without duplicating a spread array.
+        ctx.bind_element_args(mut args, at)?
+        return .Arguments(move args)
+    }
+    if name == "metadata" {
+        let item = single(args, at)?
+        if !same_initial(item, item, 0) { fail Unsupported { at, reason: "complex metadata" } }
+        return .Metadata(std.Box.new(item.to_owned()))
+    }
+    if name == "measure" { return ctx.measure_content(args, at)? }
+    if data_call(name) {
+        return load_data(name, args, ctx, at)?
+    }
+    checked_builtin(name, args, ctx, at)?
+}
+
+fn builtin_value(name: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    if name == "range" { return range_array(args, at)? }
+    if name == "eval" { return eval_literal(args, at)? }
+    if name.starts_with("str.") {
+        let v = single(args, at)?
+        if name == "str.from-unicode" { return unicode_string(v, at)? }
+        return pure_string(v.literal(at)?.to_owned(), name[4..], Vec.new(), at)?
+    }
+    if name == "datetime" { return make_datetime(args, at)? }
+    if name == "duration" { return make_duration(args, at)? }
+    if name == "stroke" { return make_stroke(args, at)? }
+    if name == "version" { return make_version(args, at)? }
+    if name == "type" { return type_of(single(args, at)?, at)? }
+    if name == "regex" { return .Regex(compile_regex(args, at)?) }
+    if name == "label" {
+        let .Text(key) = single(args, at)? else { fail Unsupported { at, reason: "expected a label name" } }
+        let p = Cursor { src: "${key}>" }
+        let label = p.label_name(false, at)?
+        if p.pos != p.src.len() { fail Unsupported { at, reason: "unsupported label name" } }
+        return .Label(label)
+    }
+    if name == "lorem" { return .Text(lorem_string(single(args, at)?.natural(4096, at)?, at)?) }
+    if name == "assert" { return assertion(name, args, at)? }
+    if name == "decimal" { return decimal_input(single(args, at)?, at)? }
+    if name == "bytes" { return make_bytes(single(args, at)?, at)? }
+    if name == "array" {
+        let v = single(args, at)?
+        if v is .Bytes(data) { return byte_array(data, at)? }
+        if v is .Version(parts) { return version_array(parts) }
+        let _ = array_size(v, at)?
+        return v.to_owned()
+    }
+    if name == "repr" {
+        let value = single(args, at)?
+        if value is .Name(id) {
+            if id == "sys" { return .Text("<module sys>") }
+            if id == "std" { return .Text("<module global>") }
+        }
+        return .Text(repr_value(value, 0, at)?)
+    }
+    if name == "rgb" || name == "luma" || name == "cmyk" || name == "oklab" || name == "oklch" {
+        return make_color(name, args, at)?
+    }
+    if name == "int" || name == "float" || name == "str" { return convert_numeric(name, args, at)? }
+    if name.starts_with("calc.") { return calculate(name[5..], args, at)? }
+    if name == "upper" || name == "lower" {
+        let _ = single(args, at)?
+        let .Text(s) = args[0].val else { fail Unsupported { at, reason: "case of non-text" } }
+        if !std.text.is_ascii(s) { fail Unsupported { at, reason: "Unicode case conversion" } }
+        if name == "upper" { return .Text(std.text.ascii_upper_str(s)) }
+        return .Text(std.text.ascii_lower_str(s))
+    }
+    fail Unsupported { at, reason: "unsupported function: #${name}" }
+}
+
+// A failed assertion needs the reference compiler's source diagnostic.
+// Validate every option even on success.
+fn assertion(name: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    let left = args.len()
+    let right = args.len()
+    for i in 0..args.len() {
+        if args[i].key == "message" && args[i].val is .Text(_) { continue }
+        if args[i].key != "" ||
+           !(args[i].val is .Bool(_) | .Number { .. } | .Float(_) | .Decimal(_) |
+                            .Measure(_) | .Text(_) | .None | .Name(_)) {
+            fail Unsupported { at, reason: "unsupported assertion argument" }
+        }
+        if left == args.len() { left = i }
+        else if right == args.len() { right = i }
+        else { fail Unsupported { at, reason: "too many assertion arguments" } }
+    }
+    if left == args.len() || (name == "assert") != (right == args.len()) {
+        fail Unsupported { at, reason: "assertion arity" }
+    }
+    let ok = if name == "assert" { args[left].val.boolean(at)? }
+             else { apply_op(args[left].val, "==", args[right].val, at)?.boolean(at)? == (name == "eq") }
+    if !ok { fail Unsupported { at, reason: "failed assertion" } }
+    .None
+}

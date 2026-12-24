@@ -1,0 +1,342 @@
+namespace typrst
+
+// Side overrides are resolved before dimensions, so a local paint can
+// inherit its thickness in em from the active rule. Missing sides inherit
+// too. With no outer rule they remain unpainted.
+fn sided_shape(kind: str) -> bool {
+    kind == "rect" || kind == "square" || kind == "box" || kind == "block"
+}
+
+fn side_dictionary(value: Value) -> bool {
+    let .Tuple(parts) = value else { return false }
+    if parts.is_empty() { return false }
+    match parts[0].key {
+        "left" | "top" | "right" | "bottom" | "x" | "y" | "rest" => true,
+        _ => false,
+    }
+}
+
+fn side_option(value: Value, side: str) -> Option<Value> {
+    if value is .EmptyDict { return .None }
+    if !side_dictionary(value) { return .Some(value.clone()) }
+    let .Tuple(parts) = value else { return .None }
+    let axis = if side == "left" || side == "right" { "x" } else { "y" }
+    if lookup(parts, side) is .Some(v) { return .Some(v.to_owned()) }
+    if lookup(parts, axis) is .Some(v) { return .Some(v.to_owned()) }
+    if lookup(parts, "rest") is .Some(v) { return .Some(v.to_owned()) }
+    .None
+}
+
+fn inherit_sides(local: Value, outer: Value, em: f64, at: u64) -> Value fails { Unsupported } {
+    // Validate even an axis or rest value shadowed by an individual side.
+    if side_dictionary(local) { let _ = side_paints(local, em, at)? }
+    let sides = Vec.with_capacity<Arg>(4)
+    for side in ["top", "right", "bottom", "left"] {
+        let parent = side_option(outer, side)
+        let child = side_option(local, side)
+        if move child is .Some(v) {
+            let field = Arg { key: "stroke", val: move v }
+            if parent is .Some(base) && !(base is .None) && !(field.val is .None) {
+                if field.val is .Tuple(_) | .EmptyDict | .StrokeSpec(_) ||
+                   base is .Tuple(_) | .EmptyDict | .StrokeSpec(_) {
+                    field.val = fold_line_stroke(field.val, base, at)?
+                } else { fold_shape_field(mut field, base) }
+            }
+            field.key = side.clone()
+            sides.push(move field)
+        } else if move parent is .Some(base) {
+            sides.push(Arg { key: side.clone(), val: move base })
+        }
+    }
+    if sides.is_empty() { .EmptyDict } else { .Tuple(move sides) }
+}
+
+// Store widths for square corners, or centerline radii for equal-width
+// rounded borders. Both forms fit the existing 32-byte contour payload.
+@derive(Copy)
+struct SidePaints {
+    size: [f32; 4]
+    color: [u32; 4]
+}
+
+fn side_paints(value: Value, em: f64, at: u64) -> SidePaints fails { Unsupported } {
+    let .Tuple(fields) = value else { fail Unsupported { at, reason: "expected stroke sides" } }
+    let data = SidePaints { size: [0.0; 4], color: [0xffffffff; 4] }
+    let ranks: [u8; 4] = [0; 4]
+    for field in fields {
+        let (mask, rank): (u8, u8) = match field.key {
+            "top" => (1, 3), "right" => (2, 3), "bottom" => (4, 3), "left" => (8, 3),
+            "x" => (10, 2), "y" => (5, 2), "rest" => (15, 1),
+            _ => fail Unsupported { at, reason: "unexpected stroke side" },
+        }
+        let edge = Rectangle {}
+        let extra = line_stroke(mut edge, field.val, em, at)?
+        if edge.process_stroke || extra is .Some(_) || (!(field.val is .None) && edge.stroke <= 0.0) ||
+           edge.stroke > 1000000.0 {
+            fail Unsupported { at, reason: "unsupported side stroke" }
+        }
+        for i in 0..4 {
+            if mask & (1u8 << i.to_u8()) == 0 || ranks[i] > rank { continue }
+            ranks[i] = rank
+            data.size[i] = edge.stroke.to_f32()
+            data.color[i] = if field.val is .None { 0xffffffff } else { edge.color }
+        }
+    }
+    data
+}
+
+fn Rectangle.resolve_sides(mut r: Rectangle, value: Value, em: f64, at: u64) fails { Unsupported } {
+    let data = side_paints(value, em, at)?
+    let uniform = true
+    r.stroke = 0.0
+    for i in 0..4 {
+        if data.size[i] != data.size[0] || data.color[i] != data.color[0] { uniform = false }
+        if data.size[i] == 0.0 { continue }
+        r.stroke = data.size[i].to_f64()
+        r.color = data.color[i]
+    }
+    if !uniform && r.stroke > 0.0 { r.contour = .SquareSides(data) }
+}
+
+fn Rectangle.round_sides(mut r: Rectangle, data: SidePaints, value: Value, em: f64, at: u64)
+    fails { Unsupported } {
+    for width in data.size {
+        if width != r.stroke.to_f32() {
+            let .Measure(m) = value else { fail Unsupported { at, reason: "variable-radius mixed border" } }
+            if m.kind != .Length { fail Unsupported { at, reason: "relative mixed border" } }
+            let radius = m.resolve(0.0, em, at)?
+            if radius == 0.0 { return }
+            for w in data.size {
+                if w <= 0.0 || radius <= w.to_f64() || 2.0*radius > r.width.min(r.height) {
+                    fail Unsupported { at, reason: "wide or missing rounded border" }
+                }
+            }
+            // All stroke widths now live in SidePaints. Retain the common
+            // outer radius in the stroke slot, an upper bound on every edge.
+            r.stroke = radius
+            r.contour = .MixedSides(data)
+            return
+        }
+    }
+    r.contour = .Rect
+    r.corners(value, em, at)?
+    if r.contour is .Corners(c) {
+        let sizes: [f32; 4] = [c.top_left.to_f32(), c.top_right.to_f32(),
+                              c.bottom_right.to_f32(), c.bottom_left.to_f32()]
+        for n in sizes {
+            if n <= 0.0 { fail Unsupported { at, reason: "mixed square and rounded sides" } }
+        }
+        r.contour = .RoundSides(SidePaints { size: sizes, color: data.color })
+    } else { r.contour = .SquareSides(data) }
+}
+
+fn SidePaints.join(s: SidePaints, mut out: std.bytes.Bytes, corner: u64,
+                   x: f64, y: f64, w: f64, h: f64, outside: bool, start: bool, svg: bool) {
+    let d = if outside { -0.5 } else { 0.5 }
+    let right = corner == 1 || corner == 2
+    let bottom = corner >= 2
+    let dx = d * s.size[if right { 1 } else { 3 }].to_f64()
+    let dy = d * s.size[if bottom { 2 } else { 0 }].to_f64()
+    curve_edge(mut out, if right { x+w-dx } else { x+dx }, if bottom { y+h-dy } else { y+dy }, start, svg)
+}
+
+// Consecutive edges with one paint share a single outline to avoid
+// antialiasing seams. Follow the outer edge clockwise, then reverse.
+fn SidePaints.polygon(s: SidePaints, mut out: std.bytes.Bytes, start: u64, end: u64,
+                      x: f64, y: f64, w: f64, h: f64, svg: bool) {
+    s.join(mut out, start & 3, x, y, w, h, false, true, svg)
+    for i in start..(end + 1) { s.join(mut out, i & 3, x, y, w, h, true, false, svg) }
+    let i = end
+    while i > start {
+        s.join(mut out, i & 3, x, y, w, h, false, false, svg)
+        i -= 1
+    }
+    out.push_str(if svg { "Z" } else { "h " })
+}
+
+// The stroke changes color halfway around a circular corner. Local axes
+// start at the top-left and rotate clockwise for the remaining corners.
+fn SidePaints.rounded(s: SidePaints, mut out: std.bytes.Bytes, start: u64, end: u64,
+                      x: f64, y: f64, w: f64, h: f64, svg: bool) {
+    let q = 0.265216489839544
+    let k = 0.7071067811865476
+    for i in start..(end+1) {
+        let corner = i & 3
+        let a = if corner == 1 || corner == 2 { x+w } else { x }
+        let b = if corner >= 2 { y+h } else { y }
+        let c = SidePath { x: a, y: b, side: (corner+1).to_u8(), svg }
+        let r = s.size[corner].to_f64()
+        let mid = r*(1.0-k)
+        let lo = r*(1.0-k*(1.0+q))
+        let hi = r*(1.0-k*(1.0-q))
+        if i == start {
+            c.edge(mut out, mid, mid, true)
+            c.arc(mut out, hi, lo, r*(1.0-q), 0.0, r, 0.0)
+        } else {
+            c.edge(mut out, 0.0, r, false)
+            if i == end { c.arc(mut out, 0.0, r*(1.0-q), lo, hi, mid, mid) }
+            else {
+                let t = r*(1.0-0.5522847498307936)
+                c.arc(mut out, 0.0, t, t, 0.0, r, 0.0)
+            }
+        }
+    }
+}
+
+fn Rectangle.paint_sides(r: Rectangle, mut out: std.bytes.Bytes, doc: Document, top: f64, svg: bool) {
+    let (s, rounded) = match r.contour {
+        .SquareSides(s) | .MixedSides(s) => (s, false),
+        .RoundSides(s) => (s, true),
+        _ => { return },
+    }
+    let mixed = r.contour is .MixedSides(_)
+    if r.fill is .Some(_) {
+        let inside = r
+        inside.stroke = 0.0
+        inside.contour = if rounded { .Corners(Corners {
+            top_left: s.size[0].to_f64(), top_right: s.size[1].to_f64(),
+            bottom_right: s.size[2].to_f64(), bottom_left: s.size[3].to_f64(),
+        }) } else if mixed { .Corners(Corners {
+            top_left: r.stroke - s.half(3).min(s.half(0)),
+            top_right: r.stroke - s.half(0).min(s.half(1)),
+            bottom_right: r.stroke - s.half(1).min(s.half(2)),
+            bottom_left: r.stroke - s.half(2).min(s.half(3)),
+        }) } else { .Rect }
+        if svg { inside.svg(mut out, doc, top) } else { inside.pdf(mut out, doc, top, 0) }
+    }
+    let first: u64 = 0
+    while first < 4 && s.color[first] == s.color[(first+3)&3] { first += 1 }
+    if first == 4 { first = 0 }
+
+    // An isolated color between two edges of the same width needs only
+    // a stroke on the common centerline. Draw it beneath the filled joins.
+    let isolated: u64 = 4
+    if mixed {
+        for i in 0..4 {
+            let prev = (i+3)&3
+            let next = (i+1)&3
+            if s.color[i] != s.color[prev] && s.color[i] != s.color[next] &&
+               s.size[i] == s.size[prev] && s.size[i] == s.size[next] {
+                let edge = r
+                edge.stroke = s.size[i].to_f64()
+                let radii = SidePaints { color: s.color, size: [(r.stroke - s.half(i)).to_f32(); 4] }
+                edge.side_run(mut out, doc, top, svg, radii, i, i+1, true, false)
+                isolated = i
+                break
+            }
+        }
+    }
+    let start = first
+    while start < first+4 {
+        let color = s.color[start&3]
+        let end = start+1
+        while end < first+4 && s.color[end&3] == color { end += 1 }
+        if color != 0xffffffff && (start&3) != isolated {
+            r.side_run(mut out, doc, top, svg, s, start, end, rounded, mixed)
+        }
+        start = end
+    }
+}
+
+fn Rectangle.side_run(r: Rectangle, mut out: std.bytes.Bytes, doc: Document, top: f64, svg: bool,
+                      s: SidePaints, start: u64, end: u64, rounded: bool, mixed: bool) {
+    let color = s.color[start&3]
+    let x = doc.paper.left + r.x
+    let y = top + r.y
+    let u = if svg { x } else { 0.0 }
+    let v = if svg { y } else { 0.0 }
+    if svg { out.push_str("<path d=\"") }
+    else {
+        out.push_str("q 1 0 0 -1 ")
+        shape_point(mut out, x, pdf_y(doc.paper.height, y), " cm ")
+        if rounded {
+            pdf_stroke_color(mut out, color)
+            pdf_precise(mut out, r.stroke)
+            out.push_str(" w 4 M ")
+        } else { pdf_color(mut out, color) }
+    }
+    if rounded { s.rounded(mut out, start, end, u, v, r.width, r.height, svg) }
+    else if mixed { s.mixed(mut out, start, end, u, v, r, svg) }
+    else { s.polygon(mut out, start, end, u, v, r.width, r.height, svg) }
+    if svg {
+        if rounded {
+            out.push_str("\" fill=\"none\" stroke=\"${svg_color(color)}\" stroke-width=\"${svg_number(r.stroke)}\"/>\n")
+        } else { out.push_str("\" fill=\"${svg_color(color)}\"/>\n") }
+    } else { out.push_str(if rounded { "S Q\n" } else { "f Q\n" }) }
+}
+
+fn SidePaints.half(s: SidePaints, i: u64) -> f64 { s.size[i].to_f64() * 0.5 }
+
+// Approximate a circular arc with a cubic tangent at both ends. The
+// signed cross product also handles the reverse path on the inner rim.
+fn SidePath.rim(c: SidePath, mut out: std.bytes.Bytes, x: f64, y: f64, r: f64,
+                a: f64, b: f64, p: f64, q: f64) {
+    let cosine = a*p + b*q
+    let k = 4.0*r*(a*q - b*p) / (3.0*(1.0 + cosine + (2.0 + 2.0*cosine).sqrt()))
+    c.arc(mut out, x-r*a+k*b, y-r*b-k*a, x-r*p-k*q, y-r*q+k*p, x-r*p, y-r*q)
+}
+
+// A circular corner with unequal edge widths has two distinct centers.
+// Its join follows the segment from the outer square corner to the inner
+// arc's center. Intersect that ray with both circles in local axes.
+fn SidePaints.mixed(s: SidePaints, mut out: std.bytes.Bytes, start: u64, end: u64,
+                    x: f64, y: f64, rect: Rectangle, svg: bool) {
+    let r = rect.stroke
+    let i = start
+    let reverse = false
+    loop {
+        let corner = i & 3
+        let path = SidePath {
+            x: if corner == 1 || corner == 2 { x + rect.width } else { x },
+            y: if corner >= 2 { y + rect.height } else { y },
+            side: (corner+1).to_u8(), svg,
+        }
+        let left = s.half((corner+3)&3)
+        let top = s.half(corner)
+        let inner = r - 2.0*left.max(top)
+        let cx = left + inner
+        let cy = top + inner
+        let u = cx + left
+        let v = cy + top
+        if i == start && end - start == 4 {
+            path.edge(mut out, cx, top, true)
+            path.edge(mut out, r-left, -top, false)
+        } else if i == end && end - start == 4 {
+            path.edge(mut out, -left, r-top, false)
+            path.rim(mut out, r-left, r-top, r, 1.0, 0.0, 0.0, 1.0)
+            path.edge(mut out, cx, top, false)
+            path.rim(mut out, cx, cy, inner, 0.0, 1.0, 1.0, 0.0)
+            reverse = true
+        } else if i == start || i == end {
+            let d = (u*u + v*v).sqrt()
+            let a = u/d
+            let b = v/d
+            let scale = a + b - (2.0*a*b).sqrt()
+            let p = 1.0 - scale*a
+            let q = 1.0 - scale*b
+            if i == start {
+                path.edge(mut out, cx, top, true)
+                path.rim(mut out, cx, cy, inner, 0.0, 1.0, a, b)
+                path.edge(mut out, r*(1.0-p)-left, r*(1.0-q)-top, false)
+                path.rim(mut out, r-left, r-top, r, p, q, 0.0, 1.0)
+            } else {
+                path.edge(mut out, -left, r-top, false)
+                path.rim(mut out, r-left, r-top, r, 1.0, 0.0, p, q)
+                path.edge(mut out, cx-inner*a, cy-inner*b, false)
+                path.rim(mut out, cx, cy, inner, a, b, 1.0, 0.0)
+                reverse = true
+            }
+        } else if reverse {
+            path.edge(mut out, cx, top, false)
+            path.rim(mut out, cx, cy, inner, 0.0, 1.0, 1.0, 0.0)
+        } else {
+            path.edge(mut out, -left, r-top, false)
+            path.rim(mut out, r-left, r-top, r, 1.0, 0.0, 0.0, 1.0)
+        }
+        if reverse {
+            i -= 1
+            if i == start { break }
+        } else { i += 1 }
+    }
+    out.push_str(if svg { "Z" } else { "h " })
+}

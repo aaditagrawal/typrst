@@ -1,0 +1,778 @@
+namespace typrst
+
+// Code is cold compared to markup. Parse values only when a '#' introduces
+// an expression. Never skip an option that the native engine doesn't know.
+@derive(Copy)
+struct Cursor {
+    src: [u8]
+    pos: u64 = 0
+    comment_end: u64 = 0
+    suppress_space: bool = false
+    multiline_fields: bool = false
+    owns_bindings: bool = false
+    // Module bindings can change during evaluation, but an import needs
+    // every exported value even after its final use in the file.
+    module_file: bool = false
+    scoped_par: bool = false
+    bracketed: bool = false
+    frame: FunctionFrame = .None
+}
+
+// A function body starts either a syntax check or an invocation. The
+// stored and direct forms carry the number of writable parameter slots.
+// A direct, whole-body call can forward its result straight to layout.
+@derive(Copy)
+enum FunctionFrame {
+    None,
+    Check,
+    Stored(u8),
+    Direct(u8),
+    // These states are local to a function's statement parser. A return
+    // only leaves a standalone conditional, never an argument or a call.
+    Branch,
+    Returned,
+}
+
+@inline
+fn Cursor.peek(c: Cursor) -> u8 {
+    if c.pos < c.src.len() { c.src[c.pos] } else { 0 }
+}
+
+@inline
+fn Cursor.take(mut c: Cursor, ch: u8) -> bool {
+    if c.peek() != ch { return false }
+    c.pos += 1
+    true
+}
+
+fn Cursor.require(mut c: Cursor, ch: u8) fails { Unsupported } {
+    if !c.take(ch) { fail Unsupported { at: c.pos, reason: "unexpected syntax" } }
+}
+
+@inline
+fn horizontal(ch: u8) -> bool { ch == ' ' || ch == '\t' }
+
+// Typst's single-byte line breaks are LF, VT, FF and CR.
+@inline
+fn newline(ch: u8) -> bool { ch >= 10 && ch <= 13 }
+
+@inline
+fn digit(ch: u8) -> bool { ch >= '0' && ch <= '9' }
+
+@inline
+fn letter(ch: u8) -> bool { (ch | 32) >= 'a' && (ch | 32) <= 'z' }
+
+fn Cursor.skip(mut c: Cursor) {
+    while horizontal(c.peek()) { c.pos += 1 }
+}
+
+// A line break terminates an inline statement. Inside argument lists
+// comments and line breaks are ordinary separators.
+fn Cursor.trivia(mut c: Cursor) fails { Unsupported } {
+    loop {
+        while horizontal(c.peek()) || newline(c.peek()) { c.pos += 1 }
+        if !c.is_comment() { return }
+        c.comment()?
+    }
+}
+
+fn Cursor.inline_trivia(mut c: Cursor) fails { Unsupported } {
+    loop {
+        c.skip()
+        if !c.is_comment() { return }
+        c.comment()?
+    }
+}
+
+// The language lexer uses Unicode 16 XID_Start and XID_Continue,
+// with '_' and '-' handled separately by the ASCII scanner.
+fn identifier_kind(cp: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = IDENTIFIER_BREAKS.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) >> 1
+        if (IDENTIFIER_BREAKS[mid] >> 2) <= cp { lo = mid }
+        else { hi = mid }
+    }
+    IDENTIFIER_BREAKS[lo] & 3
+}
+
+fn unicode_start(src: [u8], at: u64) -> bool {
+    let scalar = try { std.bytes.decode_utf8_at(src, at)? } catch {
+        std.Malformed { .. } => return false
+    }
+    identifier_kind(scalar.c.to_u64().to_u32()) == 2
+}
+
+@inline(always)
+fn Cursor.id_start(c: Cursor) -> bool {
+    let ch = c.peek()
+    letter(ch) || ch == '_' || (ch >= 128 && unicode_start(c.src, c.pos))
+}
+
+@inline
+fn Cursor.has_field(c: Cursor) -> bool {
+    if c.peek() != '.' || c.pos + 1 >= c.src.len() { return false }
+    let next = c.src[c.pos + 1]
+    letter(next) || next == '_' || (next >= 128 && unicode_start(c.src, c.pos + 1))
+}
+
+fn Cursor.keyword(mut c: Cursor, word: str) -> bool fails { Unsupported } {
+    if !letter(c.peek()) { return false }
+    let prev = c.pos
+    if c.id()? == word { return true }
+    c.pos = prev
+    false
+}
+
+fn Cursor.block_start(mut c: Cursor) fails { Unsupported } {
+    let at = c.pos
+    c.inline_trivia()?
+    if c.pos == at && c.peek() == '[' {
+        fail Unsupported { at, reason: "content argument where a block was expected" }
+    }
+}
+
+fn Cursor.string_from(c: Cursor, begin: u64) -> str fails { Unsupported } {
+    try { std.bytes.to_str(c.src[begin..c.pos])? } catch {
+        std.Malformed { .. } => fail Unsupported { at: begin, reason: "invalid UTF-8" }
+    }
+}
+
+fn Cursor.id(mut c: Cursor) -> str fails { Unsupported } {
+    let start = c.pos
+    if letter(c.peek()) || c.peek() == '_' {
+        c.pos += 1
+        while letter(c.peek()) || digit(c.peek()) || c.peek() == '_' || c.peek() == '-' {
+            c.pos += 1
+        }
+    }
+    while c.peek() >= 128 {
+        let end = c.pos
+        let kind = identifier_kind(extended_scalar(c.src, mut end)?)
+        if kind == 0 || (start == c.pos && kind == 1) { break }
+        c.pos = end
+        while letter(c.peek()) || digit(c.peek()) || c.peek() == '_' || c.peek() == '-' {
+            c.pos += 1
+        }
+    }
+    if c.pos == start { fail Unsupported { at: start, reason: "expected an identifier" } }
+    c.string_from(start)?
+}
+
+// Other grammars reuse the cursor but have different identifier rules.
+fn Cursor.ascii_id(mut c: Cursor) -> str fails { Unsupported } {
+    let at = c.pos
+    let name = c.id()?
+    if c.peek() >= 128 || !std.text.is_ascii(name) {
+        fail Unsupported { at, reason: "non-ASCII field" }
+    }
+    name
+}
+
+@inline
+fn Cursor.unicode_escape(c: Cursor) -> bool {
+    c.peek() == 'u' && c.pos + 1 < c.src.len() && c.src[c.pos+1] == '{'
+}
+
+// Markup requires a complete hexadecimal scalar and a closing brace.
+// Quoted code strings use a different, deliberately lenient grammar.
+fn Cursor.markup_scalar(mut c: Cursor, at: u64) -> u32 fails { Unsupported } {
+    c.pos += 2
+    let first = c.pos
+    let cp: u32 = 0
+    while c.pos < c.src.len() {
+        let ch = c.peek()
+        let value = if digit(ch) { ch - '0' }
+                    else if (ch | 32) >= 'a' && (ch | 32) <= 'f' { (ch | 32) - 'a' + 10 }
+                    else { break }
+        // The last iteration left cp <= 0x10ffff, so this fits u32.
+        cp = (cp << 4) | value.to_u32()
+        if cp > 0x10ffff { fail Unsupported { at, reason: "invalid Unicode codepoint" } }
+        c.pos += 1
+    }
+    if c.pos == first || !c.take('}') || (cp >= 0xd800 && cp <= 0xdfff) {
+        fail Unsupported { at, reason: "invalid Unicode escape" }
+    }
+    cp
+}
+
+fn Cursor.string(mut c: Cursor) -> str fails { Unsupported } {
+    c.require('"')?
+    let start = c.pos
+    let out = std.bytes.Bytes.new()
+    let lo = start
+    while c.pos < c.src.len() {
+        if c.peek() == '"' {
+            if lo == start {
+                let s = c.string_from(lo)?
+                c.pos += 1
+                return s
+            }
+            out.push_bytes(c.src[lo..c.pos])
+            c.pos += 1
+            return try { std.bytes.Bytes.into_str(move out)? } catch {
+                std.Malformed { .. } => fail Unsupported { at: start, reason: "invalid string" }
+            }
+        }
+        if c.peek() == '\\' {
+            out.push_bytes(c.src[lo..c.pos])
+            c.pos += 1
+            if c.unicode_escape() {
+                let escape = c.pos - 1
+                c.pos += 2
+                let hex = c.pos
+                while digit(c.peek()) || ((c.peek() | 32) >= 'a' && (c.peek() | 32) <= 'f') {
+                    c.pos += 1
+                }
+                let n = std.num.parse_i64_radix(c.string_from(hex)?, 16) ?? -1
+                // Typst 0.15.1 decodes the longest hexadecimal prefix and
+                // keeps an unrecognized escape verbatim, including its slash.
+                let _ = c.take('}')
+                if n < 0 || n > 1114111 || (n >= 55296 && n <= 57343) {
+                    out.push_bytes(c.src[escape..c.pos])
+                } else { let _ = out.push_scalar(n.to_u32()) }
+                lo = c.pos
+                continue
+            }
+            let escaped: u8 = match c.peek() {
+                '\\' | '"' => c.peek(),
+                'n' => '\n', 't' => '\t', 'r' => '\r',
+                _ => { out.push_byte('\\'); c.peek() },
+            }
+            out.push_byte(escaped)
+            lo = c.pos + 1
+        }
+        c.pos += 1
+    }
+    fail Unsupported { at: start, reason: "unclosed string" }
+}
+
+fn Cursor.comment(mut c: Cursor) fails { Unsupported } {
+    let at = c.pos
+    c.require('/')?
+    if c.take('/') {
+        while c.pos < c.src.len() && !newline(c.peek()) {
+            // Multibyte newlines aren't part of our byte-oriented whitespace
+            // grammar. Never hide the following statement in this comment.
+            let ch = c.peek()
+            if (ch == 0xc2 && c.pos + 1 < c.src.len() && c.src[c.pos+1] == 0x85) ||
+               (ch == 0xe2 && c.pos + 2 < c.src.len() && c.src[c.pos+1] == 0x80 &&
+                    (c.src[c.pos+2] == 0xa8 || c.src[c.pos+2] == 0xa9)) {
+                fail Unsupported { at: c.pos, reason: "Unicode line separator" }
+            }
+            c.pos += 1
+        }
+        c.comment_end = c.pos
+        return
+    }
+    c.require('*')?
+    let depth: u64 = 1
+    while c.pos < c.src.len() {
+        if c.take('*') {
+            if c.take('/') {
+                depth -= 1
+                if depth == 0 { c.comment_end = c.pos; return }
+            }
+        } else if c.take('/') {
+            if c.take('*') { depth += 1 }
+        } else { c.pos += 1 }
+    }
+    fail Unsupported { at, reason: "unclosed comment" }
+}
+
+fn Cursor.is_comment(c: Cursor) -> bool {
+    c.pos + 1 < c.src.len() && c.peek() == '/' &&
+        (c.src[c.pos + 1] == '/' || c.src[c.pos + 1] == '*')
+}
+
+// A content block is evaluated at its point of use. Escapes, comments and
+// raw text may contain unpaired brackets and must be skipped as a unit.
+fn Cursor.content(mut c: Cursor) -> str fails { Unsupported } {
+    c.require('[')?
+    let begin = c.pos
+    let depth: u64 = 1
+    // Inside code arguments, brackets inside a string are data.
+    // Double quotes in ordinary markup remain smart quotes.
+    let code: u64 = 0
+    let parens: u64 = 0
+    while c.pos < c.src.len() {
+        if c.peek() == '#' { code = depth; parens = 0 }
+        if code != 0 && depth == code {
+            let ch = c.peek()
+            if ch == '(' { parens += 1 }
+            else if ch == ')' {
+                if parens > 0 { parens -= 1 }
+                if parens == 0 { code = 0 }
+            } else if ch == '"' && parens > 0 {
+                let _ = c.string()?
+                continue
+            } else if parens == 0 && (ch == ';' || newline(ch) || ch == '[') { code = 0 }
+        }
+        if c.peek() == ']' {
+            depth -= 1
+            if depth == 0 {
+                let value = c.string_from(begin)?
+                c.pos += 1
+                return value
+            }
+        } else if c.peek() == '[' { depth += 1 }
+        else if c.is_comment() {
+            // A URL in markup or a code string is not a line comment.
+            // In particular #link("https://...")[...] can be nested in
+            // the same line as the enclosing block's closing bracket.
+            let web = c.pos >= 5 && c.src[c.pos+1] == '/' &&
+                (std.bytes.cmp(c.src[c.pos-5..c.pos], "http:") == .Equal ||
+                 (c.pos >= 6 && std.bytes.cmp(c.src[c.pos-6..c.pos], "https:") == .Equal))
+            if web { c.pos += 2 } else { c.comment()? }
+            continue
+        }
+        else if c.peek() == '`' { let _ = c.raw()?; continue }
+        else if c.peek() == '\\' && c.pos + 1 < c.src.len() {
+            c.pos += 1
+            if c.unicode_escape() {
+                let _ = c.markup_scalar(c.pos - 1)?
+                continue
+            }
+        }
+        c.pos += 1
+    }
+    fail Unsupported { at: begin, reason: "unclosed content block" }
+}
+
+enum Value {
+    None,
+    Bool(bool),
+    // Unitless Number values are integers in the exact range of f64.
+    // Float is distinct even for 3.0 because range, lorem and indices
+    // accept only integers.
+    Number { n: f64, unit: str },
+    Float(f64),
+    Wide(i64),
+    Special(SpecialFloat),
+    Decimal(FixedDecimal),
+    Matrix(str),
+    MathClass { role: Role, code: u16 },
+    Datetime(Civil),
+    Duration(i64),
+    Measure(Measure),
+    Stroke { width: Measure, color: Color },
+    StrokeSpec(Vec<Arg>),
+    Gradient(std.Box<Gradient>),
+    Tiling(std.Box<ShapeTile>),
+    RampStroke { width: Measure, ink: std.Box<Gradient> },
+    TableConstructor { grid: bool, kind: str },
+    TableElement { grid: bool, kind: str, args: Vec<Arg> },
+    ListItem(Vec<Arg>),
+    CurvePart(CurvePart),
+    ShapePreset { kind: str, args: Vec<Arg> },
+    FunctionPreset { base: std.Box<Value>, args: Vec<Arg> },
+    FigureBody { kind: str, args: Vec<Arg>, path: SourcePath },
+    Text(str),
+    Label(str),
+    Regex(Regex),
+    Symbol { key: str, glyph: str },
+    State { key: str, initial: std.Box<Value> },
+    Counter(str),
+    Reading { counter: bool, value: std.Box<Value> },
+    PageDisplay { pattern: str, both: bool },
+    Metadata(std.Box<Value>),
+    Update { key: str, counter: bool, level: u8, op: std.Box<Value> },
+    Version(Vec<u64>),
+    Bytes(std.bytes.Bytes),
+    Name(str),
+    // Only valid as the argument of a simple emphasis show transform.
+    // False is the matched element. True is its unstyled body.
+    MatchedBody(bool),
+    HeadingMatch(Vec<Arg>),
+    Reference { kind: str, part: RefPart },
+    PageMatch { page: u64, level: u64, title: str },
+    HeadingRecord { page: u64, level: u64, title: str, label: str, standard: bool },
+    HeadingPosition { page: u64, label: str },
+    TextLeaf { text: str, space: bool },
+    CaseText(str),
+    CaseBody { upper: bool, body: std.Box<Value> },
+    // Context captures lexical names now and reads styles at display.
+    Contextual { body: str, kind: QueryBody, bindings: Vec<Arg>, path: SourcePath },
+    // A pair of unevaluated, lexically bound page margin alternatives.
+    PageChoice { predicate: PageTest, logical: bool, choices: Vec<Arg> },
+    Color(Color),
+    Spot(Spot),
+    Content(str),
+    Tuple(Vec<Arg>),
+    EmptyDict,
+    Joined(Vec<Arg>),
+    Module(Vec<Arg>),
+    Range(Sequence),
+    // A function is the widest variant. Box its source so a captured
+    // root does not enlarge every scalar in arrays and data files.
+    Function { params: Vec<Parameter>, body: str, captures: Vec<Arg>, origin: std.Box<FunctionOrigin> },
+    // The constructor offset distinguishes identical calls in different
+    // cells without changing the size of the bound content payload.
+    Bound { body: str, bindings: Vec<Arg>, path: SourcePath, show_bit: u64, code: bool, site: u32 },
+    Arguments(Vec<Arg>),
+}
+
+// Keep a function's original identity across aliases and module imports
+// without enlarging every array element and environment binding.
+struct FunctionOrigin {
+    recursive: bool = false
+    path: SourcePath
+    name: str
+}
+
+struct Parameter {
+    key: str
+    sink: bool = false
+    // A default marks a named parameter, even when its value is none.
+    fallback: Option<Value> = .None
+    pattern: Option<Pattern> = .None
+}
+
+struct Arg {
+    key: str
+    val: Value
+}
+
+struct Context {
+    matrix_rules: Vec<MatrixStyle>
+    math_cache: Vec<MathEntry>
+    math_misses: u64 = 0
+    math_metrics: u64 = 0
+    math_chancery: bool = false
+    math_missing_font: bool = false
+    math_em: f64 = 1397.0
+    math_buffer: Equation
+    math_values: std.bytes.Bytes
+    bindings: Vec<Arg>
+    inputs: Value = .EmptyDict
+    outputs: OutputFiles = OutputFiles {}
+    imports: Vec<str>
+    depth: u64 = 0
+    // Scope of the active list, to distinguish nested items from loop iterations.
+    list_depth: u64 = 0
+    work: u64 = 0
+    origin: u64
+    checking: bool = false
+    text_scope: u8 = 0
+    path: SourcePath = SourcePath {}
+    query: StyleQuery = StyleQuery {}
+    margin: Option<std.Box<MarginIndex>> = .None
+    par_uses_em: bool = false
+    rendering_ref: bool = false
+    show_scope: ShowScope = .Off
+    // Cells inside a heading block use an independent layout document.
+    // Keep the resolved heading number in the show callback's scope.
+    heading_display: Option<str> = .None
+    margin_style: u8 = 0
+    asked_number: bool = false
+    placed_number: u32 = 0
+    spacing_at: Option<u64> = .None
+    inline_spacing: bool = false
+    shown: u64 = 0
+}
+
+fn Context.new() -> Context {
+    Context {
+        bindings: Vec.new(), imports: Vec.new(), origin: std.perf.heap_bytes(),
+        matrix_rules: Vec.new(), math_cache: Vec.new(), math_buffer: Equation.empty(),
+        math_values: std.bytes.Bytes.new(),
+    }
+}
+
+fn Context.child(ctx: Context, checking: bool, at: u64) -> Context fails { Unsupported } {
+    ctx.check(at)?
+    Context {
+        matrix_rules: Vec.new(), math_cache: Vec.new(), math_buffer: Equation.empty(),
+        math_values: std.bytes.Bytes.new(),
+        outputs: ctx.outputs, inputs: if checking { .EmptyDict } else { ctx.inputs.clone() },
+        bindings: Vec.new(), imports: ctx.imports.clone(), origin: ctx.origin, depth: ctx.depth + 1,
+        path: ctx.path.clone(), work: ctx.work, checking,
+        par_uses_em: ctx.par_uses_em, query: ctx.query, rendering_ref: ctx.rendering_ref,
+        heading_display: ctx.heading_display.clone(),
+        margin: if checking || (ctx.query.physical == 0 && !ctx.query.heading_query) { .None }
+                else { ctx.margin.clone() },
+    }
+}
+
+// Capturing a tuple can duplicate a large value without adding any output.
+// Charge allocations across function, content and file scopes, independently
+// of the expanded text limit. This is cumulative within a single render.
+@inline(always)
+fn Context.check(ctx: Context, at: u64) fails { Unsupported } {
+    if ctx.depth > 40 || ctx.bindings.len() > 4096 ||
+       std.perf.heap_bytes() - ctx.origin > 67108864 {
+        fail Unsupported { at, reason: "native evaluator budget exceeded" }
+    }
+}
+
+
+@inline
+fn lookup(args: Vec<Arg>, key: str) -> Option<view Value> {
+    let i = args.len()
+    while i > 0 {
+        i -= 1
+        if args[i].key == key { return .Some(args[i].val) }
+    }
+    .None
+}
+
+fn Value.boolean(v: Value, at: u64) -> bool fails { Unsupported } {
+    if v is .Bool(b) { return b }
+    fail Unsupported { at, reason: "expected true or false" }
+}
+
+fn Value.natural(v: Value, max: u64, at: u64) -> u64 fails { Unsupported } {
+    if v is .Number { n, unit } {
+        if unit == "" && n >= 0.0 && n <= max.to_f64() && n.to_u64().to_f64() == n {
+            return n.to_u64()
+        }
+    }
+    fail Unsupported { at, reason: "integer outside native range" }
+}
+
+fn Value.signed(v: Value, at: u64) -> i64 fails { Unsupported } {
+    if v is .Number { n, unit } && unit == "" && n.to_i64().to_f64() == n {
+        return n.to_i64()
+    }
+    fail Unsupported { at, reason: "expected an integer" }
+}
+
+fn Cursor.number(mut c: Cursor) -> Value fails { Unsupported } {
+    let at = c.pos
+    if c.peek() == '0' && at + 1 < c.src.len() {
+        let radix: u8 = match c.src[at + 1] {
+            'x' => 16, 'o' => 8, 'b' => 2, _ => 0,
+        }
+        if radix != 0 {
+            c.pos += 2
+            while digit(c.peek()) || letter(c.peek()) { c.pos += 1 }
+            let n = std.num.parse_i64_radix(c.string_from(at + 2)?, radix) ?? -1
+            if n < 0 || c.peek() == '%' {
+                fail Unsupported { at, reason: "invalid integer literal" }
+            }
+            return exact_integer(n)
+        }
+    }
+    while digit(c.peek()) { c.pos += 1 }
+    let real = false
+    if c.peek() == '.' {
+        let next = if c.pos + 1 < c.src.len() { c.src[c.pos + 1] } else { 0u8 }
+        if next != '.' && !letter(next) && next != '_' && (next < 128 || !unicode_start(c.src, c.pos + 1)) {
+            c.pos += 1
+            real = true
+            while digit(c.peek()) { c.pos += 1 }
+        }
+    }
+    if c.pos == at { fail Unsupported { at, reason: "expected a number" } }
+    if c.peek() == 'E' || (c.peek() == 'e' && (c.pos+1 == c.src.len() || c.src[c.pos+1] != 'm')) {
+        c.pos += 1
+        real = true
+        if !c.take('-') { let _ = c.take('+') }
+        if !digit(c.peek()) { fail Unsupported { at, reason: "expected exponent" } }
+        while digit(c.peek()) { c.pos += 1 }
+    }
+    let n = try { std.num.parse_f64_bytes(c.src[at..c.pos])? } catch {
+        std.Malformed { .. } => fail Unsupported { at, reason: "invalid number" }
+    }
+    if !(n >= 0.0 && n <= 1.0e12) {
+        if !real && !letter(c.peek()) && c.peek() != '%' {
+            let value = std.num.parse_i64(c.string_from(at)?) ?? -1
+            if value >= 0 { return exact_integer(value) }
+        }
+        fail Unsupported { at, reason: "number exceeds native range" }
+    }
+    let suffix = c.pos
+    while letter(c.peek()) || digit(c.peek()) || c.peek() == '%' { c.pos += 1 }
+    let unit = c.string_from(suffix)?
+    match unit {
+        "" if real => .Float(n),
+        "" | "fr" | "rad" => .Number { n, unit },
+        "deg" => .Number { n: n * DEGREE, unit: "rad" },
+        _ => measure_literal(n, unit, at)?,
+    }
+}
+
+fn Cursor.args(mut c: Cursor, ctx: Context, depth: u64) -> Vec<Arg>
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let spread = false
+    c.arguments(ctx, depth, false, mut spread, "")?
+}
+
+fn append_spread(mut args: Vec<Arg>, move value: Value, at: u64) fails { Unsupported } {
+    match move value {
+        .None | .EmptyDict => (),
+        .Tuple(items) | .Arguments(items) => {
+            if args.len() + items.len() > 4096 { fail Unsupported { at, reason: "too many arguments" } }
+            for item in move items {
+                if item.key != "" && lookup(args, item.key) is .Some(_) {
+                    fail Unsupported { at, reason: "overlapping named arguments" }
+                }
+                args.push(move item)
+            }
+        },
+        .Range(r) => {
+            if args.len() + r.count > 4096 { fail Unsupported { at, reason: "too many arguments" } }
+            for i in 0..r.count { args.push(Arg { key: "", val: r.item(i) }) }
+        },
+        _ => fail Unsupported { at, reason: "expected an array or dictionary to spread" },
+    }
+}
+
+// Keep the parent namespace while parsing a header or footer, including imported
+// and renamed cell constructors. Mixed grid/table siblings delegate.
+fn Cursor.table_child(mut c: Cursor, ctx: Context, table: str, move kind: str, depth: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if depth > 48 { fail Unsupported { at: c.pos, reason: "nested table header limit" } }
+    let fields = if kind == "header" || kind == "footer" {
+        let values = c.element_args(ctx, table, depth + 1)?
+        c.content_args(ctx, mut values)?
+        move values
+    } else { c.call_args(ctx, depth + 1)? }
+    .TableElement { grid: table == "grid", kind: move kind, args: move fields }
+}
+
+fn Cursor.arguments(mut c: Cursor, ctx: Context, depth: u64, collection: bool, mut tuple_syntax: bool, table: str) -> Vec<Arg>
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    c.require('(')?
+    let multiline = c.multiline_fields
+    c.multiline_fields = true
+    let args = Vec.new<Arg>()
+    let explicit_key = false
+    let spread_dict = false
+    let spread_array = false
+    c.trivia()?
+    while !c.take(')') {
+        let at = c.pos
+        if args.len() >= 4096 { fail Unsupported { at, reason: "argument list too long" } }
+        if c.peek() == '.' && c.pos + 1 < c.src.len() && c.src[c.pos + 1] == '.' {
+            c.pos += 2
+            c.inline_trivia()?
+            let item = c.expr(ctx, depth + 1)?
+            if !ctx.checking {
+                if collection {
+                    if item is .Arguments(_) {
+                        fail Unsupported { at, reason: "arguments can only spread into calls" }
+                    }
+                    tuple_syntax = true
+                    if item is .EmptyDict { spread_dict = true }
+                    if item is .Range(_) { spread_array = true }
+                    if item is .Tuple(fields) {
+                        if fields.is_empty() || fields[0].key.is_empty() { spread_array = true }
+                        else { spread_dict = true }
+                    }
+                }
+                append_spread(mut args, move item, at)?
+            }
+            c.trivia()?
+            if c.take(')') { break }
+            c.require(',')?
+            c.trivia()?
+            continue
+        }
+        let key = ""
+        let val: Value = .None
+        let resolved = false
+        let quoted = collection && c.peek() == '"'
+        if quoted || c.id_start() {
+            let name = if quoted { c.string()? } else { c.id()? }
+            c.trivia()?
+            if c.take(':') {
+                if name.is_empty() || (!quoted && (reserved(name) || name == "_")) {
+                    fail Unsupported { at, reason: "invalid key" }
+                }
+                key = move name
+                explicit_key = true
+                c.trivia()?
+                if lookup(args, key) is .Some(_) {
+                    fail Unsupported { at, reason: "duplicate named argument" }
+                }
+            } else if table == "stack" && !ctx.checking && name == "align" && c.pos == at + 5 &&
+                      c.peek() == '(' && lookup(ctx.bindings, name) is .None {
+                // The alignment belongs to the child frame, including a
+                // nested stack or a moved image. Keep it through layout.
+                let fields = c.call_args(ctx, depth + 1)?
+                if fields.len() != 2 || fields[0].key != "" || fields[1].key != "" ||
+                   !(fields[0].val is .Name(_)) {
+                    fail Unsupported { at, reason: "expected an alignment and a child" }
+                }
+                ctx.bind_element_args(mut fields, at)?
+                val = .FigureBody { kind: move name, args: move fields, path: ctx.path.clone() }
+                resolved = true
+            } else if table == "stack" && !ctx.checking && (name == "h" || name == "v") &&
+                      c.pos == at + 1 && c.peek() == '(' && lookup(ctx.bindings, name) is .None {
+                // A spacer matching the stack axis acts like a bare
+                // length. Keep the axis until we have parsed dir.
+                let fields = c.call_args(ctx, depth + 1)?
+                val = .FigureBody { kind: move name, args: move fields, path: ctx.path.clone() }
+                resolved = true
+            } else if !table.is_empty() && name == table && c.take('.') {
+                c.trivia()?
+                let kind = c.id()?
+                if c.peek() != '(' && c.peek() != '[' {
+                    fail Unsupported { at, reason: "element constructor" }
+                }
+                if list_element(table) && kind == "item" {
+                    val = .ListItem(c.call_args(ctx, depth + 1)?)
+                } else if (table == "grid" || table == "table") &&
+                          (kind == "header" || kind == "footer" || kind == "hline" || kind == "vline" || kind == "cell") {
+                    val = c.table_child(ctx, table, move kind, depth)?
+                } else { fail Unsupported { at, reason: "unsupported child element" } }
+                resolved = true
+            } else if !ctx.checking && (table == "table" || table == "grid") &&
+                      c.pos == at + name.len() && (c.peek() == '(' || c.peek() == '[') &&
+                      lookup(ctx.bindings, name) is .Some(v) && v is .TableConstructor { grid, kind } &&
+                      grid == (table == "grid") {
+                ctx.check(at)?
+                val = c.table_child(ctx, table, kind.clone(), depth)?
+                resolved = true
+            } else if !quoted && !ctx.checking && name != "_" &&
+                      (c.peek() == ')' || c.peek() == ',') &&
+                      lookup(ctx.bindings, name) is .Some(v) {
+                // A plain bound argument was already tokenized while
+                // testing for a named argument. Reuse that identifier.
+                ctx.check(at)?
+                val = v.to_owned()
+                resolved = true
+            } else { c.pos = at }
+        }
+        if !resolved && table == "outline" && key == "target" && !ctx.checking && letter(c.peek()) {
+            val = c.outline_selector(ctx, at)?
+            resolved = true
+        }
+        if !resolved && !table.is_empty() && !ctx.checking && letter(c.peek()) && (table == "figure" ||
+           (key == "" && (table == "box" || table == "block" || table == "rect" ||
+                          table == "place" || table == "move" || table == "pad" || table == "stack"))) {
+            if table == "pad" && c.peek() == 'a' {
+                resolved = c.padded_alignment(ctx, mut val, at)?
+            }
+            if !resolved { resolved = c.figure_argument(ctx, key, depth, mut val, at)? }
+        }
+        if !resolved {
+            // A directly displayed block always consumes its body. Check
+            // its code now, then evaluate it once with the actual text
+            // settings. Stored blocks still validate their arguments eagerly.
+            val = if table == "block" && key.is_empty() && !ctx.checking && c.block_rule_body()? {
+                let check = ctx.child(true, at)?
+                c.direct_branch(ctx, check, depth + 1, at)?
+            } else { c.value_expr(ctx, depth + 1, true)? }
+        }
+        if !ctx.checking && (collection || key == "default") && val is .Content(_) {
+            val = ctx.freeze(val, at)?
+        }
+        args.push(Arg { key, val })
+        c.trivia()?
+        if c.take(')') { break }
+        c.require(',')?
+        // A comma makes even a single positional argument a tuple.
+        // Looking back from ')' would confuse comments with source.
+        if collection { tuple_syntax = true }
+        c.trivia()?
+    }
+    c.multiline_fields = multiline
+    if collection && ((spread_array && explicit_key) || (spread_dict && !explicit_key)) {
+        fail Unsupported { at: c.pos, reason: "spread into a different collection type" }
+    }
+    args
+}
+

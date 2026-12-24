@@ -1,0 +1,216 @@
+namespace typrst
+
+// Reuse the common Knuth–Plass search. The external shaper exposes
+// advances in font units, including fonts with an em other than 1000.
+// A real pair involving a space disables wrapping in external_space.
+// Other words retain their ordinary break opportunities.
+fn Document.can_balance_external(doc: Document, style: Style) -> bool {
+    if style.spaced() && !doc.external_text(style) { return false }
+    let face = external_face(doc.families, style.face)
+    if (doc.list != 0 && !face.modern) || face.widths[45] == 0 { return false }
+    // Splitting a three-letter ligature can require ff, fi or fl.
+    if face.widths[8] != 0 && (face.widths[1] == 0 || face.widths[2] == 0) { return false }
+    if face.widths[9] != 0 && (face.widths[1] == 0 || face.widths[3] == 0) { return false }
+    true
+}
+
+@inline
+fn external_letters(code: u8, modern: bool) -> u64 {
+    if code >= 13 && code < 32 {
+        if !modern { return 0 }
+        return match code {
+            13 | 14 | 15 => 2,
+            17 | 18 => 3,
+            _ => 0,
+        }
+    }
+    if alphabetic(code) { letters_in(code) } else { 0 }
+}
+
+// Only words containing one of NewCM's extra Latin substitutions need
+// expansion. The ordinary encoding shares the US pattern trie and cache.
+fn modern_mask(glyphs: [u8], start: u64, end: u64) -> u64 {
+    let letters: [u8; 64] = [0; 64]
+    let len: u64 = 0
+    for i in start..end {
+        let code = glyphs[i]
+        if len >= 60 { return 0 }
+        if code >= 32 {
+            letters[len] = code
+            len += 1
+            continue
+        }
+        let word: [u8] = modern_glyph(code)
+        for b in word {
+            letters[len] = b
+            len += 1
+        }
+    }
+    hyphen_mask(letters[..len])
+}
+
+fn Embedded.ligature_cut(face: Embedded, glyphs: [u8], i: u64, run: Run, split: u64,
+                         x: f64, spaces: u64, penalty: f64) -> Cut {
+    let code = glyphs[i]
+    let letters: [u8] = modern_glyph(code)
+    let prefix: u8 = if split == 1 { letters[0] } else { 1 }
+    let j = split + 1
+    let suffix = if j == letters.len() { letters[split] }
+                 else if face.modern { modern_ligature(letters[split], letters, mut j, face.widths) }
+                 else { custom_ligature(letters, mut j, face.widths) }
+    let prev = if i > run.lo { glyphs[i-1].to_u64() * 256 } else { 0u64 }
+    let next = if i + 1 < run.hi { glyphs[i+1].to_u64() } else { 0u64 }
+    let m = code.to_u64()
+    let a = prefix.to_u64()
+    let scale = run.style.size / face.units
+    let full = face.widths[m].to_f64() + face.kern[prev + m].to_f64() + face.kern[m*256 + next].to_f64()
+    let left = face.widths[a].to_f64() + face.kern[prev + a].to_f64() + face.widths[45].to_f64()
+    let start = i
+    // A font can apply ff before ffi. Breaking f|fi can then create
+    // a new ligature with the next glyph (e.g. DejaVu Serif).
+    if code == 1 && (next == 105 || next == 108) {
+        let joined: u8 = if next == 105 { 2 } else { 3 }
+        if face.widths[joined.to_u64()] != 0 {
+            suffix = joined
+            start += 1
+            let after = if i + 2 < run.hi { glyphs[i+2].to_u64() } else { 0u64 }
+            full += face.widths[next].to_f64() + face.kern[next*256 + after].to_f64()
+            next = after
+        }
+    }
+    let b = suffix.to_u64()
+    let right = face.widths[b].to_f64() + face.kern[b*256 + next].to_f64()
+    Cut {
+        end: i + 1, next: start, left: x + left * scale, right: x + (full - right) * scale,
+        before: spaces, after: spaces, penalty, dash: true, prefix, suffix,
+    }
+}
+
+fn Embedded.breaks(face: Embedded, run: Run, glyphs: [u8], lo: u64, hi: u64, after: u64,
+                   mut cuts: Vec<Cut>, mut cache: Vec<Hyphenation>)
+    -> (f64, u64, bool) {
+    let glued = false
+    let scale = run.style.size / face.units
+    let hyphen = face.widths[45].to_f64() * scale
+    let x = run.x
+    let spaces = run.spaces
+    let prev: u64 = 0
+    let end: u64 = 0
+    let seen: u64 = 0
+    let length: u64 = 0
+    let mask: u64 = 0
+    let window: u64 = 0
+    let refresh: u64 = 0
+    for i in run.lo..run.hi {
+        let code = glyphs[i]
+        let id = code.to_u64()
+        let k = face.kern[prev + id].to_f64() * scale
+        let w = face.widths[id].to_f64() * scale
+        if code == ' ' || (code == 160 && face.modern) {
+            // Count the width in the justification budget. The glue
+            // filter removes this cut before line breaking.
+            let keep = code == 160 || (i + 1 < run.hi && no_break_before(glyphs[i+1]))
+            if keep { glued = true }
+            cuts.push(Cut {
+                end: i, next: i + 1, left: x, right: x + w,
+                before: spaces, after: spaces + 1,
+                glued: keep,
+                dash: i > run.lo && glyphs[i-1] == '-',
+            })
+            spaces += 1
+        } else if run.style.tune & NO_HYPHENS == 0 && external_letters(code, face.modern) > 0 {
+            if i >= end {
+                end = i
+                length = 0
+                seen = 0
+                let modern = false
+                while end < run.hi {
+                    let n = external_letters(glyphs[end], face.modern)
+                    if n == 0 { break }
+                    if n > 1 && glyphs[end] >= 13 { modern = true }
+                    length += n
+                    end += 1
+                }
+                window = 0
+                let limit = if after == spaces { hi } else { run.hi }
+                mask = if length < 4 || joined_word(glyphs, i, end, lo, limit) { 0 }
+                       else if length > 60 {
+                           window = i + 1
+                           refresh = 0
+                           0
+                       } else if run.style.lang == FRENCH_LANG { french_mask(glyphs[i..end], face.modern) }
+                       else if length < 5 { 0 } else if modern { modern_mask(glyphs, i, end) }
+                       else { word_hyphens(glyphs, i, end, mut cache) }
+            }
+            if mask != 0 || window != 0 {
+                if window != 0 && seen >= refresh {
+                    mask = hyphen_window(glyphs, window - 1, i, end, run.style.lang == FRENCH_LANG, face.modern)
+                    refresh = seen + 24
+                }
+                if mask & 1 != 0 {
+                    cuts.push(Cut {
+                        end: i, next: i, left: x + hyphen, right: x + k,
+                        before: spaces, after: spaces, dash: true, penalty: hyphen_penalty(seen, length), long_word: window != 0,
+                    })
+                }
+                let step = external_letters(code, face.modern)
+                if step > 1 && (mask & 2 != 0 || (step == 3 && mask & 4 != 0)) {
+                    let split: u64 = if mask & 2 != 0 { 1 } else { 2 }
+                    let cut = face.ligature_cut(glyphs, i, run, split, x, spaces, hyphen_penalty(seen + split, length))
+                    cut.long_word = window != 0
+                    cuts.push(cut)
+                }
+                mask >>= step
+                seen += step
+            }
+        } else if code == 150 || code == 151 {
+            if code == 151 && i > run.lo && (external_letters(glyphs[i-1], face.modern) > 0 || digit(glyphs[i-1])) {
+                cuts.push(Cut {
+                    end: i, next: i, left: x, right: x + k,
+                    before: spaces, after: spaces,
+                })
+            }
+            if i + 1 < run.hi && (external_letters(glyphs[i+1], face.modern) > 0 || digit(glyphs[i+1])) {
+                let cross = face.kern[id*256 + glyphs[i+1].to_u64()].to_f64() * scale
+                cuts.push(Cut {
+                    end: i + 1, next: i + 1, left: x + k + w, right: x + k + w + cross,
+                    before: spaces, after: spaces, dash: true,
+                })
+            }
+        } else if i + 1 < run.hi && (((code == '-' || code == '/') && external_letters(glyphs[i+1], face.modern) > 0) ||
+                  (code == '+' && glyphs[i+1] == '+')) {
+            let cross = face.kern[id*256 + glyphs[i+1].to_u64()].to_f64() * scale
+            cuts.push(Cut {
+                end: i + 1, next: i + 1, left: x + k + w, right: x + k + w + cross,
+                before: spaces, after: spaces, dash: code == '-',
+            })
+        }
+        x += k + w
+        prev = id * 256
+    }
+    (x, spaces, glued)
+}
+
+// Typst places a discretionary hyphen as a separate text item. PDF
+// readers often round fractional glyph widths to integer thousandths
+// of an em, so reset the hyphen origin using the actual font advances.
+fn Embedded.hyphen_offset(face: Embedded, glyphs: [u8], run: Run) -> f64 {
+    if face.units == 1000.0 { return 0.0 }
+    face.run_width(glyphs, run)
+}
+
+fn Embedded.run_width(face: Embedded, glyphs: [u8], run: Run) -> f64 {
+    let total: i64 = 0
+    let spaces: u64 = 0
+    let prev: u64 = 0
+    for i in run.lo..run.hi {
+        let code = if i == run.lo && run.first_glyph != 0 { run.first_glyph }
+                   else if i+1 == run.hi && run.last_glyph != 0 { run.last_glyph }
+                   else { glyphs[i] }
+        if code == ' ' || (code == 160 && face.modern) { spaces += 1 }
+        let id = code.to_u64()
+        total += face.widths[id].to_i64() + face.kern[prev + id].to_i64()
+        prev = id * 256
+    }
+    total.to_f64() * run.style.size / face.units + run.word_spacing * spaces.to_f64()
+}

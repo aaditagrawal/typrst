@@ -1,0 +1,156 @@
+namespace typrst
+
+// A fixed-size section reuses the same two page-wide layers on every
+// sheet. No per-page storage is necessary, including in plain documents.
+@derive(Copy)
+struct SheetLayers {
+    background: Marginal = Marginal {}
+    foreground: Marginal = Marginal {}
+}
+
+fn SheetLayers.layer(layers: SheetLayers, part: u64) -> Marginal {
+    if part == 5 { layers.background } else { layers.foreground }
+}
+
+@derive(Copy)
+struct PageBands {
+    first: u64
+    end: u64
+    under: bool = false
+    over: bool = false
+}
+
+fn Page.bands(p: Page, doc: Document) -> PageBands {
+    let b = PageBands { first: p.begin(), end: p.limit() }
+    if p.section < doc.layers.len() {
+        let layers = doc.layers[p.section]
+        b.under = layers.background.line != 0
+        b.over = layers.foreground.line != 0
+        if b.under { b.end += 1 }
+        if b.over { b.end += 1 }
+    }
+    b
+}
+
+fn PageBands.part(b: PageBands, p: Page, index: u64) -> u64 {
+    if b.over && index + 1 == b.end { return 6 }
+    if !b.under { return p.part(index) }
+    if index == b.first { 5 } else { p.part(index - 1) }
+}
+
+fn Document.uses_sheet_shape(doc: Document, name: str) -> bool {
+    for id in [doc.page.background, doc.page.foreground, doc.page.header, doc.page.footer] {
+        if id is .Some(i) {
+            if doc.page_contents[i] is .FigureBody { kind, .. } && kind == name { return true }
+            if doc.page_contents[i] is .Bound { body, .. } && body.contains(name) { return true }
+        }
+    }
+    false
+}
+
+// A local rule can reuse an expired prefix of the shape stack. Check
+// its last generation before replaying the deferred graphic at export.
+fn Document.remember_margin_shapes(mut doc: Document) {
+    let n = doc.cfg.shape_rules.to_u64()
+    doc.page.margin_shapes = doc.cfg.shape_rules
+    doc.page.margin_generation = if n == 0 || n > doc.shape_rules.len() { 0 }
+                                else { doc.shape_rules[n-1].generation }
+}
+
+fn Document.sheet_layers(mut doc: Document, mut ctx: Context, section: u64, at: u64)
+    needs { std.sys.Env, std.sys.Fs } fails { Unsupported } {
+    if !doc.notes.items.is_empty() { fail Unsupported { at, reason: "footnotes and page layers" } }
+    let layers = SheetLayers {}
+    if doc.page.background is .Some(i) {
+        let value = doc.page_contents[i].clone()
+        layers.background = doc.sheet_frame(mut ctx, move value, true, false, at)?
+    }
+    if doc.page.foreground is .Some(i) {
+        let value = doc.page_contents[i].clone()
+        layers.foreground = doc.sheet_frame(mut ctx, move value, true, false, at)?
+    }
+    if layers.background.line == 0 && layers.foreground.line == 0 { return }
+    while doc.layers.len() <= section { doc.layers.push(SheetLayers {}) }
+    doc.layers[section] = layers
+}
+
+// Render in an isolated full sheet or margin. Validate all content
+// before moving the resulting glyphs and graphics into the output.
+fn Document.sheet_frame(mut doc: Document, mut ctx: Context, move content: Value,
+                        full: bool, above: bool, at: u64) -> Marginal
+    needs { std.sys.Env, std.sys.Fs } fails { Unsupported } {
+    if content is .None { return Marginal {} }
+    let text = doc.page.text
+    let p = doc.paper
+    let room = if full { p.height }
+               else { doc.page.margin_room(p, above, text.size, at)? }
+    if doc.page.auto_width || doc.page.auto_height || room <= 0.0 || text.face >= 4 ||
+       text.spaced() || text.lang != 0 || doc.page.margin_shapes.to_u64() > doc.shape_rules.len() {
+        fail Unsupported { at, reason: "unsupported sheet layer style" }
+    }
+    let scope = ctx.child(false, at)?
+    let d = Document.new(64)
+    d.paper = p
+    d.paper.top = 0.0
+    d.paper.bottom = 0.0
+    d.paper.height = room
+    if full {
+        d.paper.left = 0.0
+        d.paper.right = 0.0
+    }
+    d.cfg.text = text
+    d.cfg.align = if full { 1 } else { doc.page.margin_align }
+    d.cfg.align_y = if full { 1 } else if above { 2 } else { 0 }
+    let width = d.width()
+    // A layer shares the body font's one-byte character assignments.
+    // When a page is composed after the body, only new glyphs need I/O.
+    let glyphs = doc.emojis.len()
+    if full {
+        d.allow_emoji = doc.allow_emoji
+        std.mem.swap(mut doc.emojis, mut d.emojis)
+    }
+    std.mem.swap(mut doc.images, mut d.images)
+    std.mem.swap(mut doc.image_details, mut d.image_details)
+    if content is .Bound { body, bindings, path, code: false, show_bit: 0, .. } && body.contains("#") {
+        scope.bindings = bindings.clone()
+        scope.path = path.clone()
+        let direct = scope.direct_element(.Content(body.clone()), at)?
+        if direct is .FigureBody { .. } { content = move direct }
+    }
+    if content is .FigureBody { kind, .. } {
+        let n = doc.page.margin_shapes.to_u64()
+        if n != 0 && doc.shape_rules[n-1].generation != doc.page.margin_generation {
+            fail Unsupported { at, reason: "expired page shape settings" }
+        }
+        d.cfg.shape_rules = doc.page.margin_shapes
+        std.mem.swap(mut doc.shape_rules, mut d.shape_rules)
+        if kind == "image" { d.stack_image(mut scope, move content, false, text, at)? }
+        else if closed_shape(kind) || transform_name(kind) {
+            scope.emit(mut d, move content, text, at)?
+        } else { fail Unsupported { at, reason: "unsupported sheet layer element" } }
+        std.mem.swap(mut doc.shape_rules, mut d.shape_rules)
+    } else if full && content is .Bound { .. } | .Text(_) {
+        let cfg = d.cfg
+        let _ = d.layout_cell(mut scope, content, cfg, width, 1, at)?
+    } else { fail Unsupported { at, reason: "dynamic sheet layer" } }
+    if full { std.mem.swap(mut doc.emojis, mut d.emojis) }
+    if d.lines.len() != 1 || d.lines[0].page_break || d.lines[0].image != 0 ||
+       d.lines[0].width > width + 0.000001 || d.extra != 0.0 || !d.families.is_empty() ||
+       !d.formulas.is_empty() || !d.path_ops.is_empty() || !d.rules.is_empty() ||
+       !d.links.is_empty() || !d.placements.is_empty() || !d.ramps.is_empty() ||
+       !d.decorations.is_empty() || !d.warnings.is_empty() || !d.shape_warnings.is_empty() ||
+       !d.lettering_rules.is_empty() || !d.updates.is_empty() || !d.emojis.is_empty() {
+        fail Unsupported { at, reason: "complex sheet layer" }
+    }
+    if doc.emojis.len() > glyphs { doc.load_emoji()? }
+    ctx.work = scope.work
+    let margin = doc.place_margin(mut d, room, above, at)?
+    if full {
+        let index = margin.line - 1
+        let line = doc.lines[index]
+        doc.shift_frame(line, -p.left, 0.0)
+        doc.lines[index].y = (p.height - line.depth) / 2.0
+        doc.lines[index].width = width
+    }
+    margin
+}

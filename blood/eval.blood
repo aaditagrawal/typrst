@@ -1,0 +1,1416 @@
+namespace typrst
+
+fn single(args: Vec<Arg>, at: u64) -> view Value fails { Unsupported } {
+    if args.len() != 1 || args[0].key != "" {
+        fail Unsupported { at, reason: "expected one positional argument" }
+    }
+    args[0].val
+}
+
+fn Cursor.end_statement(mut c: Cursor) fails { Unsupported } {
+    c.inline_trivia()?
+    if c.pos == c.src.len() || c.take(';') { return }
+    if newline(c.peek()) {
+        // A statement consumes one following whitespace token. A comment
+        // or semicolon between the statement and newline prevents this.
+        let last = c.pos
+        while last > 0 && horizontal(c.src[last - 1]) { last -= 1 }
+        c.suppress_space = last != c.comment_end
+        return
+    }
+    fail Unsupported { at: c.pos, reason: "unsupported statement suffix" }
+}
+
+fn reserved(id: str) -> bool {
+    match id {
+        "none" | "auto" | "true" | "false" | "not" | "and" | "or" | "let" |
+        "set" | "show" | "context" | "if" | "else" | "for" | "in" | "while" |
+        "break" | "continue" | "return" | "import" | "include" | "as" => true,
+        _ => false,
+    }
+}
+
+fn Cursor.binding(mut c: Cursor) -> str fails { Unsupported } {
+    let at = c.pos
+    let id = c.id()?
+    if reserved(id) { fail Unsupported { at, reason: "binding uses a reserved word" } }
+    id
+}
+
+fn Context.bind(mut ctx: Context, name: str, value: Value) {
+    if name != "_" { ctx.bindings.push(Arg { key: name.clone(), val: value.clone() }) }
+}
+
+fn Value.check_depth(v: Value, depth: u64, at: u64) fails { Unsupported } {
+    if depth > 48 { fail Unsupported { at, reason: "native value nesting limit" } }
+    match v {
+        .Metadata(item) => item.view().check_depth(depth + 1, at)?,
+        .Tuple(fields) | .Module(fields) | .Joined(fields) | .Arguments(fields) |
+        .ShapePreset { args: fields, .. } | .ListItem(fields) |
+        .TableElement { args: fields, .. } | .FigureBody { args: fields, .. } => {
+            for arg in fields { arg.val.check_depth(depth + 1, at)? }
+        },
+        .Reading { value: item, .. } | .State { initial: item, .. } | .Update { op: item, .. } => item.view().check_depth(depth + 1, at)?,
+        .FunctionPreset { base, args } => {
+            base.view().check_depth(depth + 1, at)?
+            for arg in args { arg.val.check_depth(depth + 1, at)? }
+        },
+        .Function { params, captures, .. } => {
+            for param in params {
+                if param.fallback is .Some(fallback) { fallback.check_depth(depth + 1, at)? }
+            }
+            for arg in captures { arg.val.check_depth(depth + 1, at)? }
+        },
+        .Bound { bindings, .. } | .Contextual { bindings, .. } => {
+            for arg in bindings { arg.val.check_depth(depth + 1, at)? }
+        },
+        _ => (),
+    }
+}
+
+// Capture the visible binding of each possibly referenced name. A substring
+// match can retain an extra value but cannot omit a byte-exact UTF-8 identifier.
+// Never recursively capture the entire history of shadowed declarations.
+fn Context.capture(ctx: Context, source: [u8], at: u64) -> Vec<Arg> fails { Unsupported } {
+    ctx.capture_parts(source, b"", at)?
+}
+
+fn Context.capture_parts(ctx: Context, source: [u8], extra: [u8], at: u64) -> Vec<Arg> fails { Unsupported } {
+    let result = Vec.new<Arg>()
+    let i = ctx.bindings.len()
+    while i > 0 {
+        i -= 1
+        let item = ctx.bindings[i]
+        if std.bytes.find(source, 0, source.len(), item.key) == source.len() &&
+           (extra.is_empty() || std.bytes.find(extra, 0, extra.len(), item.key) == extra.len()) { continue }
+        if lookup(result, item.key) is .None {
+            ctx.check(at)?
+            result.push(item.clone())
+        }
+    }
+    result
+}
+
+// A temporary scope that validates a template or evaluates a local block
+// need not copy unrelated data. Inspect a bounded suffix of the enclosing
+// source, or the loop's body and declarations after evaluating its input.
+// Keep the old bulk copy for scalar-only scopes or expensive text scans.
+fn Context.local_frame(ctx: Context, source: [u8], extra: [u8], at: u64) -> Vec<Arg> fails { Unsupported } {
+    if ctx.bindings.is_empty() { return Vec.new() }
+    if source.len() + extra.len() < 4194304 / ctx.bindings.len() {
+        for item in ctx.bindings {
+            if item.val is .Tuple(_) | .Joined(_) | .Module(_) | .Bytes(_) | .Arguments(_) |
+                           .Bound { .. } | .Function { .. } | .FunctionPreset { .. } | .FigureBody { .. } {
+                return ctx.capture_parts(source, extra, at)?
+            }
+        }
+    }
+    ctx.bindings.clone()
+}
+
+// Content stored in a binding or passed to a function is evaluated in its
+// defining scope. Validate eagerly so an unused argument cannot hide errors.
+fn Context.freeze_content(ctx: Context, body: str, margin: bool, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    ctx.check(at)?
+    let inner = ctx.child(false, at)?
+    inner.bindings = ctx.capture(body, at)?
+    let mark = inner.bindings.len()
+    let scratch = Document.new(body.len())
+    scratch.page.in_margin = margin || ctx.query.physical != 0
+    scratch.in_cell = ctx.query.physical != 0
+    scratch.validating_stack = true
+    let parser = Cursor { src: body, bracketed: true }
+    parser.markup(mut scratch, mut inner)?
+    // Validation appends local declarations without mutating captured
+    // variables. Keep the original prefix instead of cloning it again.
+    inner.bindings.truncate(mark)
+    .Bound { body: body.clone(), bindings: move inner.bindings, path: move inner.path, show_bit: 0, code: false, site: at.to_u32() }
+}
+
+// Move freshly evaluated values into their lexical scope. Most collection
+// entries are already concrete values, including strings loaded from CSV.
+// Bind only nested content; cloning the entire row would double its storage.
+fn Context.freeze_owned(ctx: Context, move value: Value, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    ctx.check(at)?
+    match move value {
+        .Content(body) => ctx.freeze_content(body, false, at)?,
+        .Tuple(fields) => {
+            for i in 0..fields.len() {
+                if fields[i].val is .Content(_) | .Tuple(_) {
+                    let child = std.mem.replace(mut fields[i].val, Value.None)
+                    fields[i].val = ctx.freeze_owned(move child, at)?
+                }
+            }
+            .Tuple(fields)
+        },
+        other => move other,
+    }
+}
+
+fn Context.freeze(ctx: Context, v: Value, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if v is .Content(body) { return ctx.freeze_content(body, false, at)? }
+    ctx.check(at)?
+    if v is .Tuple(fields) {
+        let result = Vec.with_capacity<Arg>(fields.len())
+        for a in fields {
+            result.push(Arg { key: a.key.clone(), val: ctx.freeze(a.val, at)? })
+        }
+        return .Tuple(result)
+    }
+    v.clone()
+}
+
+// Parse, without executing, a branch that won't run. Reuse the same markup
+// and code grammar. In this mode no import or text setting performs I/O.
+fn Context.validate(ctx: Context, body: str, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let inner = ctx.child(true, at)?
+    let scratch = Document.new(body.len())
+    scratch.allow_emoji = true
+    scratch.allow_accents = true
+    let parser = Cursor { src: body, bracketed: true }
+    parser.markup(mut scratch, mut inner)?
+}
+
+// A let initializer can start with a tuple or a parameter list. Look
+// for an arrow after the balanced prefix without evaluating defaults twice.
+fn Cursor.has_arrow(c: Cursor) -> bool fails { Unsupported } {
+    c.arrow_ahead(false)?
+}
+
+fn Cursor.arrow_ahead(c: Cursor, grouped: bool) -> bool fails { Unsupported } {
+    let probe = c
+    if probe.take('(') {
+        let depth: u64 = 1
+        while probe.pos < probe.src.len() && depth > 0 {
+            if probe.take('(') { depth += 1 }
+            else if probe.take(')') { depth -= 1 }
+            else if probe.peek() == '"' { let _ = probe.string()? }
+            else if probe.peek() == '[' { let _ = probe.content()? }
+            else if probe.is_comment() { probe.comment()? }
+            else { probe.pos += 1 }
+        }
+        if depth != 0 { return false }
+    } else if letter(probe.peek()) || probe.peek() == '_' {
+        let _ = probe.id()?
+    } else { return false }
+    if grouped { probe.trivia()? } else { probe.inline_trivia()? }
+    probe.take('=') && probe.take('>')
+}
+
+fn Cursor.parameters(mut c: Cursor, ctx: Context, depth: u64, at: u64) -> Vec<Parameter>
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let params = Vec.new<Parameter>()
+    if !c.take('(') {
+        params.push(Parameter { key: c.binding()? })
+        return params
+    }
+    c.trivia()?
+    while !c.take(')') {
+        if c.take('(') {
+            if !params.is_empty() { fail Unsupported { at, reason: "mixed parameter patterns" } }
+            let pattern = c.pattern(at)?
+            params.push(Parameter { key: "", pattern: .Some(pattern) })
+            c.trivia()?
+            if c.take(',') { c.trivia()? }
+            c.require(')')?
+            return params
+        }
+        let sink = c.take('.')
+        if sink { c.require('.')?; c.trivia()? }
+        let key = if sink && (c.peek() == ',' || c.peek() == ')') { "" } else { c.binding()? }
+        if sink && key == "_" { fail Unsupported { at, reason: "invalid argument sink" } }
+        if params.len() >= 128 { fail Unsupported { at, reason: "too many parameters" } }
+        for p in params {
+            if sink && p.sink { fail Unsupported { at, reason: "multiple argument sinks" } }
+            if key != "_" && key == p.key { fail Unsupported { at, reason: "duplicate parameter" } }
+        }
+        let param = Parameter { key, sink }
+        c.trivia()?
+        if c.take(':') {
+            if sink || param.key == "_" { fail Unsupported { at, reason: "invalid default" } }
+            c.trivia()?
+            let val = c.value_expr(ctx, depth + 1, true)?
+            if !ctx.checking { param.fallback = .Some(ctx.freeze_owned(move val, at)?) }
+            c.trivia()?
+        }
+        params.push(param)
+        if c.take(')') { break }
+        c.require(',')?
+        c.trivia()?
+    }
+    params
+}
+
+fn Cursor.closure_expr(mut c: Cursor, ctx: Context, depth: u64, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    c.arrow_body(ctx, depth, false, at)?
+}
+
+// Parentheses allow line breaks around the arrow. A code block still
+// uses a newline to delimit a statement.
+fn Cursor.arrow_body(mut c: Cursor, ctx: Context, depth: u64, grouped: bool, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if depth > 48 { fail Unsupported { at, reason: "closure nesting limit" } }
+    let params = c.parameters(ctx, depth, at)?
+    if grouped { c.trivia()? } else { c.inline_trivia()? }
+    c.require('=')?
+    c.require('>')?
+    if grouped { c.trivia()? } else { c.inline_trivia()? }
+    c.function_body(ctx, move params, "", depth, grouped, at)?
+}
+
+fn Cursor.value_expr(mut c: Cursor, ctx: Context, depth: u64, grouped: bool) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if !c.arrow_ahead(grouped)? { return c.binary(ctx, depth, 1, grouped)? }
+    let at = c.pos
+    c.arrow_body(ctx, depth + 1, grouped, at)?
+}
+
+fn Cursor.function_body(mut c: Cursor, ctx: Context, move params: Vec<Parameter>,
+                        name: str, depth: u64, grouped: bool, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let start = c.pos
+    let check = ctx.child(true, at)?
+    let body = if c.simple_return(check, depth)? is .Some(normalized) { normalized }
+               else {
+                   let previous = c.frame
+                   c.frame = if c.peek() == '{' { .Check } else { .None }
+                   let _ = c.value_expr(check, depth, grouped)?
+                   c.frame = previous
+                   if ctx.checking { return .None }
+                   c.string_from(start)?
+               }
+    if ctx.checking { return .None }
+    let captures = ctx.capture(body, at)?
+    let recursive = !name.is_empty() && mentions_name(body, name)?
+    let origin = std.Box.new(FunctionOrigin { path: ctx.path.clone(), name: name.clone(), recursive })
+    .Function { params: move params, body, captures, origin }
+}
+
+// Ignore matches inside another word (e.g. line in table.hline).
+// A preceding digit or minus might belong to an arithmetic expression,
+// so keep treating such occurrences as possible recursive references.
+fn mentions_name(body: [u8], name: str) -> bool fails { Unsupported } {
+    let p = Cursor { src: body }
+    let i: u64 = 0
+    while i < body.len() {
+        i = std.bytes.find(body, i, body.len(), name)
+        if i == body.len() { break }
+        let end = i + name.len()
+        if (i == 0 || (!letter(body[i-1]) && body[i-1] != '_')) &&
+           (end == body.len() || (!letter(body[end]) && !digit(body[end]) && body[end] != '_')) {
+            // A name in a comment does not require copying the closure
+            // on every call. Only skip comments in unambiguous code.
+            while p.pos < i {
+                if p.is_comment() { p.comment()?; continue }
+                let ch = p.peek()
+                if ch == '"' { let _ = p.string()?; continue }
+                if ch == '[' || ch == '`' || ch == '\\' || ch == '$' { return true }
+                p.pos += 1
+            }
+            if p.pos == i {
+                // A key in a named argument or dictionary never refers
+                // to the shadowed function, e.g. grid(columns: widths).
+                let start = i
+                while start > 0 && (horizontal(body[start-1]) || newline(body[start-1])) {
+                    start -= 1
+                }
+                if start == 0 || (body[start-1] != '(' && body[start-1] != ',') { return true }
+                p.pos = end
+                p.trivia()?
+                if p.peek() != ':' { return true }
+            }
+            i = p.pos
+            continue
+        }
+        i = end
+    }
+    false
+}
+
+fn Cursor.let_rule(mut c: Cursor, mut ctx: Context, floor: u64, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    c.inline_trivia()?
+    if c.take('(') { c.let_pattern(mut ctx, at)?; return }
+    let name = c.binding()?
+    let function = c.peek() == '('
+    let params = if function { c.parameters(ctx, 0, at)? } else { Vec.new<Parameter>() }
+    c.inline_trivia()?
+    let value: Value = .None
+    let assigned = c.take('=')
+    if assigned { c.inline_trivia()? }
+    if function {
+        if !assigned || name == "_" { fail Unsupported { at, reason: "incomplete function" } }
+        value = c.function_body(ctx, move params, name, 0, false, at)?
+        // Recursion is bound at invocation. Defer cases where the same
+        // identifier could also denote another definition or a builtin.
+        if value is .Function { origin, .. } && origin.view().recursive &&
+           (lookup(ctx.bindings, name) is .Some(_) || markup_call(name) || name == "range" ||
+            name == "calc" || name == "sym" || name == "emoji" || name == "std" || name == "sys" ||
+            type_name(name) || callback_name(name) ||
+            name == "page" || name == "par" || name == "math" || name == "smartquote" ||
+            name == "document" || name == "terms" || name == "eval" || name == "numbering" ||
+            name == "here" || name == "locate" || name == "selector" || name == "query" ||
+            name == "rgb" || name == "luma" || data_call(name) || named_color(name) is .Some(_)) {
+            fail Unsupported { at, reason: "possibly recursive function" }
+        }
+    } else if assigned && c.has_arrow()? {
+        value = c.closure_expr(ctx, 0, at)?
+    } else if assigned {
+        if c.collection_call(mut ctx, floor, 0, false)? is .Some(result) { value = result }
+        else {
+            let result = c.expr(ctx, 0)?
+            if !ctx.checking { value = ctx.freeze_owned(move result, at)? }
+        }
+    } else if name == "_" {
+        fail Unsupported { at, reason: "expected an initializer" }
+    }
+    c.end_statement()?
+    if !ctx.checking && name != "_" {
+        value.check_depth(0, at)?
+        ctx.bindings.push(Arg { key: name, val: value })
+    }
+}
+
+@inline(always)
+fn Context.expand(mut ctx: Context, bytes: u64, at: u64) fails { Unsupported } {
+    ctx.check(at)?
+    ctx.work += bytes + 1
+    if ctx.work > 16777216 {
+        fail Unsupported { at, reason: "native expansion limit" }
+    }
+}
+
+// A nested content block inherits the active style. Both its local names
+// and set rules go out of scope when the block ends.
+fn Context.content(mut ctx: Context, mut doc: Document, text: str, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    ctx.scoped_content(mut doc, text, false, false, style, at)?
+}
+
+fn Context.scoped_content(mut ctx: Context, mut doc: Document, text: str, code: bool, owned: bool,
+                          style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    ctx.expand(text.len(), at)?
+    let saved = doc.cfg
+    let par_em = ctx.par_uses_em
+    let rules = ctx.matrix_rules.len()
+    let before = doc.glyphs.len()
+    let initial_start = doc.start
+    let empty = !doc.has_text() && doc.start == doc.lines.len()
+    let outer_base = doc.mixed_base
+    let mark = ctx.bindings.len()
+    ctx.depth += 1
+    let lines = doc.lines.len()
+    let inside_heading = doc.heading != 0
+    let whole = ctx.show_scope is .Whole(depth) && depth.to_u64() == ctx.depth
+    doc.cfg.paragraph_em = if whole { -1.0 } else { saved.em() }
+    doc.cfg.align_rule = false
+    doc.cfg.text = style
+    let nested = Cursor { src: text, owns_bindings: owned, bracketed: true, multiline_fields: code }
+    try {
+        if code {
+            nested.template_body(mut doc, mut ctx, 0)?
+            if nested.pos != text.len() { fail Unsupported { at, reason: "unparsed template suffix" } }
+        } else { nested.markup(mut doc, mut ctx)? }
+    } catch {
+        Unsupported { reason, output_alias, .. } => fail Unsupported { at, reason: reason.clone(), output_alias }
+    }
+    // An item ends with its content block. An adjacent item can still
+    // join the same list in the scope surrounding this block.
+    if doc.list != 0 && ctx.list_depth == ctx.depth {
+        doc.suspend_list(saved)
+        ctx.list_depth -= 1
+    } else if doc.list == 0 && doc.can_resume() && initial_start < doc.start {
+        doc.suspend_list(saved)
+    }
+    // A heading introduced in this block ends at its closing bracket.
+    if whole || nested.scoped_par || doc.cfg.align_rule || (!inside_heading && doc.heading != 0) { doc.finish() }
+    if !whole && (!(ctx.show_scope is .Off) || (code && !empty)) && doc.cfg.text.size != saved.em() &&
+       (doc.lines.len() > lines || doc.row.x > doc.width()) {
+        // A local font size in a paragraph of explicitly terminated
+        // lines cannot spill into a following inline run. Keep the saved
+        // paragraph size when measuring the surrounding vertical gaps.
+        let frame = doc.edge_scope && doc.table_links && lines == 0 && doc.lines.len() == 1
+        if !empty || initial_start != doc.start || doc.has_text() || doc.lines.len() == lines ||
+           doc.heading != 0 || doc.list != 0 || (doc.in_cell && !frame) {
+            fail Unsupported { at, reason: "mixed paragraph sizes inside show transform" }
+        }
+    }
+    if doc.cfg.text.size != style.size && doc.heading == 0 && doc.list == 0 && (!doc.in_cell || doc.table_math || doc.edge_scope) &&
+       before < doc.glyphs.len() && (doc.has_text() || doc.lines.len() > doc.start) {
+        if (empty || initial_start != doc.start) && doc.scope_end != doc.glyphs.len() {
+            doc.scope_end = doc.glyphs.len()
+            doc.scope_em = if doc.mixed_base > 0.0 { doc.mixed_base } else { doc.cfg.text.size }
+        }
+        if doc.start == initial_start { doc.mixed_base = outer_base }
+    }
+    if saved.line_style != doc.cfg.line_style && (doc.has_text() || doc.lines.len() > doc.start) &&
+       before < doc.glyphs.len() && doc.numbers.scope_end != doc.glyphs.len() {
+        doc.numbers.scope_end = doc.glyphs.len()
+        doc.numbers.scope_style = doc.cfg.line_style
+        doc.row.separate = true
+    }
+    doc.cfg = saved
+    ctx.matrix_rules.truncate(rules)
+    ctx.par_uses_em = par_em
+    ctx.bindings.truncate(mark)
+    ctx.depth -= 1
+}
+
+// Emit integer labels without allocating or re-scanning a formatted
+// string. User integers are limited to 13 digits plus a UTF-8 minus.
+fn Document.integer_label(mut doc: Document, value: f64, style: Style, at: u64) -> u64 fails { Unsupported } {
+    if !(value.abs() <= 1.0e12) {
+        fail Unsupported { at, reason: "number exceeds native range" }
+    }
+    let bytes: [u8; 16] = [0; 16]
+    let n = value.abs().to_u64()
+    let pos: u64 = 16
+    loop {
+        pos -= 1
+        bytes[pos] = 48 + (n % 10).to_u8()
+        n /= 10
+        if n == 0 { break }
+    }
+    if value < 0.0 {
+        pos -= 3
+        bytes[pos] = 226
+        bytes[pos + 1] = 136
+        bytes[pos + 2] = 146
+    }
+    doc.word(bytes[pos..], style, at)?
+    16 - pos
+}
+
+fn Context.emit(mut ctx: Context, mut doc: Document, move val: Value, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if ctx.checking { return }
+    match move val {
+        .Content(text) => ctx.content(mut doc, text, style, at)?,
+        .Symbol { key, .. } if key == "wj" => doc.inline_joiner(style, at)?,
+        .CaseText(text) => {
+            let saved = doc.case_mode
+            doc.case_mode = 0
+            ctx.content(mut doc, text, style, at)?
+            doc.case_mode = saved
+        },
+        .CaseBody { upper, body } => ctx.emit_case(mut doc, body.take(), upper, style, at)?,
+        .Matrix(rows) => ctx.content(mut doc, "$$mat(${rows})$$", style, at)?,
+        .TextLeaf { text, space } => {
+            if space { doc.space(style) }
+            else { ctx.emit(mut doc, .Text(move text), style, at)? }
+        },
+        .Contextual { body, kind, bindings, path } => {
+            if kind == .Code {
+                if !doc.validating_stack {
+                    ctx.evaluate_query(mut doc, body, move bindings, move path, style, at)?
+                }
+            } else if kind == .Field {
+                let value = StyleQuery { lang: style.lang, em: style.size }.read(body, at)?
+                ctx.emit_query(mut doc, move value, style, at)?
+            } else {
+                let value = Value.Bound { body: move body, bindings: move bindings, path: move path, show_bit: 0, code: false, site: 0 }
+                ctx.context_markup(mut doc, move value, style, at)?
+            }
+        },
+        .PageDisplay { pattern, both } => {
+            if (!doc.page.in_margin && !doc.validating_stack) || ctx.query.current == 0 {
+                fail Unsupported { at, reason: "page counter display outside a margin" }
+            }
+            let number = doc.page.number_text(pattern, both, ctx.query.current, ctx.query.total, at)?
+            ctx.emit(mut doc, .Text(move number), style, at)?
+        },
+        .Metadata(item) => doc.record_marker("", item.view(), at)?,
+        .Update { key, counter, level, op } => {
+            if doc.reading_state && !ctx.query.state_markup {
+                fail Unsupported { at, reason: "write inside state read" }
+            }
+            let i = doc.state_log(key, counter, false, at)?
+            doc.updates[i].append(StateAction { level, op: op.take() }, ctx, at)?
+            if doc.has_text() { doc.row.separate = true }
+        },
+        .Version(parts) if parts.is_empty() => ctx.emit(mut doc, .Text(""), style, at)?,
+        .Text(text) if text.is_empty() => {
+            if (doc.validating_stack || (doc.in_cell && doc.table_math)) &&
+               !doc.has_text() && !doc.row.flexible && doc.row.frame == 0 &&
+               doc.list == 0 && doc.heading == 0 && !doc.linking && style.size == doc.cfg.text.size {
+                doc.row.ascent = doc.row.ascent.max(doc.ascent(style))
+                doc.row.blank = true
+                doc.row.trailing_gap = false
+                return
+            }
+            if ctx.depth != 0 { fail Unsupported { at, reason: "nested empty string" } }
+            doc.empty_text(style, at)?
+            ctx.spacing_at = .Some(at)
+            ctx.inline_spacing = true
+        },
+        .Joined(parts) => {
+            for item in move parts { ctx.emit(mut doc, move item.val, style, at)? }
+        },
+        .FigureBody { kind, args, path } => {
+            if doc.case_mode != 0 { fail Unsupported { at, reason: "case of a placed element" } }
+            let saved = std.mem.replace(mut ctx.path, move path)
+            if kind == "image" { doc.image(mut ctx, args, style, at)? }
+            else { doc.styled_shape(mut ctx, kind, move args, style, at)? }
+            ctx.path = move saved
+        },
+        .Bound { body, bindings, path, show_bit, code, .. } => {
+            // A show tail has its own eager check if the transform
+            // discards it. Its actual page geometry comes from the
+            // outermost template, not an intermediate validation.
+            if show_bit != 0 && doc.validating_stack { return }
+            ctx.check(at)?
+            let saved = std.mem.replace(mut ctx.bindings, move bindings)
+            let source = std.mem.replace(mut ctx.path, move path)
+            ctx.scoped_content(mut doc, body, code, true, style, at)?
+            if show_bit != 0 { ctx.shown |= show_bit }
+            ctx.bindings = move saved
+            ctx.path = move source
+        },
+        .Number { n, unit } if unit.is_empty() => {
+            ctx.expand(doc.integer_label(n, style, at)?, at)?
+        },
+        value if value is .Tuple(_) | .Range(_) | .EmptyDict | .Bytes(_) | .Arguments(_) |
+                          .Datetime(_) | .Duration(_) | .Measure(_) | .Number { .. } | .Bool(_) | .Name(_) => {
+            let text = repr_value(value, 0, at)?
+            ctx.expand(text.len(), at)?
+            doc.code_label(text, style, at)?
+        },
+        value => {
+            let text = display(value, at)?
+            if text.contains("\r") || text.contains("\t") {
+                fail Unsupported { at, reason: "carriage return or tabbed string" }
+            }
+            ctx.expand(text.len(), at)?
+            if text.contains("\n") {
+                doc.multiline_string(text, style, at)?
+                return
+            }
+            if doc.cfg.collect_lines {
+                // One trailing space is a break opportunity, even at the end
+                // of a separator between styled spans. Unlike markup spaces,
+                // literal spaces cannot be collapsed with the following gap.
+                if text.ends_with(" ") && (text.len() == 1 || !text.starts_with(" ")) &&
+                   !text.contains("  ") && !doc.linking && !doc.row.flexible {
+                    if text.len() > 1 { doc.plain(text[..text.len()-1], style, at)? }
+                    if doc.has_text() && doc.row.pending == 0.0 && !doc.row.trailing_gap {
+                        doc.space(style)
+                        doc.row.literal_gap = true
+                        return
+                    }
+                }
+            }
+            if text.starts_with(" ") || text.ends_with(" ") || text.contains("  ") {
+                doc.literal_spaces(text, style, at)?
+            } else { doc.plain(text, style, at)? }
+        },
+    }
+}
+
+// A string contains literal spaces, including at either edge. Keep one
+// break opportunity between words and shape all additional spaces.
+fn Document.literal_spaces(mut doc: Document, text: [u8], style: Style, at: u64) fails { Unsupported } {
+    let collect = doc.cfg.collect_lines
+    if collect {
+        if style.face >= 4 || style.spaced() || style.lang != 0 || doc.linking ||
+           doc.row.flexible || doc.heading != 0 || doc.row.frame != 0 {
+            fail Unsupported { at, reason: "complex literal spaces in justified text" }
+        }
+        if !text.is_empty() && (text[0] == ' ' || text[text.len() - 1] == ' ') {
+            doc.single_inline_line(at)?
+        }
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let begin = i
+        while i < text.len() && text[i] != ' ' { i += 1 }
+        if i > begin { doc.word(text[begin..i], style, at)? }
+        let start = i
+        while i < text.len() && text[i] == ' ' { i += 1 }
+        let inner = start > 0 && i < text.len()
+        if collect && inner && i - start > 1 {
+            // Each literal space has its own stretch budget. Keep all the
+            // glyphs in the same run, with one possible break for the gap.
+            doc.word(text[start..i], style, at)?
+            doc.row.spaces += i - start
+            doc.row.repeated_spaces = true
+            continue
+        }
+        let end = if inner { i - 1 } else { i }
+        if end > start { doc.word(text[start..end], style, at)? }
+        if inner { doc.space(style) }
+    }
+}
+
+fn Cursor.select(mut c: Cursor, ctx: Context, depth: u64, at: u64, display_now: bool) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let returns = c.frame is .Branch
+    if returns { c.frame = .None }
+    let returned = false
+    let taken = false
+    let has_test = true
+    let result: Value = .None
+    let check = ctx.child(true, at)?
+    loop {
+        let yes = !ctx.checking && !taken
+        if has_test {
+            c.inline_trivia()?
+            if yes {
+                let condition = c.expr(ctx, depth)?
+                yes = condition.boolean(at)?
+            } else { let _ = c.expr(check, depth)? }
+            c.block_start()?
+        } else { c.inline_trivia()? }
+        if c.peek() != '[' && c.peek() != '{' { fail Unsupported { at: c.pos, reason: "expected a block" } }
+        if returns && c.peek() == '{' {
+            if yes {
+                result = c.block_value(ctx, depth + 1, at, 0, true)?
+                taken = true
+                returned = c.frame is .Returned
+                c.frame = .None
+            } else { let _ = c.block_value(check, depth + 1, at, 0, true)? }
+        } else if yes {
+            result = if display_now { c.direct_branch(ctx, check, depth, at)? }
+                     else { c.atom(ctx, depth, false)? }
+            taken = true
+        } else { let _ = c.atom(check, depth, false)? }
+        if !has_test { break }
+        let end = c.pos
+        if c.multiline_fields { c.trivia()? } else { c.inline_trivia()? }
+        if !c.keyword("else")? { c.pos = end; break }
+        c.inline_trivia()?
+        has_test = c.keyword("if")?
+    }
+    if returned { c.returned(at)? }
+    result
+}
+
+fn alignment(val: Value, at: u64) -> u8 fails { Unsupported } {
+    if val is .Name(name) {
+        if name == "left" { return 0 }
+        if name == "center" { return 1 }
+        if name == "right" { return 2 }
+    }
+    fail Unsupported { at, reason: "unsupported alignment" }
+}
+
+fn markup_call(name: str) -> bool {
+    match name {
+        "list" | "enum" | "terms" | "par" | "text" | "emph" | "strong" | "align" | "heading" | "outline" | "title" | "table" | "grid" | "rect" | "square" | "circle" | "ellipse" | "line" | "repeat" | "place" | "pad" | "move" | "stack" | "box" | "block" | "columns" | "image" | "figure" | "link" | "ref" | "raw" | "lorem" |
+        "curve" | "polygon" | "rotate" | "scale" | "skew" | "hide" | "quote" | "layout" | "footnote" | "bibliography" | "cite" | "sub" | "super" | "smallcaps" |
+        "underline" | "overline" | "strike" | "highlight" | "page" | "pagebreak" | "colbreak" | "parbreak" | "divider" | "linebreak" | "h" | "v" => true,
+        _ => false,
+    }
+}
+
+fn take_body(mut args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    for i in 0..args.len() {
+        if args[i].key != "" { continue }
+        if args[i].val is .Content(_) | .Bound { .. } | .Joined(_) | .Text(_) | .None |
+                          .FigureBody { .. } | .PageDisplay { .. } {
+            let arg = try { args.remove(i)? } catch {
+                std.NotFound { .. } => fail Unsupported { at, reason: "missing content" }
+            }
+            return move arg.val
+        }
+    }
+    fail Unsupported { at, reason: "expected a content argument" }
+}
+
+fn Cursor.call(mut c: Cursor, mut doc: Document, mut ctx: Context, name: str, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if doc.case_mode != 0 && name != "text" && name != "emph" && name != "strong" &&
+       name != "linebreak" && name != "parbreak" && name != "lorem" {
+        fail Unsupported { at, reason: "case of a non-text element" }
+    }
+    if (name == "link" || name == "ref") && c.label_call(mut doc, mut ctx, name, style, at)? { return }
+    if name == "ref" { fail Unsupported { at, reason: "dynamic reference" } }
+    if name == "cite" { c.cite_call(mut doc, ctx, style, at)?; return }
+    // A literal child is consumed immediately. Let the shape check it
+    // during layout, just like a figure body. Stored values still bind
+    // and validate each child at the point of construction.
+    let args = if (name == "box" || name == "block" || name == "rect" || name == "outline" ||
+                   name == "place" || name == "move" || name == "pad") && c.peek() == '(' {
+        let spread = false
+        c.arguments(ctx, 0, false, mut spread, name)?
+    } else { c.element_args(ctx, name, 0)? }
+    if name == "outline" { doc.outline(args, at)?; return }
+    if name == "layout" { doc.layout_call(mut ctx, args, style, at)?; return }
+    if name == "heading" { c.heading_call(mut doc, mut ctx, move args, at)?; return }
+    let variant = name == "sub" || name == "super" || name == "smallcaps"
+    if name == "text" || name == "emph" || name == "strong" || name == "align" || variant {
+        let body = if c.peek() == '[' { Value.Content(c.content()?) } else { take_body(mut args, at)? }
+        let inner = style
+        let align = doc.cfg.align
+        let align_y = doc.cfg.align_y
+        let inherited = doc.cfg.emphasis
+        if name == "text" {
+            inner = doc.text_style(style, args, at)?
+            if inherited != 0 { inner = doc.cfg.under_emphasis(inner, args) }
+        }
+        else if variant {
+            if name != "smallcaps" { body = ctx.script_value(move body, at)? }
+            inner = doc.variant_style(name, args, body, style, at)?
+        }
+        else if name == "align" {
+            if doc.cfg.arabic_rtl && !arabic_shape(body) {
+                fail Unsupported { at, reason: "unsupported right-to-left alignment" }
+            }
+            if doc.list != 0 {
+                c.aligned_item(mut doc, mut ctx, single(args, at)?, move body, style, at)?
+                return
+            }
+            if doc.heading != 0 { fail Unsupported { at, reason: "alignment inside a heading" } }
+            doc.finish()
+            if doc.in_cell && doc.stack_depth != 0 {
+                doc.shape_alignment(ctx.depth, single(args, at)?, at)?
+            } else { doc.flow_alignment(single(args, at)?, at)? }
+        } else {
+            // A numeric marker is inline even when written as a content
+            // interpolation. Give it the same evaluation as a script.
+            if doc.formatting_marker { body = ctx.script_value(move body, at)? }
+            let flag: u8 = if name == "strong" { 1 } else { 2 }
+            let previous = doc.cfg.strong_delta
+            if flag == 1 { doc.cfg.strong_delta = strong_delta(args, previous, at)? }
+            else if !args.is_empty() { fail Unsupported { at, reason: "unsupported emphasis options" } }
+            inner = doc.emphasized(style, flag, flag, inherited, at)?
+            doc.cfg.strong_delta = previous
+        }
+        if inner.face != style.face { doc.prepare_face(inner, at)? }
+        let before = doc.glyphs.len()
+        let start = doc.start
+        let old = doc.cfg.paragraph_em
+        let sized = (name == "text" || inner.size != style.size) && inner.size != doc.cfg.em() && doc.heading == 0 &&
+                    doc.list == 0 && (!doc.in_cell || doc.table_math || doc.edge_scope) && !doc.cfg.explicit_par
+        let whole = sized && !doc.has_text() && doc.lines.len() == doc.start
+        if whole { doc.cfg.paragraph_em = inner.size }
+        // Explicit styles break shaping, even if they resolve to the same
+        // settings. A plain #text[body] leaves the existing run intact.
+        let styled = variant || name == "strong" || name == "emph" || (name == "text" && !args.is_empty())
+        if styled && doc.linking && same_style(style, inner) {
+            // Typst gives the nested span a separate annotation even
+            // when both styles resolve to identical font and paint.
+            fail Unsupported { at, reason: "redundant style inside a link" }
+        }
+        let separate = doc.row.separate
+        if styled && doc.has_text() && (doc.row.pending == 0.0 || style.face >= 8 || style.spaced()) {
+            doc.row.separate = true
+        }
+        c.emit_scoped(mut doc, mut ctx, move body, inner, at)?
+        doc.cfg.paragraph_em = old
+        doc.cfg.emphasis = inherited
+        if sized && !whole && doc.start != start {
+            fail Unsupported { at, reason: "inline text size across paragraph boundaries" }
+        }
+        if whole && before != doc.glyphs.len() && doc.scope_end != doc.glyphs.len() &&
+           (doc.has_text() || doc.lines.len() > doc.start) {
+            doc.scope_end = doc.glyphs.len()
+            doc.scope_em = inner.size
+        }
+        if styled && doc.has_text() {
+            // A graphic-only box emits a run with no glyphs. It still
+            // separates the next word from any preceding text.
+            if doc.glyphs.len() == before && !doc.row.trailing_gap { doc.row.separate = separate }
+            else { doc.row.separate = true }
+        }
+        if name == "align" {
+            doc.finish()
+            // Typst can preserve the height of an empty text paragraph.
+            // Without a line to measure, leave its spacing to Typst.
+            if doc.lines.len() == start { fail Unsupported { at, reason: "empty aligned body" } }
+            doc.cfg.align = align
+            doc.cfg.align_y = align_y
+        }
+        return
+    }
+    c.content_args(ctx, mut args)?
+    if c.has_field() && closed_shape(name) {
+        let result = ctx.shape_value(name, move args, at)?
+        let chain: u64 = 0
+        while c.has_field() { result = c.access(result, ctx, 0, at, true, mut chain)? }
+        c.emit_document_value(mut doc, mut ctx, move result, style, at)?
+        return
+    }
+    match name {
+        "underline" | "overline" | "strike" | "highlight" => c.decoration(mut doc, mut ctx, move args, name, style, at)?,
+        "link" => {
+            // Text-only fills split otherwise uniform link hit boxes at
+            // whitespace. Leave that annotation grouping to Typst.
+            if args.len() != 1 && doc.cfg.text_fill is .Some(_) {
+                fail Unsupported { at, reason: "text selector in a link body" }
+            }
+            c.link(mut doc, mut ctx, args, style, at)?
+        },
+        "list" | "enum" | "terms" => doc.list_call(mut ctx, move args, list_kind(name), at)?,
+        "par" => doc.paragraph(mut ctx, move args, style, at)?,
+        "title" => {
+            let label = c.following_label(doc, ctx, at)?
+            doc.title_block(mut ctx, args, style, label, at)?
+        },
+        "footnote" => c.footnote(mut doc, ctx, move args, style, at)?,
+        "bibliography" => doc.bibliography(ctx, args, style, at)?,
+        "raw" => doc.raw_call(mut ctx, args, style, at)?,
+        "quote" => doc.quotation(mut ctx, move args, style, at)?,
+        "image" => doc.image(mut ctx, args, style, at)?,
+        "figure" => c.figure(mut doc, mut ctx, move args, style, at)?,
+        "hide" | "rotate" | "scale" | "skew" => doc.text_transform(mut ctx, args, name, style, at)?,
+        "curve" | "polygon" |
+        "rect" | "square" | "circle" | "ellipse" | "line" | "repeat" | "place" | "pad" | "move" | "stack" | "box" | "block" | "columns" | "table" | "grid" => doc.styled_shape(mut ctx, name, move args, style, at)?,
+        "lorem" => {
+            let n = single(args, at)?.natural(4096, at)?
+            ctx.expand(n * 8, at)?
+            doc.lorem(n, style, at)?
+        },
+        "page" => doc.page_call(mut ctx, mut args, style, at)?,
+        "pagebreak" => {
+            let scope = if ctx.whole_block() || doc.validating_stack || doc.headings.transforming {
+                doc.page.scope
+            } else { ctx.depth }
+            let inherited = if doc.headings.transforming { doc.page.text } else { style }
+            if doc.headings.transforming && doc.cfg.align != doc.page.margin_align {
+                fail Unsupported { at, reason: "page break in aligned heading" }
+            }
+            doc.manual_break(args, inherited, scope, at)?
+        },
+        "colbreak" if args.is_empty() => c.colbreak(mut doc, at)?,
+        "parbreak" if args.is_empty() => {
+            if !doc.cfg.explicit_par { doc.finish() }
+            else if horizontal(c.peek()) || newline(c.peek()) || c.is_comment() {
+                // An ignored element keeps the surrounding whitespace
+                // tokens distinct, including at the start of a paragraph.
+                doc.empty_text(style, at)?
+            }
+        },
+        "divider" if args.is_empty() => doc.divider(mut ctx, style, at)?,
+        "linebreak" => doc.manual_line(args, style, at)?,
+        "h" => {
+            if doc.linking { fail Unsupported { at, reason: "horizontal offset inside a link" } }
+            let weak = false
+            let space = spacing_argument(args, mut weak, at)?
+            if weak {
+                doc.weak_horizontal(space.relative(doc.width(), style.size, at)?, style, at)?
+                ctx.spacing_at = .Some(at)
+                ctx.inline_spacing = true
+                return
+            }
+            if doc.row.weak_gap { fail Unsupported { at, reason: "mixed weak and fixed spacing" } }
+            if doc.page.in_margin && space is .Number { n, unit } && unit == "fr" {
+                if !doc.has_text() || n <= 0.0 || doc.page.split is .Some(_) ||
+                   doc.cfg.align != 0 || doc.list != 0 {
+                    fail Unsupported { at, reason: "complex fractional margin spacing" }
+                }
+                doc.page.split = .Some(doc.runs.len())
+                doc.hspace(0.0)
+                return
+            }
+            if space is .Number { n, unit } && unit == "fr" {
+                doc.horizontal_fraction(n, style, at)?
+                return
+            }
+            if doc.row.flexible { fail Unsupported { at, reason: "mixed fractional and fixed spacers" } }
+            if !doc.cfg.collect_lines && (style.hyphenating() || doc.row.balance) {
+                fail Unsupported { at, reason: "manual space in hyphenated paragraph" }
+            }
+            let fixed = doc.in_cell || doc.list != 0 || doc.cfg.collect_lines || doc.cfg.align != 0
+            let distance = if fixed { space.length(style.size, at)? }
+                           else { space.relative(doc.width(), style.size, at)? }
+            if distance == 0.0 && doc.has_text() { return }
+            if distance == 0.0 && !doc.has_text() && doc.lines.len() > doc.start {
+                fail Unsupported { at, reason: "zero spacer after a line break" }
+            }
+            if doc.cfg.collect_lines && distance <= 0.0 {
+                fail Unsupported { at, reason: "non-positive space in a justified paragraph" }
+            }
+            // A leading horizontal spacer changes the available measure
+            // on just the first line. Avoid optimizing it as a uniform paragraph.
+            if doc.cfg.collect_lines && !doc.has_text() { doc.single_inline_line(at)? }
+            // A single markup space can occur on either side of h(). With
+            // no space the gap itself still offers a line break.
+            ctx.spacing_at = .Some(at)
+            ctx.inline_spacing = true
+            let pending = doc.row.pending
+            doc.hspace(distance)
+            doc.row.pending = pending
+            if !doc.cfg.collect_lines && pending == 0.0 && doc.has_text() {
+                doc.accept_space(doc.runs.len(), doc.glyphs.len(), 0.0)
+            }
+        },
+        "v" => {
+            if doc.list != 0 || doc.heading != 0 {
+                fail Unsupported { at, reason: "vertical spacing inside a list or heading" }
+            }
+            let weak = false
+            let space = spacing_argument(args, mut weak, at)?
+            if space is .Number { n, unit } && unit == "fr" {
+                if weak { fail Unsupported { at, reason: "weak fractional vertical spacing" } }
+                ctx.spacing_at = .Some(at)
+                doc.fractional_gap(n, at)?
+                doc.stack_spacing()
+                return
+            }
+            let height = doc.paper.height - doc.paper.top - doc.paper.bottom
+            let distance = if doc.in_cell && !doc.fixed_cell() { space.length(style.size, at)? }
+                           else { space.relative(height, style.size, at)? }
+            ctx.spacing_at = .Some(at)
+            doc.finish()
+            let placed = doc.placements.len()
+            if placed != 0 && doc.placements[placed-1].line + 1 == doc.lines.len() &&
+               !(doc.placements[placed-1].anchor is .Shifted(_)) {
+                fail Unsupported { at, reason: "explicit spacing after placement" }
+            }
+            if weak { doc.weak_space(distance, at)? }
+            else { doc.extra += distance }
+            doc.stack_spacing()
+        },
+        _ => fail Unsupported { at, reason: "unsupported markup call: ${name}" },
+    }
+}
+
+fn Cursor.terminal_name(c: Cursor) -> bool {
+    let end = c.pos
+    while end < c.src.len() && (horizontal(c.src[end]) || newline(c.src[end])) { end += 1 }
+    end == c.src.len()
+}
+
+fn Cursor.code(mut c: Cursor, mut doc: Document, mut ctx: Context, style: Style, floor: u64, at: u64) -> bool
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    ctx.check(at)?
+    if doc.notes.rendering { c.note_inline(ctx, at)? }
+    if c.peek() == '-' || c.peek() == '+' {
+        fail Unsupported { at, reason: "unary operator after # needs parentheses" }
+    }
+    if !c.id_start() {
+        if c.peek() == '(' && (c.file_scope(ctx) || ctx.bindings.len() > floor) {
+            let p = c
+            p.pos += 1
+            p.trivia()?
+            if p.write_variable(mut ctx, floor, 0)? {
+                p.trivia()?
+                p.require(')')?
+                if p.peek() == '(' || p.peek() == '[' || p.has_field() {
+                    fail Unsupported { at, reason: "chained assignment" }
+                }
+                c.pos = p.pos
+                let _ = c.take(';')
+                return false
+            }
+        }
+        let literal_value = c.atom(ctx, 0, true)?
+        c.emit_document_value(mut doc, mut ctx, move literal_value, style, at)?
+        let _ = c.take(';')
+        return false
+    }
+    let start = c.pos
+    let name = c.id()?
+    if c.owns_bindings && c.terminal_name() && !ctx.checking &&
+       ctx.take_terminal(name) is .Some(last) {
+        if ctx.depth == 0 { c.emit_document_value(mut doc, mut ctx, move last, style, at)? }
+        else { c.emit_scoped(mut doc, mut ctx, move last, style, at)? }
+        return false
+    }
+    if !ctx.checking && !c.has_field() && c.peek() != '(' && c.peek() != '[' && name != "_" &&
+       lookup(ctx.bindings, name) is .Some(v) {
+        // A plain interpolation has already been tokenized. Bypass the
+        // general expression parser and its second identifier lookup.
+        if v is .Number { n, unit } && unit.is_empty() {
+            let bytes = doc.integer_label(n, style, at)?
+            ctx.expand(bytes, at)?
+        } else {
+            let val = v.to_owned()
+            if ctx.depth == 0 { c.emit_document_value(mut doc, mut ctx, move val, style, at)? }
+            else { c.emit_scoped(mut doc, mut ctx, move val, style, at)? }
+        }
+        let _ = c.take(';')
+        return false
+    }
+    if name == "show" {
+        c.inline_trivia()?
+        if !c.take(':') {
+            c.show_rule(mut doc, ctx, at)?
+            return true
+        }
+        c.inline_trivia()?
+        if !c.keyword("set")? {
+            c.show_tail(mut doc, mut ctx, style, at)?
+            return false
+        }
+        // A selectorless show-set styles the entire remainder.
+        if doc.has_text() || !ctx.whole_block() {
+            fail Unsupported { at, reason: "inline show-set rule" }
+        }
+        name = "set"
+    }
+    match name {
+        "set" => {
+            c.inline_trivia()?
+            let target = c.binding()?
+            if lookup(ctx.bindings, target) is .Some(_) {
+                fail Unsupported { at, reason: "shadowed set target" }
+            }
+            // Explicit access through std bypasses local bindings of
+            // the same name, e.g. a template with a parameter named text.
+            if target == "std" && c.take('.') { target = c.binding()? }
+            if (target == "table" || target == "grid") && c.take('.') {
+                let kind = c.id()?
+                if kind != "hline" && kind != "vline" {
+                    fail Unsupported { at, reason: "unsupported table setting" }
+                }
+                target = "${target}.${kind}"
+            }
+            if target == "footnote" && c.take('.') {
+                if !c.keyword("entry")? { fail Unsupported { at, reason: "footnote setting" } }
+                target = "footnote.entry"
+            }
+            if target == "outline" && c.take('.') {
+                if !c.keyword("entry")? { fail Unsupported { at, reason: "outline style selector" } }
+                target = "outline.entry"
+            }
+            if target == "figure" && c.take('.') {
+                if !c.keyword("caption")? { fail Unsupported { at, reason: "unsupported figure setting" } }
+                target = "figure.caption"
+            }
+            if target == "par" && c.take('.') {
+                if !c.keyword("line")? { fail Unsupported { at, reason: "paragraph selector" } }
+                target = "par.line"
+            }
+            let math_rule = if target == "math" && c.take('.') { c.binding()? } else { "" }
+            let args = if target == "outline" {
+                let spread = false
+                c.arguments(ctx, 0, false, mut spread, target)?
+            } else { c.args(ctx, 0)? }
+            c.inline_trivia()?
+            let apply = true
+            if c.keyword("if")? {
+                c.inline_trivia()?
+                let cond = c.expr(ctx, 0)?
+                if !ctx.checking { apply = cond.boolean(at)? }
+            }
+            c.end_statement()?
+            if ctx.checking || !apply { return false }
+            if !math_rule.is_empty() {
+                if math_rule == "equation" { doc.set_equation(args, at)? }
+                else { ctx.set_math(math_rule, args, at)? }
+                return true
+            }
+            if target == "document" { doc.set_document(ctx, args, at)?; return true }
+            if target == "block" && (lookup(args, "width") is .Some(_) || lookup(args, "height") is .Some(_)) {
+                c.sized_blocks(mut doc, mut ctx, args, at)?
+                return true
+            }
+            if target == "par.line" { doc.set_line_numbers(ctx, args, at)?; return true }
+            if target == "footnote" || target == "footnote.entry" {
+                doc.note_style(ctx, target, args, at)?
+                return true
+            }
+            if target == "columns" {
+                if !ctx.whole_block() || !doc.lines.is_empty() || doc.has_text() ||
+                   args.len() != 1 || args[0].key != "gutter" {
+                    fail Unsupported { at, reason: "expected a column gutter before content" }
+                }
+                doc.page.gutter = page_measure(args[0].val, false, at)?
+                if doc.page.columns > 1 { doc.paper = doc.page.resolve(at)? }
+                return true
+            }
+            if target == "page" {
+                if !ctx.whole_block() && ctx.depth != doc.page.scope {
+                    fail Unsupported { at, reason: "scoped page rule" }
+                }
+                doc.page_boundary(at)?
+                doc.set_page(ctx, args, at)?
+                return true
+            }
+            if target == "par" && ctx.query.layout {
+                if !c.bracketed || doc.has_text() || doc.start != doc.lines.len() {
+                    fail Unsupported { at, reason: "inline paragraph rule in a layout" }
+                }
+                c.scoped_par = true
+            } else if target == "par" && c.bracketed && (doc.table_math || ctx.depth == doc.page.scope ||
+                          ctx.text_scope.to_u64() == ctx.depth) {
+                // A cell or a page ends with its content block. Finish
+                // the last line with its own leading and justification.
+                c.scoped_par = true
+            } else if target == "par" && (!(ctx.show_scope is .Off) || c.multiline_fields && c.bracketed) {
+                if ctx.whole_block() {
+                    // A template may finish a title block, then change
+                    // paragraph settings for its remaining body.
+                    if doc.has_text() || doc.start != doc.lines.len() || doc.heading != 0 ||
+                       doc.list != 0 || doc.in_cell || doc.extra != 0.0 || doc.trailing_fraction() {
+                        fail Unsupported { at, reason: "paragraph transform after content" }
+                    }
+                } else {
+                    if !c.owns_bindings || !c.multiline_fields || !c.bracketed || doc.has_text() ||
+                       doc.start != doc.lines.len() || doc.heading != 0 || doc.list != 0 || doc.in_cell {
+                        fail Unsupported { at, reason: "inline paragraph transformation" }
+                    }
+                    c.scoped_par = true
+                }
+            }
+            if target == "align" && doc.page.in_margin && ctx.query.current != 0 {
+                if doc.has_text() || doc.page.split is .Some(_) {
+                    fail Unsupported { at, reason: "inline page margin alignment" }
+                }
+                doc.cfg.align = alignment(single(args, at)?, at)?
+                doc.cfg.align_rule = true
+                return true
+            }
+            if target == "align" && doc.shape_depth != 0 {
+                doc.shape_alignment(ctx.depth, single(args, at)?, at)?
+                return true
+            }
+            if target == "text" && args.len() == 1 && (args[0].key == "" || args[0].key == "size") &&
+               args[0].val is .Measure(size) && size.kind == .Length && size.raw == 0.0 && size.em == 0.0 {
+                c.zero_bibliography(mut doc, ctx, at)?
+                return true
+            }
+            let old_size = doc.cfg.text.size
+            doc.set(target, args, at)?
+            if target == "text" && doc.cfg.emphasis != 0 {
+                let actual = doc.cfg.under_emphasis(doc.cfg.text, args)
+                if actual.face != doc.cfg.text.face { doc.prepare_face(actual, at)? }
+                doc.cfg.text = actual
+            }
+            if target == "par" && has_em(args) {
+                if doc.cfg.show_rules != 0 && !doc.stable_paragraph_em(ctx.depth != 0 && ctx.text_scope.to_u64() == ctx.depth) {
+                    fail Unsupported { at, reason: "em-based paragraph spacing with heading rules" }
+                }
+                ctx.par_uses_em = true
+            }
+            let page_root = ctx.whole_block() || (!doc.flush_page && ctx.depth == doc.page.scope)
+            if page_root && doc.page.active && doc.page.margin_shapes != doc.cfg.shape_rules &&
+               (closed_shape(target) || target == "image") && doc.uses_sheet_shape(target) {
+                if doc.after_break() { doc.close_section(false) }
+                if !doc.section_empty() { fail Unsupported { at, reason: "shape rule after page content" } }
+                doc.page.changed = true
+                doc.remember_margin_shapes()
+            }
+            if page_root && (doc.page.header is .Some(_) || doc.page.footer is .Some(_)) && doc.cfg.custom_stack() {
+                doc.page.custom_stack = true
+                if doc.cfg.custom_grid() { doc.page.custom_grid = true }
+            }
+            if target == "text" && page_root && doc.section_empty() { doc.numbers.base = doc.cfg.text }
+            if page_root && (target == "text" || target == "par" || target == "smartquote" || target == "raw") &&
+               !doc.section_empty() { doc.notes.changed = true }
+            if (target == "align" || target == "text") && page_root && doc.after_break() {
+                doc.close_section(false)
+            }
+            if target == "align" && page_root &&
+               (doc.page.header is .Some(_) || doc.page.footer is .Some(_)) {
+                if !doc.section_empty() && doc.cfg.align != doc.page.margin_align {
+                    fail Unsupported { at, reason: "alignment change with page margins" }
+                }
+                if doc.page.margin_align != doc.cfg.align { doc.page.changed = true }
+                doc.page.margin_align = doc.cfg.align
+            }
+            if target == "text" && doc.page.active && (page_root || ctx.margin_style.to_u64() == ctx.depth) {
+                if doc.section_empty() {
+                    doc.page.changed = true
+                    doc.page.text = doc.cfg.text
+                    if old_size != doc.cfg.text.size { doc.paper = doc.page.resolve(at)? }
+                } else if doc.page.has_margins() {
+                    fail Unsupported { at, reason: "text rule after numbered content" }
+                }
+            }
+            if target == "text" && old_size != doc.cfg.text.size {
+                if !doc.has_text() && doc.lines.len() == doc.start { doc.cfg.paragraph_em = -1.0 }
+                else if doc.mixed_base == 0.0 {
+                    doc.mixed_base = if doc.cfg.paragraph_em > 0.0 { doc.cfg.paragraph_em } else { old_size }
+                }
+            }
+            return true
+        },
+        "let" => {
+            c.let_rule(mut ctx, floor, at)?
+            return false
+        },
+        "if" => {
+            let p = c
+            p.pos = start
+            if ctx.bindings.len() > floor && p.assignment_block("if")? {
+                c.pos = start
+                let _ = c.assign_branches(mut ctx, floor, 0, false, true)?.changed(at)?
+            } else {
+                let result = c.select(ctx, 0, at, true)?
+                ctx.emit(mut doc, move result, style, at)?
+            }
+        },
+        "not" => fail Unsupported { at, reason: "not after # needs parentheses" },
+        "while" => {
+            if !ctx.checking && !c.file_scope(ctx) { fail Unsupported { at, reason: "nonlocal while loop" } }
+            let result = c.while_loop(mut ctx, 0, 0, at)?
+            ctx.emit(mut doc, move result, style, at)?
+        },
+        "for" => {
+            let p = c
+            p.pos = start
+            if (c.file_scope(ctx) || ctx.bindings.len() > floor) && p.assignment_block("for")? {
+                let _ = c.assignment_loop(mut ctx, floor, 0, at)?.changed(at)?
+            } else { c.each(mut doc, mut ctx, style, at)? }
+        },
+        "context" => {
+            c.inline_trivia()?
+            if c.peek() == '[' {
+                // Immediate markup needs no capture or separate validation pass.
+                let body = c.content()?
+                if ctx.checking { ctx.validate(body, at)? }
+                else {
+                    let saved = ctx.margin_style
+                    if c.terminal_page_style(doc, ctx, at)? { ctx.margin_style = 1 }
+                    ctx.context_markup(mut doc, .Content(move body), style, at)?
+                    ctx.margin_style = saved
+                }
+            } else if !c.state_context(mut doc, mut ctx, style, at)? {
+                c.heading_context(mut doc, mut ctx, style, at)?
+            }
+        },
+        "metadata" if lookup(ctx.bindings, name) is .None => c.metadata_record(mut doc, ctx, at)?,
+        "here" | "locate" | "query" if ctx.query.em > 0.0 && lookup(ctx.bindings, name) is .None => {
+            if ctx.query.physical != 0 && name != "locate" {
+                c.pos = start
+                let value = c.atom(ctx, 0, true)?
+                ctx.emit(mut doc, move value, style, at)?
+            } else { c.location_read(mut doc, mut ctx, name, style, false, true, at)? }
+        },
+        "counter" if lookup(ctx.bindings, name) is .None => {
+            if c.page_counter_call()? {
+                if ctx.query.em != 0.0 {
+                    c.page_read(mut doc, mut ctx, style, false, true, at)?
+                } else { c.update_page_counter(mut doc, ctx, at)? }
+            } else if c.heading_counter_call()? {
+                if ctx.query.em != 0.0 || ctx.heading_display is .Some(_) {
+                    c.heading_read(mut doc, mut ctx, style, false, true, at)?
+                } else { c.update_heading_counter(mut doc, ctx, at)? }
+            } else {
+                c.pos = start
+                let value = c.markup_atom(mut doc, ctx, at)?
+                ctx.emit(mut doc, move value, style, at)?
+            }
+        },
+        "import" => { c.import_rule(mut ctx, at)?; return false },
+        "include" => { c.include_rule(mut ctx, mut doc, style, at)?; return false },
+        _ => {
+            if name == "place" && c.peek() == '.' && lookup(ctx.bindings, name) is .None && c.takes_flush()? {
+                if c.peek() != '(' || !c.args(ctx, 0)?.is_empty() {
+                    fail Unsupported { at, reason: "expected place.flush()" }
+                }
+                if !ctx.checking { doc.flush_floats(at)? }
+            } else if !ctx.checking && c.peek() == '.' && list_element(name) && lookup(ctx.bindings, name) is .None {
+                c.pos += 1
+                if !c.keyword("item")? || (c.peek() != '(' && c.peek() != '[') {
+                    fail Unsupported { at, reason: "list field" }
+                }
+                let args = c.call_args(ctx, 0)?
+                doc.single_item(mut ctx, move args, list_kind(name), at)?
+            } else if !ctx.checking && markup_call(name) && (c.peek() == '(' || c.peek() == '[') &&
+               lookup(ctx.bindings, name) is .None {
+                c.call(mut doc, mut ctx, name, style, at)?
+            } else {
+                let edit = c.peek() == '.' && (c.file_scope(ctx) || ctx.bindings.len() > floor)
+                c.pos = start
+                if edit && c.collection_call(mut ctx, floor, 0, false)? is .Some(value) {
+                    ctx.emit(mut doc, move value, style, at)?
+                } else {
+                    let val = c.markup_atom(mut doc, ctx, at)?
+                    c.emit_document_value(mut doc, mut ctx, move val, style, at)?
+                }
+            }
+        },
+    }
+    if c.peek() == '[' || c.peek() == '(' || c.has_field() {
+        fail Unsupported { at, reason: "unsupported trailing call or field" }
+    }
+    let _ = c.take(';')
+    false
+}
+
+priv fn render(raw: [u8], path: str) -> Document needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    render_inputs(raw, path, Vec.new(), OutputFiles {})?
+}
+
+fn render_inputs(raw: [u8], path: str, inputs: Vec<Arg>, outputs: OutputFiles) -> Document
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let src = typst_source(raw)
+    try { std.bytes.validate_utf8(src)? } catch {
+        std.Malformed { at } => fail Unsupported { at, reason: "invalid UTF-8" }
+    }
+    let doc = Document.from_source(src)
+    doc.outputs = outputs
+    doc.compose(src, path, inputs)?
+    let pass: u64 = 0
+    while doc.refs.forward || doc.refs.needs_pages {
+        if doc.refs.needs_pages {
+            doc.refs.changed = false
+            let pages = doc.output_pages(path)?
+            if doc.refs.count_headings || doc.refs.final_page != 0 || !doc.refs.places.is_empty() {
+                doc.resolve_places(pages)?
+            }
+            if !doc.refs.changed && !doc.refs.forward {
+                doc.refs.ready = move pages
+                break
+            }
+        }
+        pass += 1
+        if pass >= 5 { fail Unsupported { at: 0, reason: "page references did not stabilize" } }
+        let refs = std.mem.replace(mut doc.refs, References.new())
+        refs.supplements.truncate(0)
+        refs.ref_callbacks.truncate(0)
+        refs.styles.truncate(0)
+        refs.replay = true
+        refs.bibliography = false
+        // Bibliography backlinks point at runs in the previous pass.
+        // The numbered targets survive, their physical anchors do not.
+        if refs.backlinks != 0 {
+            refs.targets.truncate(refs.targets.len() - refs.backlinks)
+            refs.backlinks = 0
+        }
+        refs.forward = false
+        refs.next_place = 0
+        refs.record_cursor = 0
+        for target in mut refs.targets { target.defined = target.key.is_empty(); target.cite_glyph = 0 }
+        doc.recompose(src, path, inputs, move refs)?
+    }
+    if doc.accent_codes != 0 { doc.check_accents()? }
+    if doc.has_han { doc.subset_han()? }
+    if !doc.emojis.is_empty() { doc.load_emoji()? }
+    doc
+}
+
+fn Document.compose(mut doc: Document, src: [u8], path: str, inputs: Vec<Arg>)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let ctx = Context.new()
+    doc.allow_emoji = true
+    doc.allow_accents = true
+    doc.allow_spots = true
+    ctx.outputs = doc.outputs
+    ctx.path.file = path.clone()
+    if !inputs.is_empty() { ctx.inputs = .Tuple(inputs.clone()) }
+    // Unlike an imported module, the main document exports no bindings.
+    let cursor = Cursor { src, owns_bindings: true }
+    doc.notes.defer_body = true
+    cursor.markup(mut doc, mut ctx)?
+    doc.notes.defer_body = false
+    doc.finish()
+    if doc.headings.omitted { doc.close_omitted()? }
+    if doc.refs.outline { doc.check_joiners()? }
+    if !doc.refs.records.is_empty() { doc.refs.check_records()? }
+    if !doc.refs.history.is_empty() { doc.finish_state_queries(ctx)? }
+    let final_heading = doc.refs.final_heading
+    if final_heading != 0 { doc.refs.record_heading(final_heading, doc.headings.numbers, 0)? }
+    doc.check_lines(0)?
+    if !doc.stack_shifts.is_empty() { doc.expand_stacks()? }
+    if doc.headings.invalid { fail Unsupported { at: 0, reason: "unsupported heading layout" } }
+    if ctx.spacing_at is .Some(at) { doc.check_spacing(at, ctx.inline_spacing)? }
+    else if doc.headings.last_tail != 0 { doc.check_spacing(0, true)? }
+    if !doc.notes.items.is_empty() { doc.measure_notes(mut ctx)? }
+    doc.index.modern_sources = Vec.new()
+    doc.index.keep_modern = false
+    // Page margins evaluate their own expressions after the body.
+    doc.inputs = move ctx.inputs
+    for target in doc.refs.targets {
+        if !target.defined { fail Unsupported { at: target.at, reason: "unknown reference or citation" } }
+    }
+}

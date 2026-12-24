@@ -1,0 +1,155 @@
+namespace typrst
+
+// Invocation owns the argument values. Keep their keys until all
+// positional slots have been found, and transfer each value only once.
+fn take_argument(mut args: Vec<Arg>, index: u64, ctx: Context, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let value = std.mem.replace(mut args[index].val, Value.None)
+    ctx.freeze_owned(move value, at)?
+}
+
+// A show transformation may append an owned body after the explicit
+// argument list. Consume it once, just like an ordinary positional value.
+@inline
+fn next_positional(mut args: Vec<Arg>, mut pos: u64, count: u64, mut tail: Value,
+                   ctx: Context, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    while pos < args.len() && !args[pos].key.is_empty() { pos += 1 }
+    if pos == count { fail Unsupported { at, reason: "missing positional argument" } }
+    let i = pos
+    pos += 1
+    if i == args.len() { return std.mem.replace(mut tail, Value.None) }
+    take_argument(mut args, i, ctx, at)?
+}
+
+fn named_parameter(params: Vec<Parameter>, key: str) -> bool {
+    for param in params {
+        if param.fallback is .Some(_) && param.key == key { return true }
+    }
+    false
+}
+
+@inline
+fn Value.user_function(v: Value) -> bool {
+    v is .Function { .. } | .FunctionPreset { .. }
+}
+
+// Typst prepends arguments supplied by with(). Named parameters consume
+// every matching key and keep the last value. A sink can observe duplicates
+// by length or position, so don't erase them in that case.
+fn prefix_arguments(target: Value, defaults: Vec<Arg>, mut args: Vec<Arg>, at: u64) -> Vec<Arg>
+    fails { Unsupported } {
+    let n = defaults.len() + args.len()
+    if n > 4096 { fail Unsupported { at, reason: "too many bound arguments" } }
+    let fields = Vec.with_capacity<Arg>(n)
+    for arg in defaults {
+        if arg.key.is_empty() || lookup(args, arg.key) is .None {
+            fields.push(arg.clone())
+        } else if target is .ShapePreset { kind, .. } {
+            // Typed constructors validate earlier arguments even when
+            // a repeated key replaces them in the resulting element.
+            let check = Document.new(0)
+            check.set_shape(kind, [arg.clone()], at)?
+        } else if target is .Function { params, .. } && !named_parameter(params, arg.key) {
+            fail Unsupported { at, reason: "repeated argument in a parameter sink" }
+        }
+    }
+    // Array methods reuse their input slots on every iteration.
+    for i in 0..args.len() {
+        let val = std.mem.replace(mut args[i].val, Value.None)
+        fields.push(Arg { key: args[i].key.clone(), val: move val })
+    }
+    fields
+}
+
+// Content arguments capture the call site even when the resulting
+// function is never invoked. Flatten chains, preserving the unbound
+// closure for recursive calls and a single invocation frame.
+fn Context.partial(ctx: Context, f: Value, move args: Vec<Arg>, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    ctx.check(at)?
+    ctx.bind_element_args(mut args, at)?
+    for i in 0..args.len() {
+        if args[i].val is .Tuple(_) {
+            let field = std.mem.replace(mut args[i].val, Value.None)
+            args[i].val = ctx.freeze_owned(move field, at)?
+        }
+    }
+    let result: Value = if f is .FunctionPreset { base, args: defaults } {
+        let fields = prefix_arguments(base.view(), defaults, mut args, at)?
+        .FunctionPreset { base: std.Box.new(base.get()), args: move fields }
+    } else {
+        .FunctionPreset { base: std.Box.new(f.clone()), args: move args }
+    }
+    ctx.check(at)?
+    result.check_depth(0, at)?
+    move result
+}
+
+// A parameter sink captures unused named arguments first, then the
+// surplus positionals at the sink. Keep the remaining positionals for
+// parameters after it. Even an anonymous sink evaluates its arguments.
+fn capture_arguments(params: Vec<Parameter>, mut args: Vec<Arg>, mut pos: u64, count: u64,
+                     mut tail: Value, ctx: Context, at: u64) -> Vec<Arg>
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let needed: u64 = 0
+    for param in params {
+        if !param.sink && param.fallback is .None { needed += 1 }
+    }
+    if count < needed { fail Unsupported { at, reason: "missing positional argument" } }
+    let items = Vec.with_capacity<Arg>(count - needed)
+    let positional = count - args.len()
+    for i in 0..args.len() {
+        if args[i].key.is_empty() { positional += 1 }
+        else if !named_parameter(params, args[i].key) {
+            let value = take_argument(mut args, i, ctx, at)?
+            items.push(Arg { key: args[i].key.clone(), val: move value })
+        }
+    }
+    if positional < needed { fail Unsupported { at, reason: "missing positional argument" } }
+    for _ in 0..(positional - needed) {
+        let value = next_positional(mut args, mut pos, count, mut tail, ctx, at)?
+        items.push(Arg { key: "", val: move value })
+    }
+    items
+}
+
+// Arguments preserve original key order, including interleaved positional
+// and named entries. A numeric index counts only positional entries.
+fn argument_method(items: Vec<Arg>, name: str, args: Vec<Arg>, at: u64) -> Value
+    fails { Unsupported } {
+    if name == "at" {
+        let fallback = index_fallback(name, args, at)?
+        if args[0].val is .Text(key) {
+            if !key.is_empty() && lookup(items, key) is .Some(v) { return v.to_owned() }
+        } else {
+            let index = args[0].val.signed(at)?
+            if index < 0 {
+                for arg in items { if arg.key.is_empty() { index += 1 } }
+            }
+            if index >= 0 {
+                for arg in items {
+                    if !arg.key.is_empty() { continue }
+                    if index == 0 { return arg.val.clone() }
+                    index -= 1
+                }
+            }
+        }
+        if fallback is .Some(v) { return v.to_owned() }
+        fail Unsupported { at, reason: "missing argument or invalid index" }
+    }
+    if !args.is_empty() { fail Unsupported { at, reason: "unexpected arguments" } }
+    if name == "len" { return integer(items.len()) }
+    if name == "pos" || name == "named" {
+        let named = name == "named"
+        let size: u64 = 0
+        for arg in items { if named != arg.key.is_empty() { size += 1 } }
+        let result = Vec.with_capacity<Arg>(size)
+        for arg in items {
+            if named != arg.key.is_empty() { result.push(arg.clone()) }
+        }
+        if named && result.is_empty() { return .EmptyDict }
+        return .Tuple(result)
+    }
+    fail Unsupported { at, reason: "unsupported arguments method" }
+}

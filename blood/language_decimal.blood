@@ -1,0 +1,168 @@
+namespace typrst
+
+// A decimal is coefficient / 10^scale. Keep 18 digits so adding two
+// aligned coefficients and rounding a midpoint always fit in i64.
+// Typst supports longer values, which the automatic engine delegates.
+@derive(Copy)
+struct FixedDecimal {
+    n: i64 = 0
+    scale: u64 = 0
+}
+
+const DECIMAL_LIMIT: i64 = 999999999999999999
+
+fn decimal_base(scale: u64) -> i64 {
+    let base: i64 = 1
+    for _ in 0..scale { base *= 10 }
+    base
+}
+
+fn fixed_decimal(n: i64, scale: u64, at: u64) -> Value fails { Unsupported } {
+    if scale > 18 || n > DECIMAL_LIMIT || n < -DECIMAL_LIMIT ||
+       (scale <= 6 && n.abs() > 1000000000000 * decimal_base(scale)) {
+        fail Unsupported { at, reason: "decimal exceeds native precision" }
+    }
+    .Decimal(FixedDecimal { n, scale })
+}
+
+fn as_decimal(v: Value, at: u64) -> FixedDecimal fails { Unsupported } {
+    if v is .Decimal(d) { return d }
+    FixedDecimal { n: v.signed(at)? }
+}
+
+fn decimal_input(v: Value, at: u64) -> Value fails { Unsupported } {
+    if !(v is .Text(_)) { return .Decimal(as_decimal(v, at)?) }
+    let .Text(s) = v else { fail Unsupported { at, reason: "expected decimal string" } }
+    let c = Cursor { src: s }
+    let negative = c.take('-')
+    if s.starts_with("−") { c.pos = 3; negative = true }
+    if !digit(c.peek()) { fail Unsupported { at, reason: "expected decimal digits" } }
+    let n: i64 = 0
+    let scale: u64 = 0
+    let fractional = false
+    while c.pos < c.src.len() {
+        if !fractional && c.take('.') {
+            if !digit(c.peek()) { fail Unsupported { at, reason: "missing fractional digits" } }
+            fractional = true
+        }
+        if !digit(c.peek()) || n > DECIMAL_LIMIT / 10 || c.pos > 22 {
+            fail Unsupported { at, reason: "unsupported decimal literal" }
+        }
+        n = n * 10 + (c.peek() - '0').to_i64()
+        c.pos += 1
+        if fractional { scale += 1 }
+    }
+    fixed_decimal(if negative { -n } else { n }, scale, at)?
+}
+
+fn FixedDecimal.text(d: FixedDecimal, ascii: bool) -> str {
+    let sign = if d.n >= 0 { "" } else if ascii { "-" } else { "−" }
+    let digits = "${d.n.abs()}"
+    if d.scale == 0 { return "${sign}${digits}" }
+    if d.scale >= digits.len() {
+        let zeros = "0".repeat(d.scale - digits.len())
+        return "${sign}0.${zeros}${digits}"
+    }
+    let split = digits.len() - d.scale
+    "${sign}${digits[..split]}.${digits[split..]}"
+}
+
+fn FixedDecimal.rescale(d: FixedDecimal, scale: u64, at: u64) -> i64 fails { Unsupported } {
+    let factor = decimal_base(scale - d.scale)
+    if d.n.abs() > DECIMAL_LIMIT / factor {
+        fail Unsupported { at, reason: "aligned decimal exceeds native precision" }
+    }
+    d.n * factor
+}
+
+fn decimal_op(a: FixedDecimal, op: str, b: FixedDecimal, at: u64) -> Value fails { Unsupported } {
+    if op == "*" {
+        if a.n == 0 || b.n == 0 { return .Decimal(FixedDecimal {}) }
+        if a.n.abs() > DECIMAL_LIMIT / b.n.abs() {
+            fail Unsupported { at, reason: "decimal product exceeds native precision" }
+        }
+        return fixed_decimal(a.n * b.n, a.scale + b.scale, at)?
+    }
+    if op == "/" {
+        // Only keep quotients that require neither additional fractional
+        // digits nor a choice of rounding precision.
+        if b.n == 0 || a.scale < b.scale || a.n % b.n != 0 {
+            fail Unsupported { at, reason: "decimal division requires reference precision" }
+        }
+        if a.n == 0 { return .Decimal(FixedDecimal {}) }
+        return fixed_decimal(a.n / b.n, a.scale - b.scale, at)?
+    }
+    if (op == "+" || op == "-") && (a.n == 0 || b.n == 0) {
+        if a.n != 0 { return .Decimal(a) }
+        return fixed_decimal(if op == "-" { -b.n } else { b.n }, b.scale, at)?
+    }
+    let scale = if a.scale > b.scale { a.scale } else { b.scale }
+    let x = a.rescale(scale, at)?
+    let y = b.rescale(scale, at)?
+    if op == "+" { return fixed_decimal(x + y, scale, at)? }
+    if op == "-" { return fixed_decimal(x - y, scale, at)? }
+    if op == "div-euclid" || op == "rem" || op == "rem-euclid" {
+        if y == 0 { fail Unsupported { at, reason: "decimal division by zero" } }
+        let rem = x % y
+        if op == "div-euclid" {
+            let q = x / y
+            if rem < 0 { q += if y > 0 { -1 } else { 1 } }
+            if q == 0 && x > 0 && y < 0 { fail Unsupported { at, reason: "signed decimal zero" } }
+            return fixed_decimal(q, 0, at)?
+        }
+        if x == 0 || x.abs() == y.abs() { return .Decimal(FixedDecimal {}) }
+        if op == "rem-euclid" && rem < 0 { return fixed_decimal(rem + y.abs(), scale, at)? }
+        if x.abs() < y.abs() { return .Decimal(a) }
+        return fixed_decimal(rem, scale, at)?
+    }
+    compare(if x < y { .Less } else if x > y { .Greater } else { .Equal }, op, at)?
+}
+
+fn FixedDecimal.rounded(d: FixedDecimal, digits: i64, at: u64) -> Value fails { Unsupported } {
+    if digits >= d.scale.to_i64() { return .Decimal(d) }
+    let shift = d.scale.to_i64() - digits
+    if shift > 28 && d.n < 0 { fail Unsupported { at, reason: "signed decimal zero" } }
+    if shift > 18 { return .Decimal(FixedDecimal {}) }
+    let factor = decimal_base(shift.to_u64())
+    // Typst rounds ties away from zero.
+    let n = (d.n.abs() + factor / 2) / factor
+    if d.n < 0 { n = -n }
+    if digits < 0 { return fixed_decimal(n * decimal_base((-digits).to_u64()), 0, at)? }
+    fixed_decimal(n, digits.to_u64(), at)?
+}
+
+fn decimal_calc(name: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    let x = as_decimal(args[0].val, at)?
+    if args.len() == 1 {
+        if name == "abs" { return fixed_decimal(x.n.abs(), x.scale, at)? }
+        let factor = decimal_base(x.scale)
+        let frac = x.n % factor
+        if name == "fract" { return fixed_decimal(frac, if x.n == 0 { 0 } else { x.scale }, at)? }
+        if name == "trunc" || name == "floor" || name == "ceil" {
+            let q = x.n / factor
+            if name == "floor" && frac < 0 { q -= 1 }
+            if name == "ceil" && frac > 0 { q += 1 }
+            return number(q.to_f64(), "", at)?
+        }
+    }
+    if args.len() == 2 {
+        if name == "pow" && args[1].val.signed(at)? == 2 {
+            if x.n == decimal_base(x.scale) { return fixed_decimal(1, 0, at)? }
+            return decimal_op(x, "*", x, at)?
+        }
+        if name == "div-euclid" || name == "rem" || name == "rem-euclid" {
+            return decimal_op(x, name, as_decimal(args[1].val, at)?, at)?
+        }
+    }
+    if args.len() == 3 && name == "clamp" {
+        let lo = as_decimal(args[1].val, at)?
+        let hi = as_decimal(args[2].val, at)?
+        if decimal_op(lo, ">", hi, at)?.boolean(at)? {
+            fail Unsupported { at, reason: "invalid decimal bounds" }
+        }
+        if decimal_op(x, "<", lo, at)?.boolean(at)? { return .Decimal(lo) }
+        if decimal_op(x, ">", hi, at)?.boolean(at)? { return .Decimal(hi) }
+        return .Decimal(x)
+    }
+    fail Unsupported { at, reason: "unsupported decimal calculation" }
+}

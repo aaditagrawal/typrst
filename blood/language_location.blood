@@ -1,0 +1,269 @@
+namespace typrst
+
+// An inline location is attached to the first run of the contextual
+// value, even if the value reads here() after emitting some text. A
+// label points to an existing destination instead. Neither case creates
+// a PDF link or adds an invisible glyph.
+@derive(Copy)
+struct PlaceAnchor {
+    line: u64 = 0
+    run: u64 = 0
+    x: f64 = 0.0
+    valid: bool = false
+}
+
+fn Document.place_anchor(doc: Document) -> PlaceAnchor {
+    // An explicit break can attach the location to the previous line.
+    // Leading indentation, flexible gaps and centered text can make the
+    // location depend on the width of the value that prints it.
+    if !doc.has_text() && doc.lines.len() != doc.start || doc.cfg.indented() ||
+       doc.cfg.collect_lines || doc.cfg.align != 0 || doc.row.balance ||
+       doc.row.trailing_gap || doc.row.flexible || doc.row.blank {
+        return PlaceAnchor {}
+    }
+    PlaceAnchor { line: doc.lines.len(), run: doc.runs.len(), x: doc.row.x + doc.row.pending, valid: true }
+}
+
+@derive(Copy)
+struct PlaceRead {
+    anchor: PlaceAnchor = PlaceAnchor {}
+    target: u64 = 0
+    exact: bool = false
+    logical: bool = false
+    placed: bool = false
+    page: u64 = 1
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+fn PlaceRead.value(place: PlaceRead, at: u64) -> Value fails { Unsupported } {
+    if !place.exact { return integer(place.page) }
+    let fields = Vec.with_capacity<Arg>(3)
+    fields.push(Arg { key: "page", val: integer(place.page) })
+    fields.push(Arg { key: "x", val: measure_literal(place.x, "pt", at)? })
+    fields.push(Arg { key: "y", val: measure_literal(place.y, "pt", at)? })
+    .Tuple(move fields)
+}
+
+fn References.read_place(mut refs: References, place: PlaceRead, at: u64) -> Value fails { Unsupported } {
+    if place.target == 0 && !place.anchor.valid { fail Unsupported { at, reason: "ambiguous inline anchor" } }
+    let i = refs.next_place
+    refs.next_place += 1
+    refs.needs_pages = true
+    if !refs.replay {
+        if i >= 1024 { fail Unsupported { at, reason: "too many location reads" } }
+        refs.places.push(place)
+    } else {
+        if i >= refs.places.len() || refs.places[i].target != place.target || refs.places[i].exact != place.exact ||
+           refs.places[i].logical != place.logical || refs.places[i].placed != place.placed {
+            fail Unsupported { at, reason: "changing location queries" }
+        }
+        refs.places[i].anchor = place.anchor
+    }
+    refs.places[i].value(at)?
+}
+
+fn Document.logical_number(doc: Document, pages: Vec<Page>, physical: u64) -> u64 {
+    if doc.sections.is_empty() { return physical + 1 }
+    let section = pages[physical].section
+    let start = if section == 0 { 0u64 } else { doc.sections[section - 1].limit }
+    doc.sections[section].logical + (physical - start)
+}
+
+// Resolve from the final lines on each page, before deciding whether
+// another pass is necessary. There is no work on a non-query document.
+fn Document.resolve_places(mut doc: Document, pages: Vec<Page>) fails { Unsupported } {
+    if doc.refs.final_page != 0 {
+        let last = doc.logical_number(pages, pages.len() - 1)
+        if last != doc.refs.final_page {
+            doc.refs.final_page = last
+            doc.refs.changed = true
+        }
+    }
+    if doc.refs.count_headings && doc.refs.total_headings != doc.headings.count {
+        doc.refs.total_headings = doc.headings.count
+        doc.refs.changed = true
+    }
+    if doc.refs.next_place != doc.refs.places.len() {
+        fail Unsupported { at: 0, reason: "changing location count" }
+    }
+    let sheet: u64 = 0
+    for i in 0..doc.refs.places.len() {
+        let read = doc.refs.places[i]
+        let pos = read.anchor.line
+        let page = sheet
+        let baseline = true
+        if read.target != 0 {
+            let target = doc.refs.targets[read.target - 1]
+            if target.note != 0 { fail Unsupported { at: target.at, reason: "note location" } }
+            pos = target.line
+            page = target.page
+            baseline = target.text_anchor
+        } else {
+            while sheet < pages.len() && pages[sheet].end <= pos { sheet += 1 }
+            page = sheet
+        }
+        if page >= pages.len() || pos >= doc.lines.len() || pos < pages[page].first || pos >= pages[page].end {
+            fail Unsupported { at: 0, reason: "detached location" }
+        }
+        let line = doc.lines[pos]
+        let x = doc.destination_left(pages[page], pos)
+        let y = line.y - line.ascent
+        if read.placed {
+            let index = doc.first_placement(pos)
+            if index >= doc.placements.len() || doc.placements[index].line != pos ||
+               !(doc.placements[index].anchor is .Absolute) {
+                fail Unsupported { at: 0, reason: "detached placed counter" }
+            }
+        } else if baseline {
+            let run = if read.target == 0 { read.anchor.run } else { line.first }
+            if run < line.first || run >= line.end || line.frame != 0 || line.math || line.heading ||
+               line.image != 0 || doc.runs[run].math != 0 || doc.runs[run].dy != 0.0 {
+                fail Unsupported { at: 0, reason: "non-inline location" }
+            }
+            if read.target == 0 && (doc.runs[run].x - read.anchor.x).abs() > 0.0000001 {
+                fail Unsupported { at: 0, reason: "shifted inline location" }
+            }
+            x += doc.runs[run].x
+            y = line.y
+        } else if !line.heading {
+            fail Unsupported { at: 0, reason: "non-heading location" }
+        }
+        // Introspection uses the trimmed frame's top-left origin.
+        let bleed = doc.sheet_bleed(pages[page])
+        x -= bleed.left
+        y -= bleed.top
+        // Converting coordinates from raw font units to points can round
+        // on opposite sides of an exact hundredth-point tie.
+        if read.exact && (point_tie(x) || point_tie(y)) {
+            fail Unsupported { at: 0, reason: "location rounding boundary" }
+        }
+        let number = if read.logical { doc.logical_number(pages, page) } else { page + 1 }
+        if read.page != number || (read.exact && (read.x != x || read.y != y)) {
+            doc.refs.places[i].page = number
+            doc.refs.places[i].x = x
+            doc.refs.places[i].y = y
+            doc.refs.changed = true
+        }
+    }
+}
+
+fn point_tie(x: f64) -> bool {
+    let scaled = x * 100.0
+    (scaled - scaled.round()).abs() > 0.49999999
+}
+
+fn Cursor.empty_args(mut c: Cursor) fails { Unsupported } {
+    c.require('(')?
+    c.trivia()?
+    c.require(')')?
+}
+
+// Count headings in document order. Invisible and unnumbered headings
+// still match a plain selector, so the PDF outline cannot serve as a count.
+fn Cursor.query_selector(mut c: Cursor, ctx: Context, at: u64)
+    -> (Option<str>, str) fails { Unsupported } {
+    c.require('(')?
+    c.trivia()?
+    let selector = c.keyword("selector")?
+    if selector {
+        if lookup(ctx.bindings, "selector") is .Some(_) { fail Unsupported { at, reason: "shadowed selector" } }
+        c.require('(')?
+        c.trivia()?
+    }
+    let filter: Option<str> = if c.take('<') { .Some(c.label_name(false, at)?) }
+        else if c.keyword("metadata")? && lookup(ctx.bindings, "metadata") is .None { .Some("") }
+        else if c.keyword("heading")? && lookup(ctx.bindings, "heading") is .None { .None }
+        else { fail Unsupported { at, reason: "query target" } }
+    let side = ""
+    c.trivia()?
+    if selector {
+        c.require(')')?
+        if c.take('.') {
+            side = c.binding()?
+            if side != "before" && side != "after" { fail Unsupported { at, reason: "query selector" } }
+            c.require('(')?
+            c.trivia()?
+            if !c.keyword("here")? || lookup(ctx.bindings, "here") is .Some(_) {
+                fail Unsupported { at, reason: "query location" }
+            }
+            c.empty_args()?
+            c.trivia()?
+            c.require(')')?
+        }
+        c.trivia()?
+    }
+    c.require(')')?
+    (move filter, move side)
+}
+
+fn Cursor.query_elements(mut c: Cursor, mut doc: Document, ctx: Context, before: u64, at: u64)
+    -> Value needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if c.heading_selection()? {
+        let index = doc.body_heading_index(at)?
+        let value = c.heading_results(ctx, index, 0, at)?
+        let chain: u64 = 0
+        if !doc.refs.replay && c.has_field() {
+            // The discovery pass cannot index an empty result. Validate
+            // the suffix now and require a replay even if no heading is
+            // found, so an out-of-bounds read is never silently accepted.
+            doc.refs.forward = true
+            let check = ctx.child(true, at)?
+            while c.has_field() { let _ = c.access(Value.None, check, 0, at, true, mut chain)? }
+            return .None
+        }
+        while c.has_field() { value = c.access(value, ctx, 0, at, true, mut chain)? }
+        return move value
+    }
+    let (filter, side) = c.query_selector(ctx, at)?
+    c.require('.')?
+    if filter is .Some(key) { return c.read_records(mut doc.refs, ctx, key, side, at)? }
+    if !c.keyword("len")? { fail Unsupported { at, reason: "query result" } }
+    c.empty_args()?
+    if ctx.checking { return .None }
+    if side == "before" { return integer(before) }
+    doc.refs.needs_pages = true
+    doc.refs.count_headings = true
+    let total = doc.refs.total_headings
+    integer(if side == "after" { if total < before { 0u64 } else { total - before } } else { total })
+}
+
+fn Cursor.location_read(mut c: Cursor, mut doc: Document, mut ctx: Context, id: str,
+                        style: Style, block: bool, in_body: bool, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if lookup(ctx.bindings, id) is .Some(_) || doc.in_cell || doc.linking || doc.heading != 0 ||
+       doc.notes.rendering || doc.list != 0 || doc.headings.transforming {
+        fail Unsupported { at, reason: "location query scope" }
+    }
+    let value = if id == "query" {
+        let before = if in_body { doc.refs.before } else { doc.headings.count }
+        c.query_elements(mut doc, ctx, before, at)?
+    } else {
+        let read = PlaceRead {}
+        if id == "here" {
+            c.empty_args()?
+            read.anchor = if in_body { doc.refs.anchor } else { doc.place_anchor() }
+        } else {
+            let args = c.args(ctx, 0)?
+            if !ctx.checking {
+                let .Label(key) = single(args, at)?.to_owned() else { fail Unsupported { at, reason: "location label" } }
+                read.target = doc.refs.target(key, at)? + 1
+            }
+        }
+        c.require('.')?
+        read.exact = c.keyword("position")?
+        if !read.exact && !c.keyword("page")? { fail Unsupported { at, reason: "location read" } }
+        c.empty_args()?
+        if ctx.checking { Value.None } else { doc.refs.read_place(read, at)? }
+    }
+    if value is .Tuple(fields) && c.has_field() {
+        c.pos += 1
+        let name = c.binding()?
+        let .Some(v) = lookup(fields, name) else { fail Unsupported { at, reason: "position field" } }
+        value = v.to_owned()
+    }
+    if block { c.close_code()? }
+    if ctx.checking { return }
+    if in_body { ctx.emit(mut doc, move value, style, at)? }
+    else { ctx.emit_query(mut doc, move value, style, at)? }
+}

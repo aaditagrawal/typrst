@@ -1,0 +1,368 @@
+namespace typrst
+
+// Typst stores process colors as single-precision components. Rounding
+// them to bytes before a transformation changes chained operations.
+@derive(Copy, Eq)
+enum ColorSpace { Rgb, Luma, Linear, Hsl, Hsv, Cmyk, Oklab, Oklch }
+
+@derive(Copy)
+struct Color {
+    space: ColorSpace
+    // A nonlinear conversion guarantees rounded byte channels only.
+    converted: bool = false
+    x: f32
+    y: f32 = 0.0f32
+    z: f32 = 0.0f32
+    key: f32 = 0.0f32
+    alpha: f32 = 1.0f32
+}
+
+fn ColorSpace.constructor(space: ColorSpace) -> str {
+    match space {
+        .Rgb => "rgb", .Luma => "luma", .Cmyk => "cmyk", .Oklab => "oklab",
+        .Oklch => "oklch", .Hsl => "color.hsl", .Hsv => "color.hsv", .Linear => "color.linear-rgb",
+    }
+}
+
+fn color_function(name: str) -> bool {
+    name == "rgb" || name == "luma" || name == "cmyk" || name == "oklab" || name == "oklch" ||
+    name == "color.hsl" || name == "color.hsv" || name == "color.linear-rgb"
+}
+
+fn color_space(name: str) -> Option<ColorSpace> {
+    match name {
+        "rgb" => .Some(.Rgb), "luma" => .Some(.Luma), "cmyk" => .Some(.Cmyk),
+        "oklab" => .Some(.Oklab), "oklch" => .Some(.Oklch),
+        "linear-rgb" => .Some(.Linear), "hsl" => .Some(.Hsl), "hsv" => .Some(.Hsv),
+        _ => .None,
+    }
+}
+
+// Decode a generated palette into the same ordered array users can
+// spread into drawing calls. There is no allocation per color.
+fn palette_colors(bytes: [u8]) -> Value {
+    let items = Vec.with_capacity<Arg>(bytes.len() / 3)
+    for i in 0..bytes.len()/3 {
+        let j = i * 3
+        let c = Color {
+            space: .Rgb, x: bytes[j].to_f32() / 255.0f32,
+            y: bytes[j + 1].to_f32() / 255.0f32, z: bytes[j + 2].to_f32() / 255.0f32,
+        }
+        items.push(Arg { key: "", val: .Color(c) })
+    }
+    .Tuple(items)
+}
+
+fn color_channel(v: Value, ratio_only: bool, at: u64) -> f32 fails { Unsupported } {
+    if v is .Measure(m) && m.kind == .Ratio && m.ratio >= 0.0 && m.ratio <= 1.0 {
+        return m.ratio.to_f32()
+    }
+    if ratio_only { fail Unsupported { at, reason: "expected a channel ratio" } }
+    v.natural(255, at)?.to_f32() / 255.0f32
+}
+
+fn hex_alpha(text: [u8], at: u64) -> f32 fails { Unsupported } {
+    let level: u32 = 0
+    for b in text {
+        let lower = b | 32
+        let digit = if b >= '0' && b <= '9' { b - 48 }
+                    else if lower >= 'a' && lower <= 'f' { lower - 87 }
+                    else { fail Unsupported { at, reason: "invalid hex opacity" } }
+        level = level * 16 + digit.to_u32()
+    }
+    if text.len() == 1 { level *= 17 }
+    level.to_f32() / 255.0f32
+}
+
+fn color_hue(v: Value, at: u64) -> f32 fails { Unsupported } {
+    let .Number { n, unit } = v else { fail Unsupported { at, reason: "expected a hue angle" } }
+    if unit != "rad" { fail Unsupported { at, reason: "expected a hue angle" } }
+    let hue = (n / DEGREE).to_f32()
+    if hue.abs() > 36000.0f32 { fail Unsupported { at, reason: "large hue" } }
+    hue
+}
+
+fn positive_hue(hue: f32) -> f32 {
+    hue - (hue / 360.0f32).floor() * 360.0f32
+}
+
+// The reference takes a signed f32 angle before wrapping in f64.
+// Rounding it in the positive interval first can change the last digit.
+fn hue_component(hue: f32) -> Value {
+    let turns = ((hue + 180.0f32) / 360.0f32 - 1.0f32).ceil()
+    let degrees = (hue - turns * 360.0f32).to_f64()
+    let angle = if degrees < 0.0 { degrees + 360.0 } else { degrees }
+    .Number { n: angle * DEGREE, unit: "rad" }
+}
+
+fn make_color(name: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    if name == "mix" { return mix_colors(.None, args, at)? }
+    if name == "spot" { return spot_colorant(args, at)? }
+    let .Some(space) = color_space(name) else { fail Unsupported { at, reason: "color space or method" } }
+    for arg in args {
+        if !arg.key.is_empty() { fail Unsupported { at, reason: "expected positional color components" } }
+    }
+    if space == .Rgb && args.len() == 1 && args[0].val is .Spot(ink) { return .Color(ink.preview(at)?) }
+    if args.len() == 1 && args[0].val is .Color(c) {
+        if c.space == space { return .Color(c) }
+        if space == .Cmyk { return .Color(c.to_cmyk(at)?) }
+        if c.space == .Cmyk && space == .Rgb { return .Color(c.preview_ink()) }
+        if space == .Oklab { return .Color(c.to_oklab(at)?) }
+        if space == .Rgb && c.space != .Linear { return .Color(c.srgb(at)?) }
+        fail Unsupported { at, reason: "color conversion" }
+    }
+    if space == .Rgb && args.len() == 1 && args[0].val is .Text(hex) {
+        let n = if hex.starts_with("#") { hex.len() - 1 } else { hex.len() }
+        let end = if n == 4 || n == 8 { hex.len() - n/4 } else { hex.len() }
+        let bytes: [u8] = hex
+        let alpha = if end == hex.len() { 1.0f32 } else { hex_alpha(bytes[end..], at)? }
+        let rgb = rgb_hex(hex[..end], at)?
+        return .Color(Color {
+            space, alpha, x: (rgb >> 16).to_f32() / 255.0f32, y: ((rgb >> 8) & 255).to_f32() / 255.0f32,
+            z: (rgb & 255).to_f32() / 255.0f32,
+        })
+    }
+    if space == .Luma && args.is_empty() { return .Color(Color { space, x: 1.0f32 }) }
+    if space == .Luma && (args.len() == 1 || args.len() == 2) {
+        let alpha = if args.len() == 2 { color_channel(args[1].val, true, at)? } else { 1.0f32 }
+        return .Color(Color { space, alpha, x: color_channel(args[0].val, false, at)? })
+    }
+    let cmyk = space == .Cmyk
+    if space == .Luma || (args.len() != 4 && (cmyk || args.len() != 3)) {
+        fail Unsupported { at, reason: "unsupported color channels" }
+    }
+    if space == .Oklab || space == .Oklch {
+        let x = color_channel(args[0].val, true, at)?
+        let y = oklab_axis(args[1].val, at)?
+        let z = if space == .Oklch { color_hue(args[2].val, at)? } else { oklab_axis(args[2].val, at)? }
+        let alpha = if args.len() == 4 { color_channel(args[3].val, true, at)? } else { 1.0f32 }
+        return .Color(Color { space, x, y, z, alpha })
+    }
+    let first = args[0].val
+    let x = if space == .Hsl || space == .Hsv {
+        color_hue(first, at)?
+    } else { color_channel(first, cmyk, at)? }
+    let y = color_channel(args[1].val, cmyk, at)?
+    let z = color_channel(args[2].val, cmyk, at)?
+    let key = if cmyk { color_channel(args[3].val, true, at)? } else { 0.0f32 }
+    let alpha = if !cmyk && args.len() == 4 { color_channel(args[3].val, false, at)? } else { 1.0f32 }
+    .Color(Color { space, x, y, z, key, alpha })
+}
+
+fn clipped_channel(value: f32) -> f32 {
+    if value < 0.0f32 { 0.0f32 } else if value > 1.0f32 { 1.0f32 } else { value }
+}
+
+fn srgb_transfer(v: f32) -> f32 {
+    if v <= 0.0031308f32 { return v * 12.92f32 }
+    let n = calc_exp(calc_log(v.to_f64(), CALC_E, false) / 2.4, false)
+    clipped_channel(1.055f32 * n.to_f32() - 0.055f32)
+}
+
+fn encode_srgb(v: f32, at: u64) -> f32 fails { Unsupported } {
+    let encoded = srgb_transfer(v)
+    // libm and the reference f32 transfer curve may differ by one ulp.
+    // Defer a channel too close to either side of an 8-bit boundary.
+    let channel = encoded * 255.0f32
+    if (channel - channel.floor() - 0.5f32).abs() < 0.0002f32 {
+        fail Unsupported { at, reason: "ambiguous linear RGB rounding" }
+    }
+    encoded
+}
+
+fn Color.srgb(c: Color, at: u64) -> Color fails { Unsupported } {
+    if c.space == .Rgb { return c }
+    if c.space == .Oklab { return c.oklab_to_rgb(at)? }
+    if c.space == .Oklch { return c.to_oklab(at)?.oklab_to_rgb(at)? }
+    if c.space == .Luma { return Color { space: .Rgb, alpha: c.alpha, x: c.x, y: c.x, z: c.x } }
+    if c.space == .Cmyk { fail Unsupported { at, reason: "process color in an unsupported paint" } }
+    if c.space == .Linear {
+        return Color { space: .Rgb, alpha: c.alpha, x: encode_srgb(c.x, at)?, y: encode_srgb(c.y, at)?, z: encode_srgb(c.z, at)? }
+    }
+
+    let chroma = if c.space == .Hsv { c.z * c.y }
+                 else { (1.0f32 - (2.0f32 * c.z - 1.0f32).abs()) * c.y }
+    let h = positive_hue(c.x) / 60.0f32
+    let part = h - (h * 0.5f32).floor() * 2.0f32
+    let mid = chroma * (1.0f32 - (part - 1.0f32).abs())
+    let m = if c.space == .Hsv { c.z - chroma } else { c.z - chroma * 0.5f32 }
+    let (r, g, b) = match h.to_u32() {
+        0 => (chroma, mid, 0.0f32), 1 => (mid, chroma, 0.0f32),
+        2 => (0.0f32, chroma, mid), 3 => (0.0f32, mid, chroma),
+        4 => (mid, 0.0f32, chroma), _ => (chroma, 0.0f32, mid),
+    }
+    Color { space: .Rgb, alpha: c.alpha, x: clipped_channel(r + m), y: clipped_channel(g + m), z: clipped_channel(b + m) }
+}
+
+// PDF colors and RGB equality round halfway values up. The hexadecimal
+// representation uses ties to even, e.g. 30% is 0x4d in PDF, 0x4c in hex.
+fn channel_byte(channel: f32, even: bool) -> u32 {
+    let scaled = channel * 255.0f32
+    let byte = scaled.to_u32()
+    let fraction = scaled - byte.to_f32()
+    if fraction > 0.5f32 || (fraction == 0.5f32 && (!even || byte & 1 != 0)) { byte + 1 }
+    else { byte }
+}
+
+fn Color.rgb_bits(c: Color, even: bool) -> u32 {
+    channel_byte(c.x, even) * 65536 + channel_byte(c.y, even) * 256 + channel_byte(c.z, even)
+}
+
+fn Color.paint(c: Color, at: u64) -> u32 fails { Unsupported } {
+    if c.alpha != 1.0f32 { fail Unsupported { at, reason: "transparency outside a shape fill" } }
+    if c.space == .Luma { return luma_color(channel_byte(c.x, false)) }
+    c.srgb(at)?.rgb_bits(false)
+}
+
+fn Color.shape_paint(c: Color, at: u64) -> (u32, u8) fails { Unsupported } {
+    let opaque = c
+    opaque.alpha = 1.0f32
+    (opaque.paint(at)?, channel_byte(c.alpha, false).to_u8())
+}
+
+fn Color.same_color(c: Color, other: Color) -> bool {
+    if c.space != other.space { return false }
+    if c.space == .Luma { return channel_byte(c.x, false) == channel_byte(other.x, false) }
+    if c.space == .Rgb {
+        return c.rgb_bits(false) == other.rgb_bits(false) &&
+               channel_byte(c.alpha, false) == channel_byte(other.alpha, false)
+    }
+    let x = if c.space == .Hsl || c.space == .Hsv { positive_hue(c.x) == positive_hue(other.x) }
+            else { c.x == other.x }
+    let z = if c.space == .Oklch { positive_hue(c.z) == positive_hue(other.z) } else { c.z == other.z }
+    x && c.y == other.y && z && c.key == other.key && c.alpha == other.alpha
+}
+
+fn Color.hex(c: Color, at: u64) -> str fails { Unsupported } {
+    let bits = if c.space == .Cmyk { cmyk_rgb(c.process_ink()) } else { c.srgb(at)?.rgb_bits(true) }
+    let integer = bits.to_i64()
+    let alpha = channel_byte(c.alpha, true)
+    let packed = integer + 0x1000000
+    if alpha != 255 { packed = packed * 256 + alpha.to_i64() }
+    let full = radix_text(packed, 16, at)?
+    "#${full[1..]}"
+}
+
+fn component_ratio(n: f32) -> Value {
+    .Measure(Measure { kind: .Ratio, ratio: n.to_f64() })
+}
+
+fn Color.components(c: Color, alpha: bool) -> Value {
+    let result = Vec.with_capacity<Arg>(4)
+    let first = if c.space == .Hsl || c.space == .Hsv {
+        hue_component(c.x)
+    } else { component_ratio(c.x) }
+    result.push(Arg { key: "", val: first })
+    if c.space == .Oklab || c.space == .Oklch {
+        result.push(Arg { key: "", val: .Float(c.y.to_f64()) })
+        let z = if c.space == .Oklch { hue_component(c.z) }
+                else { Value.Float(c.z.to_f64()) }
+        result.push(Arg { key: "", val: z })
+    } else if c.space != .Luma {
+        result.push(Arg { key: "", val: component_ratio(c.y) })
+        result.push(Arg { key: "", val: component_ratio(c.z) })
+    }
+    if c.space == .Cmyk { result.push(Arg { key: "", val: component_ratio(c.key) }) }
+    else if alpha { result.push(Arg { key: "", val: component_ratio(c.alpha) }) }
+    .Tuple(result)
+}
+
+fn Color.representation(c: Color, at: u64) -> str fails { Unsupported } {
+    if c.space == .Rgb { return "rgb(\"${c.hex(at)?}\")" }
+    if c.converted {
+        if c.space != .Oklab || near_rounding(c.x, 10000.0) || near_rounding(c.y, 1000.0) ||
+           near_rounding(c.z, 1000.0) {
+            fail Unsupported { at, reason: "ambiguous converted color representation" }
+        }
+    }
+    let .Tuple(items) = c.components(c.alpha != 1.0f32) else { fail Unsupported { at, reason: "expected color components" } }
+    let result = "${c.space.constructor()}("
+    for i in 0..items.len() {
+        if i != 0 { result = "${result}, " }
+        if items[i].val is .Float(n) {
+            let sign = if n.to_bits() >> 63 != 0 { "-" } else { "" }
+            let digits = numeric_text((n.abs() * 1000.0).round() / 1000.0, at)?
+            result = "${result}${sign}${digits}"
+        } else { result = "${result}${repr_value(items[i].val, 0, at)?}" }
+    }
+    "${result})"
+}
+
+fn adjust_channel(v: f32, amount: f32) -> f32 {
+    let scale = if amount < 0.0f32 { v } else { 1.0f32 - v }
+    clipped_channel(v + scale * amount)
+}
+
+fn Color.call(c: Color, name: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    if args.is_empty() {
+        if name == "space" { return .Name(c.space.constructor()) }
+        if name == "to-hex" { return .Text(c.hex(at)?) }
+    }
+    if c.converted { fail Unsupported { at, reason: "unrounded converted color" } }
+    if name == "mix" { return mix_colors(.Some(c), args, at)? }
+    if name == "components" && args.is_empty() { return c.components(true) }
+    if name == "components" && args.len() == 1 && args[0].key == "alpha" {
+        return c.components(args[0].val.boolean(at)?)
+    }
+    if name == "negate" && c.space == .Oklch && c.y > 0.0f32 && args.is_empty() {
+        let out = c
+        out.x = 1.0f32 - c.x
+        out.converted = true
+        out.z = positive_hue(c.z) + 180.0f32
+        return .Color(out)
+    }
+    if name == "negate" && (c.space == .Rgb || c.space == .Oklab) &&
+       (args.is_empty() || (args.len() == 1 && args[0].key == "space" &&
+        args[0].val is .Name(space) && (space == "oklab" || space == "auto"))) {
+        let lab = c.to_oklab(at)?
+        lab.x = 1.0f32 - lab.x
+        lab.y = -lab.y
+        lab.z = -lab.z
+        if c.space == .Rgb { return .Color(lab.srgb(at)?) }
+        return .Color(lab)
+    }
+    if name == "negate" && args.len() == 1 && args[0].key == "space" &&
+       args[0].val is .Name(space) && space == c.space.constructor() {
+        if c.space == .Cmyk {
+            return .Color(Color { space: .Cmyk, x: 1.0f32 - c.x, y: 1.0f32 - c.y, z: 1.0f32 - c.z, key: c.key })
+        }
+        if c.space == .Luma { return .Color(Color { space: .Luma, alpha: c.alpha, x: 1.0f32 - c.x }) }
+        if c.space == .Rgb || c.space == .Linear {
+            return .Color(Color { space: c.space, alpha: c.alpha, x: 1.0f32 - c.x, y: 1.0f32 - c.y, z: 1.0f32 - c.z })
+        }
+    }
+    let amount = single(args, at)?
+    let .Measure(m) = amount else { fail Unsupported { at, reason: "expected a color adjustment ratio" } }
+    if m.kind != .Ratio { fail Unsupported { at, reason: "expected a color adjustment ratio" } }
+    let factor = m.ratio.to_f32()
+    if c.space == .Cmyk {
+        let dark = name == "darken"
+        if !dark && name != "lighten" { fail Unsupported { at, reason: "CMYK transformation" } }
+        return .Color(Color {
+            space: .Cmyk, x: adjust_ink(c.x, factor, dark), y: adjust_ink(c.y, factor, dark),
+            z: adjust_ink(c.z, factor, dark), key: adjust_ink(c.key, factor, dark),
+        })
+    }
+    if name == "darken" || name == "desaturate" || name == "transparentize" { factor = -factor }
+    let out = c
+    if name == "opacify" || name == "transparentize" {
+        out.alpha = adjust_channel(c.alpha, factor)
+        return .Color(out)
+    }
+    if name == "lighten" || name == "darken" {
+        if c.space == .Hsl || c.space == .Hsv { out.z = adjust_channel(c.z, factor) }
+        else {
+            out.x = adjust_channel(c.x, factor)
+            if c.space != .Luma && c.space != .Oklab && c.space != .Oklch {
+                out.y = adjust_channel(c.y, factor)
+                out.z = adjust_channel(c.z, factor)
+            }
+        }
+        return .Color(out)
+    }
+    if (name == "saturate" || name == "desaturate") && (c.space == .Hsl || c.space == .Hsv) {
+        out.y = adjust_channel(c.y, factor)
+        return .Color(out)
+    }
+    fail Unsupported { at, reason: "unsupported color method" }
+}

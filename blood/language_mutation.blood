@@ -1,0 +1,228 @@
+namespace typrst
+
+@inline
+fn Cursor.file_scope(c: Cursor, ctx: Context) -> bool {
+    c.module_file || (c.owns_bindings && !c.bracketed && ctx.depth == 0)
+}
+
+// A collection edit starts with an ordinary identifier and a single
+// member. Keep the receiver in scope until all arguments and the RHS
+// have been evaluated and captured. Then move the vector out of its slot,
+// preserving its allocation for repeated pushes and indexed writes.
+struct CollectionEdit {
+    method: str
+    field: str = ""
+    args: Vec<Arg>
+    op: str = ""
+    rhs: Value = .None
+}
+
+fn Context.edit_collection(mut ctx: Context, name: str, floor: u64, move edit: CollectionEdit, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if ctx.checking { return .None }
+    ctx.check(at)?
+    let index = ctx.local_slot(name, floor, at)?
+    if edit.rhs is .Content(_) | .Tuple(_) {
+        let rhs = std.mem.replace(mut edit.rhs, Value.None)
+        edit.rhs = ctx.freeze_owned(move rhs, at)?
+    }
+    for i in 0..edit.args.len() {
+        if edit.args[i].val is .Content(_) | .Tuple(_) {
+            let arg = std.mem.replace(mut edit.args[i].val, Value.None)
+            edit.args[i].val = ctx.freeze_owned(move arg, at)?
+        }
+    }
+    let previous = std.mem.replace(mut ctx.bindings[index].val, Value.None)
+    let (rows, dict) = collection_rows(move previous, at)?
+    let result = apply_edit(mut rows, dict, move edit, at)?
+    ctx.bindings[index].val = if dict && rows.is_empty() { .EmptyDict } else { .Tuple(rows) }
+    result
+}
+
+// The empty key is reserved for array entries. A normal dictionary field
+// assignment can add a key, but .at(key) and compound updates require it.
+fn apply_edit(mut rows: Vec<Arg>, dict: bool, move edit: CollectionEdit, at: u64) -> Value
+    fails { Unsupported } {
+    let n = rows.len()
+    let method = edit.method
+    let remove = method == "pop" || method == "remove"
+    let insert = method == "push" || method == "insert"
+    let args = move edit.args
+    let value = if insert {
+        let arg = try { args.pop()? } catch {
+            std.NotFound { .. } => fail Unsupported { at, reason: "missing inserted value" }
+        }
+        if !arg.key.is_empty() { fail Unsupported { at, reason: "expected a positional value" } }
+        move arg.val
+    } else { move edit.rhs }
+    let key = ""
+    let pos = n
+    if method == "remove" { let _ = index_fallback("at", args, at)? }
+    else {
+        let count = if method == "at" || method == "insert" { 1u64 } else { 0u64 }
+        if args.len() != count || (count > 0 && !args[0].key.is_empty()) {
+            fail Unsupported { at, reason: "unexpected collection edit arguments" }
+        }
+    }
+    if dict {
+        if method == "field" { key = edit.field }
+        else if method == "insert" || method == "remove" || method == "at" {
+            key = args[0].val.literal(at)?.to_owned()
+        } else { fail Unsupported { at, reason: "invalid dictionary update" } }
+        if key.is_empty() { fail Unsupported { at, reason: "empty dictionary key" } }
+        for i in 0..n {
+            if rows[i].key == key { pos = i; break }
+        }
+    } else if method != "push" {
+        if method == "field" { fail Unsupported { at, reason: "field on an array" } }
+        let selector = if method == "pop" { "last" } else { method }
+        let i = item_index(selector, args, n, at)?
+        if i < 0 || i > n.to_i64() {
+            if !remove { fail Unsupported { at, reason: "array index out of bounds" } }
+        } else { pos = i.to_u64() }
+    }
+    if remove {
+        if pos == n && args.len() == 2 { return args[1].val.clone() }
+        let removed = try { rows.remove(pos)? } catch {
+            std.NotFound { .. } => fail Unsupported { at, reason: "missing collection entry" }
+        }
+        return move removed.val
+    }
+    let add = if dict { pos == n && (insert || (method == "field" && edit.op.is_empty())) }
+              else { insert }
+    if add {
+        if n >= 65536 { fail Unsupported { at, reason: "collection size limit" } }
+        value.check_depth(1, at)?
+        let entry = Arg { key, val: move value }
+        if pos == n { rows.push(move entry) }
+        else {
+            try { rows.insert(pos, move entry)? } catch {
+                std.NotFound { .. } => fail Unsupported { at, reason: "array insertion out of bounds" }
+            }
+        }
+    } else {
+        if pos == n { fail Unsupported { at, reason: "missing assignment target" } }
+        if !edit.op.is_empty() { value = apply_op(rows[pos].val, edit.op, value, at)? }
+        value.check_depth(1, at)?
+        rows[pos].val = move value
+    }
+    .None
+}
+
+// Mutating methods return none except pop and remove. A value from either
+// must be used as a complete initializer or displayed in the surrounding
+// markup, never silently discarded by a statement.
+fn Cursor.collection_call(mut c: Cursor, mut scope: Context, floor: u64, depth: u64, discard: bool)
+    -> Option<Value> needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let p = c
+    let at = p.pos
+    if !letter(p.peek()) && p.peek() != '_' { return .None }
+    let name = p.id()?
+    if !p.take('.') || name == "_" || reserved(name) { return .None }
+    let method = p.id()?
+    if method != "push" && method != "insert" && (discard || (method != "pop" && method != "remove")) {
+        return .None
+    }
+    if p.peek() != '(' && p.peek() != '[' { return .None }
+    if !scope.checking && lookup(scope.bindings, name) is .Some(receiver) && receiver is .Module(_) {
+        return .None
+    }
+    let args = p.call_args(scope, depth)?
+    c.pos = p.pos
+    .Some(scope.edit_collection(name, floor, CollectionEdit { method, args }, at)?)
+}
+
+// Index assignment is recognized only for simple keys and indices. This
+// probe neither executes an expression twice nor scans nested calls.
+fn Cursor.simple_index(mut p: Cursor) -> bool fails { Unsupported } {
+    if !p.take('(') { return false }
+    p.trivia()?
+    if p.take(')') { return true }
+    if p.peek() == '"' { let _ = p.string()? }
+    else if letter(p.peek()) || p.peek() == '_' { let _ = p.id()? }
+    else {
+        let _ = p.take('-')
+        if !digit(p.peek()) { return false }
+        while digit(p.peek()) { p.pos += 1 }
+    }
+    p.trivia()?
+    p.take(')')
+}
+
+fn Cursor.member_assignment(mut c: Cursor, mut scope: Context, floor: u64, depth: u64)
+    -> bool needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let at = c.pos
+    let p = c
+    if !letter(p.peek()) && p.peek() != '_' { return false }
+    let name = p.id()?
+    if !p.take('.') || name == "_" || reserved(name) { return false }
+    let field = p.id()?
+    if field == "_" || reserved(field) { return false }
+    let actual = p
+    let called = p.peek() == '('
+    if called && ((field != "at" && field != "first" && field != "last") || !p.simple_index()?) {
+        return false
+    }
+    let .Some(op) = p.assignment_op()? else { return false }
+    let method = if called { field.clone() } else { "field" }
+    let args = if called { actual.args(scope, depth)? } else { Vec.new<Arg>() }
+    c.pos = p.pos
+    c.inline_trivia()?
+    let rhs = c.expr(scope, depth + 1)?
+    let _ = scope.edit_collection(name, floor, CollectionEdit { method, field, args, op, rhs }, at)?
+    true
+}
+
+
+// A loop whose only effect is appending to an initially empty array is
+// a map, provided each input is independent of the growing result. Use
+// the normal callback evaluator, including its lexical captures and type
+// checks. A one-item tuple append has the same effect as push.
+fn LoopSpec.push_map(mut spec: LoopSpec, mut scope: Context, floor: u64, depth: u64, at: u64) -> bool
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if spec.pattern is .Some(_) || spec.first == "_" ||
+       (spec.rows.is_empty() && !(spec.seq is .Range(_))) ||
+       (!spec.rows.is_empty() && !spec.rows[0].key.is_empty()) { return false }
+    let p = Cursor { src: spec.body, multiline_fields: true }
+    p.require('{')?
+    p.trivia()?
+    if !letter(p.peek()) && p.peek() != '_' { return false }
+    let target = p.id()?
+    if target == spec.first { return false }
+    let tuple = !p.take('.')
+    if tuple {
+        let .Some(op) = p.assignment_op()? else { return false }
+        if op != "+" { return false }
+        p.inline_trivia()?
+    } else if !p.keyword("push")? { return false }
+    if !p.take('(') { return false }
+    p.trivia()?
+    let start = p.pos
+    let check = scope.child(true, at)?
+    let _ = try { p.expr(check, depth + 1)? } catch { Unsupported { .. } => return false }
+    let body = p.string_from(start)?
+    p.trivia()?
+    if p.take(',') { p.trivia()? }
+    else if tuple { return false }
+    if !p.take(')') || body.contains(target) { return false }
+    p.trivia()?
+    if p.take(';') { p.trivia()? }
+    if !p.take('}') { return false }
+    let index = scope.local_slot(target, floor, at)?
+    if !(scope.bindings[index].val is .Tuple(xs) && xs.is_empty()) { return false }
+
+    scope.expand(spec.body.len() * spec.count, at)?
+    let params = Vec.with_capacity<Parameter>(1)
+    params.push(Parameter { key: spec.first.clone() })
+    let captures = scope.capture(body, at)?
+    let callback = Value.Function {
+        params, body, captures, origin: std.Box.new(FunctionOrigin { path: scope.path.clone(), name: "" })
+    }
+    let args = Vec.with_capacity<Arg>(1)
+    args.push(Arg { key: "", val: move callback })
+    let seq = if spec.rows.is_empty() { std.mem.replace(mut spec.seq, Value.None) }
+              else { Value.Tuple(std.mem.replace(mut spec.rows, Vec.new<Arg>())) }
+    let mapped = transform(seq, "map", args, scope, depth + 1, at)?
+    scope.bindings[index].val = move mapped
+    true
+}

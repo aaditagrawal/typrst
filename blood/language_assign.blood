@@ -1,0 +1,370 @@
+namespace typrst
+
+// Mutation is confined to the current block and its own function parameters.
+// The floor excludes captures and outer scopes. The cursor only
+// advances after a complete assignment prefix.
+fn Cursor.assignment_prefix(mut c: Cursor) -> Option<(str, str)> fails { Unsupported } {
+    if !c.id_start() { return .None }
+    let probe = c
+    let key = probe.id()?
+    if key == "_" || reserved(key) { return .None }
+    let .Some(op) = probe.assignment_op()? else { return .None }
+    c.pos = probe.pos
+    .Some((key, op))
+}
+
+fn Cursor.assignment_op(mut probe: Cursor) -> Option<str> fails { Unsupported } {
+    probe.inline_trivia()?
+    let op = match probe.peek() {
+        '+' => "+", '-' => "-", '*' => "*", '/' => "/", _ => "",
+    }
+    if !op.is_empty() { probe.pos += 1 }
+    if !probe.take('=') || probe.peek() == '=' || probe.peek() == '>' { return .None }
+    .Some(op)
+}
+
+fn Context.local_slot(scope: Context, name: str, floor: u64, at: u64) -> u64 fails { Unsupported } {
+    let index = scope.bindings.len()
+    while index > floor {
+        index -= 1
+        if scope.bindings[index].key == name { return index }
+    }
+    fail Unsupported { at, reason: "assignment outside a local block" }
+}
+
+// A tuple on the left can also start a normal expression. Only commit
+// after seeing the assignment token, and bind the entire RHS before
+// changing any slot so a swap uses both original values.
+fn Cursor.pattern_assignment(mut c: Cursor, mut scope: Context, floor: u64, depth: u64) -> bool
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let at = c.pos
+    let probe = c
+    probe.pos += 1
+    let p = try { probe.pattern(at)? } catch { Unsupported { .. } => return false }
+    probe.inline_trivia()?
+    if !probe.take('=') || probe.peek() == '=' || probe.peek() == '>' { return false }
+    c.pos = probe.pos
+    c.inline_trivia()?
+    let value = c.expr(scope, depth + 1)?
+    if !scope.checking {
+        value.check_depth(0, at)?
+        let local = scope.child(false, at)?
+        local.bind_pattern(p, value, at)?
+        for arg in move local.bindings {
+            let index = scope.local_slot(arg.key, floor, at)?
+            scope.bindings[index].val = move arg.val
+        }
+    }
+    c.statement_gap()?
+    true
+}
+
+fn Cursor.assignment(mut c: Cursor, mut scope: Context, floor: u64, depth: u64) -> bool
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if c.peek() == '(' { return c.pattern_assignment(mut scope, floor, depth)? }
+    if !c.write_variable(mut scope, floor, depth)? &&
+       c.collection_call(mut scope, floor, depth, true)? is .None { return false }
+    c.statement_gap()?
+    true
+}
+
+fn Cursor.write_variable(mut c: Cursor, mut scope: Context, floor: u64, depth: u64) -> bool
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let at = c.pos
+    let .Some((name, op)) = c.assignment_prefix()? else {
+        return c.member_assignment(mut scope, floor, depth)?
+    }
+    c.inline_trivia()?
+    let rhs = c.expr(scope, depth + 1)?
+    if !scope.checking {
+        let value = scope.freeze_owned(move rhs, at)?
+        let index = scope.local_slot(name, floor, at)?
+        if op == "+" && structural_sum(scope.bindings[index].val, value) {
+            let old = std.mem.replace(mut scope.bindings[index].val, Value.None)
+            // The existing entries have already passed the depth check.
+            // Appending a tuple preserves the depth of both operands.
+            let flat = old is .Tuple(_) | .Range(_) | .EmptyDict
+            if flat { value.check_depth(0, at)? }
+            value = concatenate(move old, move value, at)?
+            if !flat { value.check_depth(0, at)? }
+        } else {
+            if !op.is_empty() { value = apply_op(scope.bindings[index].val, op, value, at)? }
+            value.check_depth(0, at)?
+        }
+        scope.bindings[index].val = move value
+    }
+    true
+}
+
+fn Cursor.statement_gap(mut c: Cursor) fails { Unsupported } {
+    c.inline_trivia()?
+    if c.peek() != '}' && !newline(c.peek()) && !c.take(';') {
+        fail Unsupported { at: c.pos, reason: "expected a statement separator" }
+    }
+    c.trivia()?
+}
+
+fn Cursor.assignment_head(c: Cursor) -> bool fails { Unsupported } {
+    let p = c
+    if p.take('(') {
+        let _ = try { p.pattern(c.pos)? } catch { Unsupported { .. } => return false }
+        p.inline_trivia()?
+        return p.take('=') && p.peek() != '=' && p.peek() != '>'
+    }
+    if !p.id_start() { return false }
+    let key = p.id()?
+    if key == "_" || reserved(key) { return false }
+    if !p.take('.') { return p.assignment_op()? is .Some(_) }
+    let field = p.id()?
+    if (field == "push" || field == "insert") && (p.peek() == '(' || p.peek() == '[') {
+        return true
+    }
+    if p.peek() == '(' && !p.simple_index()? { return false }
+    p.assignment_op()? is .Some(_)
+}
+
+fn Cursor.starts_write(c: Cursor) -> bool fails { Unsupported } {
+    if c.peek() == 'w' {
+        let p = c
+        if p.keyword("while")? { return true }
+    }
+    c.assignment_head()? || c.assignment_block("if")? || c.assignment_block("for")?
+}
+
+// Value-producing branches and loops still belong to the expression
+// evaluator. Only select the mutation grammar when the first statement
+// after any local declarations is a write. This check never executes calls.
+fn Cursor.assignment_block(c: Cursor, keyword: str) -> bool fails { Unsupported } {
+    if c.peek() != 'i' && c.peek() != 'f' { return false }
+    let p = c
+    if !p.keyword(keyword)? { return false }
+    let levels: u64 = 0
+    while p.pos < p.src.len() {
+        if p.take('{') {
+            p.trivia()?
+            let first = p.pos
+            if !p.skip_assignment_locals(false)? { return false }
+            // A branch-local temporary can be mutated before returning
+            // its result. That branch belongs to the value grammar.
+            if keyword == "if" && p.pos > first && p.assignment_head()? {
+                let tail = p
+                if tail.skip_assignment_locals(true)? && tail.keyword("return")? { return false }
+            }
+            if p.keyword("if")? || p.keyword("for")? || p.keyword("while")? {
+                levels += 1
+                if levels > 24 { return false }
+                continue
+            }
+            // A guard before the first write can be a plain value
+            // loop too. Select this grammar only when a write follows.
+            if keyword == "for" && levels == 1 && (p.keyword("continue")? || p.keyword("break")?) {
+                p.trivia()?
+                if p.take(';') { p.trivia()? }
+                if !p.take('}') { return false }
+                p.trivia()?
+                if p.take(';') { p.trivia()? }
+                if !p.skip_assignment_locals(false)? { return false }
+            }
+            return p.assignment_head()?
+        }
+        if p.peek() == '[' || p.peek() == '}' || newline(p.peek()) { return false }
+        if p.is_comment() { p.comment()? }
+        else if p.peek() == '"' { let _ = p.string()? }
+        else { p.pos += 1 }
+    }
+    false
+}
+
+// Look past simple declarations to identify a write without speculatively
+// executing a RHS. The normal parser checks the full declarations later.
+fn Cursor.skip_assignment_locals(mut p: Cursor, writes: bool) -> bool fails { Unsupported } {
+    while p.local_start()? || (writes && p.assignment_head()?) {
+        let parens: u64 = 0
+        while p.pos < p.src.len() {
+            if parens == 0 && (p.peek() == ';' || newline(p.peek())) {
+                p.pos += 1
+                p.trivia()?
+                break
+            }
+            if p.is_comment() { p.comment()? }
+            else if p.peek() == '"' { let _ = p.string()? }
+            else if p.take('(') { parens += 1 }
+            else if p.take(')') {
+                if parens == 0 { return false }
+                parens -= 1
+            } else if p.peek() == '{' || p.peek() == '}' || p.peek() == '[' || p.peek() == ']' {
+                return false
+            } else { p.pos += 1 }
+        }
+    }
+    true
+}
+
+// A returned value must survive unwinding every intervening loop and
+// write scope. Only the uncommon return case owns a payload.
+enum EditFlow { Next, Stop, Skip, NoEdit, Returned(std.Box<Value>) }
+
+fn EditFlow.changed(flow: EditFlow, at: u64) -> bool fails { Unsupported } {
+    match flow {
+        .Next => true,
+        .NoEdit => false,
+        _ => fail Unsupported { at, reason: "unexpected control flow in a write block" },
+    }
+}
+
+// Parse inactive branches too, without evaluating expressions or
+// changing the caller's scope.
+fn Cursor.assign_branches(mut c: Cursor, mut scope: Context, floor: u64, depth: u64,
+                          in_loop: bool, markup: bool)
+    -> EditFlow needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let check = scope.child(true, c.pos)?
+    let has_test = c.keyword("if")?
+    let taken = false
+    let result = EditFlow.Next
+    loop {
+        c.inline_trivia()?
+        let run = !scope.checking && !taken
+        if has_test {
+            if run {
+                let condition = c.expr(scope, depth + 1)?
+                run = condition.boolean(c.pos)?
+            } else { let _ = c.expr(check, depth + 1)? }
+            c.block_start()?
+        }
+        if run {
+            let flow = c.assignment_body(mut scope, floor, depth + 1, in_loop)?
+            if flow is .Returned(_) { result = move flow }
+            else if !(flow is .Next) { return move flow }
+        } else { let _ = c.assignment_body(mut check, 0, depth + 1, in_loop)? }
+        if !has_test { break }
+        if run { taken = true }
+        let end = c.pos
+        if c.multiline_fields { c.trivia()? } else { c.inline_trivia()? }
+        if !c.keyword("else")? { c.pos = end; break }
+        c.inline_trivia()?
+        has_test = c.keyword("if")?
+    }
+    if !markup { c.statement_gap()? }
+    move result
+}
+
+fn Cursor.local_edit(mut c: Cursor, mut scope: Context, floor: u64, depth: u64, at: u64)
+    -> EditFlow needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if c.assignment(mut scope, floor, depth)? { return .Next }
+    if c.assignment_block("if")? { return c.assign_branches(mut scope, floor, depth, false, false)? }
+    if c.assignment_block("for")? {
+        let _ = c.keyword("for")?
+        let flow = c.assignment_loop(mut scope, floor, depth, at)?
+        c.statement_gap()?
+        return move flow
+    }
+    .NoEdit
+}
+
+fn Cursor.local_statements(mut c: Cursor, mut scope: Context, floor: u64, declared: bool,
+                           depth: u64, at: u64) -> Option<std.Box<Value>>
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if declared { c.local_bindings_from(mut scope, floor, at)? }
+    loop {
+        match c.local_edit(mut scope, floor, depth, at)? {
+            .Returned(value) => return .Some(move value),
+            .Next => {
+                if c.local_start()? { c.local_bindings_from(mut scope, floor, at)? }
+            },
+            .NoEdit => return .None,
+            _ => fail Unsupported { at, reason: "loop control outside loop" },
+        }
+    }
+}
+
+// LoopSpec owns an immutable snapshot of the iterable. Each iteration
+// appends its bindings to the same frame, then drops just those names.
+fn Cursor.assignment_loop(mut c: Cursor, mut scope: Context, floor: u64, depth: u64, at: u64)
+    -> EditFlow needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let spec = c.loop_body(scope, depth, at, true, false)?
+    if spec.count >= 8 && depth < 20 && spec.push_map(mut scope, floor, depth, at)? { return .Next }
+    let mark = scope.bindings.len()
+    for i in 0..spec.count {
+        scope.expand(spec.body.len(), at)?
+        spec.bind_item(mut scope, i, at)?
+        let body = Cursor { src: spec.body, multiline_fields: true }
+        let flow = body.assignment_body(mut scope, floor, depth + 1, true)?
+        scope.bindings.truncate(mark)
+        if flow is .Stop { break }
+        if flow is .Returned(_) { return move flow }
+    }
+    .Next
+}
+
+// The complete loop is parsed against a check frame before it starts.
+// At execution, a selected break or continue can therefore discard the
+// remaining source for this iteration. A nested loop consumes its own.
+fn Cursor.assignment_body(mut c: Cursor, mut scope: Context, floor: u64, depth: u64, in_loop: bool)
+    -> EditFlow needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if depth > 32 { fail Unsupported { at: c.pos, reason: "assignment nesting" } }
+    let mark = scope.bindings.len()
+    let at = c.pos
+    c.require('{')?
+    c.trivia()?
+    let flow: EditFlow = .Next
+    while c.peek() != '}' {
+        if c.local_start()? {
+            c.local_bindings_from(mut scope, floor, at)?
+            continue
+        }
+        if c.peek() == 'w' && c.keyword("while")? {
+            let result = c.while_loop(mut scope, floor, depth + 1, at)?
+            if !(result is .None) { fail Unsupported { at, reason: "while result in a write block" } }
+            c.statement_gap()?
+            continue
+        }
+        if in_loop {
+            let probe = c
+            if probe.keyword("if")? {
+                flow = c.assign_branches(mut scope, floor, depth, true, false)?
+                if !(flow is .Next) { break }
+                continue
+            }
+            let stop = c.keyword("break")?
+            if stop || c.keyword("continue")? {
+                c.close_code()?
+                flow = if stop { .Stop } else { .Skip }
+                break
+            }
+        }
+        if scope.checking && c.style_declaration()? {
+            let _ = c.template_value(scope, depth + 1, c.pos)?
+            scope.bindings.truncate(mark)
+            return .Next
+        }
+        if c.peek() == 'r' && c.keyword("return")? {
+            let saved = c.frame
+            let result = c.tail_return(scope, depth + 1)?
+            c.frame = saved
+            if !scope.checking {
+                let closed = scope.freeze_owned(move result, at)?
+                flow = .Returned(std.Box.new(move closed))
+            }
+            scope.bindings.truncate(mark)
+            return move flow
+        }
+        flow = c.local_edit(mut scope, floor, depth, at)?
+        if flow is .Returned(_) { break }
+        if flow is .NoEdit {
+            flow = .Next
+            // An assignment branch can contain an assertion or an unused
+            // arm can return a value. Never discard a live result.
+            let pos = c.pos
+            let value = c.value_expr(scope, depth + 1, false)?
+            if !scope.checking && !(value is .None) {
+                fail Unsupported { at: pos, reason: "value in an assignment branch" }
+            }
+            c.statement_gap()?
+        }
+    }
+    if flow is .Next { c.require('}')? }
+    if flow is .Returned(_) && !c.take('}') { c.return_suffix(scope, depth, at)? }
+    // Discard branch-local names, preserving writes to outer block slots.
+    scope.bindings.truncate(mark)
+    move flow
+}

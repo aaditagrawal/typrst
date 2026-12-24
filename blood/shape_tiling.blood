@@ -1,0 +1,331 @@
+namespace typrst
+
+// A cell is laid out in a fresh region at construction, independently
+// of the style and dimensions at each later use of the paint.
+struct ShapeTile {
+    marks: Vec<Rectangle>
+    step: Vertex
+    offset: Vertex
+    parent: bool
+    profiles: u8
+    self_relative: bool
+    // Only the construction recipe retains the original gradient.
+    // On placement its single ramp moves into the page paint table.
+    inner: Vec<ColorRamp>
+}
+
+fn tile_axis(value: Value, size: f64, offset: bool, at: u64) -> f64 fails { Unsupported } {
+    if value is .Measure(m) && m.em == 0.0 && (offset || m.kind == .Length) {
+        let n = m.resolve(size, 0.0, at)?
+        if n.abs() <= 10000.0 { return n }
+    }
+    fail Unsupported { at, reason: "unsupported tiling dimension" }
+}
+
+fn tile_axes(value: Value, step: Vertex, offset: bool, at: u64) -> Vertex fails { Unsupported } {
+    if value is .Tuple(t) && t.len() == 2 && t[0].key == "" && t[1].key == "" {
+        return Vertex {
+            x: tile_axis(t[0].val, step.x, offset, at)?,
+            y: tile_axis(t[1].val, step.y, offset, at)?,
+        }
+    }
+    fail Unsupported { at, reason: "expected a pair of tiling lengths" }
+}
+
+// Limit the drawing to a static, self-contained path, optionally moved
+// and transformed. No nested patterns, annotations or external resources.
+fn single_mark(value: Value, level: u8) -> bool {
+    let .FigureBody { kind, args, .. } = value else { return false }
+    if closed_shape(kind) || kind == "line" {
+        for field in args {
+            if field.key == "" || field.val is .RampStroke { .. } | .Tiling(_) { return false }
+        }
+        return true
+    }
+    let placed = kind == "place" && level == 0
+    if !placed && (!transform_name(kind) || level >= 2) { return false }
+    let found = false
+    for field in args {
+        if field.key == "" && field.val is .FigureBody { .. } {
+            if found || !single_mark(field.val, if placed { 1 } else { 2 }) { return false }
+            found = true
+        } else if placed && field.key != "dx" && field.key != "dy" { return false }
+    }
+    found
+}
+
+// A statement block starting with place(...) is normally retained as
+// a scoped template. Replay only its already validated direct calls,
+// preserving shadowing and the directory of the source that defined it.
+fn Context.tile_body(ctx: Context, value: Value, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if value is .Bound { body, bindings, path, code: true, show_bit: 0, .. } {
+        let c = Cursor { src: body }
+        let scope = ctx.child(false, at)?
+        scope.path = path.clone()
+        scope.bindings = bindings.clone()
+        let parts = Vec.new<Arg>()
+        c.trivia()?
+        while c.pos < c.src.len() {
+            let item: Value = .None
+            if parts.len() >= 16 || !letter(c.peek()) || !c.figure_argument(scope, "", 0, mut item, at)? {
+                fail Unsupported { at, reason: "unsupported tiling statement" }
+            }
+            parts.push(Arg { key: "", val: move item })
+            c.trivia()?
+            let _ = c.take(';')
+            c.trivia()?
+        }
+        return .Joined(move parts)
+    }
+    ctx.direct_element(value.clone(), at)?
+}
+
+fn tiling_value(args: Vec<Arg>, ctx: Context, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let size = Vertex {}
+    let step = Vertex {}
+    let offset = Vertex {}
+    let parent = false
+    let self_relative = false
+    let body = args.len()
+    for i in 0..args.len() {
+        let field = args[i]
+        match field.key {
+            "size" => { size = tile_axes(field.val, size, false, at)? },
+            "spacing" => { step = tile_axes(field.val, size, false, at)? },
+            "offset" => (),
+            "relative" => {
+                if field.val is .Text(s) && (s == "self" || s == "parent") {
+                    parent = s == "parent"
+                    self_relative = s == "self"
+                }
+                else if !(field.val is .Name(s) && s == "auto") {
+                    fail Unsupported { at, reason: "unsupported tiling anchor" }
+                }
+            },
+            "" if body == args.len() => { body = i },
+            _ => fail Unsupported { at, reason: "unsupported tiling option" },
+        }
+    }
+    if body == args.len() || size.x < 0.5 || size.y < 0.5 || step.x < 0.0 || step.y < 0.0 {
+        fail Unsupported { at, reason: "expected a positive explicit tiling size" }
+    }
+    step.x += size.x
+    step.y += size.y
+    if lookup(args, "offset") is .Some(v) { offset = tile_axes(v, step, true, at)? }
+    let subject = ctx.tile_body(args[body].val, at)?
+    let count: u64 = 1
+    if subject is .Joined(parts) {
+        if parts.is_empty() || parts.len() > 16 { fail Unsupported { at, reason: "tiling mark limit" } }
+        for part in parts {
+            if !(part.val is .FigureBody { kind, .. } && kind == "place") || !single_mark(part.val, 0) {
+                fail Unsupported { at, reason: "expected placed shapes in a tiling" }
+            }
+        }
+        count = parts.len()
+    } else if !single_mark(subject, 0) { fail Unsupported { at, reason: "unsupported tiling body" } }
+    let inner = ctx.child(false, at)?
+    let d = Document.new(0)
+    d.paper = Paper { width: size.x, height: size.y, left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 }
+    let style = d.cfg.text
+    inner.emit(mut d, move subject, style, at)?
+    if d.lines.len() != count || d.frames.len() != count || !d.runs.is_empty() || !d.floats.is_empty() ||
+       ((count > 1 || !d.placements.is_empty()) && d.placements.len() != count) {
+        fail Unsupported { at, reason: "complex tiling geometry" }
+    }
+    let marks = Vec.with_capacity<Rectangle>(count)
+    let profiles: u8 = 0
+    for i in 0..count {
+        if d.frames[i].rectangles.len() != 1 || d.lines[i].frame != i + 1 {
+            fail Unsupported { at, reason: "expected one path per tiling element" }
+        }
+        let mark = d.frames[i].rectangles[0]
+        if !d.placements.is_empty() { mark.y += d.placements[i].dy }
+        if mark.gradient != 0 && (count != 1 || d.ramps.len() != 1 || d.ramps[0].area.stroke ||
+                                  d.ramps[0].tile is .Some(_) || mark.gradient != 1) {
+            fail Unsupported { at, reason: "mixed or stroked tiling gradient" }
+        }
+        if mark.process_fill || mark.process_stroke || mark.alpha != 255 || mark.side != 0 || mark.line_paint != 0 ||
+           !(mark.contour is .Rect | .Oval | .Segment | .Transformed(_)) {
+            fail Unsupported { at, reason: "unsupported tiling paint" }
+        }
+        if mark.gradient != 0 { profiles |= 2 }
+        else if mark.fill is .Some(color) { profiles |= color_profile_bit(color) }
+        if mark.stroke > 0.0 { profiles |= color_profile_bit(mark.color) }
+        marks.push(mark)
+    }
+    let layers = std.mem.replace(mut d.ramps, Vec.new<ColorRamp>())
+    .Tiling(std.Box.new(ShapeTile {
+        marks: move marks, step, offset, parent, profiles, self_relative, inner: move layers,
+    }))
+}
+
+fn Document.add_tile(mut doc: Document, ink: ShapeTile, area: RampArea, at: u64)
+    -> u16 fails { Unsupported } {
+    if (doc.in_cell && !doc.cell_graphics()) || doc.page.in_margin || doc.ramps.len() >= 1024 || area.stroke ||
+       area.width < 0.01 || area.height < 0.01 || area.width > 100000.0 || area.height > 100000.0 ||
+       (area.width / ink.step.x + 2.0) * (area.height / ink.step.y + 2.0) > 65536.0 {
+        fail Unsupported { at, reason: "tiling placement limit" }
+    }
+    let tile = ink.clone()
+    let ramp = if (try tile.inner.pop()) is .Ok(g) { move g }
+               else { ColorRamp { axis: [0.0; 6], stops: Vec.new() } }
+    doc.ramp_stops += ramp.stops.len().to_u32()
+    if doc.ramp_stops > 65536 { fail Unsupported { at, reason: "tiling gradient output limit" } }
+    ramp.area = area
+    ramp.tile = .Some(std.Box.new(move tile))
+    doc.ramps.push(move ramp)
+    doc.ramps.len().to_u16()
+}
+
+fn Rectangle.mark_matrix(r: Rectangle, mut out: std.bytes.Bytes) {
+    if r.contour is .Transformed(m) { m.emit(mut out, r.x, r.y, false) }
+    else {
+        out.push_str("1 0 0 1 ")
+        shape_point(mut out, r.x, r.y, "")
+    }
+}
+
+fn Rectangle.mark_path(r: Rectangle, mut out: std.bytes.Bytes, svg: bool) {
+    if r.contour is .Rect || (r.contour is .Transformed(m) && !m.oval && !m.segment) {
+        if svg {
+            out.push_str("M0 0H")
+            pdf_precise(mut out, r.width)
+            out.push_byte('V')
+            pdf_precise(mut out, r.height)
+            out.push_str("H0Z")
+        } else {
+            out.push_str("0 0 ")
+            shape_point(mut out, r.width, r.height, " re ")
+        }
+    } else { r.path(mut out, 0.0, 0.0, svg) }
+}
+
+fn Pdf.tile_pattern(mut p: Pdf, ink: ColorRamp, pos: PatternPosition, profiles: u64, function: u64) {
+    let .Some(t) = ink.tile else { return }
+    let tile = t.view()
+    let body = std.bytes.Bytes.with_capacity(384)
+    for r in tile.marks {
+        body.push_str("q ")
+        r.mark_matrix(mut body)
+        body.push_str(" cm ")
+        if r.gradient != 0 { body.push_str("/Pattern cs /Mark scn ") }
+        else if r.fill is .Some(color) { pdf_color(mut body, color) }
+        if r.stroke > 0.0 {
+            pdf_stroke_color(mut body, r.color)
+            pdf_precise(mut body, r.stroke)
+            body.push_str(" w ")
+        }
+        r.mark_path(mut body, false)
+        if r.stroke == 0.0 { body.push_byte('f') }
+        else if r.fill is .None { body.push_byte('S') }
+        else { body.push_byte('B') }
+        body.push_str(" Q\n")
+    }
+    p.object(pos.tile_id.to_u64())
+    p.out.push_str("<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 ")
+    shape_point(mut p.out, tile.step.x, tile.step.y, "] /XStep ")
+    pdf_precise(mut p.out, tile.step.x)
+    p.out.push_str(" /YStep ")
+    pdf_precise(mut p.out, tile.step.y)
+    p.out.push_str(" /Matrix [1 0 0 -1 ")
+    shape_point(mut p.out, pos.x, pos.y, "] /Resources << ")
+    let _ = p.profile_resources(profiles)
+    p.out.push_str(">> ")
+    if !ink.stops.is_empty() {
+        // A cell lives in its own downward coordinate system. Here the
+        // nested gradient follows the path inside the tile.
+        let r = tile.marks[0]
+        let local = PatternPosition { id: 0, x: r.x, y: r.y, width: r.width, height: -r.height, tile_id: pos.tile_id }
+        p.out.push_str("/Pattern << /Mark ")
+        let rgb = profiles + (p.profiles & 1).to_u64()
+        if ink.sweep is .Some(s) {
+            p.sweep_pattern(s, local, ink.smooth, rgb, function)
+        } else {
+            p.gradient_pattern(ink, rgb, .Some(local), 0)
+        }
+        p.out.push_str(">> ")
+    }
+    p.out.push_str(">> /Length ")
+    p.out.push_u64(body.len())
+    p.out.push_str(" >>\nstream\n")
+    p.out.push_bytes(body.view_of())
+    p.out.push_str("\nendstream")
+    p.close()
+}
+
+fn ShapeTile.svg_pattern(tile: ShapeTile, mut out: std.bytes.Bytes, id: u16, x: f64, y: f64) {
+    let width = svg_number(tile.step.x)
+    let height = svg_number(tile.step.y)
+    out.push_str("<defs><pattern id=\"gradient-${id}\" patternUnits=\"userSpaceOnUse\" viewBox=\"0 0 ${width} ${height}\"")
+    out.push_str(" x=\"${svg_number(x + tile.offset.x)}\" y=\"${svg_number(y + tile.offset.y)}\"")
+    out.push_str(" width=\"${width}\" height=\"${height}\">")
+    for r in tile.marks {
+        out.push_str("<path transform=\"matrix(")
+        r.mark_matrix(mut out)
+        out.push_str(")\" d=\"")
+        r.mark_path(mut out, true)
+        let fill = if r.gradient != 0 { "url(#mark-${id})" }
+                   else if r.fill is .Some(c) { svg_color(c) } else { "none" }
+        out.push_str("\" fill=\"${fill}\"")
+        if r.stroke > 0.0 {
+            out.push_str(" stroke=\"${svg_color(r.color)}\" stroke-width=\"${svg_number(r.stroke)}\"")
+        }
+        out.push_str("/>")
+    }
+    out.push_str("</pattern></defs>\n")
+}
+
+// Page-relative fills often repeat across many cells. Compare the final
+// paint and local geometry, including every stop of a nested gradient,
+// before reusing a PDF stream. No identity assumptions about bindings.
+fn Rectangle.same_mark(a: Rectangle, b: Rectangle) -> bool {
+    if a.x != b.x || a.y != b.y || a.width != b.width || a.height != b.height ||
+       a.gradient != b.gradient || a.stroke != b.stroke || a.color != b.color ||
+       (a.fill ?? 0xffffffff) != (b.fill ?? 0xffffffff) {
+        return false
+    }
+    if a.contour is .Transformed(m) {
+        let .Transformed(n) = b.contour else { return false }
+        return m.a == n.a && m.b == n.b && m.c == n.c && m.d == n.d && m.oval == n.oval && m.segment == n.segment
+    }
+    (a.contour is .Oval && b.contour is .Oval) || (a.contour is .Rect && b.contour is .Rect) ||
+    (a.contour is .Segment && b.contour is .Segment)
+}
+
+fn ColorRamp.same_tile(a: ColorRamp, b: ColorRamp) -> bool {
+    let .Some(x) = a.tile else { return false }
+    let .Some(y) = b.tile else { return false }
+    let u = x.view()
+    let v = y.view()
+    if !u.step.same(v.step) || u.marks.len() != v.marks.len() ||
+       a.stops.len() != b.stops.len() || a.radial != b.radial || a.smooth != b.smooth { return false }
+    for i in 0..u.marks.len() {
+        if !u.marks[i].same_mark(v.marks[i]) { return false }
+    }
+    if a.stops.is_empty() { return true }
+    if a.sweep is .Some(s) {
+        let .Some(t) = b.sweep else { return false }
+        if s.cx != t.cx || s.cy != t.cy || s.cosine != t.cosine || s.sine != t.sine { return false }
+        for i in 0..4 { if s.domain[i] != t.domain[i] { return false } }
+    } else if b.sweep is .Some(_) { return false }
+    for i in 0..6 { if a.axis[i] != b.axis[i] { return false } }
+    for i in 0..a.stops.len() {
+        if a.stops[i].offset != b.stops[i].offset || a.stops[i].rgb != b.stops[i].rgb { return false }
+    }
+    true
+}
+
+fn Pdf.repeated_tile(p: Pdf, ramps: Vec<ColorRamp>, ink: ColorRamp, top: f64) -> u64 {
+    let .Some(tile) = ink.tile else { return 0 }
+    let x = tile.view().offset.x.to_f32().to_f64()
+    let y = pdf_y(top, tile.view().offset.y)
+    let i = p.patterns.len()
+    while i > 0 && p.patterns.len() - i < 4 {
+        let pos = p.patterns[i-1]
+        if pos.x == x && pos.y == y && ramps[pos.id.to_u64()-1].same_tile(ink) { return i }
+        i -= 1
+    }
+    0
+}

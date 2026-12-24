@@ -1,0 +1,245 @@
+namespace typrst
+
+// A table's fixed stroke inherits unspecified sides from the outer
+// style. Callback and array results are complete styles in their own
+// right. A cell stroke then overrides just the sides it specifies.
+@derive(Copy)
+struct StrokeSides {
+    left: Border = Border {}
+    right: Border = Border {}
+    top: Border = Border {}
+    bottom: Border = Border {}
+}
+
+struct CellStroke {
+    pos: u64
+    sides: StrokeSides
+}
+
+fn all_sides(b: Border) -> StrokeSides {
+    StrokeSides { left: b, right: b, top: b, bottom: b }
+}
+
+fn StrokeSides.over(s: StrokeSides, outer: StrokeSides) -> StrokeSides {
+    StrokeSides {
+        left: s.left.over(outer.left), right: s.right.over(outer.right),
+        top: s.top.over(outer.top), bottom: s.bottom.over(outer.bottom),
+    }
+}
+
+fn stroke_sides(value: Value, em: f64, at: u64) -> StrokeSides fails { Unsupported } {
+    if value is .EmptyDict { return StrokeSides {} }
+    if value is .Tuple(fields) {
+        let sides = StrokeSides {}
+        let x = Border {}
+        let y = Border {}
+        let rest = Border {}
+        for arg in fields {
+            let b = rule_stroke(arg.val, em, at)?
+            match arg.key {
+                "left" => { sides.left = b },
+                "right" => { sides.right = b },
+                "top" => { sides.top = b },
+                "bottom" => { sides.bottom = b },
+                "x" => { x = b },
+                "y" => { y = b },
+                "rest" => { rest = b },
+                _ => fail Unsupported { at, reason: "unknown stroke side" },
+            }
+        }
+        if !x.explicit { x = rest }
+        if !y.explicit { y = rest }
+        if !sides.left.explicit { sides.left = x }
+        if !sides.right.explicit { sides.right = x }
+        if !sides.top.explicit { sides.top = y }
+        if !sides.bottom.explicit { sides.bottom = y }
+        return sides
+    }
+    all_sides(rule_stroke(value, em, at)?)
+}
+
+fn stroke_array(value: Value) -> bool {
+    value is .Tuple(fields) && (fields.is_empty() || fields[0].key == "")
+}
+
+fn stroke_columns(value: Value, em: f64, at: u64) -> Vec<StrokeSides> fails { Unsupported } {
+    let .Tuple(entries) = value else { fail Unsupported { at, reason: "stroke array" } }
+    if entries.is_empty() { fail Unsupported { at, reason: "empty stroke array" } }
+    let palette = Vec.with_capacity<StrokeSides>(entries.len())
+    for item in entries {
+        if item.key != "" { fail Unsupported { at, reason: "named stroke array entry" } }
+        palette.push(stroke_sides(item.val, em, at)?)
+    }
+    move palette
+}
+
+fn check_table_stroke(value: Value, em: f64, at: u64) fails { Unsupported } {
+    if value is .Function { .. } { return }
+    if stroke_array(value) { let _ = stroke_columns(value, em, at)? }
+    else { let _ = stroke_sides(value, em, at)? }
+}
+
+struct CellEdges {
+    cols: u64
+    rows: u64
+    offset: u64
+    index: u64 = 0
+    borders: Vec<Border>
+}
+
+// Process cells in row-major order. On a tie the right or bottom
+// neighbor wins, while a cell override beats a table-level stroke.
+// A missing side still allows its neighbor to supply the edge.
+fn CellEdges.edge(mut edges: CellEdges, index: u64, side: Border, base: Border) {
+    let b = side.over(base)
+    if !b.explicit || b.erase { return }
+    b.priority = if side.explicit { 2 } else { 1 }
+    edges.borders[index] = b.combine(edges.borders[index])
+}
+
+fn Border.combine(b: Border, previous: Border) -> Border {
+    if previous.priority > b.priority { previous.over(b) } else { b.over(previous) }
+}
+
+fn CellEdges.put(mut edges: CellEdges, plan: CellSlots, pos: u64, stroke: StrokeSides) {
+    let span = plan.span(pos)
+    let sides = StrokeSides {}
+    if edges.index < plan.strokes.len() && plan.strokes[edges.index].pos == pos {
+        sides = plan.strokes[edges.index].sides
+        edges.index += 1
+    }
+    if edges.offset == 0 {
+        // Keep two independent vertical edges and two pairs of
+        // horizontal segments per slot. A span covers the intervening
+        // column gutter, even if the gutter has zero physical width.
+        edges.edge(6 * pos, sides.left, stroke.left)
+        edges.edge(6 * (pos + span - 1) + 1, sides.right, stroke.right)
+        for i in 0..(2 * span - 1) {
+            let slot = 6 * (pos + i / 2) + 2 + 2 * (i % 2)
+            edges.edge(slot, sides.top, stroke.top)
+            edges.edge(slot + 1, sides.bottom, stroke.bottom)
+        }
+        return
+    }
+    let left = edges.offset + (pos % edges.cols) * edges.rows + pos / edges.cols
+    edges.edge(left, sides.left, stroke.left)
+    edges.edge(left + span * edges.rows, sides.right, stroke.right)
+    for i in pos..(pos + span) {
+        edges.edge(i, sides.top, stroke.top)
+        edges.edge(i + edges.cols, sides.bottom, stroke.bottom)
+    }
+}
+
+// Apply explicit lines last. Preserve the specified width and color
+// bits so segments with automatic and explicit defaults stay separate.
+fn Border.final_edge(cell: Border, line: Border) -> Border {
+    let b = line.over(cell)
+    if b.erase { return Border { width: 0.0, priority: 1 } }
+    if line.explicit { b.priority = 3 }
+    if b.width >= 0.0 { b.mask |= 1 } else { b.width = 1.0 }
+    if b.color != 0xffffffff { b.mask |= 2 } else { b.color = 0 }
+    b.explicit = line.explicit
+    b
+}
+
+fn Frame.cell_strokes(mut frame: Frame, args: Vec<Arg>, plan: CellSlots, grid: bool,
+                      count: u64, gaps: Vec<f64>, ctx: Context, em: f64, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let cols = frame.edges.len() - 1
+    let rows = (count + cols - 1) / cols
+    let total = cols * rows
+    let edges = CellEdges {
+        cols, rows, offset: if frame.separated { 0 } else { (rows + 1) * cols },
+        borders: Vec.filled(frame.borders.len(), Border { erase: true }),
+    }
+    let fallback = all_sides(Border { explicit: true, erase: grid })
+    let value = lookup(args, "stroke")
+    if value is .Some(v) && v is .Function { .. } {
+        let callback = CellCallback.new(cols, v, ctx, at)?
+        for i in 0..total {
+            if plan.span(i) == 0 { continue }
+            let result = callback.resolve(v, i, ctx, at)?
+            edges.put(plan, i, stroke_sides(result, em, at)?)
+        }
+    } else if value is .Some(v) && stroke_array(v) {
+        let palette = stroke_columns(v, em, at)?
+        for i in 0..total {
+            if plan.span(i) != 0 { edges.put(plan, i, palette[(i % cols) % palette.len()]) }
+        }
+    } else {
+        let base = if value is .Some(v) { stroke_sides(v, em, at)?.over(fallback) } else { fallback }
+        for i in 0..total {
+            if plan.span(i) != 0 { edges.put(plan, i, base) }
+        }
+    }
+    if frame.separated && !gaps.is_empty() {
+        for row in 1..rows {
+            if row_track(gaps, row - 1, 0.0) >= 0.0 { continue }
+            for j in 0..cols {
+                let start = 6 * (row * cols + j)
+                for side in 0..2 {
+                    frame.borders[start + side].join_above = true
+                    let top = start + 2 + 2 * side
+                    let bottom = top - 6 * cols + 1
+                    edges.borders[bottom] = edges.borders[top].combine(edges.borders[bottom])
+                    edges.borders[top] = Border { erase: true }
+                }
+            }
+        }
+    }
+    for i in 0..frame.borders.len() {
+        let join = frame.borders[i].join_above
+        frame.borders[i] = edges.borders[i].final_edge(frame.borders[i])
+        frame.borders[i].join_above = join
+    }
+}
+
+// With gutters, order vertical edges by column, then horizontal ones by
+// row, just as for joined edges. The final sort respects line width.
+fn Frame.separated_lines(frame: Frame, doc: Document, first: u64, end: u64) -> Vec<TableSegment> {
+    let cols = frame.edges.len() - 1
+    let left = doc.paper.left
+    let paths = Vec.with_capacity<TableSegment>(4 * (end - first) * cols)
+    for j in 0..cols {
+        for side in 0..2 {
+            let x1 = left + frame.edges[j + side] + (if side == 0 && j != 0 { frame.gutter } else { 0.0 })
+            let lo = first
+            let edge = Border {}
+            for i in first..=end {
+                let next = if i == end { Border {} }
+                           else { frame.borders[6 * ((i - frame.first) * cols + j) + side] }
+                if next.join_above && edge.joins(next) { continue }
+                if edge.width > 0.0 {
+                    let y1 = doc.lines[lo].y - edge.width / 2.0
+                    let y2 = doc.lines[i - 1].y + doc.lines[i - 1].depth + edge.width / 2.0
+                    paths.push(TableSegment { x1, x2: x1, y1, y2, edge, index: paths.len() })
+                }
+                lo = i
+                edge = next
+            }
+        }
+    }
+    for i in first..end {
+        let start = 6 * (i - frame.first) * cols
+        for side in 0..2 {
+            let y1 = doc.lines[i].y + (if side == 0 { 0.0 } else { doc.lines[i].depth })
+            let lo = left + frame.edges[0]
+            let edge = Border {}
+            for j in 0..(2 * cols) {
+                let next = if j == 2 * cols - 1 { Border {} }
+                           else { frame.borders[start + 6 * (j / 2) + 2 + 2 * (j % 2) + side] }
+                if edge.joins(next) { continue }
+                let right = left + frame.edges[(j + 1) / 2] + (
+                    if j > 0 && j % 2 == 0 { frame.gutter } else { 0.0 })
+                if edge.width > 0.0 {
+                    let x1 = lo - edge.width / 2.0
+                    let x2 = right + edge.width / 2.0
+                    paths.push(TableSegment { x1, x2, y1, y2: y1, edge, index: paths.len() })
+                }
+                lo = right
+                edge = next
+            }
+        }
+    }
+    move paths
+}

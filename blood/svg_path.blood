@@ -1,0 +1,163 @@
+namespace typrst
+
+// SVG permits a comma or whitespace between numbers. A sign also
+// starts a new coordinate, as in M10-5. Never copy operands to PDF.
+fn Cursor.svg_ws(mut c: Cursor) {
+    while horizontal(c.peek()) || c.peek() == '\r' || c.peek() == '\n' { c.pos += 1 }
+}
+
+fn Cursor.svg_separator(mut c: Cursor) fails { BadImage } {
+    c.svg_ws()
+    if c.take(',') {
+        c.svg_ws()
+        if !digit(c.peek()) && c.peek() != '-' && c.peek() != '+' && c.peek() != '.' { fail BadImage {} }
+    }
+}
+
+fn Cursor.svg_num(mut c: Cursor) -> f64 fails { BadImage } {
+    let start = c.pos
+    if !c.take('-') { let _ = c.take('+') }
+    let plain = digit(c.peek())
+    while digit(c.peek()) { c.pos += 1 }
+    if c.take('.') {
+        if !plain && !digit(c.peek()) { fail BadImage {} }
+        while digit(c.peek()) { c.pos += 1 }
+    } else if !plain { fail BadImage {} }
+    if c.take('e') || c.take('E') {
+        if !c.take('-') { let _ = c.take('+') }
+        if !digit(c.peek()) { fail BadImage {} }
+        while digit(c.peek()) { c.pos += 1 }
+    }
+    if c.pos - start > 48 { fail BadImage {} }
+    let n = try { std.num.parse_f64_bytes(c.src[start..c.pos])? } catch {
+        std.Malformed { .. } => fail BadImage {}
+    }
+    if !(n.abs() <= 100000.0) { fail BadImage {} }
+    c.svg_separator()?
+    n
+}
+
+@derive(Copy)
+struct SvgPoint {
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+fn Cursor.svg_point(mut c: Cursor, base: SvgPoint) -> SvgPoint fails { BadImage } {
+    let x = base.x + c.svg_num()?
+    let y = base.y + c.svg_num()?
+    if x.abs() > 100000.0 || y.abs() > 100000.0 { fail BadImage {} }
+    SvgPoint { x, y }
+}
+
+// Integer and thousandth-grid coordinates are common in exported paths.
+// Use the short decimal writer when that preserves the exact PDF float.
+@inline
+fn svg_operand(mut out: std.bytes.Bytes, value: f64) {
+    let scaled = milli(value)
+    if (scaled.to_f64() * 0.001).to_f32() == value.to_f32() { decimal(mut out, scaled) }
+    else if value.abs() < 0.001 { pdf_precise(mut out, value) }
+    else { image_number(mut out, value) }
+}
+
+fn SvgPoint.emit(p: SvgPoint, mut out: std.bytes.Bytes, op: str) {
+    svg_operand(mut out, p.x)
+    out.push_byte(' ')
+    svg_operand(mut out, p.y)
+    out.push_str(op)
+}
+
+fn SvgPoint.curve(p: SvgPoint, mut out: std.bytes.Bytes, q: SvgPoint, end: SvgPoint) {
+    p.emit(mut out, " ")
+    q.emit(mut out, " ")
+    end.emit(mut out, " c\n")
+}
+
+fn SvgPoint.reflect(p: SvgPoint, ctrl: SvgPoint) -> SvgPoint {
+    SvgPoint { x: 2.0*p.x - ctrl.x, y: 2.0*p.y - ctrl.y }
+}
+
+fn SvgPoint.quadratic(p: SvgPoint, ctrl: SvgPoint) -> SvgPoint {
+    SvgPoint { x: (p.x + 2.0*ctrl.x)/3.0, y: (p.y + 2.0*ctrl.y)/3.0 }
+}
+
+fn svg_path(mut out: std.bytes.Bytes, bytes: [u8]) fails { BadImage } {
+    let c = Cursor { src: bytes }
+    c.svg_ws()
+    if (c.peek() | 32) != 'm' { fail BadImage {} }
+    let pos = SvgPoint {}
+    let start = pos
+    let control = pos
+    let previous: u8 = 0
+    let moved = false
+    let cmd: u8 = 0
+    while c.pos < bytes.len() {
+        if out.len() > 4194304 { fail BadImage {} }
+        if letter(c.peek()) {
+            cmd = c.peek()
+            c.pos += 1
+            c.svg_ws()
+        }
+        let before = pos
+        let kind = cmd | 32
+        let base = if cmd == kind { pos } else { SvgPoint {} }
+        match kind {
+            'm' | 'l' | 'h' | 'v' => {
+                if kind == 'h' { pos.x = base.x + c.svg_num()? }
+                else if kind == 'v' { pos.y = base.y + c.svg_num()? }
+                else { pos = c.svg_point(base)? }
+                if pos.x.abs() > 100000.0 || pos.y.abs() > 100000.0 { fail BadImage {} }
+                if kind == 'm' {
+                    pos.emit(mut out, " m\n")
+                    start = pos
+                    cmd = if cmd == 'm' { 'l' } else { 'L' }
+                } else { pos.emit(mut out, " l\n") }
+            },
+            'c' | 's' => {
+                let first = if kind == 'c' { c.svg_point(base)? }
+                            else if previous == 'c' || previous == 's' { pos.reflect(control) }
+                            else { pos }
+                control = c.svg_point(base)?
+                pos = c.svg_point(base)?
+                first.curve(mut out, control, pos)
+            },
+            'q' | 't' => {
+                control = if kind == 'q' { c.svg_point(base)? }
+                          else if previous == 'q' || previous == 't' { pos.reflect(control) }
+                          else { pos }
+                let end = c.svg_point(base)?
+                let first = pos.quadratic(control)
+                first.curve(mut out, end.quadratic(control), end)
+                pos = end
+            },
+            'a' => { pos = c.svg_arc(mut out, pos, base)? },
+            'z' => {
+                out.push_str("h\n")
+                pos = start
+                cmd = 0
+            },
+            _ => fail BadImage {},
+        }
+        if kind != 'm' && (pos.x != before.x || pos.y != before.y) { moved = true }
+        previous = kind
+    }
+    // A collapsed path with round caps can turn into a dot in PDF.
+    if !moved { fail BadImage {} }
+}
+
+fn svg_ellipse(mut out: std.bytes.Bytes, x: f64, y: f64, rx: f64, ry: f64) fails { BadImage } {
+    if rx < 0.001 || ry < 0.001 { fail BadImage {} }
+    let dx = rx * 0.55228475
+    let dy = ry * 0.55228475
+    let right = SvgPoint { x: x+rx, y }
+    right.emit(mut out, " m\n")
+    let a = SvgPoint { x: x+rx, y: y+dy }
+    a.curve(mut out, SvgPoint { x: x+dx, y: y+ry }, SvgPoint { x, y: y+ry })
+    let b = SvgPoint { x: x-dx, y: y+ry }
+    b.curve(mut out, SvgPoint { x: x-rx, y: y+dy }, SvgPoint { x: x-rx, y })
+    let d = SvgPoint { x: x-rx, y: y-dy }
+    d.curve(mut out, SvgPoint { x: x-dx, y: y-ry }, SvgPoint { x, y: y-ry })
+    let e = SvgPoint { x: x+dx, y: y-ry }
+    e.curve(mut out, SvgPoint { x: x+rx, y: y-dy }, right)
+    out.push_str("h\n")
+}

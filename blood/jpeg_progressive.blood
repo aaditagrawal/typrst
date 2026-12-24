@@ -1,0 +1,199 @@
+namespace typrst
+
+// Progressive entropy validation needs the position, but never the
+// magnitude, of each nonzero AC coefficient in earlier scans. A single
+// 64-bit bitmap per block suffices. DC predictors remain scan-local.
+struct Progressive {
+    blocks: [Vec<u64>; 3]
+    precision: [u8; 192] = [255; 192]
+    scans: u64 = 0
+}
+
+fn Progressive.band(mut p: Progressive, channel: u64, first: u64, last: u64, high: u8, low: u8)
+    fails { BadImage } {
+    let base = channel * 64
+    let expected: u8 = if high == 0 { 255 } else { high }
+    for k in base + first..base + last + 1 {
+        if p.precision[k] != expected { fail BadImage {} }
+        p.precision[k] = low
+    }
+}
+
+@inline(always)
+fn JpegBits.discard(mut b: JpegBits, data: [u8], count: u64) fails { BadImage } {
+    // n <= 63. A refinement run may consume more bits than one refill.
+    let n = count
+    if n > b.count {
+        n -= b.count
+        b.count = 0
+        b.bits = 0
+        b.fill(data)?
+        if n > b.count { fail BadImage {} }
+    }
+    b.bits <<= n
+    b.count -= n
+}
+
+fn JpegBits.end_run(mut b: JpegBits, data: [u8], bits: u64) -> u64 fails { BadImage } {
+    if bits == 0 { return 1 }
+    if bits > b.count { b.fill(data)? }
+    if bits > b.count { fail BadImage {} }
+    let n = (1u64 << bits) | (b.bits >> (64 - bits))
+    b.bits <<= bits
+    b.count -= bits
+    n
+}
+
+fn JpegBits.initial(mut b: JpegBits, data: [u8], table: [u16], first: u64, last: u64,
+                    low: u8) -> (u64, u64) fails { BadImage } {
+    let marks: u64 = 0
+    let k = first
+    while k <= last {
+        let symbol = b.symbol(data, table)?
+        let run = symbol >> 4
+        let size = symbol & 15
+        if size == 0 && run != 15 { return (marks, b.end_run(data, run)?) }
+        k += run
+        if k > last || size + low.to_u64() > 10 { fail BadImage {} }
+        if size != 0 { marks |= 1u64 << k }
+        k += 1
+    }
+    (marks, 1)
+}
+
+fn JpegBits.refine(mut b: JpegBits, data: [u8], table: [u16], band: u64,
+                   mut marks: u64, mut eob: u64) fails { BadImage } {
+    let active = band
+    while active != 0 && eob == 0 {
+        let symbol = b.symbol(data, table)?
+        let run = symbol >> 4
+        let size = symbol & 15
+        if size > 1 { fail BadImage {} }
+        if size == 0 && run != 15 {
+            eob = b.end_run(data, run)?
+            break
+        }
+        // Skip 'run' zeros before a new nonzero, or 16 for ZRL. Each
+        // intervening nonzero costs a refinement bit. A new sign, if
+        // present, was already consumed with the Huffman code.
+        let zeros = active & ~marks
+        for i in 0..run {
+            if zeros == 0 { fail BadImage {} }
+            zeros &= zeros - 1
+        }
+        if zeros == 0 { fail BadImage {} }
+        let bit = zeros & (0u64.wrapping_sub(zeros))
+        b.discard(data, (marks & active & (bit - 1)).popcount())?
+        if size == 1 { marks |= bit }
+        active &= ~(bit | (bit - 1))
+    }
+    if eob != 0 {
+        b.discard(data, (active & marks).popcount())?
+        eob -= 1
+    }
+}
+
+// Some encoders carry the sequential chroma selector 0x11 across
+// progressive scans. A DC scan uses the high nibble, an AC scan uses
+// the low one. Accept this only when both referenced tables exist.
+fn JpegFrame.chroma_tables(f: JpegFrame, channel: u64, id: u64) -> bool {
+    channel != 0 && id == 0x11 && (f.present & 10) == 10
+}
+
+fn Progressive.dc(mut p: Progressive, f: JpegFrame, header: [u8], data: [u8], mut b: JpegBits,
+                   count: u64, high: u8, low: u8) fails { BadImage } {
+    let table: [u64; 3] = [0; 3]
+    let n = f.channels
+    if header[0].to_u64() != n { fail BadImage {} }
+    for i in 0..n {
+        let id = header[2 + 2 * i].to_u64()
+        let paired = f.chroma_tables(i, id)
+        if header[1 + 2 * i].to_u64() != i + 1 || (id != 0 && id != 16 && !paired) { fail BadImage {} }
+        if high == 0 {
+            let index = id >> 4
+            if f.present & (1u64 << index) == 0 { fail BadImage {} }
+            table[i] = index * JPEG_SIZE
+        } else if id != 0 && !paired { fail BadImage {} }
+        p.band(i, 0, 0, high, low)?
+    }
+    let pred: [i64; 3] = [0; 3]
+    let scale = (1u64 << low.to_u64()).to_i64()
+    for j in 0..count {
+        for i in 0..n {
+            let blocks = if i == 0 { f.h * f.v } else { 1 }
+            if high != 0 { b.discard(data, blocks)?; continue }
+            for k in 0..blocks {
+                b.dc_value(data, f.huffman[table[i]..], mut pred[i])?
+                if pred[i] * scale < -1024 || pred[i] * scale > 1023 { fail BadImage {} }
+            }
+        }
+    }
+}
+
+fn Progressive.ac(mut p: Progressive, f: JpegFrame, header: [u8], data: [u8], mut b: JpegBits,
+                   y: u64, chroma: u64, first: u64, last: u64, high: u8, low: u8) fails { BadImage } {
+    if header[0] != 1 || header[1] == 0 || header[1].to_u64() > f.channels { fail BadImage {} }
+    let channel = header[1].to_u64() - 1
+    let id = header[2].to_u64()
+    if id > 1 && !f.chroma_tables(channel, id) { fail BadImage {} }
+    let index = (id & 1) + 2
+    if f.present & (1u64 << index) == 0 { fail BadImage {} }
+    p.band(channel, first, last, high, low)?
+    let table = f.huffman[index * JPEG_SIZE..]
+    // Unlike interleaved DC scans, a one-component AC scan has no
+    // padding blocks on the right and bottom edges.
+    let count = if channel == 0 { y } else { chroma }
+    if high == 0 {
+        // Allocate only for components that have a later refinement
+        // scan. Coefficients already at final precision need no state.
+        if low != 0 && p.blocks[channel].is_empty() { p.blocks[channel] = Vec.filled(count, 0u64) }
+        let i: u64 = 0
+        while i < count {
+            let (marks, run) = b.initial(data, table, first, last, low)?
+            if low != 0 { p.blocks[channel][i] |= marks }
+            i += run
+        }
+        if i != count { fail BadImage {} }
+    } else {
+        let band = (~0u64 << first) & (~0u64 >> (63 - last))
+        let eob: u64 = 0
+        for i in 0..count {
+            b.refine(data, table, band, mut p.blocks[channel][i], mut eob)?
+        }
+        if eob != 0 { fail BadImage {} }
+    }
+}
+
+fn Progressive.scan(mut p: Progressive, f: JpegFrame, header: [u8], data: [u8]) -> u64 fails { BadImage } {
+    if p.scans >= 16 || (f.quant & f.required) != f.required ||
+       header.len() < 6 || header.len() != 4 + 2 * header[0].to_u64() { fail BadImage {} }
+    let first = header[header.len() - 3].to_u64()
+    let last = header[header.len() - 2].to_u64()
+    let high = header[header.len() - 1] >> 4
+    let low = header[header.len() - 1] & 15
+    if first > last || last > 63 || (first == 0 && last != 0) ||
+       low > 2 || (high != 0 && high != low + 1) { fail BadImage {} }
+    let y = ((f.width + 7) / 8) * ((f.height + 7) / 8)
+    let cols = (f.width + 8 * f.h - 1) / (8 * f.h)
+    let rows = (f.height + 8 * f.v - 1) / (8 * f.v)
+    let chroma = rows * cols
+    if p.scans == 0 {
+        if first != 0 || high != 0 { fail BadImage {} }
+        let count = y + (f.channels - 1) * chroma
+        if count > 800000 { fail BadImage {} }
+    }
+    let b = JpegBits {}
+    if first == 0 { p.dc(f, header, data, mut b, chroma, high, low)? }
+    else { p.ac(f, header, data, mut b, y, chroma, first, last, high, low)? }
+    b.padding()?
+    p.scans += 1
+    b.at
+}
+
+// Require every spectral band through the final bit. Partial scans and
+// scans ending before the declared block count use the official compiler.
+fn Progressive.complete(p: Progressive, channels: u64) fails { BadImage } {
+    for i in 0..channels * 64 {
+        if p.precision[i] != 0 { fail BadImage {} }
+    }
+}

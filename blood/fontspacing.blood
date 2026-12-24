@@ -1,0 +1,339 @@
+namespace typrst
+
+// Compile Latin horizontal pair positioning to a byte-indexed table.
+// The ordinary text loop needs one lookup per glyph and no SFNT traversal.
+fn class_id(data: [u8], at: u64, glyph: u64) -> u64 fails { BadFont } {
+    let format = be16(data, at)?
+    if format == 1 {
+        let first = be16(data, at + 2)?
+        if glyph < first || glyph >= first + be16(data, at + 4)? { return 0 }
+        return be16(data, at + 6 + 2 * (glyph - first))?
+    }
+    if format != 2 { fail BadFont {} }
+    let lo: u64 = 0
+    let hi = be16(data, at + 2)?
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let pos = at + 4 + mid * 6
+        if glyph < be16(data, pos)? { hi = mid }
+        else if glyph > be16(data, pos + 2)? { lo = mid + 1 }
+        else { return be16(data, pos + 4)? }
+    }
+    0
+}
+
+// Multiple subtables within one lookup use the first matching pair.
+// Separate lookups add their advances.
+struct PairTable {
+    kern: Vec<i16>
+    seen: Vec<u8>
+    stage: u8 = 0
+}
+
+@inline
+fn PairTable.position(mut t: PairTable, pair: u64, amount: i64) fails { BadFont } {
+    if !t.seen.is_empty() {
+        if t.seen[pair] == t.stage { return }
+        t.seen[pair] = t.stage
+    }
+    let value = t.kern[pair].to_i64() + amount
+    if value < -32768 || value > 32767 { fail BadFont {} }
+    t.kern[pair] = value.to_i16()
+}
+
+fn PairTable.add_subtable(mut t: PairTable, data: [u8], pos: u64, ids: Vec<u16>, codes: Vec<u16>) fails { BadFont } {
+    let fmt = be16(data, pos)?
+    let cover = pos + be16(data, pos + 2)?
+    if be16(data, pos + 4)? != 4 || be16(data, pos + 6)? != 0 || (fmt != 1 && fmt != 2) {
+        fail BadFont {}
+    }
+    if fmt == 2 { return t.add_classes(data, pos, cover, ids)? }
+    let visited: u64 = 0
+    for a in 1..256u64 {
+        let first = ids[a].to_u64()
+        if first == 0 { continue }
+        let slot = coverage(data, cover, first)?
+        if slot == 65536 { continue }
+        if slot >= be16(data, pos + 8)? { fail BadFont {} }
+        let set = pos + be16(data, pos + 10 + 2 * slot)?
+        let n = be16(data, set)?
+        visited += n
+        if visited > 262144 { fail BadFont {} }
+        for i in 0..n {
+            let at = set + 2 + 4 * i
+            let second = be16(data, at)?
+            if second >= codes.len() { fail BadFont {} }
+            let b = codes[second].to_u64()
+            if b != 0 { t.position(256 * a + b, signed16(data, at + 2)?)? }
+        }
+    }
+}
+
+fn PairTable.add_classes(mut t: PairTable, data: [u8], pos: u64, cover: u64, ids: Vec<u16>) fails { BadFont } {
+    let lefts = pos + be16(data, pos + 8)?
+    let rights = pos + be16(data, pos + 10)?
+    let cols = be16(data, pos + 14)?
+    let classes: [u64; 256] = [0; 256]
+    for b in 1..256u64 {
+        if ids[b] == 0 { continue }
+        classes[b] = class_id(data, rights, ids[b].to_u64())?
+        if classes[b] >= cols { fail BadFont {} }
+    }
+    // If the first lookup has one subtable, the matrix is still zero.
+    // Expand its repeated left classes once. Later lookups must add
+    // their deltas to the advances already recorded for each glyph.
+    let initial = t.stage == 1 && t.seen.is_empty()
+    let rows: [u8; 256] = [0; 256]
+    for a in 1..256u64 {
+        let first = ids[a].to_u64()
+        if first == 0 || coverage(data, cover, first)? == 65536 { continue }
+        let group = class_id(data, lefts, first)?
+        if group >= be16(data, pos + 12)? { fail BadFont {} }
+        let row = pos + 16 + group * cols * 2
+        if row + 2 * cols > data.len() { fail BadFont {} }
+        if initial {
+            if group < 256 {
+                let source = rows[group].to_u64()
+                if source != 0 {
+                    t.kern.copy_within(a * 256, source * 256, 256)
+                    continue
+                }
+                rows[group] = a.to_u8()
+            }
+            for b in 1..256u64 {
+                t.kern[256 * a + b] = std.bytes.load_i16_be(data, row + 2 * classes[b])
+            }
+            continue
+        }
+        for b in 1..256u64 {
+            let delta = std.bytes.load_i16_be(data, row + 2 * classes[b])
+            if delta != 0 || !t.seen.is_empty() {
+                t.position(256 * a + b, delta.to_i64())?
+            }
+        }
+    }
+}
+
+fn legacy_kern(data: [u8], codes: Vec<u16>, mut result: Vec<i16>) fails { BadFont } {
+    if be16(data, 0)? != 0 { fail BadFont {} }
+    let count = be16(data, 2)?
+    if count > 32 { fail BadFont {} }
+    let pos: u64 = 4
+    for t in 0..count {
+        let flags = be16(data, pos + 4)?
+        let length = be16(data, pos + 2)?
+        if length < 6 || pos + length > data.len() { fail BadFont {} }
+        if flags & 1 != 0 {
+            if flags != 1 { fail BadFont {} }
+            let n = be16(data, pos + 6)?
+            // The 16-bit length can wrap on large, single-subtable fonts.
+            let limit = if count == 1 { data.len() } else { pos + length }
+            if pos + 14 + n * 6 > limit { fail BadFont {} }
+            for j in 0..n {
+                let at = pos + 14 + 6 * j
+                let ga = be16(data, at)?
+                let gb = be16(data, at + 2)?
+                if ga >= codes.len() || gb >= codes.len() { fail BadFont {} }
+                let a = codes[ga].to_u64()
+                let b = codes[gb].to_u64()
+                if a == 0 || b == 0 { continue }
+                let value = result[256 * a + b].to_i64() + signed16(data, at + 4)?
+                if value < -32768 || value > 32767 { fail BadFont {} }
+                result[256 * a + b] = value.to_i16()
+            }
+        }
+        pos += length
+    }
+}
+
+fn pair_advances(data: [u8], ids: Vec<u16>, glyphs: u64) -> (Vec<i16>, bool) fails { BadFont } {
+    let gpos = try { table(data, "GPOS")? } catch { BadFont { .. } => data[..0] }
+    pair_positions(data, gpos, ids, glyphs)?
+}
+
+// The regional Noto CJK faces use the same default kern lookups for
+// kana and Latin, so the sparse collection reader can pass GPOS directly.
+fn pair_positions(data: [u8], gpos: [u8], ids: Vec<u16>, glyphs: u64) -> (Vec<i16>, bool) fails { BadFont } {
+    let result = PairTable { kern: Vec.filled(65536, 0i16), seen: Vec.new() }
+    let codes = Vec.filled(glyphs, 0u16)
+    for i in 1..256u64 {
+        let id = ids[i].to_u64()
+        if id != 0 && codes[id] == 0 { codes[id] = i.to_u16() }
+    }
+    if gpos.len() != 0 {
+        let lookups = feature_offsets(gpos, "kern")?
+        let tables: u64 = 0
+        for lookup in lookups {
+            let kind = be16(gpos, lookup)?
+            if kind != 2 && kind != 9 { continue }
+            result.stage += 1
+            let count = be16(gpos, lookup + 4)?
+            tables += count
+            if tables > 64 { fail BadFont {} }
+            if count > 1 && result.seen.is_empty() { result.seen = Vec.filled(65536, 0u8) }
+            for i in 0..count {
+                let pos = lookup + be16(gpos, lookup + 6 + 2 * i)?
+                if kind == 9 {
+                    if be16(gpos, pos)? != 1 || be16(gpos, pos + 2)? != 2 { fail BadFont {} }
+                    pos += be32(gpos, pos + 4)?
+                }
+                result.add_subtable(gpos, pos, ids, codes)?
+            }
+        }
+    }
+    let fallback = result.stage == 0
+    if fallback && data.len() != 0 && (try table(data, "kern")) is .Ok(legacy) {
+        legacy_kern(legacy, codes, mut result.kern)?
+    }
+    // Explicit pairs map a GID to its first encoded byte. Other bytes
+    // can resolve to the same GID, e.g. NewCM's '' and ” or both cases
+    // of an all-small-caps letter. They need the same pair advances.
+    for i in 1..256u64 {
+        let code = codes[ids[i].to_u64()].to_u64()
+        if code == 0 || code == i { continue }
+        if fallback { result.kern.copy_within(i * 256, code * 256, 256) }
+        for k in 1..256u64 { result.kern[k * 256 + i] = result.kern[k * 256 + code] }
+    }
+    (move result.kern, fallback)
+}
+
+// Like Document.prose_words, fuse scanning, measuring and wrapping for
+// simple words that continue an existing run. Widths stay in the face's
+// own units and possible substitutions go to the full shaper.
+fn Document.external_prose(mut doc: Document, src: [u8], start: u64, style: Style) -> u64 {
+    if style.spaced() && doc.tracking(style) != 0.0 { return start }
+    if doc.has_han && han_face(doc.families, style.face) { return start }
+    let base = doc.glyphs.len()
+    let limit = doc.width() + 0.000001
+    let gap = doc.space_width(style)
+    let pos = start
+    let last = doc.glyphs.byte(base - 1)
+    while pos + 1 < src.len() && src[pos] == ' ' {
+        let i = pos + 1
+        if closing_punctuation(src[i]) { break }
+        let face = external_face(doc.families, style.face)
+        let lo = base + (i - start)
+        let pairs = doc.pairs.len()
+        let before = 0.0
+        let distance = gap
+        if face.space_pairs {
+            let left = face.kern[last.to_u64() * 256 + 32]
+            let right = face.kern[32 * 256 + src[i].to_u64()]
+            if left != 0 {
+                before = face.trimmed(left, style.size)
+                distance += left.to_f64() * style.size / face.units
+                face.adjust(mut doc.pairs, lo - 1, left)
+            }
+            if right != 0 {
+                distance += right.to_f64() * style.size / face.units
+                face.adjust(mut doc.pairs, lo, right)
+            }
+        }
+        let (length, units, prev) = face.prefix(mut doc.pairs, src[i..], lo, 0)
+        i += length
+        // Leave a possible URL scheme and its colon for markup dispatch.
+        if length == 0 || distance <= 0.0 || (i < src.len() && (src[i] == ':' || !special(src[i]))) {
+            doc.pairs.truncate(pairs)
+            break
+        }
+        let hi = base + (i - start)
+        let width = units.to_f64() * style.size / face.units
+        let adjusted = pairs != doc.pairs.len()
+        let count = doc.runs.len()
+        // A trailing space is trimmed only after shaping. Keep the
+        // preceding glyph's adjustment when fitting the candidate.
+        let trailing = if face.space_pairs && i < src.len() && src[i] == ' ' {
+            face.trimmed(face.kern[prev | 32], style.size)
+        } else { 0.0 }
+        if doc.row.x + distance + width + trailing > limit {
+            doc.row.x += before
+            doc.end_line(count, true)
+            doc.runs.push(Run {
+                lo, hi, x: doc.indent, style, spaces: 0, adjusted, escaped: false,
+            })
+            doc.row.ascent = doc.ascent(style)
+        } else {
+            doc.accept_space(count, lo, distance)
+            doc.row.previous_width += before
+            doc.runs[count-1].hi = hi
+            if adjusted { doc.runs[count-1].adjusted = true }
+        }
+        last = src[i - 1]
+        doc.row.x += width
+        pos = i
+    }
+    if pos != start { doc.glyphs.push_bytes(src[start..pos]) }
+    pos
+}
+
+// Single-word emphasis after an external run. Scan and measure together
+// only if the exact face is already loaded and spaces never kern. Leave
+// substitutions, URL schemes and nested markup for normal dispatch.
+fn Cursor.continue_external(mut c: Cursor, mut doc: Document, base: Style) {
+    if base.face < 8 || base.face & 3 != 0 || base.face >= 32 || base.tune != 0 || base.lang != 0 ||
+       doc.cfg.inline_rules != 0 || doc.cfg.emphasis != 0 || doc.cfg.align != 0 ||
+       doc.cfg.text_fill is .Some(_) || doc.cfg.indented() || doc.has_han ||
+       doc.heading != 0 || doc.linking || doc.headings.capture || doc.in_cell ||
+       doc.list != 0 || c.suppress_space || !doc.refs.labels.is_empty() ||
+       doc.row.frame != 0 || doc.row.balance || doc.row.unwrapped || doc.row.flexible ||
+       doc.row.after_separator || doc.row.guillemet || doc.row.glued_space ||
+       doc.row.pending != 0.0 || doc.row.separate || !doc.has_text() {
+        return
+    }
+    let family = (base.face.to_u64() - 8) / 4
+    let regular = external_face(doc.families, base.face)
+    if regular.space_pairs || doc.families[family].caps != 0 { return }
+    let gap = base.size * regular.widths[32].to_f64() / regular.units
+    let ascent = base.size * regular.cap_height
+    let limit = doc.width() + 0.000001
+    while c.pos + 1 < c.src.len() && c.src[c.pos] == ' ' {
+        let start = c.pos + 1
+        let close = c.src[start]
+        let style = base
+        if close == '*' || close == '_' {
+            if close == '*' && !doc.cfg.standard_strong() { break }
+            let index: u64 = if close == '*' { 1 } else { 2 }
+            if doc.families[family].slots[index] >= 4 { break }
+            style.face |= index.to_u8()
+            start += 1
+        } else {
+            if !doc.row.separate { break }
+            close = 0
+        }
+        if start >= c.src.len() || !letter(c.src[start]) { break }
+        let prefix = close == 0 && regular.units != 1000.0
+        let lo = doc.glyphs.len() + (if prefix { 1 } else { 0 })
+        let pairs = doc.pairs.len()
+        let face = external_face(doc.families, style.face)
+        let (length, units, _) = face.prefix(mut doc.pairs, c.src[start..], lo, 0)
+        let end = start + length
+        if length == 0 || (end < c.src.len() && (c.src[end] == ':' || !special(c.src[end]))) ||
+           !closed_word(c.src, end, close) {
+            doc.pairs.truncate(pairs)
+            break
+        }
+        let width = units.to_f64() * style.size / face.units
+        let top = style.size * face.cap_height
+        let count = doc.runs.len()
+        doc.row.separate_space = doc.row.separate
+        if prefix { doc.glyphs.push_byte(' ') }
+        if doc.row.x + gap + width > limit {
+            prefix = false
+            doc.end_line(count, true)
+        } else {
+            doc.accept_space(count, lo, gap)
+            doc.row.ascent = doc.row.ascent.max(ascent)
+        }
+        doc.runs.push(Run {
+            lo: if prefix { lo - 1 } else { lo }, hi: lo + length,
+            x: if prefix { doc.row.x - gap } else { doc.row.x }, style, spaces: doc.row.spaces,
+            adjusted: pairs != doc.pairs.len(), escaped: false, gap_ascent: ascent,
+            separate_space: doc.row.separate_space,
+        })
+        doc.glyphs.push_bytes(c.src[start..end])
+        doc.row.x += width
+        doc.row.ascent = doc.row.ascent.max(top)
+        doc.row.separate = close != 0
+        c.pos = if close == 0 { doc.external_prose(c.src, end, style) } else { end + 1 }
+    }
+}

@@ -1,0 +1,193 @@
+namespace typrst
+
+// Margins use the current pagination. A contextual heading query in
+// the body instead gets a snapshot from the preceding layout pass.
+struct HiddenHeading {
+    line: u64
+    level: u64
+}
+
+struct MarginItem {
+    page: u64
+    level: u64
+    title: str
+    text: Option<str> = .None
+    standard: bool = false
+}
+
+struct MarginIndex {
+    hidden: bool = false
+    headings: Vec<MarginItem>
+    records: Vec<MarginItem>
+}
+
+fn Value.needs_index(value: Value) -> bool {
+    if value is .Contextual { kind, body, bindings, .. } {
+        // A captured function could query the document indirectly.
+        return (kind == .Code && !bindings.is_empty()) || body.contains("query(")
+    }
+    false
+}
+
+fn Document.computed_margin(doc: Document) -> bool {
+    if doc.page.header is .Some(i) && doc.page_contents[i].needs_index() { return true }
+    doc.page.footer is .Some(j) && doc.page_contents[j].needs_index()
+}
+
+fn Document.margin_index(doc: Document, pages: Vec<Page>, at: u64) -> MarginIndex fails { Unsupported } {
+    let h = doc.headings
+    if h.count + doc.refs.records.len() > 256 || h.invalid || pages.is_empty() {
+        fail Unsupported { at, reason: "large page query index" }
+    }
+    let headings = Vec.with_capacity<MarginItem>(h.count)
+    let records = Vec.with_capacity<MarginItem>(doc.refs.records.len())
+    let mark: u64 = 1
+    let hidden: u64 = 0
+    let sheet: u64 = 0
+    let text = h.titles.view_of()
+    for _ in 0..h.count {
+        let line: u64 = 0
+        let level: u64 = 0
+        let title = ""
+        if hidden < h.hidden.len() && (mark >= h.marks.len() || h.hidden[hidden].line < h.marks[mark].line) {
+            line = h.hidden[hidden].line
+            level = h.hidden[hidden].level
+            hidden += 1
+        } else {
+            if mark >= h.marks.len() { fail Unsupported { at, reason: "incomplete page headings" } }
+            let item = h.marks[mark]
+            line = item.line
+            level = item.level
+            let start = item.lo + (if item.prefix == 0 { 0u64 } else { item.prefix + 1 })
+            if !h.complex_outline && start < item.hi && item.hi <= text.len() && item.hi - start <= 256 {
+                let plain = true
+                for ch in text[start..item.hi] {
+                    if !letter(ch) && !digit(ch) && ch != ' ' { plain = false; break }
+                }
+                if plain { title = Cursor { src: text, pos: item.hi }.string_from(start)? }
+            }
+            mark += 1
+        }
+        while sheet < pages.len() && pages[sheet].end <= line { sheet += 1 }
+        if sheet == pages.len() || pages[sheet].first > line {
+            fail Unsupported { at, reason: "heading page" }
+        }
+        headings.push(MarginItem { page: sheet + 1, level, title: move title })
+    }
+    sheet = 0
+    for record in doc.refs.records {
+        // An invisible marker before a forced break belongs to the
+        // preceding page. A marker after a parity break has a later
+        // section number even if the intervening page has no lines.
+        while sheet < pages.len() {
+            let page = pages[sheet]
+            // A pending marker travels with the next paragraph when
+            // that paragraph starts a new page automatically.
+            if record.line == page.end && sheet + 1 < pages.len() &&
+               pages[sheet + 1].first == record.line && pages[sheet + 1].section == page.section {
+                sheet += 1
+                continue
+            }
+            if record.line <= page.end && record.section <= page.section { break }
+            sheet += 1
+        }
+        if sheet == pages.len() || record.line < pages[sheet].first {
+            fail Unsupported { at, reason: "metadata page" }
+        }
+        let value: Option<str> = .None
+        if record.value is .Text(s) {
+            if s.len() > 1024 { fail Unsupported { at, reason: "long page metadata" } }
+            value = .Some(s.clone())
+        }
+        records.push(MarginItem { page: sheet + 1, level: 0, title: record.key.clone(), text: move value })
+    }
+    MarginIndex { headings: move headings, records: move records }
+}
+
+fn Cursor.page_accessor(mut c: Cursor, at: u64) fails { Unsupported } {
+    c.require('.')?
+    if !c.keyword("page")? { fail Unsupported { at, reason: "page query field" } }
+    c.empty_args()?
+}
+
+// A value filter may match no entries. Unlike a label, it identifies
+// metadata unambiguously even when the document has no such marker.
+fn Cursor.margin_filter(mut c: Cursor, ctx: Context, depth: u64, at: u64) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let p = c
+    p.require('(')?
+    p.trivia()?
+    if !p.keyword("metadata")? || !p.take('.') { return .None }
+    if lookup(ctx.bindings, "metadata") is .Some(_) || !p.keyword("where")? {
+        fail Unsupported { at, reason: "metadata selector" }
+    }
+    let args = p.args(ctx, depth)?
+    if args.len() != 1 || args[0].key != "value" { fail Unsupported { at, reason: "metadata selector field" } }
+    let .Text(value) = args[0].val else { fail Unsupported { at, reason: "metadata string filter" } }
+    p.trivia()?
+    p.require(')')?
+    c.pos = p.pos
+    .Some(value.clone())
+}
+
+fn Cursor.margin_query(mut c: Cursor, ctx: Context, id: str, depth: u64, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if id == "here" {
+        c.empty_args()?
+        c.page_accessor(at)?
+        return integer(ctx.query.physical)
+    }
+    let .Some(index) = ctx.margin else { fail Unsupported { at, reason: "missing page query" } }
+    let text = c.margin_filter(ctx, depth, at)?
+    let (filter, side): (Option<str>, str) = if text is .Some(_) { (.Some(""), "") }
+                                            else { c.query_selector(ctx, at)? }
+    let items: view Vec<MarginItem> = if filter is .Some(_) { index.view().records } else { index.view().headings }
+    let found = Vec.new<Arg>()
+    let seen = false
+    for k in 0..items.len() {
+        let item = items[k]
+        if filter is .Some(key) && !key.is_empty() && key != item.title { continue }
+        if text is .Some(s) {
+            let .Some(value) = item.text else { continue }
+            if s != value { continue }
+        }
+        seen = true
+        let before = item.page < ctx.query.physical || (!ctx.query.above && item.page == ctx.query.physical)
+        if (side == "before" && !before) || (side == "after" && before) { continue }
+        let val = Value.PageMatch { page: item.page, level: item.level, title: item.title.clone() }
+        found.push(Arg { key: "", val: move val })
+    }
+    if !seen && filter is .Some(key) && !key.is_empty() {
+        fail Unsupported { at, reason: "unknown page label" }
+    }
+    .Tuple(move found)
+}
+
+fn Context.margin_code(mut ctx: Context, move value: Value, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let .Contextual { body, bindings, path, .. } = move value else {
+        fail Unsupported { at, reason: "missing page context" }
+    }
+    // The declaration already checked this complete atom. A template
+    // starting with a style rule can emit straight into the margin,
+    // avoiding a second layout of the same grid for every page.
+    if body.starts_with("{") && body.ends_with("}") {
+        let probe = Cursor { src: body, pos: 1 }
+        probe.trivia()?
+        let start = probe.pos
+        if probe.keyword("set")? || probe.keyword("show")? {
+            probe.pos = body.len() - 1
+            return .Bound { body: probe.string_from(start)?, bindings: move bindings, path: move path,
+                            show_bit: 0, code: true, site: 0 }
+        }
+    }
+    let saved = std.mem.replace(mut ctx.bindings, move bindings)
+    let file = std.mem.replace(mut ctx.path, move path)
+    let p = Cursor { src: body }
+    let result = p.atom(ctx, 0, false)?
+    if p.pos != body.len() { fail Unsupported { at, reason: "page expression suffix" } }
+    let content = ctx.freeze_owned(move result, at)?
+    ctx.path = move file
+    ctx.bindings = move saved
+    move content
+}

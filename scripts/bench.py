@@ -2,7 +2,7 @@
 """Benchmark typrst.
 
     python3 scripts/bench.py [N] [fixtures...]
-        Wall clock of `typrst build` against `typst compile`.
+        Wall clock of `typrst build --engine native` against `typst compile`.
         typst must be on PATH. Median and best of N (default 15).
 
     python3 scripts/bench.py --big
@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 
-TYPRST = "./target/release/typrst"
+TYPRST = os.environ.get("TYPRST_BIN", "./typrst")
 
 LOREM = """\
 #set page(paper: "a4", margin: 2.5cm)
@@ -35,7 +35,7 @@ fn example(n) {
   return n + 1
 }
 ```
-#table(columns: (1fr, 1fr, auto), stroke: true,
+#table(columns: (1fr, 1fr, auto),
   [alpha], [beta], [gamma],
   [one], [two], [three],
   [longer cell text here], [and another], [x])
@@ -47,7 +47,7 @@ def bench(cmd, n):
     times = []
     for _ in range(n):
         t = time.perf_counter()
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
         times.append((time.perf_counter() - t) * 1000)
     times.sort()
     return times[0], statistics.median(times)
@@ -59,7 +59,7 @@ def wall(n, fixtures):
         name = os.path.basename(f)
         with tempfile.TemporaryDirectory() as td:
             t_best, t_med = bench(["typst", "compile", f, f"{td}/t.pdf"], n)
-            r_best, r_med = bench([TYPRST, "build", f, "-o", f"{td}/r.pdf"], n)
+            r_best, r_med = bench([TYPRST, "build", f, "--engine", "native", "-o", f"{td}/r.pdf"], n)
             print(
                 f"{name:<22} {t_med:>9.1f}ms ({t_best:.1f}) "
                 f"{r_med:>9.1f}ms ({r_best:.1f}) {t_med / r_med:>7.1f}x"
@@ -117,7 +117,7 @@ def fonts_cache():
 
 def big():
     if not os.path.exists(TYPRST):
-        sys.exit(f"error: {TYPRST} not found; cargo build --release first")
+        sys.exit(f"error: {TYPRST} not found; make first")
     with tempfile.TemporaryDirectory() as td:
         for path, n in synthesize(td):
             subprocess.run([TYPRST, "bench", path, "-n", str(n)], check=True)

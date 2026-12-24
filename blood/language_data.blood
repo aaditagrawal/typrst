@@ -1,0 +1,153 @@
+namespace typrst
+
+// The path and project root belong to the scope that evaluates the call.
+// Reuse the import checks, including canonical paths and regular file size.
+fn load_data(name: str, args: Vec<Arg>, ctx: Context, at: u64) -> Value
+    needs { std.sys.Fs } fails { Unsupported } {
+    let raw = false
+    let source: Option<u64> = .None
+    let spec = ""
+    let delimiter: u8 = ','
+    let dict = false
+    for i in 0..args.len() {
+        let arg: view Arg = args[i]
+        match arg.key {
+            "" => {
+                if !spec.is_empty() || source is .Some(_) { fail Unsupported { at, reason: "extra data source" } }
+                if name != "read" && arg.val is .Bytes(_) { source = .Some(i); continue }
+                let .Text(path) = arg.val else { fail Unsupported { at, reason: "expected a local file path" } }
+                if path.is_empty() { fail Unsupported { at, reason: "empty file path" } }
+                spec = path.clone()
+            },
+            "encoding" if name == "read" => {
+                if arg.val is .None { raw = true; continue }
+                if !(arg.val is .Text(s) && s == "utf8") {
+                    fail Unsupported { at, reason: "expected UTF-8 input" }
+                }
+            },
+            "delimiter" if name == "csv" => {
+                let .Text(s) = arg.val else { fail Unsupported { at, reason: "expected a delimiter" } }
+                let bytes: [u8] = s
+                if s.len() != 1 || bytes[0] == 0 || bytes[0] >= 128 || bytes[0] == '"' || newline(bytes[0]) {
+                    fail Unsupported { at, reason: "unsupported CSV delimiter" }
+                }
+                delimiter = bytes[0]
+            },
+            "row-type" if name == "csv" => {
+                let .Name(kind) = arg.val else { fail Unsupported { at, reason: "expected a row type" } }
+                if kind != "array" && kind != "dictionary" { fail Unsupported { at, reason: "unsupported CSV row type" } }
+                dict = kind == "dictionary"
+            },
+            _ => fail Unsupported { at, reason: "unknown file parameter" },
+        }
+    }
+    let scope = ctx.child(false, at)?
+    if source is .Some(i) && args[i].val is .Bytes(data) {
+        scope.expand(data.len(), at)?
+        try { std.bytes.validate_utf8(data.view_of())? } catch {
+            std.Malformed { .. } => fail Unsupported { at, reason: "invalid UTF-8 data" }
+        }
+        return decode_data(name, data.view_of(), delimiter, dict, scope, at)?
+    }
+    let path = scope.resolve(spec, at)?.file
+    if raw {
+        let data = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { .. } => fail Unsupported { at, reason: "cannot read ${spec}" }
+        }
+        scope.expand(data.len(), at)?
+        if data.len() > 1048576 { fail Unsupported { at, reason: "data file too large" } }
+        return .Bytes(std.bytes.Bytes.from_vec(move data))
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Unsupported { at, reason: "cannot read ${spec}" }
+    }
+    scope.expand(text.len(), at)?
+    if text.len() > 1048576 { fail Unsupported { at, reason: "data file too large" } }
+    if name == "read" { return .Text(text) }
+    decode_data(name, text, delimiter, dict, scope, at)?
+}
+
+fn data_call(name: str) -> bool {
+    name == "read" || name == "csv" || name == "json" || name == "toml" || name == "xml" || name == "yaml"
+}
+
+fn decode_data(name: str, text: [u8], delimiter: u8, dict: bool, ctx: Context, at: u64)
+    -> Value fails { Unsupported } {
+    match name {
+        "csv" => csv_rows(text, delimiter, dict, ctx, at)?,
+        "json" => json_data(text, ctx, at)?,
+        "toml" => toml_data(text, at)?,
+        "xml" => xml_data(text, ctx, at)?,
+        "yaml" => yaml_data(text, ctx, at)?,
+        _ => fail Unsupported { at, reason: "data format" },
+    }
+}
+
+// Consume one CSV cell, leaving its delimiter or line break for the caller.
+// Only quoted fields can contain delimiters, escaped quotes and newlines.
+fn Cursor.csv_cell(mut c: Cursor, delimiter: u8, at: u64) -> str fails { Unsupported } {
+    let quoted = c.take('"')
+    let start = c.pos
+    let escaped = false
+    while c.pos < c.src.len() {
+        let ch = c.peek()
+        if ch == '"' {
+            if !quoted { fail Unsupported { at, reason: "quote in unquoted CSV cell" } }
+            if c.pos + 1 < c.src.len() && c.src[c.pos + 1] == '"' {
+                c.pos += 2
+                escaped = true
+                continue
+            }
+            let s = c.string_from(start)?
+            c.pos += 1
+            if escaped { return s.replace("\"\"", "\"") }
+            return s
+        }
+        if !quoted && (ch == delimiter || ch == '\n' || ch == '\r') { break }
+        c.pos += 1
+    }
+    if quoted { fail Unsupported { at, reason: "unclosed CSV field" } }
+    c.string_from(start)?
+}
+
+fn csv_rows(src: [u8], delimiter: u8, dict: bool, ctx: Context, at: u64) -> Value fails { Unsupported } {
+    let c = Cursor { src }
+    if src.len() >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf { c.pos = 3 }
+    let rows = Vec.new<Arg>()
+    let keys = Vec.new<str>()
+    let width: u64 = 0
+    let cells: u64 = 0
+    while c.pos < src.len() {
+        if c.take('\n') || c.take('\r') { continue }
+        ctx.check(at)?
+        let header = dict && width == 0
+        let fields = Vec.with_capacity<Arg>(width)
+        let col: u64 = 0
+        loop {
+            if cells >= 65536 || col >= 4096 || (header && col >= 256) || (width != 0 && col >= width) {
+                fail Unsupported { at, reason: "too many CSV fields or inconsistent widths" }
+            }
+            let cell = c.csv_cell(delimiter, at)?
+            if header {
+                if cell.is_empty() || cell.len() > 4096 || keys.contains(cell) {
+                    fail Unsupported { at, reason: "expected distinct nonempty CSV headers" }
+                }
+                keys.push(move cell)
+            } else {
+                let key = if dict { keys[col].clone() } else { "" }
+                fields.push(Arg { key, val: .Text(cell) })
+            }
+            cells += 1
+            col += 1
+            if !c.take(delimiter) { break }
+        }
+        if c.pos < src.len() && c.peek() != '\r' && c.peek() != '\n' {
+            fail Unsupported { at, reason: "unexpected text after CSV field" }
+        }
+        if width == 0 { width = col }
+        if col != width { fail Unsupported { at, reason: "different CSV row lengths" } }
+        if !header { rows.push(Arg { key: "", val: .Tuple(fields) }) }
+    }
+    ctx.check(at)?
+    .Tuple(rows)
+}

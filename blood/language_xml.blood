@@ -1,0 +1,158 @@
+namespace typrst
+
+// A single XML 1.0 element, its ordered attributes and all mixed text.
+// Preserve character data, including indentation. No DTD or external
+// entities are read, and namespaced documents use Typst.
+fn xml_data(text: [u8], ctx: Context, at: u64) -> Value fails { Unsupported } {
+    if text.len() > 1048576 { fail Unsupported { at, reason: "XML size" } }
+    let c = Cursor { src: text }
+    if std.bytes.starts_with(text, b"\xef\xbb\xbf") { c.pos = 3 }
+    if std.bytes.starts_with(text[c.pos..], b"<?xml ") {
+        let begin = c.pos
+        let end = std.bytes.find(text, begin, text.len(), b"?>")
+        if end == text.len() { fail Unsupported { at, reason: "incomplete XML declaration" } }
+        c.pos = end + 2
+        let declaration = c.string_from(begin)?
+        if declaration != "<?xml version=\"1.0\"?>" && declaration != "<?xml version='1.0'?>" &&
+           declaration != "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" &&
+           declaration != "<?xml version=\"1.0\" encoding=\"utf-8\"?>" {
+            fail Unsupported { at, reason: "XML declaration" }
+        }
+    }
+    c.xml_space()
+    c.require('<')?
+    let count: u64 = 0
+    let root = c.xml_node(ctx, 0, mut count, at)?
+    c.xml_space()
+    if c.pos != text.len() { fail Unsupported { at, reason: "extra XML content" } }
+    let nodes: Vec<Arg> = [Arg { key: "", val: move root }]
+    .Tuple(move nodes)
+}
+
+fn Cursor.xml_space(mut c: Cursor) {
+    while horizontal(c.peek()) || c.peek() == '\n' || c.peek() == '\r' { c.pos += 1 }
+}
+
+fn Cursor.xml_name(mut c: Cursor, at: u64) -> str fails { Unsupported } {
+    let start = c.pos
+    if !letter(c.peek()) && c.peek() != '_' { fail Unsupported { at, reason: "expected an XML name" } }
+    while letter(c.peek()) || digit(c.peek()) || c.peek() == '-' || c.peek() == '_' || c.peek() == '.' {
+        c.pos += 1
+    }
+    if c.pos - start > 4096 { fail Unsupported { at, reason: "long XML name" } }
+    c.string_from(start)?
+}
+
+fn Cursor.xml_reference(mut c: Cursor, at: u64) -> u32 fails { Unsupported } {
+    if !c.take('#') {
+        let name = c.xml_name(at)?
+        c.require(';')?
+        return match name {
+            "lt" => 60, "gt" => 62, "amp" => 38, "quot" => 34, "apos" => 39,
+            _ => fail Unsupported { at, reason: "unknown XML entity" },
+        }
+    }
+    let radix: u64 = if c.take('x') { 16 } else { 10 }
+    let n: u64 = 0
+    while !c.take(';') {
+        let ch = c.peek()
+        let d = if digit(ch) { ch - '0' }
+                else if radix == 16 && (ch | 32) >= 'a' && (ch | 32) <= 'f' { (ch | 32) - 'a' + 10 }
+                else { fail Unsupported { at, reason: "malformed XML reference" } }
+        n = n * radix + d.to_u64()
+        if n > 0x10ffff { fail Unsupported { at, reason: "invalid XML codepoint" } }
+        c.pos += 1
+    }
+    if (n < 32 && n != 9 && n != 10 && n != 13) || (n >= 0xd800 && n <= 0xdfff) ||
+       n == 0xfffe || n == 0xffff {
+        fail Unsupported { at, reason: "invalid XML character" }
+    }
+    n.to_u32()
+}
+
+fn Cursor.xml_text(mut c: Cursor, delimiter: u8, at: u64) -> str fails { Unsupported } {
+    let start = c.pos
+    let lo = start
+    let out = std.bytes.Bytes.new()
+    while c.pos < c.src.len() && c.peek() != delimiter {
+        let ch = c.peek()
+        if ch == '<' || (ch < 32 && ch != '\t' && ch != '\n' && ch != '\r') ||
+           (ch == 0xef && c.pos + 2 < c.src.len() && c.src[c.pos+1] == 0xbf && c.src[c.pos+2] >= 0xbe) ||
+           (delimiter == '<' && ch == ']' && std.bytes.starts_with(c.src[c.pos..], b"]]>")) {
+            fail Unsupported { at, reason: "invalid XML text" }
+        }
+        if ch == '&' || ch == '\r' || (delimiter != '<' && (ch == '\t' || ch == '\n')) {
+            out.push_bytes(c.src[lo..c.pos])
+            c.pos += 1
+            if ch == '&' { let _ = out.push_scalar(c.xml_reference(at)?) }
+            else {
+                if ch == '\r' { let _ = c.take('\n') }
+                out.push_byte(if delimiter == '<' { '\n' } else { ' ' })
+            }
+            lo = c.pos
+        } else { c.pos += 1 }
+    }
+    if lo == start { return c.string_from(start)? }
+    out.push_bytes(c.src[lo..c.pos])
+    try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => fail Unsupported { at, reason: "invalid XML text encoding" }
+    }
+}
+
+fn Cursor.xml_node(mut c: Cursor, ctx: Context, depth: u64, mut count: u64, at: u64)
+    -> Value fails { Unsupported } {
+    if depth > 20 || count > 65530 { fail Unsupported { at, reason: "XML nesting or node limit" } }
+    ctx.check(at)?
+    count += 5
+    let tag = c.xml_name(at)?
+    let attrs = Vec.new<Arg>()
+    let children = Vec.new<Arg>()
+    loop {
+        let before = c.pos
+        c.xml_space()
+        if c.peek() == '/' || c.peek() == '>' { break }
+        if c.pos == before || attrs.len() == 256 || count >= 65536 {
+            fail Unsupported { at, reason: "XML attributes" }
+        }
+        let name = c.xml_name(at)?
+        if name == "xmlns" || lookup(attrs, name) is .Some(_) {
+            fail Unsupported { at, reason: "duplicate or namespaced XML attribute" }
+        }
+        c.xml_space()
+        c.require('=')?
+        c.xml_space()
+        let quote = c.peek()
+        if quote != '"' && quote != '\'' { fail Unsupported { at, reason: "expected XML attribute" } }
+        c.pos += 1
+        let text = c.xml_text(quote, at)?
+        c.require(quote)?
+        attrs.push(Arg { key: move name, val: .Text(move text) })
+        count += 1
+    }
+    let empty = c.take('/')
+    c.require('>')?
+    if !empty {
+        loop {
+            if c.pos == c.src.len() || count > 65536 { fail Unsupported { at, reason: "unfinished or large XML node" } }
+            if c.take('<') {
+                if c.take('/') {
+                    if c.xml_name(at)? != tag { fail Unsupported { at, reason: "mismatched XML tag" } }
+                    c.xml_space()
+                    c.require('>')?
+                    break
+                }
+                let child = c.xml_node(ctx, depth + 1, mut count, at)?
+                children.push(Arg { key: "", val: move child })
+            } else {
+                children.push(Arg { key: "", val: .Text(c.xml_text('<', at)?) })
+                count += 1
+            }
+        }
+    }
+    let attributes: Value = if attrs.is_empty() { .EmptyDict } else { .Tuple(move attrs) }
+    let fields: Vec<Arg> = [
+        Arg { key: "namespace", val: .None }, Arg { key: "tag", val: .Text(move tag) },
+        Arg { key: "attrs", val: move attributes }, Arg { key: "children", val: .Tuple(move children) },
+    ]
+    .Tuple(move fields)
+}

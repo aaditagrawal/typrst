@@ -1,0 +1,141 @@
+namespace typrst
+
+// Keep the argument index instead of copying a byte buffer while measuring
+// an unused image value. Decoding and dimension checks happen on placement.
+struct ImageSource {
+    path: str = ""
+    index: Option<u64> = .None
+    encoding: ImageEncoding = .Auto
+}
+
+@derive(Copy, Eq)
+enum ImageEncoding {
+    Auto,
+    Png,
+    Jpeg,
+    Svg,
+    Pixels { width: u64, height: u64, channels: u64 },
+}
+
+fn image_encoding(value: Value, at: u64) -> ImageEncoding fails { Unsupported } {
+    if value is .Name(name) && name == "auto" { return .Auto }
+    if value is .Text(name) {
+        if name == "png" { return .Png }
+        if name == "jpg" { return .Jpeg }
+        if name == "svg" { return .Svg }
+    }
+    if value is .Tuple(fields) && fields.len() == 3 &&
+       lookup(fields, "encoding") is .Some(.Text(name)) &&
+       lookup(fields, "width") is .Some(w) && lookup(fields, "height") is .Some(h) {
+        let channels: u64 = match name {
+            "luma8" => 1, "lumaa8" => 2, "rgb8" => 3, "rgba8" => 4,
+            _ => fail Unsupported { at, reason: "unknown pixel encoding" },
+        }
+        return .Pixels { width: w.natural(8192, at)?, height: h.natural(8192, at)?, channels }
+    }
+    fail Unsupported { at, reason: "image format" }
+}
+
+fn detect_image(data: [u8]) -> ImageEncoding fails { BadImage } {
+    if std.bytes.starts_with(data, b"\x89PNG\r\n\x1a\n") { return .Png }
+    if std.bytes.starts_with(data, b"\xff\xd8\xff") { return .Jpeg }
+    let end = std.num.min(data.len(), 2048u64)
+    if std.bytes.find(data, 0, end, b"http://www.w3.org/2000/svg") < end { return .Svg }
+    fail BadImage {}
+}
+
+fn Raster.encoding(image: Raster) -> ImageEncoding {
+    if image.raw {
+        let channels = if image.mask is .Some(_) { image.channels + 1 } else { image.channels }
+        return .Pixels { width: image.width, height: image.height, channels }
+    }
+    if image.vector is .Some(_) { return .Svg }
+    if image.preview.is_empty() { .Jpeg } else { .Png }
+}
+
+fn Document.byte_image(mut doc: Document, value: Value, format: ImageEncoding) -> u64 fails { BadImage } {
+    let .Bytes(data) = value else { fail BadImage {} }
+    if data.len() > 1048576 { fail BadImage {} }
+    let kind = if format == .Auto { detect_image(data.view_of())? } else { format }
+    for i in 0..std.num.min(doc.images.len(), 8u64) {
+        let raster = doc.images[i]
+        if raster.path.is_empty() && raster.encoding() == kind &&
+           std.bytes.eq(raster.original()[..], data.view_of()) { return i }
+    }
+    if doc.images.len() >= 256 { fail BadImage {} }
+    let raster = if kind is .Pixels { width, height, channels } {
+        check_image_size(width, height, 1048576)?
+        if width * height * channels != data.len() { fail BadImage {} }
+        raw_image(data, width, height, channels)
+    } else {
+        if data.len() < 45 || (kind == .Svg && data.len() > 524288) { fail BadImage {} }
+        let bytes = data.clone().into_vec()
+        match kind {
+            .Png => png("", move bytes)?,
+            .Jpeg => jpeg("", move bytes)?,
+            .Svg => import_svg("", move bytes)?,
+            _ => fail BadImage {},
+        }
+    }
+    doc.images.push(move raster)
+    doc.images.len() - 1
+}
+
+// Unfiltered scanlines work for both the PDF PNG predictor and IDAT.
+// PDF-only builds never need to construct an intermediate PNG file.
+fn pixel_rows(data: [u8], width: u64, height: u64, channels: u64) -> Vec<u8> {
+    let stride = width * channels
+    let out = std.bytes.Bytes.with_capacity(data.len() + height)
+    for row in 0..height {
+        out.push_byte(0)
+        out.push_bytes(data[row * stride..(row + 1) * stride])
+    }
+    out.into_vec()
+}
+
+fn deflated_rows(data: [u8]) -> Vec<u8> {
+    let scratch = std.compress.deflate.CompressScratch.new()
+    png_plane(data, 1, mut scratch)
+}
+
+fn raw_image(data: std.bytes.Bytes, width: u64, height: u64, channels: u64) -> Raster {
+    let rows = pixel_rows(data.view_of(), width, height, channels)
+    let preview = data.clone().into_vec()
+    if channels == 2 || channels == 4 {
+        let (color, mask) = png_alpha(move rows, width, height, channels - 1, 1)
+        return Raster { path: "", raw: true, preview: move preview, packed: move color,
+                        mask: .Some(move mask), width, height, channels: channels - 1, dpi: 72.0 }
+    }
+    Raster { path: "", raw: true, preview: move preview, packed: deflated_rows(rows),
+             width, height, channels, dpi: 72.0 }
+}
+
+fn png_chunk(mut out: std.bytes.Bytes, kind: [u8], payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let start = out.len()
+    out.push_bytes(kind)
+    out.push_bytes(payload)
+    let crc = std.hash.crc32(out.view_of()[start..])
+    out.push_u32_be(crc)
+}
+
+fn Raster.pixel_preview(image: Raster) -> Vec<u8> {
+    let head = std.bytes.Bytes.with_capacity(13)
+    head.push_u32_be(image.width.to_u32())
+    head.push_u32_be(image.height.to_u32())
+    head.push_byte(8)
+    let alpha = image.mask is .Some(_)
+    let kind: u8 = if image.channels == 3 { 2 } else { 0 }
+    if alpha { kind += 4 }
+    head.push_byte(kind)
+    head.push_bytes(b"\x00\x00\x00")
+    let out = std.bytes.Bytes.with_capacity(image.packed.len() + 57)
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    png_chunk(mut out, b"IHDR", head.view_of())
+    if alpha {
+        let rows = pixel_rows(image.preview, image.width, image.height, image.channels + 1)
+        png_chunk(mut out, b"IDAT", deflated_rows(rows))
+    } else { png_chunk(mut out, b"IDAT", image.packed) }
+    png_chunk(mut out, b"IEND", b"")
+    out.into_vec()
+}

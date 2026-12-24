@@ -1,0 +1,213 @@
+namespace typrst
+
+// Preserve the identities obtained while checking the output paths.
+// The evaluator compares them to each source it already has to stat.
+@derive(Copy)
+struct OutputFiles {
+    pdf: Option<std.sys.FileId> = .None
+    svg: Option<std.sys.FileId> = .None
+}
+
+// Detect links to existing files by identity. For two not-yet-created
+// outputs, resolve the parents too (they can be different symlinks).
+fn aliases(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a.is_empty() || b.is_empty() || a == "-" || b == "-" { return false }
+    if a == b { return true }
+    let left = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a))
+    let right = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b))
+    if left is .Ok(x) && right is .Ok(y) {
+        if x.file_id() is .Some(id) { return y.file_id() == .Some(id) }
+    }
+    (std.sys.Fs.resolve(a) ?? a.clone()) == (std.sys.Fs.resolve(b) ?? b.clone())
+}
+
+fn output_parent(path: str) -> str {
+    let parent = std.path.parent(path) ?? ""
+    if parent.is_empty() { "." } else { parent }
+}
+
+// Atomic file replacement must never rename over a directory, FIFO,
+// socket or device. Follow a regular-file symlink without replacing it.
+fn destination(input: str, path: str, directory: bool) -> (str, Option<std.sys.FileId>)
+    needs { std.sys.Fs } fails { Usage, std.sys.IoError } {
+    if path == "-" || path.is_empty() { return (path.clone(), .None) }
+    if path == input { fail Usage { message: "input and output must be distinct paths" } }
+    let actual = path.clone()
+    let entry = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return (move actual, .None),
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: path.clone() },
+    }
+    if entry.kind == .Symlink {
+        actual = std.sys.Fs.resolve(path)?
+        entry = std.sys.Fs.stat(actual)?
+    }
+    if directory {
+        if entry.kind != .Dir { fail Usage { message: "expected a directory for the bundle: ${path}" } }
+    } else if entry.kind != .File && !(entry.kind == .Other && actual == "/dev/null") {
+        fail Usage { message: "refusing to replace ${entry.kind}: ${path}" }
+    }
+    if input != "-" {
+        // In watch mode a missing source may appear after launch.
+        let source = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(input))? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => return (move actual, .None),
+            std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: input.clone() },
+        }
+        if source.file_id() is .Some(id) && entry.file_id() == .Some(id) {
+            fail Usage { message: "input and output must be distinct paths" }
+        }
+    }
+    (move actual, entry.file_id())
+}
+
+fn checked_outputs(mut opts: Options) needs { std.sys.Fs } fails { Usage, std.sys.IoError } {
+    if opts.bench { return }
+    if opts.watch && (aliases(opts.input, opts.output) || aliases(opts.input, opts.deps) ||
+       aliases(opts.input, opts.timings)) {
+        fail Usage { message: "input and output must be distinct paths" }
+    }
+    let templated = (opts.format == "svg" || opts.format == "png") && indexed(opts.output)
+    if templated { check_pages(opts)? }
+    else {
+        let (path, id) = destination(opts.input, opts.output, opts.format == "bundle")?
+        opts.output = move path
+        opts.outputs.pdf = id
+    }
+    if opts.format == "bundle" && opts.input != "-" && opts.output != "-" {
+        let root = std.sys.Fs.resolve(opts.output)?
+        let main = std.sys.Fs.resolve(opts.input)?
+        if std.path.is_under_in(std.path.host_flavor(), main, root) {
+            fail Usage { message: "bundle output must not contain the input document" }
+        }
+    }
+    // Avoid any extra directory walks on a normal single-output build.
+    if opts.svg == "" && opts.deps == "" && opts.timings == "" { return }
+    if opts.timings == "-" { opts.timings = "./-" }
+    let (preview, id) = destination(opts.input, opts.svg, false)?
+    let (deps, _) = destination(opts.input, opts.deps, false)?
+    let (timings, _) = destination(opts.input, opts.timings, false)?
+    opts.svg = move preview
+    opts.outputs.svg = id
+    opts.deps = move deps
+    opts.timings = move timings
+    if aliases(opts.output, opts.svg) || aliases(opts.output, opts.deps) ||
+       aliases(opts.output, opts.timings) || aliases(opts.svg, opts.deps) ||
+       aliases(opts.svg, opts.timings) || aliases(opts.deps, opts.timings) {
+        fail Usage { message: "all outputs must be distinct paths" }
+    }
+    if !templated { check_parent(opts.output)? }
+    check_parent(opts.svg)?
+    check_parent(opts.deps)?
+    check_parent(opts.timings)?
+}
+
+fn check_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path == "" || path == "-" { return }
+    let parent = output_parent(path)
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent))?
+    if info.kind != .Dir { fail std.sys.IoError { kind: .NotDir, path: parent.clone() } }
+}
+
+fn write_document(path: str, content: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path == "-" { std.sys.Stdio.write_out(content)? }
+    else if path != "/dev/null" { std.sys.Fs.write_atomic(path, content)? }
+}
+
+// Typst substitutes decimal page numbers. NUL marks a numeric slot and
+// cannot occur in a real filename.
+fn indexed(path: str) -> bool {
+    path.contains("{p}") || path.contains("{0p}") || path.contains("{n}")
+}
+
+fn page_pattern(path: str) -> str {
+    path.replace("{p}", "\0").replace("{0p}", "\0").replace("{n}", "\0").replace("{t}", "\0")
+}
+
+fn possible_page(pattern: [u8], name: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    // Each slot consumes at least one digit. Remember where the last one
+    // can grow so literal digits following a slot must still match.
+    let resume: u64 = 0
+    let end: u64 = 0
+    while i < pattern.len() || j < name.len() {
+        if i < pattern.len() && j < name.len() && pattern[i] == 0 && digit(name[j]) {
+            i += 1
+            j += 1
+            resume = i
+            end = j
+        } else if i < pattern.len() && j < name.len() && pattern[i] == name[j] {
+            i += 1
+            j += 1
+        } else if resume != 0 && end < name.len() && digit(name[end]) {
+            end += 1
+            j = end
+            i = resume
+        } else { return false }
+    }
+    true
+}
+
+fn check_page_collision(pattern: str, path: str) needs { std.sys.Fs } fails { Usage, std.sys.IoError } {
+    if path != "" && path != "-" && possible_page(pattern, std.sys.Fs.resolve(path)?) {
+        fail Usage { message: "page template could overwrite ${path}" }
+    }
+}
+
+// Expand only existing directories matched by a template component. The
+// compiler can substitute page numbers anywhere in a path, including before
+// a symlink or "..". Check every concrete parent for hard links and devices.
+fn check_pages(opts: Options) needs { std.sys.Fs } fails { Usage, std.sys.IoError } {
+    if opts.watch && opts.input != "-" {
+        // A new source and its directory can appear after the watcher starts.
+        let cwd = std.sys.Fs.resolve(".")?
+        let output = page_pattern(std.path.normalize(std.path.join(cwd, opts.output)))
+        if possible_page(output, std.path.normalize(std.path.join(cwd, opts.input))) {
+            fail Usage { message: "page template could overwrite ${opts.input}" }
+        }
+    }
+    let pending = Vec.new<str>()
+    pending.push(opts.output.clone())
+    let flavor = std.path.host_flavor()
+    while (try pending.pop()) is .Ok(path) {
+        let parent = output_parent(path)
+        let at = parent.len()
+        for slot in ["{p}", "{0p}", "{n}", "{t}"] {
+            at = std.num.min(at, parent.find(slot) ?? at)
+        }
+        if at < parent.len() {
+            let bytes: [u8] = parent
+            let lo = at
+            let hi = at
+            while lo > 0 && !std.path.is_sep_in(flavor, bytes[lo-1]) { lo -= 1 }
+            while hi < parent.len() && !std.path.is_sep_in(flavor, bytes[hi]) { hi += 1 }
+            let dir = if lo == 0 { "." } else { parent[0..lo].clone() }
+            if !std.sys.Fs.exists(dir)? { continue }
+            let field = page_pattern(parent[lo..hi].clone())
+            for entry in std.sys.Fs.list(dir)? {
+                if !possible_page(field, entry.name) { continue }
+                let candidate = std.path.join(dir, entry.name)
+                let info = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate))? } catch {
+                    std.sys.IoError { kind: .NotFound, .. } => continue,
+                    std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: candidate.clone() },
+                }
+                if info.kind == .Dir {
+                    pending.push("${path[0..lo]}${entry.name}${path[hi..]}")
+                }
+            }
+            continue
+        }
+        let leaf = page_pattern(std.path.file_name(path) ?? "")
+        let pattern = std.path.join(std.sys.Fs.resolve(parent)?, leaf)
+        check_page_collision(pattern, opts.input)?
+        check_page_collision(pattern, opts.deps)?
+        check_page_collision(pattern, opts.timings)?
+        if !std.sys.Fs.exists(parent)? { continue }
+        for entry in std.sys.Fs.list(parent)? {
+            if !possible_page(leaf, entry.name) { continue }
+            let (target, _) = destination(opts.input, std.path.join(parent, entry.name), false)?
+            if aliases(target, opts.deps) || aliases(target, opts.timings) {
+                fail Usage { message: "page template could overwrite ${target}" }
+            }
+        }
+    }
+}

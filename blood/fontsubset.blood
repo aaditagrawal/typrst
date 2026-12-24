@@ -1,0 +1,233 @@
+namespace typrst
+
+// Subset a static TrueType face to the encoding used by the PDF. Build a
+// dense glyph set, including the transitive closure of composite outlines.
+// Font programs, hint tables and all name/licence records travel with it.
+struct OutlineSource {
+    glyf: [u8]
+    loca: [u8]
+    hmtx: [u8]
+    horizontal: u64
+    long_offsets: bool
+}
+
+fn OutlineSource.offset(s: OutlineSource, i: u64) -> u64 fails { BadFont } {
+    if s.long_offsets { be32(s.loca, 4 * i)? } else { 2 * be16(s.loca, 2 * i)? }
+}
+
+struct GlyphSubset {
+    mapping: Vec<u16>
+    glyf: std.bytes.Bytes
+    loca: std.bytes.Bytes
+    hmtx: std.bytes.Bytes
+}
+
+// Check the bounds of a simple outline, including run-length encoded
+// flags and both coordinate streams. The original hint program is opaque.
+fn check_outline(bytes: [u8], contours: u64) fails { BadFont } {
+    if contours == 0 { return }
+    let points = 1 + be16(bytes, 8 + 2 * contours)?
+    let instructions = 10 + 2 * contours
+    let pos = instructions + 2 + be16(bytes, instructions)?
+    let count: u64 = 0
+    let coordinates: u64 = 0
+    while count < points {
+        if pos >= bytes.len() { fail BadFont {} }
+        let flags = bytes[pos]
+        pos += 1
+        let repeat: u64 = 1
+        if flags & 8 != 0 {
+            if pos >= bytes.len() { fail BadFont {} }
+            repeat += bytes[pos].to_u64()
+            pos += 1
+        }
+        let x: u64 = if flags & 2 != 0 { 1 } else if flags & 16 == 0 { 2 } else { 0 }
+        let y: u64 = if flags & 4 != 0 { 1 } else if flags & 32 == 0 { 2 } else { 0 }
+        coordinates += repeat * (x + y)
+        count += repeat
+    }
+    if count != points || pos + coordinates > bytes.len() { fail BadFont {} }
+}
+
+fn GlyphSubset.add(mut sub: GlyphSubset, src: OutlineSource, old: u64, depth: u64) -> u16 fails { BadFont } {
+    if old >= sub.mapping.len() || depth > 32 { fail BadFont {} }
+    let state = sub.mapping[old]
+    if state == 65534 { fail BadFont {} } // recursive composite
+    if state != 65535 { return state }
+    let gid = sub.hmtx.len() / 4
+    if gid >= 8192 { fail BadFont {} }
+    sub.mapping[old] = 65534
+    let start = src.offset(old)?
+    let stop = src.offset(old + 1)?
+    if stop < start || stop > src.glyf.len() || sub.glyf.len() + (stop - start) > 16777216 {
+        fail BadFont {}
+    }
+    let outline = src.glyf[start..stop]
+    let dest = sub.glyf.len()
+    sub.loca.push_u32_be(dest.to_u32())
+    sub.glyf.push_bytes(outline)
+    while sub.glyf.len() % 4 != 0 { sub.glyf.push_byte(0) }
+    let advance_pos = 4 * std.num.min(old, src.horizontal - 1)
+    let bearing_pos = if old < src.horizontal { 4 * old + 2 } else { 2 * (src.horizontal + old) }
+    sub.hmtx.push_u16_be(be16(src.hmtx, advance_pos)?.to_u16())
+    sub.hmtx.push_u16_be(be16(src.hmtx, bearing_pos)?.to_u16())
+    if !outline.is_empty() {
+        if outline.len() < 10 { fail BadFont {} }
+        let contours = signed16(outline, 0)?
+        if contours >= 0 {
+            check_outline(outline, contours.to_u64())?
+        } else {
+            let pos: u64 = 10
+            loop {
+                let flags = be16(outline, pos)?
+                let child = sub.add(src, be16(outline, pos + 2)?, depth + 1)?
+                sub.glyf.put_u16_be(dest + pos + 2, child)
+                pos += if flags & 1 != 0 { 8 } else { 6 }
+                if flags & 8 != 0 { pos += 2 }
+                else if flags & 64 != 0 { pos += 4 }
+                else if flags & 128 != 0 { pos += 8 }
+                if pos > outline.len() { fail BadFont {} }
+                if flags & 32 == 0 {
+                    if flags & 256 != 0 && pos + 2 + be16(outline, pos)? > outline.len() { fail BadFont {} }
+                    break
+                }
+            }
+        }
+    }
+    sub.mapping[old] = gid.to_u16()
+    gid.to_u16()
+}
+
+fn search_params(mut out: std.bytes.Bytes, count: u64, size: u64) {
+    let n: u64 = 1
+    let power: u64 = 0
+    while n * 2 <= count { n *= 2; power += 1 }
+    out.push_u16_be((size * n).to_u16())
+    out.push_u16_be(power.to_u16())
+    out.push_u16_be(((count - n) * size).to_u16())
+}
+
+// Two encoding records share a BMP format 4 map. One segment per code
+// keeps the result simple and permits non-contiguous component glyph IDs.
+fn subset_cmap(mut entries: Vec<u32>) -> std.bytes.Bytes {
+    entries.sort()
+    let count = entries.len() + 1
+    let out = std.bytes.Bytes.with_capacity(36 + 8 * count)
+    out.push_u32_be(2)
+    out.push_u32_be(3)
+    out.push_u32_be(20)
+    out.push_u32_be(0x00030001)
+    out.push_u32_be(20)
+    out.push_u16_be(4)
+    out.push_u16_be((16 + 8 * count).to_u16())
+    out.push_u16_be(0)
+    out.push_u16_be((2 * count).to_u16())
+    search_params(mut out, count, 2)
+    for i in 0..2u64 {
+        if i == 1 { out.push_u16_be(0) }
+        for item in entries { out.push_u16_be((item >> 16).to_u16()) }
+        out.push_u16_be(65535)
+    }
+    for item in entries {
+        let delta = (item & 65535) + 65536 - (item >> 16)
+        out.push_u16_be((delta & 65535).to_u16())
+    }
+    out.push_u16_be(1)
+    out.resize(out.len() + 2 * count, 0)
+    out
+}
+
+fn sfnt_sum(bytes: [u8]) -> u32 {
+    let total: u32 = 0
+    for i in 0..(bytes.len() / 4) {
+        total = total.wrapping_add(std.bytes.load_u32_be(bytes, i * 4))
+    }
+    total
+}
+
+fn subset_ttf(data: [u8], ids: Vec<u16>, count: u64, horizontal: u64) -> Vec<u8> fails { BadFont } {
+    let head = table(data, "head")?
+    let format = be16(head, 50)?
+    if format > 1 || head.len() < 54 || be32(head, 12)? != 0x5f0f3cf5 { fail BadFont {} }
+    let src = OutlineSource {
+        glyf: table(data, "glyf")?, loca: table(data, "loca")?, hmtx: table(data, "hmtx")?,
+        horizontal, long_offsets: format == 1,
+    }
+    let sub = GlyphSubset {
+        mapping: Vec.filled(count, 65535u16),
+        glyf: std.bytes.Bytes.with_capacity(65536),
+        loca: std.bytes.Bytes.with_capacity(2048),
+        hmtx: std.bytes.Bytes.with_capacity(2048),
+    }
+    let _ = sub.add(src, 0, 0)?
+    let entries = Vec.with_capacity<u32>(256)
+    for code in 1..ids.len() {
+        if ids[code] == 0 { continue }
+        let gid = sub.add(src, ids[code].to_u64(), 0)?
+        let cp = scalar(code)
+        if cp == 0 || cp >= 65535 { fail BadFont {} }
+        entries.push(cp.to_u32() << 16 | gid.to_u32())
+    }
+    sub.loca.push_u32_be(sub.glyf.len().to_u32())
+    let num = (sub.hmtx.len() / 4).to_u16()
+    let cmap = subset_cmap(mut entries)
+    let tags = Vec.new<str>()
+    for tag in ["OS/2", "cmap", "cvt ", "fpgm", "gasp", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name", "post", "prep"] {
+        if tag == "cvt " || tag == "fpgm" || tag == "gasp" || tag == "prep" {
+            if (try table(data, tag)) is .Err(_) { continue }
+        }
+        tags.push(tag.clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(sub.glyf.len() + 32768)
+    out.push_u32_be(0x00010000)
+    out.push_u16_be(tags.len().to_u16())
+    search_params(mut out, tags.len(), 16)
+    out.resize(12 + tags.len() * 16, 0)
+    let adjust: u64 = 0
+    for i in 0..tags.len() {
+        let tag = tags[i]
+        let at = out.len()
+        match tag {
+            "glyf" => out.push_bytes(sub.glyf),
+            "loca" => out.push_bytes(sub.loca),
+            "hmtx" => out.push_bytes(sub.hmtx),
+            "cmap" => out.push_bytes(cmap),
+            "head" => {
+                out.push_bytes(head)
+                adjust = at + 8
+                out.put_u32_be(adjust, 0)
+                out.put_u16_be(at + 50, 1)
+            },
+            "hhea" => { out.push_bytes(table(data, tag)?); out.put_u16_be(at + 34, num) },
+            "maxp" => { out.push_bytes(table(data, tag)?); out.put_u16_be(at + 4, num) },
+            "post" => {
+                let post = table(data, tag)?
+                if post.len() < 32 { fail BadFont {} }
+                out.push_u32_be(0x00030000)
+                out.push_bytes(post[4..32])
+            },
+            _ => out.push_bytes(table(data, tag)?),
+        }
+        let len = out.len() - at
+        while out.len() % 4 != 0 { out.push_byte(0) }
+        let rec = 12 + i * 16
+        let checksum = sfnt_sum(out.view_range(at, out.len()))
+        out.put_u32_be(rec, std.bytes.load_u32_be(tag, 0))
+        out.put_u32_be(rec + 4, checksum)
+        out.put_u32_be(rec + 8, at.to_u32())
+        out.put_u32_be(rec + 12, len.to_u32())
+    }
+    let sum = sfnt_sum(out)
+    out.put_u32_be(adjust, 0xb1b0afbAu32.wrapping_sub(sum))
+    out.into_vec()
+}
+
+fn subset_name(ps: str, checksum: u64) -> str {
+    let tag = ""
+    let n = checksum
+    for _ in 0..6u64 {
+        tag.push_scalar((65 + n % 26).to_u32())
+        n /= 26
+    }
+    "${tag}+${ps}"
+}

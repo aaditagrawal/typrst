@@ -1,0 +1,236 @@
+namespace typrst
+
+// The metadata string and the visible content need not have the same
+// typography. Keep the original lexical value for title() and context.
+struct DocumentText {
+    plain: str
+    body: Value
+}
+
+struct DocumentInfo {
+    title: Option<DocumentText> = .None
+    description: Option<DocumentText> = .None
+    author: Vec<str>
+    keywords: Vec<str>
+    date: Option<Civil> = .None
+    date_set: bool = false
+}
+
+fn DocumentInfo.empty() -> DocumentInfo {
+    DocumentInfo { author: Vec.new(), keywords: Vec.new() }
+}
+
+fn check_metadata(text: str, at: u64) fails { Unsupported } {
+    // ISO 32000 limits string lengths. The UTF-16BE spelling uses at most
+    // twice as many bytes as UTF-8, plus two for the byte-order marker.
+    if text.len() > 16000 || text.contains("\u{fffe}") || text.contains("\u{ffff}") {
+        fail Unsupported { at, reason: "unsupported document metadata" }
+    }
+    let bytes: [u8] = text
+    for ch in bytes {
+        if ch < 32 { fail Unsupported { at, reason: "control character in document metadata" } }
+    }
+}
+
+fn metadata_list(value: Value, at: u64) -> Vec<str> fails { Unsupported } {
+    let result = Vec.new<str>()
+    if value is .Text(s) {
+        check_metadata(s, at)?
+        result.push(s.clone())
+        return result
+    }
+    let .Tuple(items) = value else { fail Unsupported { at, reason: "expected strings" } }
+    let size: u64 = 0
+    for item in items {
+        if !item.key.is_empty() { fail Unsupported { at, reason: "expected an array" } }
+        let .Text(s) = item.val else { fail Unsupported { at, reason: "expected a string" } }
+        check_metadata(s, at)?
+        size += s.len() + 2
+        if size > 16002 { fail Unsupported { at, reason: "document metadata too long" } }
+        result.push(s.clone())
+    }
+    result
+}
+
+fn Context.metadata_text(ctx: Context, value: Value, at: u64) -> Option<DocumentText>
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if value is .None { return .None }
+    if value is .Text(s) {
+        check_metadata(s, at)?
+        return .Some(DocumentText { plain: s.clone(), body: value.clone() })
+    }
+    if !(value is .Content(_) | .Bound { .. }) {
+        fail Unsupported { at, reason: "expected document text" }
+    }
+    // Heading capture already records text before shaping and smart
+    // quotes. Limit this to a single inline span without layout effects.
+    let body = ctx.freeze(value, at)?
+    let scratch = Document.new(0)
+    scratch.heading = 1
+    scratch.headings.capture = true
+    let inner = ctx.child(false, at)?
+    let style = scratch.cfg.text
+    inner.emit(mut scratch, body.clone(), style, at)?
+    if scratch.heading != 1 || !scratch.lines.is_empty() || !scratch.frames.is_empty() ||
+       !scratch.links.is_empty() || scratch.equations != 0 || inner.spacing_at is .Some(_) {
+        fail Unsupported { at, reason: "complex document metadata" }
+    }
+    let plain = try { scratch.headings.titles.to_str()? } catch {
+        std.Malformed { .. } => fail Unsupported { at, reason: "invalid metadata text" }
+    }
+    check_metadata(plain, at)?
+    .Some(DocumentText { plain, body: move body })
+}
+
+fn Document.set_document(mut doc: Document, ctx: Context, args: Vec<Arg>, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if !ctx.whole_block() || doc.in_cell || doc.linking || doc.heading != 0 || doc.list != 0 ||
+       doc.has_text() || !doc.lines.is_empty() || !doc.glyphs.is_empty() || ctx.spacing_at is .Some(_) {
+        fail Unsupported { at, reason: "document metadata after content or in a container" }
+    }
+    let previous = std.mem.replace(mut doc.metadata, .None)
+    let storage = match move previous {
+        .Some(prior) => move prior,
+        .None => std.Box.new(DocumentInfo.empty()),
+    }
+    let info = storage.take()
+    for arg in args {
+        match arg.key {
+            "title" => { info.title = ctx.metadata_text(arg.val, at)? },
+            "description" => { info.description = ctx.metadata_text(arg.val, at)? },
+            "author" => { info.author = metadata_list(arg.val, at)? },
+            "keywords" => { info.keywords = metadata_list(arg.val, at)? },
+            "date" => {
+                if arg.val is .Name(name) && name == "auto" {
+                    info.date = .None
+                    info.date_set = false
+                    continue
+                }
+                if arg.val is .Datetime(value) { info.date = .Some(value) }
+                else if arg.val is .None { info.date = .None }
+                else { fail Unsupported { at, reason: "unsupported document date" } }
+                info.date_set = true
+            },
+            _ => fail Unsupported { at, reason: "unsupported document option: ${arg.key}" },
+        }
+    }
+    storage.set(move info)
+    doc.metadata = .Some(move storage)
+}
+
+fn Document.document_field(doc: Document, field: str, at: u64) -> Value fails { Unsupported } {
+    if field == "title" || field == "description" {
+        if doc.metadata is .Some(storage) {
+            let m = storage.view()
+            if field == "title" && m.title is .Some(t) { return t.body.clone() }
+            if field == "description" && m.description is .Some(d) { return d.body.clone() }
+        }
+        return .None
+    }
+    if field == "date" {
+        if doc.metadata is .Some(storage) {
+            let info = storage.view()
+            if info.date is .Some(value) { return .Datetime(value) }
+            if info.date_set { return .None }
+        }
+        return .Name("auto")
+    }
+    if field == "author" || field == "keywords" {
+        let result = Vec.new<Arg>()
+        if doc.metadata is .Some(storage) {
+            let m = storage.view()
+            let values = if field == "author" { m.author } else { m.keywords }
+            for s in values { result.push(Arg { key: "", val: .Text(s.clone()) }) }
+        }
+        return .Tuple(result)
+    }
+    fail Unsupported { at, reason: "unsupported contextual document field" }
+}
+
+fn Cursor.document_context(mut c: Cursor, mut doc: Document, mut ctx: Context, block: bool, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if lookup(ctx.bindings, "document") is .Some(_) {
+        fail Unsupported { at, reason: "shadowed document" }
+    }
+    c.require('.')?
+    let field = c.id()?
+    let value = if ctx.checking { Value.None } else { doc.document_field(field, at)? }
+    let chain: u64 = 0
+    while c.has_field() {
+        value = c.access(value, ctx, 0, at, !block, mut chain)?
+    }
+    c.context_end(block, at)?
+    if !ctx.checking {
+        if value is .Text(s) && s.is_empty() { fail Unsupported { at, reason: "empty contextual string" } }
+        ctx.emit(mut doc, move value, style, at)?
+    }
+}
+
+// Unlike a heading, a title does not advance a counter or enter the
+// outline. By default it stays with the next paragraph during pagination.
+fn Document.title_block(mut doc: Document, mut ctx: Context, args: Vec<Arg>, base: Style, label: u64, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if doc.in_cell || doc.linking || doc.heading != 0 || doc.list != 0 || doc.page.in_margin ||
+       doc.cfg.emphasis & CUSTOM_STRONG != 0 {
+        fail Unsupported { at, reason: "nested title" }
+    }
+    let body = if args.is_empty() { Value.Name("auto") } else { single(args, at)?.to_owned() }
+    if body is .Name(id) && id == "auto" { body = doc.document_field("title", at)? }
+    if !(body is .Content(_) | .Bound { .. } | .Text(_)) {
+        fail Unsupported { at, reason: "missing or unsupported title" }
+    }
+    doc.finish()
+    let saved = doc.cfg
+    let first = doc.lines.len()
+    let style = base
+    style.face |= 1
+    style.size *= 1.7
+    let active = doc.cfg.show_rules.to_u64()
+    if active > doc.show_rules.len() { fail Unsupported { at, reason: "title selector scope" } }
+    let block = ShowBlock {}
+    for rule in doc.show_rules[..active] {
+        if rule.selector != 32 && !(rule.selector == 255 && rule.level == label) { continue }
+        style = rule.apply(style, at)?
+        block.overlay(rule.block)
+        if rule.align is .Some(a) { doc.cfg.align = a }
+    }
+    doc.prepare_face(style, at)?
+    doc.cfg.text = style
+    doc.cfg.paragraph_em = -1.0
+    let right = doc.paper.right
+    if block.right is .Some(m) {
+        let inset = m.resolve(doc.width(), style.size, at)?
+        // On an aligned, shrink-to-fit title the percentage basis can
+        // change after line breaking. Left-aligned text keeps its origin.
+        if doc.page.fit_x() || (doc.cfg.align != 0 && m.ratio != 0.0) ||
+           inset < 0.0 || inset >= doc.width() {
+            fail Unsupported { at, reason: "title inset outside the available width" }
+        }
+        doc.paper.right += inset
+    }
+    doc.before = doc.block_gap(block.above, 1.125 * style.size, style.size, at)?
+    ctx.emit(mut doc, move body, style, at)?
+    if doc.start != first || doc.heading != 0 || doc.list != 0 {
+        fail Unsupported { at, reason: "multi-block title" }
+    }
+    doc.finish()
+    if doc.validating_stack && doc.lines.len() == first {
+        doc.paper.right = right
+        doc.cfg = saved
+        return
+    }
+    if doc.lines.len() == first || (doc.cfg.collect_lines && doc.lines.len() > first + 1) {
+        fail Unsupported { at, reason: "empty or wrapped justified title" }
+    }
+    for i in first..doc.lines.len() {
+        if doc.lines[i].width > doc.width() + 0.000001 {
+            fail Unsupported { at, reason: "title wider than the available area" }
+        }
+        doc.lines[i].heading = true
+    }
+    doc.lines[first].heading_start = if block.sticky is .None { .Some(true) } else { block.sticky }
+    doc.paper.right = right
+    doc.previous_gap = if block.below_auto { doc.cfg.par_gap() } else { 0.0 }
+    doc.after = if block.below_auto { -1.0 } else { doc.block_gap(block.below, 0.75 * style.size, style.size, at)? }
+    doc.cfg = saved
+}

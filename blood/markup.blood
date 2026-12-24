@@ -1,0 +1,731 @@
+namespace typrst
+
+// The Latin encodings include ordinary hyphens and slashes. Across
+// a break, Document.word removes the pair adjustment in the face's
+// own units, including fractional advances in installed fonts.
+fn Document.explicit_breaks(doc: Document, style: Style) -> bool {
+    if style.face < 8 { return true }
+    if style.face >= 32 { return false }
+    let group = (style.face.to_u64() - 8) / 4
+    group < doc.families.len() && !doc.families[group].han &&
+        (style.lang == 0 || (doc.families[group].modern && style.lang == FRENCH_LANG))
+}
+
+fn Document.plain(mut doc: Document, src: [u8], style: Style, at: u64) fails { Unsupported } {
+    let i: u64 = 0
+    while i < src.len() {
+        let begin = i
+        while i < src.len() && src[i] > 32 {
+            if (src[i] == '-' || src[i] == '/') &&
+               !doc.cfg.collect_lines && !style.hyphenating() && doc.explicit_breaks(style) && i > begin &&
+               i + 1 < src.len() && separator_letter(src, i)? && letter_at(src, i + 1)? {
+                doc.word(src[begin..i + 1], style, at + begin)?
+                doc.row.after_separator = true
+                begin = i + 1
+            }
+            i += 1
+        }
+        if i > begin { doc.word(src[begin..i], style, at + begin)? }
+        if i < src.len() {
+            if !horizontal(src[i]) && !newline(src[i]) {
+                fail Unsupported { at: at + i, reason: "unsupported control character" }
+            }
+            doc.space(style)
+            i += 1
+        }
+    }
+}
+
+@inline(always)
+fn Document.paragraph_flow(doc: Document, style: Style) -> bool {
+    if !doc.cfg.collect_lines || doc.heading != 0 || doc.list != 0 ||
+       (!doc.row.balance && (doc.has_text() || doc.row.separate)) { return false }
+    if style.face < 4 { return true }
+    // A single external run preserves advances and ligatures across
+    // adjacent words unless the font kerns a space at a break.
+    style.face >= 8 && style.face < 32 && style.tune == 0 && style.lang == 0 &&
+        !doc.has_han && !doc.in_cell && !doc.linking && !doc.row.unwrapped &&
+        !doc.cfg.indented() && doc.row.frame == 0 && !doc.row.flexible &&
+        (!doc.row.balance || doc.row.external_breaks) &&
+        doc.can_balance_external(style) && !external_face(doc.families, style.face).space_pairs
+}
+
+// The generator has a fixed prefix. Only the punctuation of the last
+// requested word changes. A justified paragraph is already shaped as
+// an unwrapped run, so its spaces can be consumed in bulk.
+@inline
+fn lorem_end(stop: u32) -> (u64, bool) {
+    let src: [u8] = LOREM
+    let end = (stop & 65535).to_u64()
+    let last = src[end - 1]
+    let append = last != '.' && last != '!' && last != '?'
+    if append {
+        while end > 0 && src[end - 1] < 128 && src[end - 1] > 32 &&
+              !letter(src[end - 1]) && !digit(src[end - 1]) { end -= 1 }
+    }
+    (end, append)
+}
+
+fn lorem_string(count: u64, at: u64) -> str fails { Unsupported } {
+    if count == 0 { return "" }
+    let (end, append) = lorem_end(LOREM_STOPS[count-1])
+    let src: [u8] = LOREM
+    let out = std.bytes.Bytes.with_capacity(end + 1)
+    out.push_bytes(src[..end])
+    if append { out.push_byte('.') }
+    try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => fail Unsupported { at, reason: "invalid lorem prefix" }
+    }
+}
+
+fn Document.lorem(mut doc: Document, count: u64, style: Style, at: u64) fails { Unsupported } {
+    if count == 0 { return }
+    let src: [u8] = LOREM
+    let stop = LOREM_STOPS[count-1]
+    let (end, append) = lorem_end(stop)
+    if doc.paragraph_flow(style) {
+        doc.word(src[..end], style, at)?
+        doc.row.spaces += (stop >> 16).to_u64()
+    } else { doc.plain(src[..end], style, at)? }
+    if append { doc.word(".", style, at)? }
+}
+
+// Classify all potential markup bytes. This is a positive grammar: syntax
+// outside it fails instead of being rendered as literal source.
+@inline(always)
+fn special(ch: u8) -> bool {
+    if ch <= 32 { return true }
+    match ch {
+        '#' | '$' | '`' | '*' | '_' | '\\' | '[' | ']' | '<' | '@' | '/' |
+        '~' | '"' | '\'' | '-' | '.' | ':' | '>' => true,
+        _ => false,
+    }
+}
+
+// In markup, * and _ between two alphanumeric characters are literal.
+// Decode only a non-ASCII neighbor, within the native shaper's repertoire.
+// Typst's East Asian script exceptions are outside this repertoire.
+@inline(always)
+fn word_neighbor(src: [u8], at: u64) -> bool fails { Unsupported } {
+    if digit(src[at]) { return true }
+    letter_at(src, at)?
+}
+
+@inline(always)
+fn letter_at(src: [u8], at: u64) -> bool fails { Unsupported } {
+    if src[at] < 128 { return letter(src[at]) }
+    extended_letter(src, at)?
+}
+
+fn extended_letter(src: [u8], at: u64) -> bool fails { Unsupported } {
+    let pos = at
+    while pos > 0 && (src[pos] & 192) == 128 { pos -= 1 }
+    let scalar = try { std.bytes.decode_utf8_at(src, pos)? } catch {
+        std.Malformed { .. } => fail Unsupported { at, reason: "invalid UTF-8" }
+    }
+    std.text.is_alphanumeric(scalar.c)
+}
+
+// The Latin-1 repertoire includes three superscripts and three vulgar
+// fractions in addition to the ASCII digits.
+fn Cursor.numeric(c: Cursor) -> bool {
+    if c.peek() != 0xc2 || c.pos + 1 >= c.src.len() { return digit(c.peek()) }
+    let ch = c.src[c.pos + 1]
+    ch == 0xb2 || ch == 0xb3 || ch == 0xb9 || (ch >= 0xbc && ch <= 0xbe)
+}
+
+// A block marker can be followed immediately by a comment. Typst's
+// marker test also recognizes Unicode whitespace, including NBSP.
+fn Cursor.marker_end(c: Cursor, pos: u64) -> bool {
+    // A closing content bracket is not the end of the file: the
+    // plus in [+] is literal text and not an empty list item.
+    if pos >= c.src.len() { return !c.bracketed }
+    let ch = c.src[pos]
+    if ch >= 128 {
+        let scalar = try { std.bytes.decode_utf8_at(c.src, pos)? } catch {
+            std.Malformed { .. } => return false
+        }
+        return std.text.is_whitespace(scalar.c)
+    }
+    (ch >= 9 && ch <= 13) || ch == ' ' ||
+        (ch == '/' && pos + 1 < c.src.len() && (c.src[pos+1] == '/' || c.src[pos+1] == '*'))
+}
+
+@derive(Copy)
+struct ListMarker {
+    prepared: bool = false
+    count: u64 = 1
+    kind: u8 = 0
+    end: u64 = 0
+    number: u64 = 0
+    explicit: bool = false
+}
+
+fn Cursor.list_marker(c: Cursor, pos: u64) -> ListMarker {
+    if pos == c.src.len() { return ListMarker {} }
+    let ch = c.src[pos]
+    if (ch == '-' || ch == '+' || ch == '/') && c.marker_end(pos + 1) {
+        return ListMarker { kind: ch, end: pos + 1 }
+    }
+    if digit(ch) {
+        let i = pos
+        let n: u64 = 0
+        while i < c.src.len() && digit(c.src[i]) {
+            // Cap the number while scanning to avoid an overflowing
+            // conversion on a long run of digits in plain prose.
+            if n <= 999999999 { n = n * 10 + (c.src[i] - '0').to_u64() }
+            i += 1
+        }
+        if i < c.src.len() && c.src[i] == '.' && c.marker_end(i + 1) {
+            return ListMarker { kind: '+', end: i + 1, number: n, explicit: true }
+        }
+    }
+    ListMarker {}
+}
+
+fn Cursor.next_marker(c: Cursor, start: u64, col: u64) -> (ListMarker, u64) {
+    let pos = start
+    let count: u64 = 0
+    loop {
+        while pos < c.src.len() && !newline(c.src[pos]) { pos += 1 }
+        let indent: u64 = 0
+        count = 0
+        while pos < c.src.len() {
+            if newline(c.src[pos]) {
+                count += 1
+                indent = 0
+                if c.src[pos] == '\r' && pos + 1 < c.src.len() && c.src[pos + 1] == '\n' { pos += 1 }
+            } else if horizontal(c.src[pos]) { indent += 1 }
+            else { break }
+            pos += 1
+        }
+        if indent <= col || pos == c.src.len() { break }
+    }
+    (c.list_marker(pos), count)
+}
+
+// A blank line between items affects the *whole* list. Measure the
+// widest visible label in the same pass so that e.g. 9. aligns with 10.
+// Lists assembled by loops can also grow their marker column in item().
+fn Cursor.list_info(c: Cursor, doc: Document, first: ListMarker, style: Style, custom: bool, col: u64)
+    -> (bool, f64, u64) {
+    let total: u64 = 1
+    let pos = first.end
+    let loose = false
+    let counter = if first.explicit { first.number } else { 1u64 }
+    let cjk = !custom && first.kind == '+' && doc.has_han && han_face(doc.families, style.face)
+    let widest: f64 = 0.0
+    loop {
+        if !custom && first.kind == '+' && style.face < 8 {
+            let n = counter
+            let width = advance(style.face, '.')
+            loop {
+                width += advance(style.face, '0' + (n % 10).to_u8())
+                n /= 10
+                if n == 0 { break }
+            }
+            widest = widest.max((width + 0.5) * style.size)
+        } else if cjk { widest = widest.max(doc.han_number_width(style, counter)) }
+        let (next, count) = c.next_marker(pos, col)
+        if next.kind != first.kind { break }
+        if count > 1 { loose = true }
+        total += 1
+        counter = if next.explicit { next.number } else { counter + 1 }
+        pos = next.end
+    }
+    (loose, widest, total)
+}
+
+fn Cursor.begin_line(mut c: Cursor, mut doc: Document, ctx: Context, mut base: Style, continuation: bool)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let at = c.pos
+    let ch = c.peek()
+    if ch == '=' {
+        let i = at
+        while i < c.src.len() && c.src[i] == '=' { i += 1 }
+        if c.marker_end(i) {
+            c.pos = i
+            c.skip()
+            if doc.cfg.show_rules != 0 && doc.has_text() && c.omitted_in_prose(mut doc, i - at, at)? { return }
+            base = doc.title(i - at)?
+            return
+        }
+    }
+    let marker = c.list_marker(at)
+    if marker.kind != 0 {
+        if doc.notes.rendering { fail Unsupported { at, reason: "list in footnote" } }
+        let begin = at
+        while begin > 0 && horizontal(c.src[begin - 1]) { begin -= 1 }
+        doc.list_column = at - begin
+        let custom = doc.cfg.lists.index(marker.kind) != 0
+        if doc.cfg.align != 0 { fail Unsupported { at, reason: "aligned list" } }
+        if marker.number > 999999999 { fail Unsupported { at, reason: "large list number" } }
+        if doc.list == 0 && doc.pending_list.kind == marker.kind && doc.can_resume() {
+            let (spaced, _, _) = c.list_info(doc, marker, doc.pending_list.parent.text, custom, doc.list_column)
+            doc.resume_list(marker, spaced, at)?
+        }
+        let (loose, widest, total) = if doc.list == marker.kind { (doc.loose, doc.indent, 1u64) }
+                                     else { c.list_info(doc, marker, doc.cfg.text, custom, doc.list_column) }
+        marker.count = total
+        if doc.list != marker.kind {
+            if custom && marker.kind == '+' && total > 1 {
+                widest = c.number_width(mut doc, marker, doc.list_column, at)?
+                marker.prepared = widest > 0.0
+            }
+            if widest > 0.0 { widest += doc.list_left() }
+        }
+        doc.item(ctx, marker, loose, widest, at)?
+        c.pos = marker.end
+        c.skip()
+        if marker.kind == '/' { c.term(mut doc, ctx, at)? }
+        return
+    }
+    if doc.list != 0 && !continuation {
+        if ch == '#' { let cfg = doc.cfg; doc.suspend_list(cfg) }
+        else { doc.finish() }
+    }
+}
+
+fn Cursor.markup(mut c: Cursor, mut doc: Document, mut ctx: Context) needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    // A content block may edit its own bindings. Names inherited from
+    // surrounding blocks, function parameters and modules are read-only.
+    let floor = if c.file_scope(ctx) { 0u64 } else { ctx.bindings.len() }
+    let base = doc.cfg.text
+    let style = base
+    let nested_title = doc.heading != 0
+    // Nested content can contain its own list markers (e.g. in a
+    // for-loop), or simply continue the active item with a new style.
+    let continuation = doc.list != 0 &&
+        (doc.has_text() || (doc.list == '/' && ctx.depth > ctx.list_depth))
+    let line_start = true
+    let item_start = false
+    // The minus shorthand applies only at the start of a token.
+    // A preceding text token absorbs a single hyphen, as in "x-1".
+    let text_end: u64 = 0
+    let open: u8 = 0
+    let first_mark: u8 = 0
+    let inherited = doc.cfg.emphasis
+    let scope_start: u64 = 0
+    let scope_size: f64 = 0.0
+    let memo = ProseCache { slots: Vec.new() }
+    let bulk = ctx.depth == 0 && c.src.len() >= 131072
+    while c.pos < c.src.len() {
+        let at = c.pos
+        let ch = c.src[at]
+        if ch == ' ' && at+1 < c.src.len() && c.src[at+1] > 32 && doc.heading == 0 &&
+           !c.suppress_space && doc.list == 0 {
+            c.pos += 1
+            doc.space(style)
+            continue
+        }
+        if horizontal(ch) || newline(ch) {
+            let count: u64 = 0
+            let indent: u64 = 0
+            while c.pos < c.src.len() {
+                if horizontal(c.peek()) { c.pos += 1; indent += 1 }
+                else if newline(c.peek()) {
+                    count += 1
+                    indent = 0
+                    if c.take('\r') { let _ = c.take('\n') } else { c.pos += 1 }
+                } else { break }
+            }
+            // Indentation in an interpolated content block is local to
+            // that source. A soft newline cannot end the enclosing item.
+            let inside = doc.list != 0 && ctx.depth > ctx.list_depth
+            let indented = count > 0 && doc.list != 0 && (inside || indent > doc.list_column) && c.pos < c.src.len()
+            if indented && c.list_marker(c.pos).kind != 0 {
+                if inside { fail Unsupported { at, reason: "list inside interpolated content" } }
+                if open != 0 || item_start { fail Unsupported { at, reason: "nested list in empty item or emphasis" } }
+                c.sublist(mut doc, mut ctx, indent, count == 1)?
+                c.suppress_space = false
+                continue
+            }
+            if indented && (count > 1 || c.peek() == '=') {
+                fail Unsupported { at: c.pos, reason: "nested list content" }
+            }
+            let continued = doc.list != 0 && doc.loose && c.list_marker(c.pos).kind == doc.list
+            if (count >= 2 && !continued) || (count > 0 && doc.heading > 0 && !nested_title) {
+                if open != 0 { fail Unsupported { at, reason: "unclosed emphasis" } }
+                // par() has already collected the paragraph. A paragraph
+                // break inside it contributes neither a new line nor a space.
+                if doc.cfg.explicit_par && doc.list == 0 && doc.heading == 0 {
+                    c.suppress_space = false
+                    line_start = true
+                    continue
+                }
+                if count >= 2 && (doc.list != 0 || doc.can_resume()) {
+                    let cfg = doc.cfg; doc.suspend_list(cfg)
+                    doc.pending_list.blank = true
+                } else { doc.finish() }
+                if memo.active < PROSE_SLOTS { memo.finish(doc, at) }
+                base = doc.cfg.text
+                style = base
+            } else if !c.suppress_space && (doc.heading == 0 || nested_title || !c.trailing_heading_space()?) {
+                // The marker precedes the item paragraph and cannot
+                // turn leading whitespace into a visible interword gap.
+                if !(inside && doc.list != '/' && doc.row.x == doc.indent && doc.start == doc.lines.len()) {
+                    doc.space(style)
+                }
+            }
+            c.suppress_space = false
+            if count != 0 {
+                line_start = true
+                continuation = indented
+                item_start = false
+            }
+            continue
+        }
+        if c.is_comment() {
+            if at > 0 && c.src[at - 1] == ':' {
+                fail Unsupported { at, reason: "automatic link" }
+            }
+            c.comment()?
+            continue
+        }
+        if line_start && open == 0 && arabic_start(ch) &&
+           ((ctx.depth == 0 && !c.bracketed) || doc.arabic_frame || (doc.validating_stack && c.bracketed)) {
+            c.arabic_line(mut doc, style, at)?
+            line_start = false
+            continue
+        }
+        if doc.cfg.arabic_rtl || doc.cfg.missing_disabled {
+            if !line_start || open != 0 || ctx.depth != 0 || c.bracketed || doc.cfg.missing_disabled ||
+               !ctx.bindings.is_empty() || !c.arabic_align(at) {
+                fail Unsupported { at, reason: "mixed direction or missing text" }
+            }
+        }
+        if line_start {
+            line_start = false
+            if ch >= 0xe4 && ch <= 0xe9 && style.face == 0 && open == 0 &&
+               ctx.depth == 0 && !c.bracketed && han_scalar(c.src, at) >= 0x4e00 {
+                c.fallback_han_line(mut doc, style, at)?
+                continue
+            }
+            let nested_item = doc.list != 0 && ctx.depth > ctx.list_depth
+            c.begin_line(mut doc, ctx, mut base, continuation || item_start)?
+            if c.pos != at {
+                if open != 0 { fail Unsupported { at, reason: "emphasis crosses a block marker" } }
+                if item_start || nested_title || nested_item {
+                    fail Unsupported { at, reason: "nested block marker" }
+                }
+                // A closing bracket is not EOF for source tokenization.
+                if ctx.depth != 0 && c.pos == c.src.len() && !horizontal(c.src[c.pos-1]) {
+                    fail Unsupported { at, reason: "ambiguous trailing block marker" }
+                }
+                // The body of a list item is itself at the start of a
+                // markup block. An immediate second marker nests a list.
+                item_start = doc.list != 0
+                if item_start { ctx.list_depth = ctx.depth }
+                line_start = item_start
+                style = base
+                if doc.heading != 0 && doc.heading_layout is .Some(h) && h.wrapper != 0 {
+                    let body = c.heading_body(at)?
+                    doc.replaced_heading(mut ctx, .Content(body), style, h, at)?
+                    base = doc.cfg.text
+                    style = base
+                    continue
+                }
+                doc.prepare_face(style, at)?
+                if doc.heading != 0 { doc.number_heading(ctx, style, at)? }
+                continue
+            }
+            item_start = false
+            if bulk && open == 0 && (letter(ch) || ch == '*' || ch == '_') && doc.cached_paragraph(mut c, mut memo) {
+                text_end = c.pos
+                continue
+            }
+        }
+        if doc.headings.capture && (ch == '*' || ch == '_' || ch == '#' || ch == '$' || ch == '\\' ||
+           ch == '`' || ch == '"' || ch == '\'' || ch == '@') {
+            doc.headings.complex_outline = true
+        }
+        if !special(ch) {
+            if !doc.cfg.collect_lines && style.face < 4 && style.tune == 0 && letter(ch) {
+                let effective = doc.cfg.text_style_for(style)
+                let end = doc.prose_head(c.src, at, effective, 0)
+                if end > at {
+                    c.pos = end
+                    text_end = c.pos
+                    if open == 0 { text_end = c.continue_prose(mut doc, base, text_end) }
+                    continue
+                }
+            }
+            c.pos += 1
+            let spaces: u64 = 0
+            if doc.paragraph_flow(style) {
+                while c.pos < c.src.len() {
+                    let next = c.src[c.pos]
+                    if next == ' ' && c.pos + 1 < c.src.len() && !special(c.src[c.pos + 1]) {
+                        spaces += 1
+                    } else if special(next) { break }
+                    c.pos += 1
+                }
+            } else {
+                while c.pos < c.src.len() && !special(c.src[c.pos]) { c.pos += 1 }
+                if doc.has_han && (c.peek() == '.' || c.peek() == '-') && han_face(doc.families, style.face) {
+                    c.pos = c.han_number_end(doc.heading != 0)
+                } else if c.peek() == '/' && style.spaced() && c.pos + 1 < c.src.len() &&
+                          digit(c.src[c.pos - 1]) && digit(c.src[c.pos + 1]) &&
+                          doc.lettering(style).choices & FRACTIONS != 0 {
+                    c.pos += 1
+                    while c.pos < c.src.len() && digit(c.src[c.pos]) { c.pos += 1 }
+                }
+            }
+            if c.peek() == ':' {
+                let begin = c.web_prefix(at)
+                if begin < c.pos {
+                    if begin != at { doc.word(c.src[at..begin], style, at)? }
+                    c.web_link(mut doc, mut ctx, style, begin)?
+                    continue
+                }
+            }
+            if ch == 0xe2 && c.pos == at + 3 && doc.fallback_marker(c.src[at..c.pos], style, at)? {
+                text_end = c.pos
+                continue
+            }
+            doc.word(c.src[at..c.pos], style, at)?
+            doc.row.spaces += spaces
+            let tail = c.pos
+            if !doc.cfg.collect_lines && style.face < 4 && c.peek() == ' ' &&
+               c.pos + 1 < c.src.len() && letter(c.src[c.pos + 1]) &&
+               (!doc.extra_text || (doc.has_text() && doc.runs[doc.runs.len() - 1].style.face != EMOJI_FACE)) &&
+               !doc.row.cyrillic && !doc.row.guillemet && !style.spaced() && !style.hyphenating() {
+                c.pos = doc.prose_words(c.src, c.pos, c.pos, doc.cfg.text_style_for(style))
+            } else if !doc.cfg.collect_lines && style.face >= 8 && c.peek() == ' ' && !doc.row.guillemet {
+                c.pos = doc.external_prose(c.src, c.pos, doc.cfg.text_style_for(style))
+                if open == 0 && c.pos + 1 < c.src.len() &&
+                   (c.src[c.pos + 1] == '*' || c.src[c.pos + 1] == '_') {
+                    c.continue_external(mut doc, base)
+                }
+            }
+            if doc.heading != 0 && c.pos != tail { doc.headings.word(c.src[tail..c.pos], tail)? }
+            text_end = c.pos
+            continue
+        }
+        if doc.row.frame != 0 && doc.row.paint_end != 0 &&
+           doc.frames[doc.row.frame-1].joined.to_u64() == doc.runs.len()-doc.row.first &&
+           !(ch == '#' && std.bytes.starts_with(c.src[at..], b"#h(") && lookup(ctx.bindings, "h") is .None) {
+            fail Unsupported { at, reason: "styled cluster after a word joiner" }
+        }
+        c.pos += 1
+        match ch {
+            '#' => {
+                // Code may change the page, style or active scope.
+                memo.epoch = c.pos
+                memo.active = PROSE_SLOTS
+                let changed = c.code(mut doc, mut ctx, style, floor, at)?
+                if changed {
+                    if open != 0 || doc.heading != 0 {
+                        fail Unsupported { at, reason: "set rule inside styled text" }
+                    }
+                    base = doc.cfg.text
+                    style = base
+                }
+            },
+            '*' | '_' => {
+                if open == 0 && !doc.refs.labels.is_empty() && c.labeled_emphasis(mut doc, mut ctx, base, ch, at)? {
+                    text_end = 0
+                    continue
+                }
+                // The common single-word emphasis needs neither a scope
+                // change nor neighbor decoding when bounded by spaces.
+                if open == 0 && (at == 0 || c.src[at-1] <= 32) && letter(c.peek()) &&
+                   base.face < 4 && base.tune == 0 && !doc.cfg.collect_lines && doc.cfg.inline_rules == 0 &&
+                   (ch != '*' || doc.cfg.standard_strong()) {
+                    let single = doc.cfg.text_style_for(base)
+                    if ch == '*' { single.face |= 1 } else { single.face ^= 2 }
+                    let end = doc.prose_head(c.src, c.pos, single, ch)
+                    if end != c.pos {
+                        c.pos = end + 1
+                        doc.row.separate = true
+                        text_end = c.continue_prose(mut doc, base, end)
+                        continue
+                    }
+                }
+                if ch == '*' && c.peek() == '/' { fail Unsupported { at, reason: "unexpected end of comment" } }
+                let inside = at > 0 && c.pos < c.src.len() &&
+                    word_neighbor(c.src, at - 1)? && word_neighbor(c.src, c.pos)?
+                if inside { doc.word(c.src[at..c.pos], style, at)?; continue }
+                let flag: u8 = if ch == '*' { 1 } else { 2 }
+                if (open & flag) == 0 && c.peek() == ch {
+                    fail Unsupported { at, reason: "empty emphasis" }
+                }
+                if open == 0 { first_mark = flag }
+                else if open == 3 && flag == first_mark {
+                    fail Unsupported { at, reason: "overlapping emphasis" }
+                }
+                open ^= flag
+                let next = doc.emphasized(base, open, first_mark, inherited, at)?
+                if doc.linking && same_style(style, next) {
+                    fail Unsupported { at, reason: "redundant emphasis inside a link" }
+                }
+                style = next
+                if doc.cfg.inline_rules != 0 && doc.heading == 0 && doc.list == 0 && !doc.in_cell {
+                    if open == flag && !doc.has_text() && doc.lines.len() == doc.start {
+                        scope_start = doc.glyphs.len()
+                        scope_size = style.size
+                    } else if open == 0 && scope_size != 0.0 {
+                        if scope_start != doc.glyphs.len() && scope_size != base.size {
+                            doc.scope_end = doc.glyphs.len()
+                            doc.scope_em = scope_size
+                        }
+                        scope_size = 0.0
+                    }
+                }
+                if doc.has_text() && (doc.row.pending == 0.0 || style.spaced() ||
+                   (flag == 1 && doc.cfg.strong_delta != 300)) { doc.row.separate = true }
+                doc.prepare_face(style, at)?
+            },
+            '`' => {
+                c.pos = at
+                let raw = c.raw()?
+                if doc.cfg.emphasis & CUSTOM_STRONG != 0 {
+                    fail Unsupported { at, reason: "raw text inside custom strong" }
+                }
+                doc.raw(c.src, raw, style)?
+            },
+            '\\' => {
+                if c.pos == c.src.len() || horizontal(c.peek()) || newline(c.peek()) {
+                    doc.explicit_break(style)
+                } else if c.unicode_escape() {
+                    let cp = c.markup_scalar(at)?
+                    if cp <= 32 || (cp >= 127 && cp < 160) {
+                        fail Unsupported { at, reason: "control or space escape" }
+                    }
+                    doc.word(std.text.from_scalar(cp), style, at)?
+                } else if c.peek() >= 33 && c.peek() < 127 && !letter(c.peek()) && !digit(c.peek()) {
+                    c.pos += 1
+                    doc.word(c.src[at + 1..c.pos], style, at)?
+                } else {
+                    fail Unsupported { at, reason: "unsupported escape" }
+                }
+            },
+            '~' => doc.word(" ", style, at)?,
+            '-' => {
+                if c.take('-') {
+                    if c.take('-') { doc.word("—", style, at)? }
+                    else { doc.word("–", style, at)? }
+                } else if (at == 0 || at != text_end) && c.numeric() {
+                    doc.word("−", style, at)?
+                } else if c.peek() == '?' {
+                    fail Unsupported { at, reason: "discretionary hyphen" }
+                } else {
+                    doc.word("-", style, at)?
+                    if !doc.cfg.collect_lines && !style.hyphenating() &&
+                       doc.explicit_breaks(style) && at > 0 && c.pos < c.src.len() &&
+                       separator_letter(c.src, at)? &&
+                       (letter_at(c.src, c.pos)? || c.peek() == '#' || c.peek() == '*' || c.peek() == '_') {
+                        doc.row.after_separator = true
+                    }
+                }
+            },
+            '.' => {
+                if c.pos + 1 < c.src.len() && c.peek() == '.' && c.src[c.pos + 1] == '.' {
+                    c.pos += 2
+                    doc.word("…", style, at)?
+                } else {
+                    doc.word(".", style, at)?
+                    text_end = c.pos
+                }
+            },
+            '\'' | '"' => {
+                // Smart quotes are separate elements. A literal escaped
+                // quote, by contrast, is ordinary text.
+                let fill = doc.cfg.text_fill
+                doc.cfg.text_fill = .None
+                doc.quote(ch == '"', style, at)?
+                doc.cfg.text_fill = fill
+            },
+            ':' | '/' | '>' => {
+                if ch == ':' && c.peek() == '/' {
+                    fail Unsupported { at, reason: "automatic link" }
+                }
+                doc.word(c.src[at..c.pos], style, at)?
+                if ch != ':' { text_end = c.pos }
+                if ch == '/' && !doc.cfg.collect_lines && !style.hyphenating() &&
+                   doc.explicit_breaks(style) && c.pos < c.src.len() &&
+                   letter_at(c.src, c.pos)? {
+                    doc.row.after_separator = true
+                }
+            },
+            '$' => {
+                if doc.cfg.emphasis & CUSTOM_STRONG != 0 {
+                    fail Unsupported { at, reason: "math inside custom strong" }
+                }
+                c.equation(mut doc, mut ctx, style, at)?
+                if !doc.has_text() && !doc.lines.is_empty() {
+                    let next = c
+                    next.skip()
+                    if next.take('<') {
+                        let key = next.label_name(false, at)?
+                        doc.label(key, true, doc.lines.len()-1, at)?
+                        c.pos = next.pos
+                    }
+                }
+            },
+            '@' => c.reference_text(mut doc, ctx, style, at)?,
+            '<' => {
+                if doc.heading == 0 && text_end != 0 && open == 0 {
+                    c.inline_label(mut doc, text_end, at)?
+                    text_end = 0
+                    continue
+                }
+                if doc.heading == 0 || nested_title || open != 0 || !doc.headings.body {
+                    fail Unsupported { at, reason: "label on unsupported element" }
+                }
+                let key = c.label_name(false, at)?
+                c.inline_trivia()?
+                if c.pos < c.src.len() && !newline(c.peek()) {
+                    fail Unsupported { at, reason: "label inside heading" }
+                }
+                if doc.refs.labels.is_empty() || !c.heading_label(mut doc, key, at)? {
+                    doc.label(key, false, doc.start, at)?
+                }
+            },
+            _ => fail Unsupported { at, reason: "unsupported markup" },
+        }
+    }
+    if open != 0 { fail Unsupported { at: c.pos, reason: "unclosed emphasis" } }
+}
+
+// Each two-bit entry records one open quote. Consult emitted text, not the
+// source byte before the quote (which could be the end of a function call).
+fn Document.quote(mut doc: Document, double: bool, style: Style, at: u64) fails { Unsupported } {
+    // Quoting sees an inline box or equation as one object, even
+    // if its final glyph is a digit or it contains no glyphs at all.
+    let prev: u8 = ' '
+    let face: u8 = 0
+    let object = false
+    if doc.has_text() && doc.row.pending == 0.0 {
+        let last = doc.runs[doc.runs.len() - 1]
+        face = last.style.face
+        if doc.row.trailing_gap {
+            // Hidden text still participates in smart-quote context.
+            if doc.row.box_end && doc.row.hidden_last != 0 { prev = doc.row.hidden_last }
+            else { object = doc.row.box_end }
+        }
+        else if is_math_face(face) || last.math != 0 { object = true }
+        else if last.hi > last.lo { prev = doc.glyphs.byte(last.hi - 1) }
+    }
+    let source = if caps_face(face) { CAPS_TEXT[prev.to_u64()] }
+                 else if form_face(face) { FORM_TEXT[prev.to_u64()] }
+                 else if face == 67 { FIGURE_TEXT[prev.to_u64()] } else { prev }
+    if doc.heading != 0 { doc.headings.quote = if double { 34 } else { 39 } }
+    if !doc.cfg.smart { return doc.word(if double { "\"" } else { "'" }, style, at)? }
+    let kind: u64 = if double { 2 } else { 1 }
+    let matching = doc.quotes & 3 == kind
+    let text = ""
+    if !matching && digit(source) {
+        text = if double { "″" } else { "′" }
+    } else if !double && !matching && (object || text_letter(face, prev)) {
+        text = "’"
+    } else if matching && (object || (source != ' ' && source != '(' && source != '[' && source != '{')) {
+        doc.quotes >>= 2
+        return doc.quote_mark(style, double, true, at)?
+    } else {
+        if doc.quotes >> 62 != 0 { fail Unsupported { at, reason: "quote nesting limit" } }
+        doc.quotes = (doc.quotes << 2) | kind
+        return doc.quote_mark(style, double, false, at)?
+    }
+    doc.word(text, style, at)?
+}

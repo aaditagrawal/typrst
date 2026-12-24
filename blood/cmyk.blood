@@ -1,0 +1,185 @@
+namespace typrst
+
+// Typst 0.15.1 uses a fixed CMYK source profile and moxcms 0.8.1
+// for conversion to sRGB. PDF process paint needs no such conversion.
+// Compute just the 16 corners needed by a preview or an explicit color
+// conversion, instead of building a 17^4 table when a document starts.
+// See NOTICE.typst for attribution and scripts/generate_assets.py for
+// the digest pinning the table layout used below.
+@derive(Copy)
+struct InkAxis {
+    lo: u64 = 0
+    weight: f32 = 0.0f32
+}
+
+fn ink_axis(channel: u64, index: u64) -> InkAxis {
+    // Each channel has a 48-sample curve leading to a 6-point grid.
+    let profile: [u8] = CMYK_ICC
+    let base = 292 + channel * 96
+    let x = index * 47
+    let hi = (x + 15) / 16
+    let t = hi.to_f32() - x.to_f32() / 16.0f32
+    let a = std.bytes.load_u16_be(profile, base + hi * 2).to_f32() * (1.0f32 / 65535.0f32)
+    let b = std.bytes.load_u16_be(profile, base + (x / 16) * 2).to_f32() * (1.0f32 / 65535.0f32)
+    let v = (a - a * t + b * t) * 5.0f32
+    let lo = std.num.min(v.to_u64(), 4)
+    InkAxis { lo, weight: v - lo.to_f32() }
+}
+
+fn ink_component(base: u64, weights: [f32; 4]) -> f32 {
+    let profile: [u8] = CMYK_ICC
+    let values: [f32; 16] = [0.0f32; 16]
+    for i in 0..16u64 {
+        let pos = base + (i & 1) * 1296 + ((i >> 1) & 1) * 216 +
+                  ((i >> 2) & 1) * 36 + (i >> 3) * 6
+        values[i] = std.bytes.load_u16_be(profile, pos).to_f32() * (1.0f32 / 65535.0f32)
+    }
+    // Interpolation order and rounding at the identity output curve
+    // matter for components near an sRGB quantization boundary.
+    let span: u64 = 8
+    for i in 0..4u64 {
+        let t = weights[i]
+        for j in 0..span {
+            let a = values[2 * j]
+            values[j] = a - a * t + values[2 * j + 1] * t
+        }
+        span >>= 1
+    }
+    (1.0f32 - (1.0f32 - values[0])) * (65535.0f32 / 65280.0f32)
+}
+
+fn ink_unlab(t: f32) -> f32 {
+    if t <= 24.0f32 / 116.0f32 { (108.0f32 / 841.0f32) * (t - 16.0f32 / 116.0f32) }
+    else { t * t * t }
+}
+
+fn ink_xyz(v: f32) -> f32 {
+    // ICC XYZ uses a range of 0..65535/32768. Match the f32 rounding
+    // when passing between the source and destination transforms.
+    (v.to_f64() / (65535.0 / 32768.0)).to_f32() * (65535.0f32 / 32768.0f32)
+}
+
+fn ink_gamma(linear: f32) -> u32 {
+    let table: [u8] = CMYK_GAMMA
+    let v = linear * 4095.0f32 + 0.5f32
+    let index = if v <= 0.0f32 { 0u64 } else if v >= 4095.0f32 { 4095u64 } else { v.to_u64() }
+    table[index].to_u32()
+}
+
+fn ink_node(c: InkAxis, m: InkAxis, y: InkAxis, k: InkAxis) -> u32 {
+    let base = 676 + c.lo * 1296 + m.lo * 216 + y.lo * 36 + k.lo * 6
+    let weights = [c.weight, m.weight, y.weight, k.weight]
+    let light = ink_component(base, weights)
+    let a = ink_component(base + 2, weights)
+    let b = ink_component(base + 4, weights)
+    // Lab D50 to XYZ, followed by the inverse sRGB profile matrix.
+    let f = (light * 100.0f32 + 16.0f32) / 116.0f32
+    let reciprocal = 1.0f32 / 0.35850f32
+    let xx = ink_xyz(ink_unlab(f + 0.002f32 * (a * 255.0f32 - 128.0f32)) * (0.34567f32 * reciprocal))
+    let yy = ink_xyz(ink_unlab(f))
+    let zz = ink_xyz(ink_unlab(f - 0.005f32 * (b * 255.0f32 - 128.0f32)) *
+                     ((1.0f32 - 0.34567f32 - 0.35850f32) * reciprocal))
+    let r = ink_gamma(xx * 3.135943378956364f32 - yy * 1.6186452789750814f32 - zz * 0.49088075237649664f32)
+    let g = ink_gamma(yy * 1.916001955909481f32 - xx * 0.9786401066803629f32 + zz * 0.03346461697728635f32)
+    let blue = ink_gamma(xx * 0.07198041691508127f32 - yy * 0.22910802546197936f32 + zz * 1.4053805920915055f32)
+    (r << 16) | (g << 8) | blue
+}
+
+fn ink_mix(a: u32, b: u32, t: u32) -> u32 {
+    // The 8-bit device transform rounds each product independently.
+    ((a * (32767 - t) + 16384) >> 15) + ((b * t + 16384) >> 15)
+}
+
+fn cmyk_rgb(ink: u32) -> u32 {
+    let channels = [ink >> 24, (ink >> 16) & 255, (ink >> 8) & 255, ink & 255]
+    let axes: [InkAxis; 8] = [InkAxis {}; 8]
+    let weights: [u32; 4] = [0; 4]
+    for i in 0..4u64 {
+        let x = channels[i].to_f32() * (16.0f32 / 255.0f32)
+        let lo = std.num.min(x.to_u64(), 15)
+        weights[i] = ((x - lo.to_f32()) * 32767.0f32 + 0.5f32).to_u32()
+        axes[2 * i] = ink_axis(i, lo)
+        axes[2 * i + 1] = ink_axis(i, lo + 1)
+    }
+    let values: [u32; 16] = [0; 16]
+    for i in 0..16u64 {
+        values[i] = ink_node(axes[i & 1], axes[2 + ((i >> 1) & 1)],
+                             axes[4 + ((i >> 2) & 1)], axes[6 + (i >> 3)])
+    }
+    let span: u64 = 8
+    for i in 0..4u64 {
+        let t = weights[i]
+        for j in 0..span {
+            let a = values[2 * j]
+            let b = values[2 * j + 1]
+            let r = ink_mix(a >> 16, b >> 16, t)
+            let g = ink_mix((a >> 8) & 255, (b >> 8) & 255, t)
+            values[j] = (r << 16) | (g << 8) | ink_mix(a & 255, b & 255, t)
+        }
+        span >>= 1
+    }
+    values[0]
+}
+
+fn Color.process_ink(c: Color) -> u32 {
+    (channel_byte(c.x, false) << 24) | (channel_byte(c.y, false) << 16) |
+    (channel_byte(c.z, false) << 8) | channel_byte(c.key, false)
+}
+
+fn Color.preview_ink(c: Color) -> Color {
+    let rgb = cmyk_rgb(c.process_ink())
+    Color {
+        space: .Rgb, x: (rgb >> 16).to_f32() / 255.0f32, y: ((rgb >> 8) & 255).to_f32() / 255.0f32,
+        z: (rgb & 255).to_f32() / 255.0f32,
+    }
+}
+
+fn Rectangle.shape_fill(mut r: Rectangle, c: Color, at: u64) fails { Unsupported } {
+    if c.space == .Cmyk {
+        r.fill = .Some(c.process_ink())
+        r.process_fill = true
+    } else {
+        let (color, alpha) = c.shape_paint(at)?
+        r.fill = .Some(color)
+        r.alpha = alpha
+    }
+}
+
+fn pdf_process(mut out: std.bytes.Bytes, ink: u32, stroke: bool) {
+    pdf_channel(mut out, ink >> 24)
+    out.push_byte(' ')
+    pdf_channel(mut out, (ink >> 16) & 255)
+    out.push_byte(' ')
+    pdf_channel(mut out, (ink >> 8) & 255)
+    out.push_byte(' ')
+    pdf_channel(mut out, ink & 255)
+    out.push_str(if stroke { " K " } else { " k " })
+}
+
+fn svg_ink_color(ink: u32, process: bool) -> str {
+    svg_color(if process { cmyk_rgb(ink) } else { ink })
+}
+
+// The bundled ICC profile has no reverse transform. Typst converts
+// RGB and luma to process inks directly, ignoring the source alpha.
+fn Color.to_cmyk(c: Color, at: u64) -> Color fails { Unsupported } {
+    if c.space == .Cmyk { return c }
+    if c.space == .Luma {
+        let gray = 1.0f32 - c.x
+        return Color { space: .Cmyk, x: gray * 0.75f32, y: gray * 0.68f32,
+                       z: gray * 0.67f32, key: gray * 0.9f32 }
+    }
+    if c.space != .Rgb || c.converted { fail Unsupported { at, reason: "unsupported CMYK source" } }
+    let k = 1.0f32 - c.x.max(c.y).max(c.z)
+    if k == 1.0f32 { return Color { space: .Cmyk, x: 0.0f32, key: k } }
+    let d = 1.0f32 - k
+    Color {
+        space: .Cmyk, x: (1.0f32 - c.x - k) / d, y: (1.0f32 - c.y - k) / d,
+        z: (1.0f32 - c.z - k) / d, key: k,
+    }
+}
+
+fn adjust_ink(v: f32, amount: f32, dark: bool) -> f32 {
+    if dark { clipped_channel(v + (1.0f32 - v) * amount) }
+    else { clipped_channel(v - v * amount) }
+}

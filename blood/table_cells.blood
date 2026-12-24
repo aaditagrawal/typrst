@@ -1,0 +1,193 @@
+namespace typrst
+
+// Keep the existing row-major indexing for selectors, callbacks, line
+// commands, measurement and pagination. A merged cell owns its first slot.
+// Its covered slots have span zero and never repeat the cell's layout.
+@derive(Copy)
+struct CellSlot {
+    span: u64 = 1
+    rows: u16 = 1
+    x: u16 = 8192
+    y: u16 = 8192
+    inset: u16 = 0
+    align: Option<u8> = .None
+    fill: bool = false
+    alpha: u8 = 255
+    tile: u16 = 0
+    color: Option<u32> = .None
+}
+
+struct CellSlots {
+    cells: Vec<CellSlot>
+    strokes: Vec<CellStroke>
+    order: Vec<u64>
+    tiles: Vec<std.Box<ShapeTile>> = Vec.new()
+    insets: Vec<Insets> = Vec.new()
+    spans: bool = false
+    multirow: bool = false
+    positioned: bool = false
+    fill: bool = false
+    vertical: bool = false
+}
+
+@inline(always)
+fn CellSlots.source(plan: CellSlots, i: u64) -> u64 {
+    if i < plan.order.len() { plan.order[i] } else { i }
+}
+
+@inline(always)
+fn CellSlots.span(plan: CellSlots, i: u64) -> u64 {
+    if i < plan.cells.len() { plan.cells[i].span } else { 1 }
+}
+
+@inline(always)
+fn CellSlots.alignment(plan: CellSlots, i: u64, align: u8) -> u8 {
+    if i < plan.cells.len() && plan.cells[i].align is .Some(value) {
+        return resolved_cell_align(value, align)
+    }
+    align
+}
+
+// The parent inset can follow the cell in source order. Preserve a
+// missing side until the complete table has supplied its defaults.
+@inline(always)
+fn CellSlots.padding(plan: CellSlots, i: u64, base: Insets) -> Insets {
+    if plan.insets.is_empty() || i >= plan.cells.len() { return base }
+    let inset = plan.cells[i].inset.to_u64()
+    if inset == 0 { return base }
+    let p = plan.insets[inset - 1]
+    if p.left < 0.0 { p.left = base.left }
+    if p.right < 0.0 { p.right = base.right }
+    if p.top < 0.0 { p.top = base.top }
+    if p.bottom < 0.0 { p.bottom = base.bottom }
+    p
+}
+
+fn cell_body(v: Value) -> bool {
+    if v is .FigureBody { kind, .. } {
+        return transform_name(kind) || kind == "line" || kind == "box" || kind == "block" || kind == "image" || kind == "rect" || kind == "circle" ||
+               kind == "square" || kind == "ellipse" || path_shape(kind)
+    }
+    v is .Content(_) | .Bound { .. } | .Joined(_) | .Text(_) | .None
+}
+
+// Only tables that use cell constructors allocate this array.
+fn CellSlots.register(mut plan: CellSlots, fields: Vec<Arg>, pos: u64, em: f64, at: u64)
+    -> (u64, u64) fails { Unsupported } {
+    let body = fields.len()
+    let slot = CellSlot {}
+    for j in 0..fields.len() {
+        let arg = fields[j]
+        match arg.key {
+            "" => {
+                if body != fields.len() || !cell_body(arg.val) {
+                    fail Unsupported { at, reason: "expected one cell body" }
+                }
+                body = j
+            },
+            "x" | "y" => {
+                if arg.val is .Name(name) && name == "auto" { continue }
+                let coord = arg.val.natural(8191, at)?.to_u16()
+                if arg.key == "x" { slot.x = coord } else { slot.y = coord }
+                plan.positioned = true
+            },
+            "colspan" => {
+                slot.span = arg.val.natural(1024, at)?
+                if slot.span == 0 { fail Unsupported { at, reason: "zero cell span" } }
+            },
+            "rowspan" => {
+                slot.rows = arg.val.natural(1024, at)?.to_u16()
+                if slot.rows == 0 { fail Unsupported { at, reason: "zero row span" } }
+            },
+            "inset" => {
+                plan.insets.push(insets(arg.val, em, at, -1.0)?)
+                slot.inset = plan.insets.len().to_u16()
+            },
+            "align" => {
+                let value = cell_align(arg.val, at)?
+                if value >= 4 && value < 12 { plan.vertical = true }
+                slot.align = .Some(value)
+            },
+            "fill" => {
+                if arg.val is .Tiling(t) {
+                    if plan.tiles.len() >= 1024 { fail Unsupported { at, reason: "too many tiled cells" } }
+                    plan.tiles.push(t.clone())
+                    slot.tile = plan.tiles.len().to_u16()
+                    slot.color = .Some(0)
+                } else {
+                    let ink = cell_ink(arg.val, at)?
+                    slot.color = ink.color
+                    slot.alpha = ink.alpha
+                }
+                slot.fill = true
+                plan.fill = true
+            },
+            "stroke" => {
+                let sides = stroke_sides(arg.val, em, at)?
+                plan.strokes.push(CellStroke { pos, sides })
+            },
+            _ => fail Unsupported { at, reason: "unsupported cell option" },
+        }
+    }
+    if body == fields.len() || pos + slot.span > 8192 {
+        fail Unsupported { at, reason: "empty cell constructor or too many slots" }
+    }
+    if slot.span > 1 { plan.spans = true }
+    if slot.rows > 1 {
+        if slot.span > 1 { fail Unsupported { at, reason: "two-dimensional cell span" } }
+        plan.multirow = true
+        plan.positioned = true
+        plan.spans = true
+        plan.vertical = true
+    }
+    while plan.cells.len() < pos { plan.cells.push(CellSlot {}) }
+    plan.cells.push(slot)
+    for _ in 1..slot.span { plan.cells.push(CellSlot { span: 0 }) }
+    (body, slot.span)
+}
+
+fn CellSlots.check(plan: CellSlots, cols: u64, count: u64, at: u64) fails { Unsupported } {
+    if !plan.spans { return }
+    if count > 8192 { fail Unsupported { at, reason: "too many merged cells" } }
+    for i in 0..plan.cells.len() {
+        if i % cols + plan.cells[i].span > cols {
+            fail Unsupported { at, reason: "cell crosses a row boundary" }
+        }
+    }
+}
+
+struct AutoSpan {
+    start: u64
+    end: u64
+    target: u64
+    width: f64
+}
+
+// Spans contribute to the last auto track they cover. At the point
+// that track is measured all earlier auto tracks have a known width.
+fn resolve_spans(mut cols: Vec<Column>, mut pending: Vec<AutoSpan>, gap: f64) {
+    pending.sort_by { a, b => a.target.cmp(b.target) }
+    for span in pending {
+        let covered = gap * (span.end - span.start - 1).to_f64()
+        for i in span.start..span.end {
+            if i != span.target { covered += cols[i].width }
+        }
+        let width = cols[span.target].width.max(span.width - covered)
+        cols[span.target].width = width
+    }
+}
+
+// A merged cell suppresses interior vertical rules, including any
+// explicit vline at those positions. Keep all external boundaries.
+fn Frame.hide_seams(mut frame: Frame, plan: CellSlots, count: u64) {
+    let cols = frame.edges.len() - 1
+    let rows = (count + cols - 1) / cols
+    let base = (rows + 1) * cols
+    for i in 0..plan.cells.len() {
+        if plan.cells[i].span == 0 {
+            let index = if plan.cells[i].rows == 0 { i }
+                        else { base + (i % cols) * rows + i / cols }
+            frame.borders[index] = Border { explicit: true, erase: true }
+        }
+    }
+}

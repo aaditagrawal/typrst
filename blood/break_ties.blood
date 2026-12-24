@@ -1,0 +1,174 @@
+namespace typrst
+
+// The ordinary paragraph search subtracts point-valued prefix sums.
+// When two chains have indistinguishable costs, roundoff can place a
+// word on a different line. For such paragraphs use Typst's raw length
+// unit (127 per point), summing advances left-to-right within each line.
+// A broken ligature supplies a replacement at the corresponding edge.
+@inline(always)
+fn edge_code(glyphs: [u8], i: u64, from: Cut, to: Cut) -> u8 {
+    if i == from.next && from.suffix != 0 { from.suffix }
+    else if i + 1 == to.end && to.prefix != 0 { to.prefix }
+    else { glyphs[i] }
+}
+
+fn Document.line_units(doc: Document, style: Style, from: Cut, to: Cut) -> f64 {
+    let x: f64 = 0.0
+    let size = style.size * 127.0
+    if style.face < 4 {
+        let prev: u32 = 0
+        for i in from.next..to.end {
+            let next = metric(style.face, edge_code(doc.glyphs, i, from, to))
+            if i > from.next {
+                let advance = (prev & 4095).to_f64() + kern(prev, next).to_f64()
+                x += advance / 1000.0 * size
+            }
+            prev = next
+        }
+        x += (prev & 4095).to_f64() / 1000.0 * size
+        if to.penalty > 0.0 { x += advance(style.face, '-') * size }
+    } else {
+        let face = external_face(doc.families, style.face)
+        let prev: u64 = 0
+        for i in from.next..to.end {
+            let next = edge_code(doc.glyphs, i, from, to).to_u64()
+            if i > from.next {
+                let advance = face.widths[prev].to_f64() + face.kern[prev*256 + next].to_f64()
+                x += advance / face.units * size
+            }
+            prev = next
+        }
+        if to.end > from.next { x += face.widths[prev].to_f64() / face.units * size }
+        if to.penalty > 0.0 { x += face.widths[45].to_f64() / face.units * size }
+    }
+    x
+}
+
+// One other predecessor usually accounts for a near tie. Store its
+// backward distance in the seven low bits of Cut.rival. Longer jumps
+// and ties between three or more candidates use the full search.
+const ALL_RIVALS: u8 = 127
+const REPLAY_CUT: u8 = 128
+
+@inline(always)
+fn rival_cut(previous: u8, distance: u64) -> u8 {
+    if previous != 0 || distance >= ALL_RIVALS.to_u64() { ALL_RIVALS }
+    else { distance.to_u8() }
+}
+
+// Mark only the predecessors that can reach the winning endpoint. Their
+// costs must be recomputed, even on the untied parts of either chain.
+fn mark_rivals(mut cuts: Vec<Cut>, last: u64) -> bool {
+    cuts[last].rival |= REPLAY_CUT
+    let i = last
+    while i != 0 {
+        let r = cuts[i].rival
+        if r & REPLAY_CUT != 0 {
+            let distance = r & ALL_RIVALS
+            if distance == ALL_RIVALS { return false }
+            let prev = cuts[i].prev
+            cuts[prev].rival |= REPLAY_CUT
+            if distance != 0 { cuts[i - distance.to_u64()].rival |= REPLAY_CUT }
+        }
+        i -= 1
+    }
+    true
+}
+
+fn Document.resolve_ties(mut doc: Document, mut cuts: Vec<Cut>, width: f64, em: f64,
+                         fragments: Vec<Run>) {
+    if fragments.len() != 1 { return }
+    let end = cuts.len() - 1
+    let cur = end
+    while cur != 0 && cuts[cur].rival == 0 { cur = cuts[cur].prev }
+    if cur == 0 { return }
+    let run = fragments[0]
+    let face = run.style.face
+    if face >= 4 && (face < 8 || face >= 32) { return }
+    let space: f64 = 0.25
+    if face >= 8 {
+        let font = external_face(doc.families, face)
+        space = font.widths[32].to_f64() / font.units
+    }
+    let size = run.style.size * 127.0
+    let half = em * 127.0 * 0.5
+    let limits = doc.cfg.costs
+    let shrink = if doc.cfg.justify { limits.shrink } else { 0.0 }
+    let marked = mark_rivals(mut cuts, cur)
+    let active: u64 = 0
+    // The rest of the winning path is fixed after the last tie. Bound
+    // extra work for exceptionally long or repetitive input.
+    let budget: u64 = 4000000
+    for i in 1..cur + 1 {
+        let to = cuts[i]
+        if marked && to.rival & REPLAY_CUT == 0 { continue }
+        let distance = to.rival & ALL_RIVALS
+        while distance == ALL_RIVALS && active + 1 < i {
+            let n = (to.before - cuts[active].after).to_f64()
+            if to.left - cuts[active].right <= width + space * run.style.size * shrink * n + 0.000001 { break }
+            active += 1
+        }
+        let count = if distance == ALL_RIVALS { i - active } else if distance == 0 { 1u64 } else { 2u64 }
+        let best: f64 = 1.0e100
+        for k in 0..count {
+            // As in the main search, the later candidate wins exact ties.
+            let j = if distance == ALL_RIVALS { active + k }
+                    else if k == 0 { std.num.min(to.prev, i - distance.to_u64()) }
+                    else { std.num.max(to.prev, i - distance.to_u64()) }
+            let from = cuts[j]
+            if to.end < from.next || to.end - from.next + 1 > budget {
+                doc.ambiguous_break = true
+                return
+            }
+            budget -= to.end - from.next + 1
+            let available = if j == 0 { width + cuts[0].right - run.x } else { width }
+            let delta = available * 127.0 - doc.line_units(run.style, from, to)
+            if delta.abs() < 0.0001 { delta = 0.0 }
+            let n = to.before - from.after
+            let adjust = space * (if delta < 0.0 { shrink } else { limits.stretch }) * size
+            let capacity: f64 = 0.0
+            for _ in 0..n { capacity += adjust }
+            let badness: f64 = 0.0
+            if delta < -capacity { badness = 1.0e6 }
+            else if delta < 0.0 || (i != end && delta > 0.0) {
+                let r = if delta > capacity {
+                    (1.0 + (delta - capacity) / n.to_f64().max(1.0) / half).min(10.0)
+                } else { delta.abs() / capacity }
+                badness = 100.0 * (r * (r * r))
+            }
+            let penalty = to.penalty * limits.hyphen
+            if from.dash && to.dash { penalty += 135.0 * limits.hyphen }
+            if i == end && j + 1 == i { penalty += limits.runt }
+            let cost = 1.0 + badness + penalty
+            let total = from.total + cost * cost
+            if total <= best { best = total; cuts[i].prev = j }
+        }
+        cuts[i].total = best
+    }
+}
+
+// The first pass uses a tolerance at the shrink limit. Re-evaluate a
+// winning line in one run with the original font advances. The raw
+// page and margin sizes must be integral here: a sub-unit round trip
+// from points can otherwise put an exactly fitting line over the limit.
+fn Document.shrink_fits(doc: Document, fragments: Vec<Run>, part: u64, from: Cut, to: Cut, width: f64) -> bool {
+    if part >= fragments.len() || to.end <= from.next || doc.list != 0 || doc.flow_depth != 0 ||
+       doc.cfg.costs.custom || doc.indent != 0.0 || doc.page.columns != 1 ||
+       !doc.sections.is_empty() || doc.cfg.indented() || doc.in_cell { return false }
+    let run = fragments[part]
+    if from.next < run.lo || to.end > run.hi || run.style.face >= 4 || run.link != 0 ||
+       run.style.spaced() || from.suffix != 0 || to.prefix != 0 || from.dash || to.dash ||
+       (from.next == run.lo && run.x != 0.0 && from.right == 0.0) { return false }
+    for n in [doc.paper.width, doc.paper.left, doc.paper.right, width, run.style.size] {
+        if (n * 127.0).round() != n * 127.0 { return false }
+    }
+    let size = run.style.size * 127.0
+    let delta = width * 127.0 - doc.line_units(run.style, from, to)
+    let step = 0.25 * doc.cfg.costs.shrink * size
+    let capacity: f64 = 0.0
+    let count: u64 = 0
+    for i in from.next..to.end {
+        if doc.glyphs.byte(i) == ' ' || doc.glyphs.byte(i) == 160 { capacity += step; count += 1 }
+    }
+    count == to.before - from.after && delta < 0.0 && delta / capacity >= -1.0
+}

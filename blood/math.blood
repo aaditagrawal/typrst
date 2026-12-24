@@ -1,0 +1,1419 @@
+namespace typrst
+
+// Each bank owns three faces. The logical index skips the extra text
+// resources in 56..67 when converted to a document face.
+@inline(always)
+fn is_math_face(face: u8) -> bool { (face >= 32 && face < 56) || (face >= 68 && face < 92) ||
+                                   (face >= 104 && face < 119) }
+
+@inline(always)
+fn math_index(face: u8) -> u8 { if face < 56 { face - 32 } else if face < 104 { face - 44 } else { face - 104 } }
+
+@inline(always)
+fn math_face(index: u8) -> u8 { if index < 24 { index + 32 } else { index + 44 } }
+
+// Single-row math. Keep expression spacing in New Computer Modern's
+// design units until placement, including the MATH italic corrections
+// and script alternates. Reject any syntax outside this grammar.
+@derive(Copy, Eq)
+enum Role { Start, Atom, Number, Function, Binary, Prefix, Relation, Open, Close, Comma, Postfix, Fraction, Root, Group, Large, Differential, Matrix, Fence, Quoted, Styled, Sized, Bar, Cancel, Attach, Modifier, Accent, Vertical, Middle, Blank, Spacing, Colored, Stretch }
+
+@derive(Copy)
+struct Symbol {
+    code: u16 = 0
+    role: Role = .Atom
+    start: u64 = 0
+    count: u64 = 1
+    limits: bool = false
+    fixed: bool = false
+    force_limits: bool = false
+}
+
+fn Symbol.at(sym: Symbol, src: [u8], i: u64) -> u16 {
+    if sym.code == TEXT_OPERATOR { return 3072 + src[sym.start + i].to_u16() }
+    if sym.code != 0 && (sym.role == .Number || sym.role == .Function || sym.role == .Quoted) {
+        let extra = if sym.role == .Quoted && src[sym.start] == 226 && i != 0 { 2 } else { 0 }
+        let byte = src[sym.start + i + extra]
+        if letter(byte) || digit(byte) { return MATH_ALPHABETS[sym.code.to_u64() * 194 + byte.to_u64()] }
+    }
+    if sym.role == .Number { return src[sym.start + i].to_u16() }
+    if sym.role == .Quoted {
+        if src[sym.start] == 226 {
+            if i == 0 { return 3199 }
+            return 3072 + src[sym.start + i + 2].to_u16()
+        }
+        return 3072 + src[sym.start + i].to_u16()
+    }
+    if sym.role == .Function { return 200 + (src[sym.start + i] - 'a').to_u16() }
+    sym.code
+}
+
+// A group occupies three 256-entry slices in the metric tables.
+// Symbols store their text-size index. Adding 256 or 512 selects an
+// optical size without an extra lookup on the common ASCII path.
+fn named_symbol(key: [u8], at: u64) -> Symbol fails { Unsupported } {
+    let slot: u64 = 0
+    for byte in key { slot = (31 * slot + byte.to_u64()) & 4095 }
+    while SYMBOL_SLOTS[slot] != 0 {
+        let entry = SYMBOL_SLOTS[slot]
+        let begin = (entry >> 16).to_u64()
+        if SYMBOL_NAMES[begin].to_u64() == key.len() &&
+           std.bytes.eq(key, SYMBOL_NAMES[begin+1..begin+1+key.len()]) {
+            let role: Role = match (entry >> 13) & 7 {
+                1 => .Binary,
+                2 => .Relation,
+                3 => .Comma,
+                _ => .Atom,
+            }
+            return Symbol { code: (entry & 8191).to_u16(), role }
+        }
+        slot = (slot + 1) & 4095
+    }
+    fail Unsupported { at, reason: "math identifier or function" }
+}
+
+fn Cursor.math_name(mut c: Cursor, ctx: Context, start: u64) -> Symbol fails { Unsupported } {
+    // Adjacent Greek and Latin letters form one Typst identifier.
+    if c.src[start] >= 128 {
+        while c.pos < c.src.len() && c.peek() & 192 == 128 { c.pos += 1 }
+    } else {
+        while letter(c.peek()) || digit(c.peek()) { c.pos += 1 }
+    }
+    if (letter(c.src[start]) || c.src[start] == 206 || c.src[start] == 207) &&
+        (letter(c.peek()) || digit(c.peek()) || c.peek() == 206 || c.peek() == 207) {
+        fail Unsupported { at: start, reason: "math identifier" }
+    }
+    if c.peek() == '.' && letter(c.src[start]) && c.pos + 1 < c.src.len() && letter(c.src[c.pos+1]) {
+        while c.peek() == '.' && c.pos + 1 < c.src.len() && letter(c.src[c.pos+1]) {
+            c.pos += 1
+            while letter(c.peek()) || digit(c.peek()) { c.pos += 1 }
+        }
+        let key = c.src[start..c.pos]
+        let base = key.find_byte(0, key.len(), '.')
+        let head = try { std.bytes.to_str(key[..base])? } catch {
+            std.Malformed { .. } => fail Unsupported { at: start, reason: "invalid math identifier" }
+        }
+        if lookup(ctx.bindings, head) is .Some(_) {
+            fail Unsupported { at: start, reason: "shadowed math identifier" }
+        }
+        if c.peek() == '(' {
+            let id = accent_name(c.string_from(start)?)
+            if id != 0 { return Symbol { role: .Accent, code: id } }
+        }
+        if head == "space" {
+            let code: u16 = match c.string_from(start)? {
+                "space.en" => 34, "space.quad" => 35, "space.fig" => 36, "space.punct" => 37,
+                "space.thin" => 38, "space.hair" => 39, "space.nobreak.narrow" => 47,
+                "space.med" => 59, "space.nobreak" => 60,
+                _ => fail Unsupported { at: start, reason: "math space modifier" },
+            }
+            return Symbol { role: .Blank, code: 3072 + code }
+        }
+        if std.bytes.eq(key, b"dots.c") { return named_symbol(b"dots.h.c", start)? }
+        if std.bytes.eq(key, b"chevron.l") {
+            return Symbol { code: ANGLE_L, role: if c.peek() == '(' { .Fence } else { .Atom } }
+        }
+        if std.bytes.eq(key, b"chevron.r") { return Symbol { code: ANGLE_R } }
+        if std.bytes.eq(key, b"arrow.squiggly") { return named_symbol(b"arrow.r.squiggly", start)? }
+        if std.bytes.eq(key, b"integral.cont") { return Symbol { role: .Large, code: 254 } }
+        return named_symbol(key, start)?
+    }
+    if c.pos == start + 1 { return Symbol { code: c.src[start].to_u16() } }
+    let name = try { std.bytes.to_str(c.src[start..c.pos])? } catch {
+        std.Malformed { .. } => fail Unsupported { at: start, reason: "invalid math identifier" }
+    }
+    if lookup(ctx.bindings, name) is .Some(value) {
+        if value is .MathClass { role, code } { return Symbol { role, code } }
+        if value is .Matrix(_) {
+            return Symbol { role: .Matrix, code: MATRIX, start, count: 0 }
+        }
+        fail Unsupported { at: start, reason: "shadowed math identifier" }
+    }
+    if c.peek() == '(' && c.src[start] < 128 {
+        if name == "accent" { return Symbol { role: .Accent } }
+        let id = accent_name(name)
+        if id != 0 { return Symbol { role: .Accent, code: id } }
+    }
+    let greek = greek_code(name)
+    if greek != 0 { return Symbol { code: greek.to_u16() } }
+    match name {
+        "text" => Symbol { role: .Colored },
+        "stretch" => Symbol { role: .Stretch },
+        "space" => Symbol { role: .Blank, code: 3104 },
+        "thin" => Symbol { role: .Spacing, code: 3 },
+        "med" => Symbol { role: .Spacing, code: 4 },
+        "thick" => Symbol { role: .Spacing, code: 5 },
+        "quad" => Symbol { role: .Spacing, code: 18 },
+        "wide" => Symbol { role: .Spacing, code: 36 },
+        "op" => c.text_operator(start)?,
+        "mid" => {
+            c.require('(')?
+            c.skip()
+            c.require('|')?
+            let code = if c.take('|') { NORM_BAR } else { ABS_BAR }
+            c.skip()
+            c.require(')')?
+            Symbol { role: .Middle, code }
+        },
+        "Pr" => Symbol { role: .Function, code: TEXT_OPERATOR, start, count: 2, limits: true },
+        "display" => Symbol { role: .Sized, code: 0 },
+        "inline" => Symbol { role: .Sized, code: 1 },
+        "script" => Symbol { role: .Sized, code: 2 },
+        "sscript" => Symbol { role: .Sized, code: 3 },
+        "serif" => Symbol { role: .Styled, code: 0 },
+        "upright" => Symbol { role: .Styled, code: 1 },
+        "italic" => Symbol { role: .Styled, code: 2 },
+        "bold" => Symbol { role: .Styled, code: 4 },
+        "sans" => Symbol { role: .Styled, code: 8 },
+        "cal" => Symbol { role: .Styled, code: if ctx.math_chancery { 56 } else { 16 } },
+        "scr" => Symbol { role: .Styled, code: 24 },
+        "frak" => Symbol { role: .Styled, code: 32 },
+        "mono" => Symbol { role: .Styled, code: 40 },
+        "bb" => Symbol { role: .Styled, code: 48 },
+        "binom" => Symbol { role: .Matrix, code: BINOM },
+        "mat" => Symbol { role: .Matrix, code: MATRIX },
+        "vec" => Symbol { role: .Matrix, code: VECTOR },
+        "cases" => Symbol { role: .Matrix, code: CASES },
+        "lr" => Symbol { role: .Fence, code: SCALED_PAIR },
+        "floor" => Symbol { role: .Fence, code: FLOOR_L },
+        "ceil" => Symbol { role: .Fence, code: CEIL_L },
+        "round" => Symbol { role: .Fence },
+        "abs" => Symbol { role: .Fence, code: ABS_BAR },
+        "norm" => Symbol { role: .Fence, code: NORM_BAR },
+        "frac" => Symbol { role: .Fraction },
+        "attach" => Symbol { role: .Attach },
+        "cancel" => Symbol { role: .Cancel },
+        "underline" => Symbol { role: .Bar },
+        "scripts" => Symbol { role: .Modifier },
+        "limits" => Symbol { role: .Modifier, code: 1 },
+        "overline" => Symbol { role: .Bar, code: 1 },
+        "sqrt" => Symbol { role: .Root },
+        "root" => Symbol { role: .Root, code: 1 },
+        "arccos" | "arcsin" | "arctan" | "arg" | "cos" | "cosh" | "cot" | "coth" |
+        "csc" | "csch" | "ctg" | "deg" | "dim" | "exp" | "hom" | "id" | "im" | "ker" |
+        "lg" | "ln" | "log" | "mod" | "sec" | "sech" | "sin" | "sinc" | "sinh" |
+        "tan" | "tanh" | "tg" | "tr" => Symbol { role: .Function, start, count: c.pos - start },
+        "det" | "gcd" | "lcm" | "inf" | "lim" | "max" | "min" | "sup" => Symbol {
+            role: .Function, start, count: c.pos - start, limits: true,
+        },
+        "sum" | "∑" => Symbol { role: .Large, code: 248, limits: true },
+        "product" | "∏" => Symbol { role: .Large, code: 250, limits: true },
+        "integral" | "∫" => Symbol { role: .Large, code: 252 },
+        "∮" => Symbol { role: .Large, code: 254 },
+        "dif" => Symbol { role: .Differential, code: 203 },
+        "≠" => Symbol { role: .Relation, code: 176 },
+        "≤" => Symbol { role: .Relation, code: 177 },
+        "≥" => Symbol { role: .Relation, code: 178 },
+        "approx" | "≈" => Symbol { role: .Relation, code: 179 },
+        "in" | "∈" => Symbol { role: .Relation, code: 180 },
+        "∉" => Symbol { role: .Relation, code: 181 },
+        "→" => Symbol { role: .Relation, code: 182 },
+        "⇒" => Symbol { role: .Relation, code: 183 },
+        "↔" => Symbol { role: .Relation, code: 184 },
+        "⇔" => Symbol { role: .Relation, code: 185 },
+        "≔" => Symbol { role: .Relation, code: 186 },
+        "dot" | "⋅" => Symbol { role: .Binary, code: 187 },
+        "times" | "×" => Symbol { role: .Binary, code: 188 },
+        "div" | "÷" => Symbol { role: .Binary, code: 189 },
+        "±" => Symbol { role: .Binary, code: 190 },
+        "infinity" | "oo" | "∞" => Symbol { code: 191 },
+        "partial" | "∂" => Symbol { code: 192 },
+        "nabla" | "gradient" | "∇" => Symbol { role: .Prefix, code: 193 },
+        "←" => Symbol { role: .Relation, code: 194 },
+        "∼" => Symbol { role: .Relation, code: 195 },
+        "≪" => Symbol { role: .Relation, code: 196 },
+        "≫" => Symbol { role: .Relation, code: 197 },
+        "−" => Symbol { role: .Binary, code: '-' },
+        _ => named_symbol(c.src[start..c.pos], start)?,
+    }
+}
+
+// The default math face shapes these ASCII strings as upright text
+// without ligatures or pair positioning. Decimal strings are ordinary
+// numbers, with script alternates and no extra space at either edge.
+fn Cursor.quoted_math(mut c: Cursor) -> Symbol fails { Unsupported } {
+    let start = c.pos
+    let signed = c.pos + 3 <= c.src.len() && std.bytes.eq(c.src[c.pos..c.pos + 3], b"\xE2\x88\x92")
+    if signed { c.pos += 3 }
+    let number = !signed
+    let dots: u64 = 0
+    let ink = signed
+    while c.pos < c.src.len() {
+        let ch = c.peek()
+        c.pos += 1
+        if ch == '"' {
+            let count = c.pos - 1 - start - (if signed { 2 } else { 0 })
+            if !ink || count > 512 { break }
+            let role = if number && dots <= 1 && dots < count { Role.Number } else { Role.Quoted }
+            return Symbol { start, count, role }
+        }
+        if ch != ' ' { ink = true }
+        if ch == '.' { dots += 1 }
+        else if !digit(ch) {
+            number = false
+            if !letter(ch) && ch != ' ' && ch != ',' && ch != '-' && ch != '!' &&
+               ch != '?' && ch != '+' && ch != ':' && ch != '%' && ch != '=' { break }
+        }
+    }
+    fail Unsupported { at: start, reason: "quoted math text" }
+}
+
+fn Cursor.math_symbol(mut c: Cursor, ctx: Context) -> Symbol fails { Unsupported } {
+    let start = c.pos
+    let ch = c.peek()
+    if ch == 0 { fail Unsupported { at: start, reason: "missing math atom" } }
+    c.pos += 1
+    if letter(ch) || ch >= 128 {
+        let name = c.math_name(ctx, start)?
+        if ctx.math_missing_font && name.role == .Function {
+            fail Unsupported { at: start, reason: "math operator in a fallback text face" }
+        }
+        return name
+    }
+    if ch == '"' { return c.quoted_math()? }
+    if ch == 39 { return c.primes(start)? }
+    if digit(ch) {
+        while digit(c.peek()) { c.pos += 1 }
+        if c.peek() == '.' && c.pos + 1 < c.src.len() && digit(c.src[c.pos+1]) {
+            c.pos += 1
+            while digit(c.peek()) { c.pos += 1 }
+        }
+        return Symbol { start, count: c.pos - start, role: .Number }
+    }
+    let next = c.peek()
+    if ch == '\\' && escaped_fence(next) {
+        c.pos += 1
+        let role = if next == '(' || next == '[' || next == '{' { Role.Open } else { Role.Close }
+        return Symbol { role, fixed: true, code: paired_code(next, start)? }
+    }
+    if ch == '-' && next == '>' && c.pos + 1 < c.src.len() && c.src[c.pos+1] == '>' {
+        c.pos += 2
+        return named_symbol(b"arrow.r.twohead", start)?
+    }
+    if ch == '<' && next == '-' && c.pos + 1 < c.src.len() && c.src[c.pos+1] == '-' {
+        fail Unsupported { at: start, reason: "long math arrow" }
+    }
+    if ch == '<' && (next == '-' || next == '=') &&
+        c.pos + 1 < c.src.len() && c.src[c.pos+1] == '>' {
+        c.pos += 2
+        return Symbol { role: .Relation, code: if next == '-' { 184 } else { 185 } }
+    }
+    if ch == '.' && next == '.' && c.pos + 1 < c.src.len() && c.src[c.pos+1] == '.' {
+        c.pos += 2
+        return named_symbol(b"dots", start)?
+    }
+    let pair: u16 = match ch {
+        '<' if next == '-' => 194,
+        '<' if next == '<' => 196,
+        '>' if next == '>' => 197,
+        '!' if next == '=' => 176,
+        '<' if next == '=' => 177,
+        '>' if next == '=' => 178,
+        '-' if next == '>' => 182,
+        '=' if next == '>' => 183,
+        ':' if next == '=' => 186,
+        _ => 0,
+    }
+    if pair != 0 { c.pos += 1; return Symbol { role: .Relation, code: pair } }
+    if ch == ':' && next != ':' {
+        let lo = start
+        while lo > 0 && (letter(c.src[lo-1]) || horizontal(c.src[lo-1]) || newline(c.src[lo-1])) {
+            lo -= 1
+        }
+        if lo > 0 && (c.src[lo-1] == '(' || c.src[lo-1] == ',' || c.src[lo-1] == ';') {
+            fail Unsupported { at: start, reason: "possible named argument in a math call" }
+        }
+        return named_symbol(b"colon", start)?
+    }
+    if ch == '~' { return Symbol { role: .Relation, code: 195 } }
+    if ch == ';' { return named_symbol(b"semi", start)? }
+    if ch == '.' && next != '.' { return Symbol { code: 46 } }
+    if ch == '{' { return Symbol { role: .Open, code: BRACE_L } }
+    if ch == '}' { return Symbol { role: .Close, code: BRACE_R } }
+    if ch == '|' {
+        return Symbol { role: .Vertical, code: if c.take('|') { NORM_BAR } else { ABS_BAR } }
+    }
+    let role: Role = match ch {
+        '+' | '-' | '*' => .Binary,
+        '<' | '>' | '=' => .Relation,
+        '(' | '[' => .Open,
+        ')' | ']' => .Close,
+        ',' => .Comma,
+        '!' => .Postfix,
+        _ => fail Unsupported { at: start, reason: "math composition" },
+    }
+    Symbol { code: ch.to_u16(), role }
+}
+
+fn script_atom(mut c: Cursor, ctx: Context) -> Symbol fails { Unsupported } {
+    c.skip()
+    let start = c.pos
+    let base = script_base(mut c, ctx)?
+    let stop = c.pos
+    // Typst binds a contiguous factorial to the script. A separated
+    // exclamation mark belongs to the outer row, as does !=.
+    while c.peek() == '!' && (c.pos + 1 == c.src.len() || c.src[c.pos+1] != '=') {
+        c.pos += 1
+    }
+    if c.pos != stop { return Symbol { role: .Group, start, count: c.pos - start } }
+    base
+}
+
+fn script_base(mut c: Cursor, ctx: Context) -> Symbol fails { Unsupported } {
+    if c.take('(') {
+        let start = c.pos
+        let end = c.math_end(0, start)?
+        if start == end { fail Unsupported { at: start, reason: "empty math script" } }
+        return Symbol { role: .Group, start, count: end - start }
+    }
+    let start = c.pos
+    let sym = c.math_symbol(ctx)?
+    // x_i(t) attaches the entire call i(t), unlike x_2(t) or x_i (t).
+    if (sym.role == .Atom || sym.role == .Function || sym.role == .Root || sym.role == .Modifier || sym.role == .Cancel || sym.role == .Attach || sym.role == .Accent || sym.role == .Bar || sym.role == .Matrix || sym.role == .Fence || sym.role == .Styled || sym.role == .Sized || sym.role == .Colored || sym.role == .Fraction) && c.take('(') {
+        let _ = c.math_end(0, start)?
+        return Symbol { role: .Group, start, count: c.pos - start }
+    }
+    if sym.role == .Prefix && sym.code == 193 { return Symbol { code: 193 } }
+    if sym.role == .Binary && (sym.code == '+' || sym.code == '-' || sym.code == '*') {
+        return Symbol { code: sym.code }
+    }
+    if sym.role != .Atom && sym.role != .Number && sym.role != .Quoted {
+        fail Unsupported { at: c.pos, reason: "compound math script" }
+    }
+    sym
+}
+
+// Keep a placed glyph at 24 bytes including a scoped fill. The inner
+// loops copy these records for fractions, scripts and matrix cells.
+const MG_SEPARATE: u8 = 1
+const MG_UPRIGHT: u8 = 2
+const MG_OVERLAY: u8 = 4
+const MG_MIDDLE: u8 = 8
+const MG_BREAK: u8 = 16
+const MG_RELATION_END: u8 = 32
+const MG_BINARY_END: u8 = 64
+
+@derive(Copy)
+struct MathGlyph {
+    x: f64
+    y: f64
+    code: u16
+    script: u8
+    flags: u8 = 0
+    tint: u32 = 0
+}
+
+@inline(always)
+fn MathGlyph.has(g: MathGlyph, flag: u8) -> bool { g.flags & flag != 0 }
+
+// Text in an explicit alphabet scales with the script, but its
+// OpenType shape is the one from the normal-size font.
+@inline(always)
+fn MathGlyph.optical(g: MathGlyph) -> u8 { if g.has(MG_UPRIGHT) { 0 } else { g.script } }
+
+@inline(always)
+fn Symbol.plain(sym: Symbol) -> bool {
+    sym.code != 0 && (sym.role == .Quoted || sym.role == .Function)
+}
+
+// MATH script and scriptscript variants have distinct outlines and
+// advances. All positions are still expressed in parent design units.
+@inline(always)
+fn math_scale(level: u8) -> f64 {
+    if level == 0 { 1.0 } else if level == 1 { 0.7 } else { 0.5 }
+}
+
+@inline(always)
+fn MathStyle.smaller(mode: MathStyle) -> u8 {
+    if mode.script == 0 { 1 } else { 2 }
+}
+
+struct Equation {
+    // Book uses the first metric records. An explicit regular weight
+    // selects a second set with the same character encodings.
+    metrics: u64 = 0
+    glyphs: Vec<MathGlyph>
+    rules: Vec<MathRule>
+    width: f64 = 0.0
+    top: f64 = 0.0
+    bottom: f64 = 0.0
+    // Height of an assembled delimiter in Typst's raw units. A nested
+    // fence can depend on the very last bit of this measurement.
+    raw_height: f64 = 0.0
+    // Width of a compound base under a horizontally stretched mark.
+    raw_width: f64 = 0.0
+    // Extended shapes use their measured height when shifting scripts.
+    extended: bool = false
+    // A second accent inherits the attachment points and base metrics
+    // of the first. A zero glyph count means no leading decoration.
+    accent_op: bool = false
+    accent_index: u16 = 0
+    accent_end: u32 = 0
+}
+
+fn Equation.add(mut eq: Equation, sym: Symbol, src: [u8], x: f64, y: f64, script: u8) -> f64 {
+    let size = math_scale(script)
+    let width: f64 = 0.0
+    let text = sym.plain()
+    let slice = if text { 0 } else { script.to_u64() * 256 }
+    for i in 0..sym.count {
+        let code = sym.at(src, i)
+        let idx = code.to_u64() + slice
+        eq.glyphs.push(MathGlyph { code, x: x + width, y, script, flags: if text { MG_UPRIGHT } else { 0 } })
+        eq.top = eq.top.max(MATH_TOP[eq.metrics + idx].to_f64() * size - y)
+        eq.bottom = eq.bottom.max(MATH_BOTTOM[eq.metrics + idx].to_f64() * size + y)
+        let correction = if text { MATH_ITALIC[eq.metrics + idx].to_f64() } else { 0.0 }
+        width += (MATH_ADVANCE[eq.metrics + idx].to_f64() - correction) * size
+    }
+    width
+}
+
+// NewCMMath-Book's OpenType MATH constants. For simultaneous
+// attachments, first raise the superscript to its maximum bottom,
+// then split any remaining gap deficit between the two baselines.
+fn Equation.attach(mut eq: Equation, base: u16, sup: Symbol, sub: Symbol, src: [u8], cramped: bool) {
+    // A minus or a star can lie wholly above the script baseline.
+    // Preserve signed descent for the gap between paired scripts.
+    let low: f64 = -1000.0
+    let high: f64 = 0.0
+    for i in 0..sup.count {
+        low = low.max(MATH_BOTTOM[eq.metrics + (if sup.plain() { 0u64 } else { 256u64 }) + sup.at(src, i).to_u64()].to_f64() * 0.7)
+    }
+    for i in 0..sub.count {
+        high = high.max(MATH_TOP[eq.metrics + (if sub.plain() { 0u64 } else { 256u64 }) + sub.at(src, i).to_u64()].to_f64() * 0.7)
+    }
+    let shifts = script_shifts(low, high, sup.count > 0 && sub.count > 0, cramped, 0.0, 0.0)
+    let idx = base.to_u64()
+    let extra: f64 = 0.0
+    if sup.count != 0 {
+        let shift = MATH_SUP[eq.metrics + idx].to_f64()
+        let width = eq.add(sup, src, eq.width + shift, -shifts.up, 1)
+        extra = (shift + width + 56.0).max(extra)
+    }
+    if sub.count != 0 {
+        let shift = MATH_SUB[eq.metrics + idx].to_f64() - MATH_ITALIC[eq.metrics + idx].to_f64()
+        let width = eq.add(sub, src, eq.width + shift, shifts.down, 1)
+        // The opposite, empty subscript still reaches the baseline.
+        eq.bottom = eq.bottom.max(shifts.down)
+        extra = (shift + width + 56.0).max(extra)
+    }
+    eq.width += extra
+}
+
+// Balance both delimiters around the math axis. Compare the ink
+// bounds against the font's prebuilt vertical variants and use the
+// first one no shorter than the requested size minus 0.1 em.
+fn Equation.fence(mut eq: Equation, start: u64, closer: u16, ctx: Context, at: u64) -> u16 fails { Unsupported } {
+    let left = eq.glyphs[start].code
+    // Half-open intervals can mix round and square delimiters. Their
+    // two sizes come from independent vertical variant lists.
+    let mixed = (left == '(' && closer == ']') || (left == '[' && closer == ')')
+    if (left == '(' && closer != ')' && closer != ']') || (left == '[' && closer != ']' && closer != ')') ||
+       (left == BRACE_L && closer != BRACE_R) {
+        fail Unsupported { at, reason: "unmatched math delimiters" }
+    }
+    let em = math_scale(eq.glyphs[start].script)
+    let axis = em * 250.0
+    let radius: f64 = 0.0
+    let middle = eq.glyphs.len()
+    for i in (start + 1)..eq.glyphs.len() {
+        let g = eq.glyphs[i]
+        if g.has(MG_MIDDLE) && i < middle { middle = i }
+        let idx = g.code.to_u64() + g.optical().to_u64() * 256
+        let size = math_scale(g.script)
+        radius = radius.max(MATH_TOP[eq.metrics + idx].to_f64() * size - g.y - axis)
+                       .max(MATH_BOTTOM[eq.metrics + idx].to_f64() * size + g.y + axis)
+    }
+    for bar in eq.rules {
+        if bar.first > start { radius = radius.max(bar.ascent - axis) }
+    }
+    let height = radius * 2.0
+    if !ctx.matrix_rules.is_empty() {
+        height = ctx.matrix_style(SCALED_PAIR).size.fence_height(height, em, ctx.math_em, at)?
+    }
+    let target = height / em - 100.0
+    for i in middle..eq.glyphs.len() {
+        if eq.glyphs[i].has(MG_MIDDLE) {
+            let replacement = delimiter_code(eq.glyphs[i].code, target)
+            if replacement == 0 { fail Unsupported { at, reason: "assembled middle delimiter" } }
+            eq.resize_delimiter(i, replacement)
+            eq.glyphs[i].flags &= (255 ^ MG_MIDDLE)
+        }
+    }
+    let new_code = delimiter_code(left, target)
+    if mixed {
+        let right = delimiter_code(closer, target)
+        if new_code == 0 || right == 0 { fail Unsupported { at, reason: "assembled interval" } }
+        eq.resize_delimiter(start, new_code)
+        return right
+    }
+    if new_code == left { return closer }
+    if new_code == 0 { fail Unsupported { at, reason: "stretchy math delimiter" } }
+    eq.resize_delimiter(start, new_code)
+    new_code + (if left == BRACE_L { 8 } else { 1 })
+}
+
+fn Equation.resize_delimiter(mut eq: Equation, start: u64, new_code: u16) {
+    let left = eq.glyphs[start].code
+    if left == new_code { return }
+    let em = math_scale(eq.glyphs[start].script)
+    // Like matrix delimiters, substituted variants use just the
+    // horizontal advance. Only the original glyph adds an italic correction.
+    let bank = eq.glyphs[start].optical().to_u64() * 256
+    let code = new_code.to_u64() + bank
+    let dx = (MATH_ADVANCE[eq.metrics + code].to_f64() - MATH_ITALIC[eq.metrics + code].to_f64() -
+              MATH_ADVANCE[eq.metrics + left.to_u64() + bank].to_f64()) * em
+    eq.glyphs[start].code = new_code
+    eq.width += dx
+    eq.top = eq.top.max(MATH_TOP[eq.metrics + code].to_f64() * em)
+    eq.bottom = eq.bottom.max(MATH_BOTTOM[eq.metrics + code].to_f64() * em)
+    for i in (start + 1)..eq.glyphs.len() { eq.glyphs[i].x += dx }
+    for i in 0..eq.rules.len() {
+        if eq.rules[i].first > start { eq.rules[i].x += dx }
+    }
+}
+
+// An attachment makes a bracketed term an ordinary operand. Detect it
+// before assigning the leading space after a function or large operator.
+fn Cursor.scripted_group(mut c: Cursor, open: u8, at: u64) -> bool fails { Unsupported } {
+    let close: u8 = if open == '(' { ')' } else if open == '[' { ']' } else { '}' }
+    let depth: u64 = 1
+    while c.pos < c.src.len() {
+        let x = c.peek()
+        c.pos += 1
+        if x == '"' { let _ = c.quoted_math()? }
+        else if x == open { depth += 1 }
+        else if x == close {
+            depth -= 1
+            if depth == 0 { return c.postscript() }
+        }
+    }
+    fail Unsupported { at, reason: "unclosed math group" }
+}
+
+// In scripts, the medium and thick spaces disappear. The thin
+// operator spaces remain, including immediately after a binary sign.
+// The class imposing the space also selects its font size. A
+// relation in the main row keeps its gap next to script(x), while a
+// relation inside script(a=b) contributes no space on either side.
+fn math_space(left: Role, right: Role, before: u8, after: u8) -> f64 {
+    if left == .Start || left == .Open || right == .Close || right == .Comma || right == .Postfix { return 0.0 }
+    if left == .Comma && before == 0 { return 3000.0 / 18.0 }
+    if (left == .Relation && before == 0) || (right == .Relation && after == 0) { return 5000.0 / 18.0 }
+    if (left == .Binary && before == 0) || (right == .Binary && after == 0) { return 4000.0 / 18.0 }
+    if left == .Function && right != .Open { return math_scale(before) * (3000.0 / 18.0) }
+    if right == .Function { return math_scale(after) * (3000.0 / 18.0) }
+    0.0
+}
+
+// Quoted text preserves one source space when no stronger math
+// spacing rule applies. Alignment points are transparent to this test.
+@inline
+fn Equation.gap(mut eq: Equation, left: Role, right: Role, before: u8, level: u8,
+                src: [u8], pos: u64, column: u64, row_level: u8) {
+    let width = math_space(left, right, before, level)
+    let to_left = left == .Relation || left == .Binary || left == .Function || left == .Comma
+    if width == 0.0 && (left == .Quoted || right == .Quoted) && pos != 0 &&
+       left != .Start && left != .Open && right != .Close && right != .Comma {
+        let i = pos
+        if column != 0 { while i > 0 && src[i-1] == '&' { i -= 1 } }
+        if i > 0 && (horizontal(src[i-1]) || newline(src[i-1])) {
+            // A source space uses the enclosing row, even inside script(body).
+            width = math_scale(row_level) * 332.0
+            to_left = true
+        }
+    }
+    eq.width += width
+    if column > 0 && width > 0.0 {
+        eq.adjust_points(column, right, to_left, width)
+    }
+}
+
+fn Cursor.math_row(mut c: Cursor, ctx: Context, at: u64, mode: MathStyle) -> Equation fails { Unsupported } {
+    let eq = Equation { glyphs: Vec.with_capacity(12), rules: Vec.new() }
+    c.parse_equation(ctx, at, mode, mut eq)?
+    eq
+}
+
+@derive(Copy)
+struct MathGroup {
+    fixed: bool = false
+    first: u64 = 0
+    top: f64 = 0.0
+    bottom: f64 = 0.0
+    extended: bool = false
+}
+
+fn Cursor.parse_equation(mut c: Cursor, ctx: Context, at: u64, initial: MathStyle, mut eq: Equation)
+    fails { Unsupported } {
+    eq.metrics = ctx.math_metrics
+    let mode = initial
+    let scopes = [MathScope {}; 12]
+    let close = c.src.len()
+    let styled_start = close
+    if mode.depth > 12 { fail Unsupported { at, reason: "deep math expression" } }
+    // Stop probing operands once we pass the last fraction slash.
+    let slash = std.bytes.rfind_byte(c.src, '/') ?? 0
+    let previous: Role = .Start
+    let previous_size = mode.script
+    let brackets = [MathGroup {}; 30]
+    let depth: u64 = 0
+    let column: u64 = 0
+    while c.pos < c.src.len() {
+        if horizontal(c.peek()) || newline(c.peek()) { c.pos += 1; continue }
+        if c.pos == close {
+            if mode.depth <= initial.depth { fail Unsupported { at, reason: "unbalanced math styles" } }
+            mode.depth -= 1
+            let scope = scopes[mode.depth.to_u64()]
+            if scope.tint != 0 {
+                // Apply on closing so the innermost text fill wins, also
+                // across fractions, scripts and nested equation boxes.
+                for i in scope.glyph..eq.glyphs.len() {
+                    if eq.glyphs[i].tint == 0 { eq.glyphs[i].tint = scope.tint }
+                }
+                for i in scope.rule..eq.rules.len() {
+                    if eq.rules[i].ink is .None { eq.rules[i].ink = .Some(scope.tint - 1) }
+                }
+            }
+            mode = scope.outer
+            close = scope.end
+            c.pos = scope.resume
+            continue
+        }
+        if eq.glyphs.len() > 4096 { fail Unsupported { at, reason: "long math row" } }
+        let start = c.pos
+        if mode.aligned && !mode.inner && depth == 0 && c.take('&') {
+            column += 1
+            if column >= 32 { fail Unsupported { at, reason: "too many alignment points" } }
+            // Temporary marker in paint order, consumed by align_row.
+            eq.rules.push(MathRule { first: eq.glyphs.len(), x: eq.width, width: 0.0, thickness: -1.0 })
+            continue
+        }
+        let gap_start = if styled_start < start { styled_start } else { start }
+        styled_start = c.src.len()
+        if c.take('#') {
+            eq.width += c.math_spacing(ctx, mode, at)?
+            previous = .Start
+            continue
+        }
+        let sym = c.math_symbol(ctx)?
+        let role = sym.role
+        if role == .Spacing {
+            if c.postscript() || c.peek() == '(' { fail Unsupported { at, reason: "attached math spacing" } }
+            eq.width += sym.code.to_f64() * (1000.0 / 18.0) * math_scale(mode.script)
+            previous = .Start
+            continue
+        }
+        // A lone operator is a valid equation. It has no neighbours
+        // to space and no following fragment to move to a new line.
+        if previous == .Start && eq.glyphs.is_empty() &&
+           (role == .Binary || role == .Relation || role == .Prefix || role == .Postfix) {
+            let end = c
+            while horizontal(end.peek()) || newline(end.peek()) { end.pos += 1 }
+            if end.pos == end.src.len() {
+                // The minus and asterisk can lie entirely above the
+                // baseline. A lone glyph retains that signed descent.
+                role = .Atom
+                let idx = sym.code.to_u64() + mode.script.to_u64() * 256
+                eq.bottom = MATH_BOTTOM[eq.metrics + idx].to_f64() * math_scale(mode.script)
+            }
+        }
+        if role == .Vertical { role = .Quoted }
+        if role == .Middle { role = .Relation }
+        let before = previous_size
+        previous_size = mode.script
+        if role == .Matrix && sym.count == 0 {
+            let name = c.string_from(sym.start)?
+            let .Some(value) = lookup(ctx.bindings, name) else {
+                fail Unsupported { at, reason: "unknown matrix" }
+            }
+            let .Matrix(rows) = value else { fail Unsupported { at, reason: "expected matrix" } }
+            if c.postscript() || c.peek() == '(' || c.peek() == '/' {
+                fail Unsupported { at, reason: "attached matrix value" }
+            }
+            let source = "(${rows})"
+            let data = Cursor { src: source }
+            let gap = if previous == .Function && ctx.matrix_style(MATRIX).left != 0 { Role.Open } else { Role.Atom }
+            eq.gap(previous, gap, before, mode.script, c.src, gap_start, column, initial.script)
+            data.fenced_call(mut eq, sym, ctx, mode, at)?
+            previous = .Atom
+            continue
+        }
+        if role == .Fraction || (start < slash && (role == .Atom || role == .Number || role == .Quoted || role == .Function || role == .Modifier || role == .Cancel || role == .Attach || role == .Accent || role == .Bar || role == .Root || role == .Matrix || role == .Fence || role == .Styled || role == .Sized || role == .Colored || sym.code == '(')) {
+            if c.fraction(start, sym, ctx)? is .Some(f) {
+                if previous == .Function && sym.code == '(' && start != 0 &&
+                   !horizontal(c.src[start-1]) && !newline(c.src[start-1]) {
+                    fail Unsupported { at: start, reason: "fraction in math call" }
+                }
+                eq.gap(previous, .Atom, before, mode.script, c.src, gap_start, column, initial.script)
+                eq.extended = true
+                eq.fraction(f, c.src, ctx, mode)?
+                previous = .Atom
+                continue
+            }
+        }
+        if role == .Modifier {
+            sym = c.modified_op(sym, ctx, mode, start)?
+            role = sym.role
+        }
+        if role == .Sized || role == .Colored {
+            let probe = c
+            let args = if role == .Colored { probe.math_arguments("fill", false, start)? }
+                       else { probe.math_arguments("cramped", sym.code >= 2, start)? }
+            if role == .Colored && args.tint == 0 {
+                fail Unsupported { at: start, reason: "math text without a fill" }
+            }
+            let end = args.body.hi
+            if mode.depth >= 12 || end >= close || probe.peek() == '^' || probe.peek() == '_' {
+                fail Unsupported { at: start, reason: "nested or attached math size" }
+            }
+            scopes[mode.depth.to_u64()] = MathScope { end: close, resume: probe.pos, outer: mode,
+                tint: args.tint, glyph: eq.glyphs.len(), rule: eq.rules.len() }
+            mode.depth += 1
+            if role == .Sized {
+                mode.display = sym.code == 0
+                mode.script = if sym.code < 2 { 0 } else { (sym.code - 1).to_u8() }
+                mode.cramped = args.flag
+            }
+            c.pos = args.body.lo
+            previous_size = before
+            close = end
+            styled_start = gap_start
+            continue
+        }
+        if role == .Styled {
+            if c.simple_style(sym, ctx, mode, start)? is .Some(styled) {
+                sym = styled
+                role = sym.role
+            } else {
+                c.require('(')?
+                let probe = c
+                let end = probe.math_end(')', start)?
+                if probe.peek() == '^' || probe.peek() == '_' {
+                    eq.gap(previous, .Atom, before, mode.script, c.src, gap_start, column, initial.script)
+                    c.style_base(mut eq, sym, ctx, mode, start)?
+                    previous = .Atom
+                } else {
+                    if mode.depth >= 12 || end >= close {
+                        fail Unsupported { at: start, reason: "nested math styles" }
+                    }
+                    scopes[mode.depth.to_u64()] = MathScope { end: close, resume: end + 1, outer: mode }
+                    previous_size = before
+                    mode.depth += 1
+                    mode.alphabet = math_alphabet(mode.alphabet, sym.code)
+                    close = end
+                    styled_start = gap_start
+                }
+                continue
+            }
+        } else if mode.alphabet != 0 {
+            sym = sym.styled(c.src, mode.alphabet, start)?
+        }
+        if role == .Differential {
+            if previous != .Start && previous != .Open { eq.width += math_scale(mode.script) * (3000.0 / 18.0) }
+            if mode.script != 0 { sym.code = MATH_ALPHABETS[194 + 100] }
+            eq.width += eq.add(sym, c.src, eq.width, 0.0, mode.script)
+            previous = .Atom
+            continue
+        }
+        if sym.force_limits && (role == .Atom || role == .Number) && c.postscript() {
+            eq.gap(previous, role, before, mode.script, c.src, gap_start, column, initial.script)
+            eq.extended = true
+            c.math_operator(mut eq, sym, ctx, mode)?
+            previous = role
+            continue
+        }
+        if role == .Large || (role == .Function && c.postscript()) {
+            eq.gap(previous, .Function, before, mode.script, c.src, gap_start, column, initial.script)
+            eq.extended = true
+            c.math_operator(mut eq, sym, ctx, mode)?
+            previous = .Function
+            continue
+        }
+        if role == .Matrix || role == .Fence {
+            let next = Role.Atom
+            if previous == .Function {
+                // A delimiter suppresses operator spacing. Attaching
+                // a script makes the whole group the following atom.
+                let probe = c
+                probe.require('(')?
+                let _ = probe.math_end(0, start)?
+                if probe.peek() != '^' && probe.peek() != '_' &&
+                   (role == .Fence || sym.code == BINOM || ctx.matrix_style(sym.code).left != 0) {
+                    next = .Open
+                }
+            }
+            eq.gap(previous, next, before, mode.script, c.src, gap_start, column, initial.script)
+            c.fenced_call(mut eq, sym, ctx, mode, start)?
+            previous = .Atom
+            continue
+        }
+        if role == .Attach {
+            previous = c.attach_math(mut eq, ctx, mode, previous, before, gap_start, column, initial.script)?
+            continue
+        }
+        if role == .Stretch {
+            previous = c.stretch_math(mut eq, ctx, mode, start, previous, before,
+                                      gap_start, column, initial.script)?
+            continue
+        }
+        if role == .Accent {
+            if eq.metrics != 0 { fail Unsupported { at, reason: "accent in regular math" } }
+            previous = c.accent_math(mut eq, ctx, mode, sym.code, start, previous, before,
+                                     gap_start, column, initial.script)?
+            continue
+        }
+        if role == .Cancel {
+            eq.gap(previous, .Atom, before, mode.script, c.src, gap_start, column, initial.script)
+            c.cancel_math(mut eq, ctx, mode, start)?
+            previous = .Atom
+            continue
+        }
+        if role == .Bar {
+            eq.gap(previous, .Atom, before, mode.script, c.src, gap_start, column, initial.script)
+            c.bar(mut eq, ctx, mode, sym.code == 1, start)?
+            previous = .Atom
+            continue
+        }
+        if role == .Root {
+            eq.gap(previous, .Atom, before, mode.script, c.src, gap_start, column, initial.script)
+            eq.extended = true
+            c.root(mut eq, ctx, mode, sym.code == 1, start)?
+            previous = .Atom
+            continue
+        }
+        let after_atom = previous == .Number || previous == .Atom || previous == .Quoted ||
+                         previous == .Close || previous == .Postfix
+        if previous == .Function && (role == .Relation || role == .Close || role == .Comma) {
+            after_atom = true
+        }
+        if role == .Quoted && c.postscript() { role = .Atom }
+        let variant = false
+        if role == .Open {
+            if depth >= 30 { fail Unsupported { at, reason: "nested math delimiters" } }
+            brackets[depth] = MathGroup { fixed: sym.fixed,
+                first: eq.glyphs.len(), top: eq.top, bottom: eq.bottom, extended: eq.extended,
+            }
+            eq.top = 0.0
+            eq.bottom = 0.0
+            eq.extended = false
+            depth += 1
+        } else if role == .Close {
+            if depth == 0 || !after_atom { fail Unsupported { at, reason: "math delimiters" } }
+            let last = depth - 1
+            if brackets[last].fixed != sym.fixed { fail Unsupported { at, reason: "mixed escaped delimiters" } }
+            let code = if sym.fixed { sym.code }
+                       else { eq.fence(brackets[last].first, sym.code, ctx, at)? }
+            if sym.code != code { eq.extended = true; variant = true }
+            sym.code = code
+            // A scripted group is one attachment base in Typst's math
+            // tree. Its interior operators cannot break the outer row.
+            if c.postscript() {
+                for i in brackets[last].first..eq.glyphs.len() { eq.glyphs[i].flags &= (255 ^ MG_BREAK) }
+            }
+            depth = last
+        } else if role == .Binary && !after_atom && (sym.code == '-' || sym.code == '+' || sym.code == 190) {
+            if previous == .Binary || previous == .Prefix { fail Unsupported { at, reason: "compound operator" } }
+            role = .Prefix
+        } else if !after_atom && (role == .Binary || role == .Relation || role == .Postfix || role == .Comma) &&
+                  !(column > 0 && previous == .Start && (role == .Relation || role == .Binary)) {
+            fail Unsupported { at, reason: "math operator placement" }
+        }
+        let next = role
+        if previous == .Function && sym.role == .Vertical { next = .Open }
+        if previous == .Function && role == .Open && start > 0 &&
+           (sym.code != '(' || start != gap_start || horizontal(c.src[start-1]) || newline(c.src[start-1])) {
+            let probe = c
+            if probe.scripted_group(c.src[start], start)? { next = .Atom }
+        }
+        eq.gap(previous, next, before, mode.script, c.src, gap_start, column, initial.script)
+        if mode.dotless && role == .Atom { sym.code = dotless_code(sym.code) }
+        let advance = eq.add(sym, c.src, eq.width, 0.0, mode.script)
+        if sym.role == .Middle && depth > 0 { eq.glyphs[eq.glyphs.len()-1].flags |= MG_MIDDLE }
+        eq.width += advance
+        if variant {
+            let idx = sym.code.to_u64() + mode.script.to_u64() * 256
+            eq.width -= MATH_ITALIC[eq.metrics + idx].to_f64() * math_scale(mode.script)
+        }
+        if !initial.display && !mode.inner && (role == .Binary || role == .Relation) {
+            eq.glyphs[eq.glyphs.len() - 1].flags |= MG_BREAK
+        }
+        if c.postscript() {
+            if role != .Atom && role != .Number && role != .Close {
+                fail Unsupported { at, reason: "complex math attachment" }
+            }
+            let tall = role == .Close && eq.extended
+            eq.extended = true
+            let scripts = c.scripts(ctx, mode)?
+            let base: u16 = if role == .Number || sym.role == .Quoted { 0 } else { sym.code }
+            if tall {
+                let top = eq.top
+                let bottom = eq.bottom
+                eq.side_scripts(0, scripts, c.src, ctx, mode, top, bottom)?
+            } else if mode.script != 0 || scripts.sup.role == .Group || scripts.sub.role == .Group {
+                eq.side_scripts(base, scripts, c.src, ctx, mode, 0.0, 0.0)?
+            } else { eq.attach(base, scripts.sup, scripts.sub, c.src, mode.cramped) }
+        }
+        if role == .Close {
+            let group = brackets[depth]
+            eq.top = eq.top.max(group.top)
+            eq.bottom = eq.bottom.max(group.bottom)
+            eq.extended = eq.extended || group.extended
+        }
+        previous = role
+    }
+    if mode.depth != initial.depth || depth != 0 || previous == .Start || previous == .Binary || previous == .Prefix ||
+       previous == .Relation || eq.glyphs.is_empty() {
+        fail Unsupported { at, reason: "incomplete math row" }
+    }
+    // A single glyph preserves its signed descent. For example the
+    // lower edge of a chancery capital D is above the baseline.
+    if eq.glyphs.len() == 1 && eq.rules.is_empty() && eq.bottom == 0.0 {
+        let g = eq.glyphs[0]
+        let idx = eq.metrics + g.code.to_u64() + 256 * g.optical().to_u64()
+        eq.bottom = MATH_BOTTOM[idx].to_f64() * math_scale(g.script) + g.y
+    }
+}
+
+fn Cursor.equation(mut c: Cursor, mut doc: Document, mut ctx: Context, base: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let style = base
+    if doc.cfg.equation.styled {
+        let n = doc.cfg.show_rules.to_u64()
+        if n > doc.show_rules.len() { fail Unsupported { at, reason: "nested equation text rules" } }
+        for rule in doc.show_rules[..n] {
+            if rule.selector == 129 { style = rule.apply(style, at)? }
+        }
+    }
+    let regular = style.face >= 8 && style.face < 32 && (style.face & 3) == 0
+    if (style.face != 0 && !regular) || doc.heading != 0 || (doc.in_cell && !doc.table_math && !doc.frame_equations) {
+        fail Unsupported { at, reason: "styled or nested math" }
+    }
+    let space = horizontal(c.peek()) || newline(c.peek())
+    let end = c.src.find_byte(c.pos, c.src.len(), '$')
+    if end == c.src.len() || end == c.pos || end - c.pos > 8192 {
+        fail Unsupported { at, reason: "unclosed, empty or oversized equation" }
+    }
+    let block = space && (horizontal(c.src[end-1]) || newline(c.src[end-1]))
+    if block && doc.in_cell && doc.cfg.equation.pattern != 0 {
+        fail Unsupported { at, reason: "numbered display equation in a table" }
+    }
+    let row = Cursor { src: c.src[..end], pos: c.pos }
+    let src = c.src[c.pos..end]
+    c.pos = end + 1
+    if block && doc.list != 0 {
+        let tail = c
+        while horizontal(tail.peek()) { tail.pos += 1 }
+        if tail.pos < tail.src.len() {
+            if !newline(tail.peek()) { fail Unsupported { at, reason: "text after a display list item" } }
+            while newline(tail.peek()) { tail.pos += 1 }
+            if horizontal(tail.peek()) { fail Unsupported { at, reason: "continuation after a display list item" } }
+        }
+    }
+    if src.find_byte(0, src.len(), '#') < src.len() {
+        let expanded = std.mem.replace(mut ctx.math_values, std.bytes.Bytes.new())
+        expanded.clear()
+        ctx.expand_math(src, mut expanded, at)?
+        let values = Cursor { src: expanded.view_of() }
+        values.formula(mut doc, mut ctx, style, at, block)?
+        ctx.math_values = move expanded
+    } else { row.formula(mut doc, mut ctx, style, at, block)? }
+}
+
+fn Cursor.formula(row: Cursor, mut doc: Document, mut ctx: Context, style: Style, at: u64, block: bool)
+    fails { Unsupported } {
+    ctx.math_metrics = if doc.cfg.equation.regular { REGULAR_METRICS } else { 0 }
+    ctx.math_chancery = doc.cfg.equation.chancery
+    ctx.math_missing_font = doc.cfg.equation.missing_font
+    ctx.math_em = style.size * 127.0
+    let src = row.src[row.pos..]
+    // A missing math family leaves symbols in NewCM Math. Typst shapes
+    // text in the surrounding face, including text nested in a script.
+    if ctx.math_missing_font && (src.find_byte(0, src.len(), '"') < src.len() ||
+                                 src.find_byte(0, src.len(), '#') < src.len()) {
+        fail Unsupported { at, reason: "mixed math and fallback text" }
+    }
+    if block && (src.find_byte(0, src.len(), '\\') < src.len() ||
+                 src.find_byte(0, src.len(), '&') < src.len()) {
+        let leading = doc.cfg.math_leading(style) * 1000.0 / style.size
+        let (eq, last) = multiline(src, ctx, leading, at)?
+        doc.paint_equation(eq, true, last, style, at)?
+        return
+    }
+    // Bypass the lookup during runs of distinct expressions. Reprobe
+    // periodically so a later repeated section can still reuse layout.
+    let memo = (ctx.math_misses & 511) < 48 && src.len() <= 512 &&
+               ctx.matrix_rules.is_empty() && !ctx.math_chancery && !ctx.math_missing_font
+    ctx.math_misses += 1
+    let entries = ctx.math_cache.len()
+    if memo {
+        for i in 0..entries {
+            if ctx.math_cache[i].source.len() == src.len() && ctx.math_cache[i].em == ctx.math_em &&
+               ctx.math_cache[i].value.metrics == ctx.math_metrics &&
+               std.bytes.eq(src, ctx.math_cache[i].source) && reusable_equation(src, ctx) {
+                ctx.math_misses = 0
+                doc.paint_equation(ctx.math_cache[i].value, block, 0.0, style, at)?
+                return
+            }
+        }
+    }
+
+    let eq = std.mem.replace(mut ctx.math_buffer, Equation.empty())
+    eq.reset()
+    let input = row
+    input.parse_equation(ctx, at, MathStyle { display: block }, mut eq)?
+    doc.paint_equation(eq, block, 0.0, style, at)?
+    if memo {
+        let slot = if entries < 32 { entries } else { std.hash.xxh64(src, 0) % 32 }
+        if slot == entries {
+            let stored = std.bytes.Bytes.with_capacity(src.len())
+            stored.push_bytes(src)
+            ctx.math_cache.push(MathEntry { source: move stored, value: move eq, em: ctx.math_em })
+            return
+        }
+        ctx.math_cache[slot].em = ctx.math_em
+        ctx.math_cache[slot].source.clear()
+        ctx.math_cache[slot].source.push_bytes(src)
+        ctx.math_buffer = std.mem.replace(mut ctx.math_cache[slot].value, move eq)
+    } else { ctx.math_buffer = move eq }
+}
+
+fn Settings.math_leading(cfg: Settings, style: Style) -> f64 {
+    if !cfg.equation.sized { return cfg.line_gap() }
+    if cfg.leading < 0.0 { 0.65 * style.size } else { cfg.leading + cfg.leading_em * style.size }
+}
+
+fn Document.paint_equation(mut doc: Document, eq: Equation, block: bool, last: f64, style: Style, at: u64)
+    fails { Unsupported } {
+    if eq.metrics != 0 {
+        for glyph in eq.glyphs {
+            if glyph.code >= 3840 { fail Unsupported { at, reason: "unavailable regular math glyph" } }
+        }
+    }
+    if style.spaced() {
+        let entry = doc.lettering(style)
+        if (entry.has_edges() && !doc.external_text(style)) || entry.stroke.active || entry.baseline.raw != 0.0 ||
+           entry.baseline.em != 0.0 || entry.scale != 1.0 {
+            fail Unsupported { at, reason: "text metrics or stroke on an equation" }
+        }
+    }
+    if block {
+        if doc.list != 0 {
+            if doc.cfg.equation.spacing { fail Unsupported { at, reason: "styled display equation in a list" } }
+            if doc.cfg.equation.sized { fail Unsupported { at, reason: "resized display equation in a list" } }
+            let first = doc.row.first
+            let width = doc.indent + eq.width * style.size / 1000.0
+            if doc.list == '/' || doc.lines.len() != doc.start || doc.runs.len() != first + 1 ||
+               doc.row.x != doc.indent || doc.page.fit_x() || doc.cfg.align != 0 || width > doc.width() ||
+               doc.cfg.equation.pattern != 0 || !doc.parents.is_empty() || doc.linking {
+                fail Unsupported { at, reason: "compound list item with a display equation" }
+            }
+            let marker = doc.runs[first].x
+            doc.cfg.align = 1
+            doc.put_math(eq, style, 0, eq.glyphs.len(), 0, eq.rules.len(), 0.0, eq.top, eq.bottom, true)
+            doc.row.x = width
+            doc.line(false)
+            doc.runs[first].x = marker
+            doc.cfg.align = 0
+            doc.lines[doc.lines.len()-1].line_style = 0
+            return
+        }
+        if eq.width * style.size > doc.width() * 1000.0 {
+            fail Unsupported { at, reason: "display equation does not fit" }
+        }
+        doc.finish()
+        let outer_em = doc.cfg.paragraph_em
+        if doc.cfg.equation.sized { doc.cfg.paragraph_em = style.size }
+        let width = eq.width * style.size / 1000.0
+        let display = doc.display_layout(width, style.size, at)?
+        if last != 0.0 && display.align != 1 {
+            fail Unsupported { at, reason: "non-centered multiline equation" }
+        }
+        doc.before = display.above
+        if doc.cfg.equation.pattern != 0 {
+            doc.numbered_equation(eq, last, style, display, at)?
+            doc.cfg.paragraph_em = outer_em
+            doc.after = display.below
+            doc.last_paragraph = 0
+            return
+        }
+        let align = doc.cfg.align
+        let centered = display.align == 1 && display.left == 0.0 && display.right == 0.0
+        doc.cfg.align = if centered { 1 } else { 0 }
+        if !centered { doc.row.x = display.origin(doc.width(), width, 0.0, false, at)? }
+        doc.put_math(eq, style, 0, eq.glyphs.len(), 0, eq.rules.len(), 0.0, eq.top, eq.bottom, centered)
+        doc.row.x += width
+        doc.finish()
+        doc.lines[doc.lines.len()-1].depth = eq.bottom * style.size / 1000.0
+        doc.lines[doc.lines.len()-1].line_style = 0
+        doc.cfg.paragraph_em = outer_em
+        doc.cfg.align = align
+        doc.after = display.below
+        doc.last_paragraph = 0
+    } else {
+        if doc.cfg.indented() { doc.indent_first(at)? }
+        if doc.cfg.collect_lines || style.hyphenating() || doc.row.balance {
+            let external = style.face >= 8 && style.face < 32 && (style.face & 3) == 0 &&
+                           doc.can_balance_external(style)
+            if (style.face != 0 && !external) || (doc.row.balance && doc.row.external_breaks != external) ||
+               (style.lang != 0 && style.lang != FRENCH_LANG) ||
+               (style.spaced() && !(external && doc.active_lettering(style).has_edges())) || doc.list == '/' ||
+               doc.linking || doc.row.frame != 0 || (doc.in_cell && !doc.table_math) ||
+               (!doc.row.balance && (doc.has_text() || doc.row.separate)) ||
+               (!doc.cfg.collect_lines && !style.hyphenating()) ||
+               (doc.width() > style.size * 512.0 && doc.row.x + doc.row.pending + eq.width * style.size / 1000.0 > doc.width()) ||
+               (doc.has_text() && doc.glyphs.len() + eq.glyphs.len() - doc.runs[doc.row.first].lo > 262144) {
+                fail Unsupported { at, reason: "complex balanced paragraph with math" }
+            }
+            if doc.row.unwrapped && doc.row.x + doc.row.pending + eq.width * style.size / 1000.0 > doc.width() {
+                fail Unsupported { at, reason: "unsupported paragraph wrapping" }
+            }
+            doc.row.balance = true
+            doc.row.external_breaks = external
+        }
+        doc.inline_math(eq, style, at)?
+    }
+}
+
+// Inline formulae can wrap immediately after a binary or relational
+// operator. Treat each fragment as a word, retaining its first run as
+// a rollback point in case the following punctuation also needs space.
+fn Document.inline_math(mut doc: Document, eq: Equation, style: Style, at: u64)
+    fails { Unsupported } {
+    let scale = style.size / 1000.0
+    let slack = doc.cfg.math_leading(style) * 0.7 / scale
+    let trim = 0.0
+    if doc.row.pending > 0.0 && doc.row.pending_style.face >= 8 {
+        // Math starts a new shaping item. A preceding space can still
+        // kern with the last text glyph on its left.
+        let (_, retained) = doc.external_space(b"", Style { face: 32 }, at)?
+        trim = retained
+    }
+    // An equation that fits can only break at its final opportunity
+    // if the following punctuation forces the last word to wrap.
+    let fits = doc.row.x + doc.row.pending + eq.width * scale <= doc.width() + 0.000001
+    let tail: u64 = 0
+    if fits && !doc.row.balance {
+        let i = eq.glyphs.len()
+        while i > 0 {
+            if eq.glyphs[i-1].has(MG_BREAK) { tail = i; break }
+            i -= 1
+        }
+    }
+    let offset: f64 = 0.0
+    let first: u64 = 0
+    let rule: u64 = 0
+    while first < eq.glyphs.len() {
+        let end = first
+        let top: f64 = 0.0
+        let bottom: f64 = 0.0
+        let right = eq.width
+        let left = if first == 0 { 0.0 } else { eq.glyphs[first].x }
+        while end < eq.glyphs.len() {
+            let g = eq.glyphs[end]
+            let idx = g.code.to_u64() + g.optical().to_u64() * 256
+            let size = math_scale(g.script)
+            top = top.max(MATH_TOP[eq.metrics + idx].to_f64() * size - g.y)
+            bottom = bottom.max(MATH_BOTTOM[eq.metrics + idx].to_f64() * size + g.y)
+            end += 1
+            if g.has(MG_BREAK) && end >= tail {
+                if g.has(MG_RELATION_END | MG_BINARY_END) {
+                    // The last glyph of a stretched operator may be a
+                    // centered limit. Its own advance is not the width
+                    // of the group. A following atom starts after the
+                    // normal thick or medium space.
+                    if end < eq.glyphs.len() {
+                        let gap = if g.has(MG_RELATION_END) { 5000.0 / 18.0 } else { 4000.0 / 18.0 }
+                        right = eq.glyphs[end].x - gap
+                    }
+                } else { right = g.x + MATH_ADVANCE[eq.metrics + idx].to_f64() }
+                break
+            }
+        }
+        let last = rule
+        while last < eq.rules.len() && eq.rules[last].first < end {
+            let bar = eq.rules[last]
+            // A centered numerator or a radical's degree can begin to
+            // the right of its atom. The outer bar may follow inner bars.
+            if bar.first == first { left = left.min(bar.x - bar.inset) }
+            top = top.max(bar.ascent)
+            if bar.thickness == 0.0 { bottom = bottom.max(bar.y) }
+            last += 1
+        }
+        top = (top - slack).max(683.0)
+        bottom = (bottom - slack).max(0.0)
+        let gap = if first == 0 { doc.row.pending } else { (left - offset) * scale }
+        let width = (right - left) * scale
+        let split = first > 0 || gap > 0.0
+        if doc.row.balance && first > 0 {
+            // A weak gap permits a break, but cannot stretch or shrink.
+            doc.row.x += gap
+        } else if !doc.row.balance && doc.row.x + gap + width > doc.width() + 0.000001 {
+            if split {
+                if first == 0 { doc.row.x += trim }
+                doc.line(true)
+            } else if doc.row.spaces > 0 || doc.row.frame != 0 { doc.wrap_word(at)? }
+        } else if split {
+            doc.accept_space(doc.runs.len(), doc.glyphs.len(), gap)
+            if first == 0 {
+                doc.row.previous_width += trim
+                doc.row.ascent = doc.row.ascent.max(doc.row.pending_ascent)
+            }
+        }
+        doc.row.consume_gap()
+        doc.row.after_separator = false
+        let start = doc.runs.len()
+        doc.put_math(eq, style, first, end, rule, last, left, top, bottom, false)
+        if doc.row.balance {
+            let index = doc.formulas.len() - 1
+            doc.formulas[index].left = doc.row.x
+            doc.formulas[index].right = doc.row.x + width
+            doc.formulas[index].continuation = first > 0
+            if first == 0 && split {
+                doc.runs[start].gap_ascent = doc.row.pending_ascent
+                doc.runs[start].separate_space = doc.row.separate_space
+            }
+        }
+        doc.row.x += width
+        first = end
+        rule = last
+        offset = right
+    }
+}
+
+// A PDF text object automatically advances by the glyph's hmtx
+// width. MATH italic correction is part of layout, not that width.
+@inline(always)
+fn math_advance(code: u8, script: u8, offset: u64) -> f64 {
+    let i = offset + code.to_u64() + script.to_u64() * 256
+    let extra: i16 = if script >= 3 || code < 248 { MATH_ITALIC[i] } else { 0 }
+    (MATH_ADVANCE[i] - extra).to_f64()
+}
+
+fn Document.put_math(mut doc: Document, eq: Equation, style: Style, first: u64, end: u64,
+                     rule: u64, last: u64, left: f64, top: f64, bottom: f64, center: bool) {
+    let scale = style.size / 1000.0
+    let origin = doc.paper.left + doc.row.x - left * scale
+    if center { origin += 0.5 * (doc.width() - eq.width * scale) }
+    doc.row.math = true
+    let math: u32 = 0
+    if rule != last || bottom > 0.0 || top > 683.0 || doc.row.balance {
+        let begin = doc.rules.len()
+        for i in rule..last {
+            let item = eq.rules[i]
+            if item.after != 0 {
+                item.after -= first
+                doc.overlaid_math = true
+            }
+            // The first glyph can have a different fill from an enclosing
+            // fraction bar. Preserve the equation default for that bar.
+            if eq.glyphs[first].tint != 0 && item.ink is .None { item.ink = .Some(style.fill) }
+            doc.rules.push(item)
+        }
+        doc.formulas.push(MathBox {
+            ascent: top * scale, depth: bottom * scale, scale, offset: eq.glyphs[first].x,
+            first: begin, end: doc.rules.len(),
+        })
+        math = doc.formulas.len().to_u32()
+    }
+    let has_rules = rule != last
+    for i in first..end {
+        let glyph = eq.glyphs[i]
+        let lo = doc.glyphs.len()
+        doc.glyphs.push_byte((glyph.code & 255).to_u8())
+        if i != first {
+            let previous = eq.glyphs[i-1]
+            // Reset around baseline changes in a ruled formula.
+            // Tiny accumulated TJ errors can make a touching radical overlap
+            // its neighbour in a reader's text extraction.
+            // Keep all the parts of a horizontal construction inside
+            // its one PDF text object and ActualText span, including
+            // the last part before a limit changes the baseline.
+            let reset = has_rules && glyph.code < MARK_BASE && ((i + 1 < end && glyph.y != eq.glyphs[i+1].y &&
+                        glyph.script == eq.glyphs[i+1].script) ||
+                        (i > first + 1 && previous.y != eq.glyphs[i-2].y))
+            if !previous.has(MG_OVERLAY) && (glyph.code >= MARK_BASE || !glyph.has(MG_SEPARATE)) &&
+               glyph.tint == previous.tint &&
+               glyph.has(MG_UPRIGHT) == previous.has(MG_UPRIGHT) &&
+               glyph.script == previous.script && glyph.y == previous.y &&
+               !assembly_piece(glyph.code) && !assembly_piece(previous.code) &&
+               (glyph.code < MARK_BASE || (mark_edge(glyph.code) != 1 && mark_edge(previous.code) != 2)) &&
+               (glyph.code ^ previous.code) < 256 && !reset {
+                let size = math_scale(glyph.script)
+                let advance = math_advance((previous.code & 255).to_u8(),
+                                           previous.optical() + (previous.code >> 8).to_u8(), eq.metrics)
+                let extra = (glyph.x - previous.x) / size - advance
+                // Keep an absolute origin at the rasterizer's subpixel
+                // boundaries. A repeated fractional operator gap encoded
+                // in TJ can otherwise move a glyph across that boundary.
+                let pos = (origin + glyph.x * scale) * 16.0
+                let mark = glyph.code >= MARK_BASE
+                // A block's absolute origin is unknown until its frame is
+                // placed. Restart at fractional gaps to keep tightly joined
+                // scripts from gaining or losing spaces in PDF readers.
+                if extra.abs() <= 2000.0 && (mark || ((pos - pos.round()).abs() > 0.0001 &&
+                   (!doc.in_cell || extra == extra.round()))) {
+                    let k = doc.runs.len() - 1
+                    doc.runs[k].hi = lo + 1
+                    if glyph.code == '(' || glyph.code == ')' { doc.runs[k].escaped = true }
+                    // Wide constructions can have hundreds of overlapping
+                    // parts. Match the PDF writer's f32 advance in ems
+                    // and retain six decimal places in these two banks.
+                    let by = if mark {
+                        let step = ((glyph.x - previous.x) / size / 1000.0).to_f32() * 1000.0
+                        pdf_micros((step - advance.to_f32()).to_f64()).to_i32()
+                    } else { milli(extra).to_i32() }
+                    if by != 0 {
+                        doc.pairs.push(Adjustment { at: lo, by })
+                        doc.runs[k].adjusted = true
+                    }
+                    continue
+                }
+            }
+        }
+        let index = glyph.optical() + (glyph.code >> 8).to_u8()
+        let face = if eq.metrics != 0 { 104 + index } else { math_face(index) }
+        let size = style.size * math_scale(glyph.script)
+        doc.runs.push(Run {
+            lo, hi: lo + 1, x: doc.row.x + (glyph.x - left) * scale, dy: glyph.y * scale,
+            style: Style { face, size, fill: if glyph.tint == 0 { style.fill } else { glyph.tint - 1 } }, spaces: doc.row.spaces,
+            math, adjusted: false, escaped: glyph.code == '(' || glyph.code == ')',
+        })
+        math = 0
+    }
+    doc.row.ascent = doc.row.ascent.max(top * scale)
+    doc.row.separate = true
+}
+
+fn Equation.empty() -> Equation {
+    Equation { glyphs: Vec.new(), rules: Vec.new() }
+}
+
+fn Equation.reset(mut eq: Equation) {
+    eq.glyphs.truncate(0)
+    eq.rules.truncate(0)
+    eq.width = 0.0
+    eq.top = 0.0
+    eq.bottom = 0.0
+    eq.raw_height = 0.0
+    eq.raw_width = 0.0
+    eq.extended = false
+    eq.accent_end = 0
+}
+
+struct MathEntry {
+    em: f64
+    source: std.bytes.Bytes
+    value: Equation
+}
+
+// The point size participates in the key for extensible delimiters.
+// A code scope can change the meaning of named
+// symbols such as pi. A single letter is always a literal in math.
+fn reusable_equation(src: [u8], ctx: Context) -> bool {
+    if ctx.bindings.len() > 16 { return false }
+    for arg in ctx.bindings {
+        if arg.key.len() > 1 && src.find(0, src.len(), arg.key) < src.len() { return false }
+    }
+    true
+}

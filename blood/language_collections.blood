@@ -1,0 +1,367 @@
+namespace typrst
+
+// A range stays compact through loops, indexing and length queries. Integer
+// operands are bounded by 1e12, so all differences fit in i64.
+@derive(Copy)
+struct Sequence {
+    first: i64
+    step: i64
+    count: u64
+}
+
+fn Sequence.item(s: Sequence, i: u64) -> Value {
+    .Number { n: (s.first + i.to_i64() * s.step).to_f64(), unit: "" }
+}
+
+fn range_array(args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    let count: u64 = 0
+    let first: i64 = 0
+    let limit: i64 = 0
+    let step: i64 = 1
+    let inclusive = false
+    for arg in args {
+        match arg.key {
+            "" => { first = limit; limit = arg.val.signed(at)?; count += 1 },
+            "step" => { step = arg.val.signed(at)? },
+            "inclusive" => { inclusive = arg.val.boolean(at)? },
+            _ => fail Unsupported { at, reason: "unknown range parameter" },
+        }
+    }
+    if count == 0 || count > 2 || step == 0 {
+        fail Unsupported { at, reason: "invalid range parameters" }
+    }
+    let distance = if step > 0 { limit - first } else { first - limit }
+    if inclusive { distance += 1 }
+    let stride = step.abs()
+    let length = if distance > 0 { ((distance + stride - 1) / stride).to_u64() } else { 0u64 }
+    if length > 65536 { fail Unsupported { at, reason: "range too long" } }
+    .Range(Sequence { first, step, count: length })
+}
+
+fn member(collection: Value, value: Value, at: u64) -> bool fails { Unsupported } {
+    if value is .Content(_) { fail Unsupported { at, reason: "unresolved content in membership test" } }
+    if collection is .EmptyDict && value is .Text(_) { return false }
+    if collection is .Name(id) && value is .Text(k) {
+        if id == "std" { return standard_member(k) }
+        if id == "sys" { return k == "version" || k == "inputs" }
+    }
+    if collection is .Module(fields) && value is .Text(k) { return lookup(fields, k) is .Some(_) }
+    if collection is .Text(text) && value is .Text(needle) { return text.contains(needle) }
+    if collection is .Text(text) && value is .Regex(rx) {
+        let found = rx.search(text, "contains", at)?
+        return found.boolean(at)?
+    }
+    if collection is .Range(s) {
+        let distance = value.signed(at)? - s.first
+        let i = distance / s.step
+        return i >= 0 && i < s.count.to_i64() && i * s.step == distance
+    }
+    if collection is .Tuple(items) {
+        if !items.is_empty() && !items[0].key.is_empty() {
+            let .Text(k) = value else { fail Unsupported { at, reason: "expected a string key" } }
+            return lookup(items, k) is .Some(_)
+        }
+        for item in items {
+            let result = apply_op(item.val, "==", value, at)?
+            if result.boolean(at)? { return true }
+        }
+        return false
+    }
+    fail Unsupported { at, reason: "unsupported membership test" }
+}
+
+fn sequence_length(v: Value, at: u64) -> u64 fails { Unsupported } {
+    match v {
+        .Range(s) => s.count,
+        .Tuple(items) if items.is_empty() || items[0].key.is_empty() => items.len(),
+        .Text(text) if std.text.is_ascii(text) && !text.contains("\r") => text.len(),
+        _ => fail Unsupported { at, reason: "expected an array, range or ASCII text" },
+    }
+}
+
+// The caller has already checked the index with sequence_length.
+fn sequence_item(v: Value, i: u64, at: u64) -> Value fails { Unsupported } {
+    match v {
+        .Range(s) => s.item(i),
+        .Tuple(items) | .Arguments(items) => items[i].val.clone(),
+        .Text(text) => .Text(text[i..i+1].clone()),
+        _ => fail Unsupported { at, reason: "unsupported sequence" },
+    }
+}
+
+fn normalized_index(index: Value, length: u64, at: u64) -> i64 fails { Unsupported } {
+    let i = index.signed(at)?
+    if i < 0 { i + length.to_i64() } else { i }
+}
+
+fn pair(move a: Value, move b: Value) -> Value {
+    let fields = Vec.with_capacity<Arg>(2)
+    fields.push(Arg { key: "", val: move a })
+    fields.push(Arg { key: "", val: move b })
+    .Tuple(fields)
+}
+
+fn index_fallback(name: str, args: Vec<Arg>, at: u64) -> Option<view Value> fails { Unsupported } {
+    let needed: u64 = if name == "at" { 1 } else { 0 }
+    let fallback = lookup(args, "default")
+    let expected = if fallback is .Some(_) { needed + 1 } else { needed }
+    if args.len() != expected || (needed > 0 && !args[0].key.is_empty()) {
+        fail Unsupported { at, reason: "unexpected index arguments" }
+    }
+    fallback
+}
+
+fn item_index(name: str, args: Vec<Arg>, n: u64, at: u64) -> i64 fails { Unsupported } {
+    if name == "first" { 0i64 } else if name == "last" { n.to_i64() - 1 }
+    else { normalized_index(args[0].val, n, at)? }
+}
+
+fn tuple_slot(items: Vec<Arg>, name: str) -> Option<u64> {
+    let i = items.len()
+    while i != 0 {
+        i -= 1
+        if items[i].key == name { return .Some(i) }
+    }
+    .None
+}
+
+// A freshly decoded array or dictionary has no other owner. Move the
+// selected subtree out of that temporary, so a binding such as
+// `let rows = json("catalog.json").rows` consumes no extra copy of the table.
+// Reads through existing bindings still borrow in Cursor.access.
+fn Cursor.take_field(mut c: Cursor, move receiver: Value, ctx: Context, depth: u64,
+                     at: u64, mut chain: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let name = c.field_name(ctx, at, mut chain)?
+    let called = c.peek() == '(' || c.peek() == '['
+    let args = if called { c.call_args(ctx, depth)? } else { Vec.new<Arg>() }
+    if called && name != "first" && name != "last" && name != "at" {
+        return method(receiver, name, args, ctx, depth, at)?
+    }
+    let .Tuple(items) = move receiver else { fail Unsupported { at, reason: "expected a collection" } }
+    let index = if called { tuple_index(items, name, args, at)? } else { tuple_slot(items, name) }
+    if index is .Some(i) { return std.mem.replace(mut items[i].val, Value.None) }
+    if tuple_slot(args, "default") is .Some(i) { return std.mem.replace(mut args[i].val, Value.None) }
+    if !called { fail Unsupported { at, reason: "missing field: ${name}" } }
+    fail Unsupported { at, reason: "index out of bounds or missing key" }
+}
+
+// A successful lookup can keep borrowing the receiver. Copy only
+// when the selected value escapes the expression.
+fn tuple_index(items: Vec<Arg>, name: str, args: Vec<Arg>, at: u64) -> Option<u64> fails { Unsupported } {
+    let _ = index_fallback(name, args, at)?
+    if !items.is_empty() && !items[0].key.is_empty() {
+        if name != "at" { fail Unsupported { at, reason: "dictionary index needs a string" } }
+        let .Text(k) = args[0].val else { fail Unsupported { at, reason: "expected a string key" } }
+        return tuple_slot(items, k)
+    } else {
+        let i = item_index(name, args, items.len(), at)?
+        if i >= 0 && i < items.len().to_i64() { return .Some(i.to_u64()) }
+    }
+    .None
+}
+
+fn item_at(value: Value, name: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    if value is .Tuple(fields) {
+        if tuple_index(fields, name, args, at)? is .Some(i) { return fields[i].val.clone() }
+        if lookup(args, "default") is .Some(v) { return v.to_owned() }
+        fail Unsupported { at, reason: "index out of bounds or missing key" }
+    }
+    let fallback = index_fallback(name, args, at)?
+    let n = sequence_length(value, at)?
+    let i = item_index(name, args, n, at)?
+    if i >= 0 && i < n.to_i64() { return sequence_item(value, i.to_u64(), at)? }
+    if fallback is .Some(v) { return v.to_owned() }
+    fail Unsupported { at, reason: "index out of bounds or missing key" }
+}
+
+fn method(value: Value, name: str, args: Vec<Arg>, ctx: Context, depth: u64, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if value is .Bytes(data) { return byte_method(data, name, args, at)? }
+    if value is .Text(text) {
+        if name == "replace" { return replace_text(text, args, ctx, depth, at)? }
+        return pure_string(text, name, args, at)?
+    }
+    if value is .Datetime(date) { return date.method(name, args, at)? }
+    if value is .Version(parts) && name == "at" { return version_at(parts, single(args, at)?, at)? }
+    if value is .Duration(seconds) && args.is_empty() {
+        return .Float(seconds.to_f64() / seconds_per(name, at)?.to_f64())
+    }
+    if value is .Number { .. } | .Float(_) | .Wide(_) | .Special(_) {
+        return numeric_method(value, name, args, at)?
+    }
+    if name == "map" || name == "filter" {
+        return transform(value, name, args, ctx, depth, at)?
+    }
+    if value is .Arguments(items) { return argument_method(items, name, args, at)? }
+    if value is .EmptyDict {
+        if args.is_empty() {
+            if name == "len" { return integer(0) }
+            if name == "keys" || name == "values" || name == "pairs" { return .Tuple(Vec.new()) }
+        }
+        if name == "at" && args.len() == 2 && args[0].key == "" && args[0].val is .Text(_) && args[1].key == "default" {
+            return args[1].val.clone()
+        }
+        fail Unsupported { at, reason: "missing key or invalid dictionary call" }
+    }
+    if name == "len" && args.is_empty() {
+        if value is .Tuple(fields) { return integer(fields.len()) }
+        return integer(sequence_length(value, at)?)
+    }
+    if name == "at" || name == "first" || name == "last" {
+        return item_at(value, name, args, at)?
+    }
+    if name == "contains" {
+        if value is .Tuple(fields) && !fields.is_empty() && fields[0].key != "" {
+            fail Unsupported { at, reason: "dictionary membership uses in" }
+        }
+        return .Bool(member(value, single(args, at)?, at)?)
+    }
+    if value is .Tuple(fields) && !fields.is_empty() && fields[0].key != "" && args.is_empty() {
+        let result = Vec.with_capacity<Arg>(fields.len())
+        for field in fields {
+            let item: Value = match name {
+                "keys" => .Text(field.key.clone()),
+                "values" => field.val.clone(),
+                "pairs" => pair(Value.Text(field.key.clone()), field.val.clone()),
+                _ => fail Unsupported { at, reason: "unsupported dictionary method: ${name}" },
+            }
+            result.push(Arg { key: "", val: item })
+        }
+        return .Tuple(result)
+    }
+    let n = sequence_length(value, at)?
+    if name == "slice" && (args.len() == 1 || args.len() == 2) {
+        if !args[0].key.is_empty() { fail Unsupported { at, reason: "missing slice start" } }
+        let lo = normalized_index(args[0].val, n, at)?
+        let hi = n.to_i64()
+        if args.len() == 2 {
+            if args[1].key == "" { hi = normalized_index(args[1].val, n, at)? }
+            else if args[1].key == "count" {
+                hi = lo + args[1].val.natural(n, at)?.to_i64()
+            } else { fail Unsupported { at, reason: "unsupported slice argument" } }
+        }
+        if lo < 0 || lo > n.to_i64() || hi < 0 || hi > n.to_i64() {
+            fail Unsupported { at, reason: "slice out of range" }
+        }
+        if hi < lo { hi = lo }
+        return sequence_part(value, lo.to_u64(), hi.to_u64(), at)?
+    }
+    match name {
+        "find" | "position" | "any" | "all" =>
+            return transform(value, name, args, ctx, depth, at)?,
+        "fold" | "reduce" => return fold_array(value, name, args, ctx, depth, at)?,
+        "sum" | "product" => return reduce(value, name, args, n, ctx, at)?,
+        "join" => return join_array(value, args, n, ctx, at)?,
+        "chunks" | "windows" => return array_groups(value, name, args, n, ctx, at)?,
+        "zip" => return zip_arrays(value, args, n, ctx, at)?,
+        "sorted" | "dedup" => return ordered_array(value, name == "dedup", args, ctx, depth, at)?,
+        "split" => return array_split(value, single(args, at)?, n, ctx, at)?,
+        "intersperse" => return intersperse(value, single(args, at)?, n, ctx, at)?,
+        "to-dict" if args.is_empty() => return array_dictionary(value, n, at)?,
+        "flatten" if args.is_empty() => {
+            if value is .Range(_) { return value.clone() }
+            let flat = Vec.with_capacity<Arg>(n)
+            append_flat(mut flat, value, 0, ctx, at)?
+            return .Tuple(flat)
+        },
+        _ => (),
+    }
+    if name == "rev" && args.is_empty() {
+        let result = Vec.with_capacity<Arg>(n)
+        for i in 0..n { result.push(Arg { key: "", val: sequence_item(value, n-i-1, at)? }) }
+        return .Tuple(result)
+    }
+    if name == "enumerate" && (args.is_empty() || (args.len() == 1 && args[0].key == "start")) {
+        let start = if args.is_empty() { 0i64 } else { args[0].val.signed(at)? }
+        let result = Vec.with_capacity<Arg>(n)
+        for i in 0..n {
+            let index = number((start + i.to_i64()).to_f64(), "", at)?
+            let element = sequence_item(value, i, at)?
+            result.push(Arg { key: "", val: pair(move index, move element) })
+        }
+        return .Tuple(result)
+    }
+    fail Unsupported { at, reason: "unsupported method: ${name}" }
+}
+
+// Type-scoped calls such as str.len("abc") share the same implementations
+// as methods on the value. Validate the explicit receiver before dispatch.
+fn static_method(kind: str, name: str, move args: Vec<Arg>, ctx: Context, depth: u64, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if kind == "array" && name == "range" { return range_array(args, at)? }
+    if kind == "str" && name == "from-unicode" { return unicode_string(single(args, at)?, at)? }
+    if (kind == "int" || kind == "float") && name == "from-bytes" {
+        return from_bytes(kind == "float", args, at)?
+    }
+    let first = try { args.remove(0)? } catch {
+        std.NotFound { .. } => fail Unsupported { at, reason: "expected a receiver" }
+    }
+    if first.key != "" || (kind == "str") != (first.val is .Text(_)) {
+        fail Unsupported { at, reason: "wrong receiver for type-scoped method" }
+    }
+    if kind == "bytes" {
+        let .Bytes(data) = first.val else { fail Unsupported { at, reason: "expected bytes" } }
+        return byte_method(data, name, args, at)?
+    }
+    if kind == "int" {
+        let _ = first.val.full_integer(at)?
+        return numeric_method(first.val, name, args, at)?
+    }
+    if kind == "float" {
+        if first.val is .Special(_) { return numeric_method(first.val, name, args, at)? }
+        let .Some(n) = first.val.scalar_value() else { fail Unsupported { at, reason: "expected numeric receiver" } }
+        return numeric_method(Value.Float(n), name, args, at)?
+    }
+    if kind == "array" { let _ = array_size(first.val, at)? }
+    if kind == "arguments" && !(first.val is .Arguments(_)) {
+        fail Unsupported { at, reason: "expected an arguments receiver" }
+    }
+    if kind == "dictionary" && !(first.val is .EmptyDict) &&
+       !(first.val is .Tuple(fields) && !fields.is_empty() && !fields[0].key.is_empty()) {
+        fail Unsupported { at, reason: "expected a dictionary receiver" }
+    }
+    method(first.val, name, args, ctx, depth, at)?
+}
+
+fn callback_name(name: str) -> bool {
+    name == "repr" || name == "str" || name == "upper" || name == "lower" ||
+    name == "int" || name == "float" || name == "bytes" || name == "decimal" ||
+    name == "assert" || name == "type" || color_function(name) || name.starts_with("calc.") ||
+    name.starts_with("str.")
+}
+
+fn reduce(value: Value, name: str, args: Vec<Arg>, n: u64, ctx: Context, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if args.len() > 1 || (args.len() == 1 && args[0].key != "default") {
+        fail Unsupported { at, reason: "unexpected reduction arguments" }
+    }
+    if n == 0 {
+        if args.is_empty() { fail Unsupported { at, reason: "empty array without a default" } }
+        return args[0].val.clone()
+    }
+    if n == 1 { return sequence_item(value, 0, at)? }
+    if name == "product" {
+        let total = sequence_item(value, 0, at)?
+        for i in 1..n {
+            if total.scalar_value() is .None && !(total is .Decimal(_)) { fail Unsupported { at, reason: "non-numeric product" } }
+            total = apply_op(total, "*", sequence_item(value, i, at)?, at)?
+        }
+        return total
+    }
+    if value is .Range(r) {
+        let size = n.to_i64()
+        let total = size * (2 * r.first + (size - 1) * r.step) / 2
+        return number(total.to_f64(), "", at)?
+    }
+    let .Tuple(items) = value else { fail Unsupported { at, reason: "expected an array" } }
+    if items[0].val is .Text(_) {
+        for item in items {
+            if !(item.val is .Text(_)) { fail Unsupported { at, reason: "mixed string sum" } }
+        }
+        return join_array(value, Vec.new(), n, ctx, at)?
+    }
+    let total = items[0].val.clone()
+    for i in 1..n { total = apply_op(total, "+", items[i].val, at)? }
+    total
+}

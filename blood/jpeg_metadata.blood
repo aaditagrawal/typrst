@@ -1,0 +1,315 @@
+namespace typrst
+
+// Only orientation-neutral EXIF with a density consistent with JFIF.
+// Keep nested offsets relative to the beginning of the TIFF header.
+fn exif16(data: [u8], at: u64, le: bool) -> u64 {
+    if le { data[at].to_u64() | (data[at + 1].to_u64() << 8) }
+    else { std.bytes.load_u16_be(data, at).to_u64() }
+}
+
+fn exif32(data: [u8], at: u64, le: bool) -> u64 {
+    if le { std.bytes.load_u32_le(data, at).to_u64() }
+    else { std.bytes.load_u32_be(data, at).to_u64() }
+}
+
+// A single adjacent Exif IFD can confirm sRGB and both encoded pixel
+// dimensions. No thumbnail, linked directory or out-of-line values.
+fn exif_pixels(data: [u8], le: bool) -> (u64, u64) fails { BadImage } {
+    if data.len() != 42 || exif16(data, 0, le) != 3 || exif32(data, 38, le) != 0 {
+        fail BadImage {}
+    }
+    let values = [0u64; 3]
+    for i in 0..3u64 {
+        let pos = 2 + 12 * i
+        if exif16(data, pos, le) != 0xa001 + i || exif32(data, pos + 4, le) != 1 { fail BadImage {} }
+        let kind = exif16(data, pos + 2, le)
+        if kind == 3 && exif16(data, pos + 10, le) == 0 { values[i] = exif16(data, pos + 8, le) }
+        else if kind == 4 && i != 0 { values[i] = exif32(data, pos + 8, le) }
+        else { fail BadImage {} }
+    }
+    if values[0] != 1 || values[1] == 0 || values[2] == 0 { fail BadImage {} }
+    (values[1], values[2])
+}
+
+// Adobe's single ResolutionInfo resource stores each density as
+// 16.16 pixels per inch. Require matching JFIF densities and units.
+// Otherwise accept an empty IPTC-NAA record and its optional digest.
+fn jpeg_photoshop(data: [u8], dpi: f64) fails { BadImage } {
+    if data.len() == 42 {
+        if std.bytes.cmp(data[..26], b"Photoshop 3.0\x008BIM\x03\xed\x00\x00\x00\x00\x00\x10") != .Equal ||
+           std.bytes.load_u32_be(data, 26).to_f64() != dpi * 65536.0 ||
+           std.bytes.load_u32_be(data, 34).to_f64() != dpi * 65536.0 ||
+           std.bytes.load_u32_be(data, 30) != 0x00010001 ||
+           std.bytes.load_u32_be(data, 38) != 0x00010001 { fail BadImage {} }
+        return
+    }
+    if (data.len() != 26 && data.len() != 54) ||
+       std.bytes.cmp(data[..26], b"Photoshop 3.0\x008BIM\x04\x04\x00\x00\x00\x00\x00\x00") != .Equal {
+        fail BadImage {}
+    }
+    if data.len() == 54 &&
+       std.bytes.cmp(data[26..38], b"8BIM\x04\x25\x00\x00\x00\x00\x00\x10") != .Equal {
+        fail BadImage {}
+    }
+    if data.len() == 54 &&
+       std.bytes.cmp(data[38..], b"\xd4\x1d\x8c\xd9\x8f\x00\xb2\x04\xe9\x80\x09\x98\xec\xf8\x42\x7e") != .Equal {
+        fail BadImage {}
+    }
+}
+
+// XMP describes the creator and may include a text-encoded thumbnail.
+// Recognize a small neutral subset of standard packets, never following
+// links or decoding the thumbnail. Reject other tags (notably TIFF
+// orientation and density), declarations and arbitrary entity references.
+fn jpeg_xmp(data: [u8]) fails { BadImage } {
+    let c = Cursor { src: data }
+    if !c.svg_take(b"http://ns.adobe.com/xap/1.0/\x00<?xpacket begin=\"\xef\xbb\xbf\" ") ||
+       !c.svg_take(b"id=\"W5M0MpCehiHzreSzNTczkc9d\"?>") { fail BadImage {} }
+    c.svg_ws()
+    if !c.svg_take(b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"") { fail BadImage {} }
+    if c.svg_take(b" x:xmptk=\"") {
+        while !c.take('"') {
+            let ch = c.peek()
+            if ch < ' ' || ch > '~' || ch == '<' || ch == '&' { fail BadImage {} }
+            c.pos += 1
+        }
+    }
+    if !c.take('>') { fail BadImage {} }
+    c.svg_ws()
+    if !c.svg_take(b"<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">") { fail BadImage {} }
+    c.svg_ws()
+    while c.svg_take(b"<rdf:Description rdf:about=\"\"") {
+        let start = c.pos
+        c.svg_ws()
+        if c.pos == start { fail BadImage {} }
+        let xmp = c.svg_take(b"xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"")
+        if !xmp && !c.svg_take(b"xmlns:dc=\"http://purl.org/dc/elements/1.1/\"") { fail BadImage {} }
+        let post = c.pos
+        c.svg_ws()
+        let image = xmp && c.pos > post && c.svg_take(b"xmlns:xmpGImg=\"http://ns.adobe.com/xap/1.0/g/img/\"")
+        c.svg_ws()
+        if !c.take('>') { fail BadImage {} }
+        c.jpeg_xmp_fields("rdf:Description", xmp, image)?
+        c.svg_ws()
+    }
+    if !c.svg_take(b"</rdf:RDF>") { fail BadImage {} }
+    c.svg_ws()
+    if !c.svg_take(b"</x:xmpmeta>") { fail BadImage {} }
+    c.svg_ws()
+    if !c.svg_take(b"<?xpacket end=\"w\"?>") || c.pos != data.len() { fail BadImage {} }
+}
+
+// Allow only Description -> Thumbnails -> Alt -> li -> image fields.
+// These transitions bound the recursion and disallow unknown attributes.
+fn Cursor.jpeg_xmp_fields(mut c: Cursor, tag: str, xmp: bool, image: bool) fails { BadImage } {
+    loop {
+        c.svg_ws()
+        if c.svg_take(b"</") {
+            if c.svg_name()? != tag || !c.take('>') { fail BadImage {} }
+            return
+        }
+        if !c.take('<') {
+            if tag == "rdf:Description" || tag == "xmp:Thumbnails" || tag == "rdf:Alt" || tag == "rdf:li" {
+                fail BadImage {}
+            }
+            while c.peek() != '<' {
+                let ch = c.peek()
+                if ch == '&' {
+                    if !c.svg_take(b"&#xA;") && !c.svg_take(b"&amp;") { fail BadImage {} }
+                } else {
+                    if ch < ' ' || ch > '~' || ch == '>' { fail BadImage {} }
+                    c.pos += 1
+                }
+            }
+            continue
+        }
+        let name = c.svg_name()?
+        let supported = match name {
+            "xmp:CreatorTool" | "xmp:CreateDate" | "xmp:ModifyDate" | "xmp:Thumbnails" => xmp && tag == "rdf:Description",
+            "xmpGImg:width" | "xmpGImg:height" | "xmpGImg:format" | "xmpGImg:image" => image && tag == "rdf:li",
+            "dc:format" => !xmp && tag == "rdf:Description",
+            "rdf:Alt" => tag == "xmp:Thumbnails",
+            "rdf:li" => tag == "rdf:Alt" && c.svg_take(b" rdf:parseType=\"Resource\""),
+            _ => false,
+        }
+        if !supported || !c.take('>') { fail BadImage {} }
+        c.jpeg_xmp_fields(name, xmp, image)?
+    }
+}
+
+fn jpeg_exif(segment: [u8], dpi: f64) -> (u64, u64) fails { BadImage } {
+    if segment.len() < 20 || segment.len() > 4096 ||
+       std.bytes.cmp(segment[..6], b"Exif\x00\x00") != .Equal { fail BadImage {} }
+    let data = segment[6..]
+    let le = data[0] == 'I'
+    if (!le && data[0] != 'M') || data[1] != data[0] ||
+       exif16(data, 2, le) != 42 || exif32(data, 4, le) != 8 { fail BadImage {} }
+    let entries = exif16(data, 8, le)
+    let end = 14 + 12 * entries
+    if entries == 0 || entries > 6 || end > data.len() ||
+       exif32(data, end - 4, le) != 0 { fail BadImage {} }
+    let pixels = (0u64, 0u64)
+    let previous: u64 = 0
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let scale: f64 = 0.0
+    for i in 0..entries {
+        let pos = 10 + 12 * i
+        let tag = exif16(data, pos, le)
+        let kind = exif16(data, pos + 2, le)
+        let count = exif32(data, pos + 4, le)
+        let offset = exif32(data, pos + 8, le)
+        if tag <= previous { fail BadImage {} }
+        previous = tag
+        if tag == 274 || tag == 296 {
+            if kind != 3 || count != 1 || exif16(data, pos + 10, le) != 0 { fail BadImage {} }
+            let value = exif16(data, pos + 8, le)
+            if tag == 274 {
+                if value != 1 { fail BadImage {} }
+            } else if value == 2 { scale = 1.0 }
+            else if value == 3 { scale = 2.54 }
+            else { fail BadImage {} }
+        } else if tag == 282 || tag == 283 {
+            if kind != 5 || count != 1 || offset != end || offset + 8 > data.len() { fail BadImage {} }
+            let divisor = exif32(data, offset + 4, le)
+            if divisor == 0 { fail BadImage {} }
+            let value = exif32(data, offset, le).to_f64() / divisor.to_f64()
+            if value == 0.0 { fail BadImage {} }
+            if tag == 282 { x = value } else { y = value }
+            end += 8
+        } else if tag == 305 {
+            // Software name. Limit this to a single, terminated ASCII string.
+            if kind != 2 || count < 2 || count > 256 { fail BadImage {} }
+            let first = if count <= 4 { pos + 8 } else { offset }
+            if count > 4 && offset != end { fail BadImage {} }
+            if first + count > data.len() || data[first + count - 1] != 0 { fail BadImage {} }
+            for j in first..first + count - 1 {
+                if data[j] < 32 || data[j] > 126 { fail BadImage {} }
+            }
+            if count > 4 { end += count }
+        } else if tag == 0x8769 {
+            if kind != 4 || count != 1 || i + 1 != entries || offset != end || offset % 2 != 0 {
+                fail BadImage {}
+            }
+            pixels = exif_pixels(data[offset..], le)?
+            end = data.len()
+        } else { fail BadImage {} }
+    }
+    if end != data.len() && !(end % 2 == 1 && end + 1 == data.len() && data[end] == 0) {
+        fail BadImage {}
+    }
+    if x != y || ((x != 0.0 || scale != 0.0) && x * scale != dpi) { fail BadImage {} }
+    pixels
+}
+
+// Single-segment version 2 RGB display profiles only. The first nine
+// tags are mandatory. Extra informational tags have bounded fixed types.
+const JPEG_ICC_TAGS: [str; 17] = [
+    "rXYZ", "gXYZ", "bXYZ", "wtpt", "rTRC", "gTRC", "bTRC", "desc", "cprt",
+    "bkpt", "dmnd", "dmdd", "vued", "view", "lumi", "meas", "tech",
+]
+
+fn jpeg_tag(tag: str, data: [u8]) fails { BadImage } {
+    if data.len() < 9 || (tag != "cprt" && data.len() < 12) ||
+       std.bytes.load_u32_be(data, 4) != 0 { fail BadImage {} }
+    let kind = match tag {
+        "rXYZ" | "gXYZ" | "bXYZ" | "wtpt" | "bkpt" | "lumi" => "XYZ ",
+        "rTRC" | "gTRC" | "bTRC" => "curv",
+        "desc" | "dmnd" | "dmdd" | "vued" => "desc",
+        "cprt" => "text", "view" => "view", "meas" => "meas", "tech" => "sig ",
+        _ => fail BadImage {},
+    }
+    if std.bytes.cmp(data[..4], kind) != .Equal { fail BadImage {} }
+    let size = data.len()
+    if kind == "curv" {
+        let count = std.bytes.load_u32_be(data, 8).to_u64()
+        if count < 2 || count > 4096 || size != 12 + count * 2 ||
+           std.bytes.load_u16_be(data, 12) != 0 ||
+           std.bytes.load_u16_be(data, size - 2) != 65535 { fail BadImage {} }
+        let last: u16 = 0
+        for j in 0..count {
+            let next = std.bytes.load_u16_be(data, 12 + 2 * j)
+            if next < last { fail BadImage {} }
+            last = next
+        }
+    } else if kind == "desc" {
+        // ASCII, no Unicode text, optional fixed-length ScriptCode field.
+        let n = std.bytes.load_u32_be(data, 8).to_u64()
+        if n == 0 || n > 512 || size < n + 90 || size > n + 93 || data[11 + n] != 0 ||
+           std.bytes.load_u32_be(data, 16 + n) != 0 || data[22 + n] > 67 { fail BadImage {} }
+        for i in 12..11 + n {
+            if data[i] == 0 || data[i] > 127 { fail BadImage {} }
+        }
+    } else if kind == "text" {
+        if data[size - 1] != 0 { fail BadImage {} }
+    } else {
+        let expected: u64 = if kind == "XYZ " { 20 } else if kind == "sig " { 12 } else { 36 }
+        if size != expected { fail BadImage {} }
+    }
+}
+
+// CC0 sRGB-v2-micro.icc from https://github.com/saucecontrol/Compact-ICC-Profiles
+// The compact profile uses reserved header bytes for its identifier
+// and stores other tags inside the unused part of its description.
+// Accept the complete known payload without permitting such overlaps
+// or header extensions in the general profile parser.
+const JPEG_SRGB_MICRO: [u8; 456] = b"\x00\x00\x01\xc8lcms\x02\x10\x00\x00mntrRGB XYZ \x07\xe2\x00\x03\x00\x14\x00\x09\x00\x0e\x00\x1dacspMSFT\x00\x00\x00\x00sawsctrl\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf6\xd6\x00\x01\x00\x00\x00\x00\xd3-hand\x9d\x91\x00=@\x80\xb0=@t,\x81\x9e\xa5\x22\x8e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x09desc\x00\x00\x00\xf0\x00\x00\x00_cprt\x00\x00\x01\x0c\x00\x00\x00\x0cwtpt\x00\x00\x01\x18\x00\x00\x00\x14rXYZ\x00\x00\x01,\x00\x00\x00\x14gXYZ\x00\x00\x01@\x00\x00\x00\x14bXYZ\x00\x00\x01T\x00\x00\x00\x14rTRC\x00\x00\x01h\x00\x00\x00`gTRC\x00\x00\x01h\x00\x00\x00`bTRC\x00\x00\x01h\x00\x00\x00`desc\x00\x00\x00\x00\x00\x00\x00\x05uRGB\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00text\x00\x00\x00\x00CC0\x00XYZ \x00\x00\x00\x00\x00\x00\xf3T\x00\x01\x00\x00\x00\x01\x16\xc9XYZ \x00\x00\x00\x00\x00\x00o\xa0\x00\x008\xf2\x00\x00\x03\x8fXYZ \x00\x00\x00\x00\x00\x00b\x96\x00\x00\xb7\x89\x00\x00\x18\xdaXYZ \x00\x00\x00\x00\x00\x00\x24\xa0\x00\x00\x0f\x85\x00\x00\xb6\xc4curv\x00\x00\x00\x00\x00\x00\x00*\x00\x00\x00|\x00\xf8\x01\x9c\x02u\x03\x83\x04\xc9\x06N\x08\x12\x0a\x18\x0cb\x0e\xf4\x11\xcf\x14\xf6\x18j\x1c. C\x24\xac)j.~3\xeb9\xb3?\xd6FWM6Tv\x5c\x17d\x1dl\x86uV~\x8d\x88,\x926\x9c\xab\xa7\x8c\xb2\xdb\xbe\x99\xca\xc7\xd7e\xe4w\xf1\xf9\xff\xff"
+
+fn jpeg_profile(segment: [u8]) fails { BadImage } {
+    if segment.len() < 146 ||
+       std.bytes.cmp(segment[..14], b"ICC_PROFILE\x00\x01\x01") != .Equal { fail BadImage {} }
+    let data = segment[14..]
+    if data.len() == 456 && std.bytes.cmp(data, JPEG_SRGB_MICRO) == .Equal { return }
+    if std.bytes.load_u32_be(data, 0).to_u64() != data.len() ||
+       data[8] != 2 || data[9] > 0x40 || data[10] != 0 || data[11] != 0 ||
+       std.bytes.cmp(data[12..24], "mntrRGB XYZ ") != .Equal ||
+       std.bytes.cmp(data[36..40], "acsp") != .Equal ||
+       std.bytes.load_u32_be(data, 64) > 3 ||
+       std.bytes.load_u32_be(data, 68) != 0xf6d6 ||
+       std.bytes.load_u32_be(data, 72) != 0x10000 ||
+       std.bytes.load_u32_be(data, 76) != 0xd32d { fail BadImage {} }
+    // ICC v2 reserves the remainder of the header after the creator.
+    for i in 84..128u64 {
+        if data[i] != 0 { fail BadImage {} }
+    }
+    let count = std.bytes.load_u32_be(data, 128).to_u64()
+    let end = 132 + count * 12
+    if count < 9 || count > 17 || end > data.len() { fail BadImage {} }
+    let seen: u64 = 0
+    let rgb: [f64; 9] = [0.0; 9]
+    let curve: u64 = 0
+    let length: u64 = 0
+    for i in 0..count {
+        let at = 132 + i * 12
+        let tag: u64 = 0
+        while tag < 17 && std.bytes.cmp(data[at..at + 4], JPEG_ICC_TAGS[tag]) != .Equal { tag += 1 }
+        if tag == 17 || seen & (1u64 << tag) != 0 { fail BadImage {} }
+        seen |= 1u64 << tag
+        let offset = std.bytes.load_u32_be(data, at + 4).to_u64()
+        let size = std.bytes.load_u32_be(data, at + 8).to_u64()
+        // Tag data follows the directory in order. The three color
+        // channels can share the same transfer curve.
+        if tag >= 4 && tag < 7 {
+            if curve != 0 && offset == curve && size == length { continue }
+            curve = offset
+            length = size
+        }
+        if offset != end || offset + size > data.len() { fail BadImage {} }
+        jpeg_tag(JPEG_ICC_TAGS[tag], data[offset..offset + size])?
+        if tag < 3 {
+            for j in 0..3u64 {
+                let raw = std.bytes.load_u32_be(data, offset + 8 + 4 * j)
+                if raw > 131072 { fail BadImage {} }
+                rgb[tag * 3 + j] = raw.to_f64() / 65536.0
+            }
+        }
+        if tag == 3 && std.bytes.load_u32_be(data, offset + 12) != 65536 { fail BadImage {} }
+        end = (offset + size + 3) & ~3u64
+    }
+    if seen & 511 != 511 || end != data.len() { fail BadImage {} }
+    // The RGB-to-XYZ matrix must be invertible.
+    let det = rgb[0] * (rgb[4] * rgb[8] - rgb[5] * rgb[7]) -
+              rgb[1] * (rgb[3] * rgb[8] - rgb[5] * rgb[6]) +
+              rgb[2] * (rgb[3] * rgb[7] - rgb[4] * rgb[6])
+    if det.abs() < 0.000001 { fail BadImage {} }
+}

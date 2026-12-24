@@ -1,0 +1,400 @@
+namespace typrst
+
+// String offsets are UTF-8 byte offsets. Only indexing, reversing and
+// clusters() interpret the bytes as extended grapheme clusters.
+fn Value.literal(v: Value, at: u64) -> view str fails { Unsupported } {
+    if v is .Text(s) { return s }
+    fail Unsupported { at, reason: "expected a literal string" }
+}
+
+fn unicode_string(v: Value, at: u64) -> Value fails { Unsupported } {
+    let n = v.natural(0x10ffff, at)?
+    if n >= 0xd800 && n <= 0xdfff { fail Unsupported { at, reason: "Unicode surrogate" } }
+    .Text(std.text.from_scalar(n.to_u32()))
+}
+
+fn scalar_number(text: str, at: u64) -> Value fails { Unsupported } {
+    if !text.is_empty() {
+        let ch = std.text.decode_char(text, 0)
+        if ch.len == text.len() { return integer(ch.c.to_u64()) }
+    }
+    fail Unsupported { at, reason: "expected a single Unicode scalar" }
+}
+
+// Established Extended_Pictographic ranges shared by Unicode 16 and 18.
+// At a joiner, both grapheme engines apply GB11 after a pictograph and
+// an optional variation selector or skin-tone modifier. Stay conservative
+// around unassigned code points and don't relax the Indic linker guard.
+fn common_pictograph(cp: u64) -> bool {
+    if cp < 0x1f300 {
+        return match cp {
+            0x2620 | 0x2640 | 0x2642 | 0x2695 | 0x2696 | 0x26a7 | 0x26d3 |
+            0x26f9 | 0x2708 | 0x2744 | 0x2764 | 0x27a1 => true,
+            _ => false,
+        }
+    }
+    cp <= 0x1f321 || (cp >= 0x1f324 && cp <= 0x1f393) ||
+    (cp >= 0x1f39e && cp <= 0x1f3f0) || (cp >= 0x1f3f3 && cp <= 0x1f3f5) ||
+    (cp >= 0x1f400 && cp <= 0x1f4fd) || (cp >= 0x1f4ff && cp <= 0x1f53d) ||
+    (cp >= 0x1f5fa && cp <= 0x1f64f) || (cp >= 0x1f680 && cp <= 0x1f6c5) ||
+    (cp >= 0x1f90c && cp <= 0x1f93a) || (cp >= 0x1f93c && cp <= 0x1f945) ||
+    (cp >= 0x1f947 && cp <= 0x1f9ff) || (cp >= 0x1faf0 && cp <= 0x1faf8)
+}
+
+fn pictograph_join(text: str, pos: u64) -> bool {
+    if pos == 0 || pos+3 >= text.len() { return false }
+    let prev = std.text.char_start_before(text, pos)
+    let cp = std.text.decode_char(text, prev).c.to_u64()
+    if cp == 0xfe0f || (cp >= 0x1f3fb && cp <= 0x1f3ff) {
+        if prev == 0 { return false }
+        cp = std.text.decode_char(text, std.text.char_start_before(text, prev)).c.to_u64()
+    }
+    common_pictograph(cp) && common_pictograph(std.text.decode_char(text, pos+3).c.to_u64())
+}
+
+// Blood's Unicode 18 tables and Typst's Unicode 16 segmentation differ
+// in some Indic conjuncts, new marks and pictographic ZWJ sequences.
+// Avoid affected blocks. No restriction applies to byte or scalar calls.
+fn check_clusters(text: str, at: u64) fails { Unsupported } {
+    if std.text.is_ascii(text) { return }
+    let pos: u64 = 0
+    while pos < text.len() {
+        let ch = std.text.decode_char(text, pos)
+        let n = ch.c.to_u64()
+        if (n == 0x200d && !pictograph_join(text, pos)) || n == 0x5c8 || n == 0x5c9 || n == 0xb53 || n == 0xb54 {
+            fail Unsupported { at, reason: "version-sensitive grapheme" }
+        }
+        // Blood also joins a leading linker to the next consonant.
+        // Typst requires a consonant before the linker, even in at().
+        if n == 0x94d || n == 0x9cd || n == 0xacd || n == 0xb4d || n == 0xc4d || n == 0xd4d {
+            fail Unsupported { at, reason: "Indic grapheme linker" }
+        }
+        match n >> 8 {
+            0x10 | 0x17 | 0x1a | 0x1b | 0x1c | 0xa9 | 0xaa | 0xab | 0x10a |
+            0x10e | 0x111 | 0x113 | 0x119 | 0x11a | 0x11b | 0x11d | 0x11f |
+            0x1d1 | 0x1d2 | 0x1e6 => fail Unsupported { at, reason: "version-sensitive grapheme" },
+            _ => (),
+        }
+        pos += ch.len
+    }
+}
+
+fn text_item(text: str, name: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    let fallback = index_fallback(name, args, at)?
+    if name != "at" && fallback is .Some(v) && !(v is .Text(_)) {
+        fail Unsupported { at, reason: "expected a string default" }
+    }
+    let n = text.len()
+    let i = if name == "at" { normalized_index(args[0].val, n, at)? } else { 0i64 }
+    if i < 0 || i >= n.to_i64() {
+        if fallback is .Some(v) { return v.to_owned() }
+        fail Unsupported { at, reason: "string index out of bounds" }
+    }
+    let lo = i.to_u64()
+    if !text.is_char_boundary(lo) { fail Unsupported { at, reason: "index inside a character" } }
+    check_clusters(text, at)?
+    if name == "last" { lo = std.text.prev_grapheme_bytes(text, n) }
+    let hi = std.text.next_grapheme_bytes(text, lo)
+    .Text(text[lo..hi].clone())
+}
+
+fn text_slice(text: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    if args.is_empty() || args.len() > 2 || !args[0].key.is_empty() {
+        fail Unsupported { at, reason: "expected a slice start" }
+    }
+    let n = text.len()
+    let lo = normalized_index(args[0].val, n, at)?
+    let hi = n.to_i64()
+    if args.len() == 2 {
+        if args[1].key == "" { hi = normalized_index(args[1].val, n, at)? }
+        else if args[1].key == "count" {
+            hi = lo + args[1].val.signed(at)?
+            if hi < 0 { hi += n.to_i64() }
+        } else { fail Unsupported { at, reason: "unexpected string slice option" } }
+    }
+    if lo < 0 || hi < 0 || lo > n.to_i64() || hi > n.to_i64() ||
+       !text.is_char_boundary(lo.to_u64()) || !text.is_char_boundary(hi.to_u64()) {
+        fail Unsupported { at, reason: "slice outside string or inside character" }
+    }
+    if hi <= lo { return .Text("") }
+    .Text(text[lo.to_u64()..hi.to_u64()].clone())
+}
+
+fn text_parts(text: str, clusters: bool, edges: bool, at: u64) -> Value fails { Unsupported } {
+    if clusters { check_clusters(text, at)? }
+    let parts = Vec.with_capacity<Arg>(std.num.min(text.len() + 2, 256))
+    if edges { parts.push(Arg { key: "", val: .Text("") }) }
+    let i: u64 = 0
+    while i < text.len() {
+        if parts.len() >= 65535 { fail Unsupported { at, reason: "too many characters" } }
+        let next = if clusters { std.text.next_grapheme_bytes(text, i) }
+                   else { i + std.text.decode_char(text, i).len }
+        parts.push(Arg { key: "", val: .Text(text[i..next].clone()) })
+        i = next
+    }
+    if edges { parts.push(Arg { key: "", val: .Text("") }) }
+    .Tuple(parts)
+}
+
+fn reverse_text(text: str, at: u64) -> Value fails { Unsupported } {
+    check_clusters(text, at)?
+    let bytes: [u8] = text
+    let result = std.bytes.Bytes.with_capacity(text.len())
+    result.resize(text.len(), 0)
+    let i: u64 = 0
+    while i < text.len() {
+        let next = std.text.next_grapheme_bytes(bytes, i)
+        for j in i..next { result.set(text.len() - next + (j - i), bytes[j]) }
+        i = next
+    }
+    text_result(move result, at)?
+}
+
+fn text_result(move bytes: std.bytes.Bytes, at: u64) -> Value fails { Unsupported } {
+    let s = try { std.bytes.Bytes.into_str(move bytes)? } catch {
+        std.Malformed { .. } => fail Unsupported { at, reason: "invalid UTF-8" }
+    }
+    .Text(s)
+}
+
+// Both str.trim and Typst's --input parser use Unicode White_Space.
+fn trimmed_text(text: str, left: bool, right: bool) -> str {
+    let lo: u64 = 0
+    let hi = text.len()
+    while left && lo < hi {
+        let ch = std.text.decode_char(text, lo)
+        if !std.text.is_whitespace(ch.c) { break }
+        lo += ch.len
+    }
+    while right && lo < hi {
+        let i = std.text.char_start_before(text, hi)
+        if !std.text.is_whitespace(std.text.decode_char(text, i).c) { break }
+        hi = i
+    }
+    text[lo..hi].clone()
+}
+
+fn trim_text(text: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    let pattern: Option<str> = .None
+    let left = true
+    let right = true
+    let repeat = true
+    for arg in args {
+        if arg.key.is_empty() && pattern is .None { pattern = .Some(arg.val.literal(at)?.to_owned()) }
+        else if arg.key == "repeat" { repeat = arg.val.boolean(at)? }
+        else if arg.key == "at" && arg.val is .Name(side) && (side == "start" || side == "end") {
+            left = side == "start"
+            right = side == "end"
+        } else { fail Unsupported { at, reason: "unexpected trim option" } }
+    }
+    let lo: u64 = 0
+    let hi = text.len()
+    if pattern is .Some(s) {
+        if s.is_empty() { return .Text(text.clone()) }
+        while left && text[lo..hi].starts_with(s) { lo += s.len(); if !repeat { break } }
+        while right && text[lo..hi].ends_with(s) { hi -= s.len(); if !repeat { break } }
+        return .Text(text[lo..hi].clone())
+    }
+    .Text(trimmed_text(text, left, right))
+}
+
+fn split_text(text: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    if text.len() > 65534 { fail Unsupported { at, reason: "string too long to split" } }
+    let result = Vec.new<Arg>()
+    if args.is_empty() {
+        let start: u64 = 0
+        let i: u64 = 0
+        while i < text.len() {
+            let ch = std.text.decode_char(text, i)
+            if std.text.is_whitespace(ch.c) {
+                if start != i { result.push(Arg { key: "", val: .Text(text[start..i].clone()) }) }
+                start = i + ch.len
+            }
+            i += ch.len
+        }
+        if start < i { result.push(Arg { key: "", val: .Text(text[start..i].clone()) }) }
+    } else {
+        let pattern = single(args, at)?
+        if pattern is .Regex(rx) {
+            regex_subject(text, at)?
+            let cursor = MatchCursor {}
+            let previous: u64 = 0
+            while rx.next(text, mut cursor, at)? is .Some(i) {
+                result.push(Arg { key: "", val: .Text(text[previous..i].clone()) })
+                previous = cursor.pos
+            }
+            result.push(Arg { key: "", val: .Text(text[previous..].clone()) })
+            return .Tuple(result)
+        }
+        let separator = pattern.literal(at)?
+        if separator.is_empty() { return text_parts(text, false, true, at)? }
+        for part in std.text.split(text, separator) {
+            result.push(Arg { key: "", val: .Text(part.clone()) })
+        }
+    }
+    .Tuple(result)
+}
+
+// Matches consume the entire literal and report UTF-8 byte offsets. An
+// empty pattern visits every scalar boundary, including the end once.
+fn next_literal(text: str, pattern: str, mut offset: u64) -> Option<u64> {
+    if offset > text.len() { return .None }
+    if pattern.is_empty() {
+        let pos = offset
+        if pos == text.len() { offset += 1 }
+        else { offset += std.text.decode_char(text, pos).len }
+        return .Some(pos)
+    }
+    let relative = text[offset..].find(pattern) ?? text.len()
+    if relative == text.len() { return .None }
+    let pos = offset + relative
+    offset = pos + pattern.len()
+    .Some(pos)
+}
+
+fn match_record(pos: u64, move pattern: str) -> Value {
+    let fields = Vec.with_capacity<Arg>(4)
+    fields.push(Arg { key: "start", val: integer(pos) })
+    fields.push(Arg { key: "end", val: integer(pos + pattern.len()) })
+    fields.push(Arg { key: "text", val: .Text(move pattern) })
+    fields.push(Arg { key: "captures", val: .Tuple(Vec.new()) })
+    .Tuple(fields)
+}
+
+fn search_text(text: str, name: str, pattern: str, at: u64) -> Value fails { Unsupported } {
+    if name == "starts-with" { return .Bool(text.starts_with(pattern)) }
+    if name == "ends-with" { return .Bool(text.ends_with(pattern)) }
+    if name == "contains" { return .Bool(text.contains(pattern)) }
+    let pos: u64 = 0
+    if name == "matches" {
+        let matches = Vec.new<Arg>()
+        while next_literal(text, pattern, mut pos) is .Some(start) {
+            if matches.len() >= 16384 { fail Unsupported { at, reason: "too many string matches" } }
+            matches.push(Arg { key: "", val: match_record(start, pattern.clone()) })
+        }
+        return .Tuple(matches)
+    }
+    let .Some(start) = next_literal(text, pattern, mut pos) else { return .None }
+    if name == "find" { return .Text(pattern.clone()) }
+    if name == "position" { return integer(start) }
+    match_record(start, pattern.clone())
+}
+
+fn replace_text(text: str, args: Vec<Arg>, ctx: Context, depth: u64, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let count: u64 = 1048577
+    let first = args.len()
+    let second = args.len()
+    for i in 0..args.len() {
+        if args[i].key == "count" { count = args[i].val.natural(1000000000000, at)? }
+        else if args[i].key.is_empty() && first == args.len() { first = i }
+        else if args[i].key.is_empty() && second == args.len() { second = i }
+        else { fail Unsupported { at, reason: "unexpected replacement argument" } }
+    }
+    if second == args.len() || text.len() > 1048576 {
+        fail Unsupported { at, reason: "expected a bounded replacement" }
+    }
+    let pattern = if args[first].val is .Regex(_) { regex_subject(text, at)?; "" }
+                  else { args[first].val.literal(at)?.to_owned() }
+    let replacement = args[second].val
+    if !(replacement is .Text(_)) { check_callback(replacement, at)? }
+    let cursor = MatchCursor {}
+    let last: u64 = 0
+    let result = std.bytes.Bytes.with_capacity(text.len())
+    let one = Vec.new<Arg>()
+    if !(replacement is .Text(_)) { one.push(Arg { key: "", val: .None }) }
+    while count != 0 {
+        let next = if args[first].val is .Regex(rx) { rx.next(text, mut cursor, at)? }
+                   else { next_literal(text, pattern, mut cursor.pos) }
+        let .Some(pos) = next else { break }
+        result.push_str(text[last..pos])
+        last = if args[first].val is .Regex(_) { cursor.pos } else { pos + pattern.len() }
+        if replacement is .Text(s) {
+            if result.len() + s.len() > 1048576 { fail Unsupported { at, reason: "long replacement" } }
+            result.push_str(s)
+        } else {
+            ctx.check(at)?
+            one[0].val = match_record(pos, text[pos..last].clone())
+            let item = invoke(replacement, mut one, ctx, depth + 1, at, false)?
+            let s = item.literal(at)?
+            if result.len() + s.len() > 1048576 { fail Unsupported { at, reason: "long replacement" } }
+            result.push_str(s)
+        }
+        count -= 1
+    }
+    if result.len() + (text.len() - last) > 1048576 { fail Unsupported { at, reason: "long replacement" } }
+    result.push_str(text[last..])
+    text_result(move result, at)?
+}
+
+// Methods which also work as standalone functions with one argument,
+// e.g. a list of fields passed to .map(str.trim).
+fn unary_string(name: str) -> bool {
+    match name {
+        "len" | "to-unicode" | "from-unicode" | "clusters" | "codepoints" |
+        "rev" | "first" | "last" | "trim" | "split" => true,
+        _ => false,
+    }
+}
+
+fn pure_string(text: str, name: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    match name {
+        "len" if args.is_empty() => integer(text.len()),
+        "to-unicode" if args.is_empty() => scalar_number(text, at)?,
+        "clusters" | "codepoints" if args.is_empty() => text_parts(text, name == "clusters", false, at)?,
+        "rev" if args.is_empty() => reverse_text(text, at)?,
+        "at" | "first" | "last" => text_item(text, name, args, at)?,
+        "slice" => text_slice(text, args, at)?,
+        "trim" => trim_text(text, args, at)?,
+        "split" => split_text(text, args, at)?,
+        "find" | "position" | "contains" | "starts-with" | "ends-with" | "match" | "matches" => {
+            let pattern = single(args, at)?
+            if pattern is .Regex(rx) { rx.search(text, name, at)? }
+            else { search_text(text, name, pattern.literal(at)?.to_owned(), at)? }
+        },
+        _ => fail Unsupported { at, reason: "unsupported string method: ${name}" },
+    }
+}
+
+// A string, even the empty string, counts as text in Typst. It gives a
+// standalone paragraph a line and keeps spaces on either side distinct.
+// Never synthesize a zero-glyph run, since neighboring characters may
+// inspect the preceding run's final glyph when shaping a pair.
+fn Document.empty_text(mut doc: Document, style: Style, at: u64) fails { Unsupported } {
+    if doc.in_cell || doc.list != 0 || doc.heading != 0 || doc.linking || doc.cfg.collect_lines ||
+       doc.row.frame != 0 || doc.row.flexible || doc.row.balance || style.face >= 8 ||
+       !same_style(style, doc.cfg.text) || style.spaced() || doc.cfg.indent_pt != 0.0 || doc.cfg.indent_em != 0.0 ||
+       (!doc.has_text() && doc.start != doc.lines.len()) || (doc.has_text() && doc.row.separate) {
+        fail Unsupported { at, reason: "styled empty text" }
+    }
+    if doc.row.pending != 0.0 {
+        if doc.cfg.align != 0 || doc.row.pending_style.spaced() || doc.row.pending_style.face >= 8 {
+            fail Unsupported { at, reason: "styled space before empty text" }
+        }
+        doc.row.ascent = doc.row.ascent.max(doc.row.pending_ascent)
+        doc.hspace(doc.row.pending)
+    }
+    doc.row.weak_gap = false
+    if !doc.has_text() {
+        doc.row.blank = true
+        doc.row.trailing_gap = false
+    }
+}
+
+// Newlines inside text are mandatory breaks. Adjacent spaces belong to
+// the text itself, unlike indentation in markup source.
+fn Document.multiline_string(mut doc: Document, text: str, style: Style, at: u64) fails { Unsupported } {
+    if doc.cfg.collect_lines || doc.heading != 0 || doc.list != 0 || doc.in_cell ||
+       doc.linking || doc.row.frame != 0 || text.len() > 65534 {
+        fail Unsupported { at, reason: "multiline string scope" }
+    }
+    let first = true
+    for line in std.text.split(text, "\n") {
+        if line.is_empty() || line.trim().is_empty() { fail Unsupported { at, reason: "empty string line" } }
+        if !first { doc.explicit_break(style) }
+        first = false
+        if line.starts_with(" ") || line.ends_with(" ") || line.contains("  ") {
+            doc.literal_spaces(line, style, at)?
+        } else { doc.plain(line, style, at)? }
+    }
+}

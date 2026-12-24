@@ -1,0 +1,425 @@
+namespace typrst
+
+// Markers belong to the ordinary paragraph. Measure entries separately
+// with the same glyph, kerning and annotation storage, then place them
+// in the page that contains their marker.
+struct Footnote {
+    at: u64
+    body: Value
+    number: str
+    marker: u64
+    backlink: u64 = 0
+    first: u64 = 0
+    end: u64 = 0
+    pair: u64 = 0
+    gap: u64 = 0
+    height: f64 = 0.0
+    x: f64 = 0.0
+    line: u64 = 0
+    label: u64 = 0
+    entry_page: u64 = 0
+    origin_page: u64 = 0
+    leading: bool = false
+    frame_ascent: f64 = 0.0
+}
+
+@derive(Copy)
+struct NoteBand {
+    first: u64
+    end: u64
+    gap: u64
+    rule: Rectangle
+}
+
+struct Footnotes {
+    items: Vec<Footnote>
+    aliases: Vec<(u64, u64)>
+    lines: Vec<Line>
+    pages: Vec<NoteBand>
+    prepared: bool = false
+    split: bool = false
+    rendering: bool = false
+    defer_body: bool = false
+    changed: bool = false
+    options: Vec<NoteOptions>
+    gap: f64 = 0.0
+    clearance: f64 = 0.0
+    leader: u64 = 0
+    rule: Rectangle = Rectangle {}
+}
+
+fn Footnotes.new() -> Footnotes {
+    Footnotes { items: Vec.new(), aliases: Vec.new(), lines: Vec.new(), pages: Vec.new(), options: Vec.new() }
+}
+
+fn Cursor.note_inline(c: Cursor, ctx: Context, at: u64) fails { Unsupported } {
+    let reader = c
+    let id = reader.id()?
+    if lookup(ctx.bindings, id) is .Some(value) {
+        if value is .Text(_) | .Number { .. } | .Bound { code: false, show_bit: 0, .. } { return }
+    } else if id == "link" || id == "emph" || id == "strong" || id == "text" ||
+              id == "linebreak" || id == "raw" { return }
+    fail Unsupported { at, reason: "dynamic footnote entry" }
+}
+
+fn Document.note_marker(mut doc: Document, number: str, base: Style, backlink: bool, at: u64)
+    -> u64 fails { Unsupported } {
+    let style = base
+    if !backlink && !doc.notes.options.is_empty() {
+        let rule = doc.notes.options[0]
+        if rule.mark_fill is .Some(color) { style.fill = color }
+        if rule.mark_size is .Some(size) {
+            style.size = size.resolve(0.0, base.size, at)?
+            if style.size < 0.01 || style.size > 10000.0 { fail Unsupported { at, reason: "footnote marker size" } }
+        }
+    }
+    // The link encloses the full-size text strut even when a number
+    // needs scaled glyphs instead of a typographic superscript.
+    let dedicated = true
+    let bytes: [u8] = number
+    for ch in bytes {
+        if ch <= 32 { fail Unsupported { at, reason: "spaced footnote number" } }
+        if form_code(SUPER_FORM, ch) == 0 { dedicated = false }
+    }
+    let entry = doc.lettering(style)
+    if dedicated { entry.form = SUPER_FORM }
+    else {
+        entry.scale = 0.6
+        entry.baseline.raw = -0.35 * style.size * 127.0
+    }
+    let sup = style
+    sup.tune = doc.register_lettering(style, entry, at)?
+    let lo = doc.glyphs.len()
+    let first = doc.runs.len()
+    doc.row.separate = true
+    doc.word(number, sup, at)?
+    if doc.runs.len() <= first || doc.runs[doc.runs.len()-1].lo != lo {
+        fail Unsupported { at, reason: "complex footnote marker" }
+    }
+    // Link widths use the actual superscript advance, not the regular
+    // fallback glyph's width.
+    let width = doc.row.x - doc.runs[doc.runs.len()-1].x
+    doc.mark_link(lo, "", width)
+    doc.links[doc.links.len()-1].marker_size = style.size
+    doc.links.len() - 1
+}
+
+fn Document.note_context(doc: Document, style: Style, at: u64) fails { Unsupported } {
+    if doc.row.weak_gap { fail Unsupported { at, reason: "weak gap before a footnote" } }
+    if doc.in_cell || doc.linking ||
+       doc.heading != 0 || doc.list != 0 || doc.cfg.collect_lines || doc.cfg.text_fill is .Some(_) ||
+       style.face != 0 || style.spaced() || doc.cfg.align != 0 || doc.row.frame != 0 {
+        fail Unsupported { at, reason: "unsupported footnote context" }
+    }
+}
+
+fn Document.repeat_note(mut doc: Document, original: u64, number: str, style: Style, at: u64)
+    fails { Unsupported } {
+    doc.note_context(style, at)?
+    if doc.notes.aliases.len() >= 4096 { fail Unsupported { at, reason: "too many footnote references" } }
+    doc.hspace(0.0)
+    let marker = doc.note_marker(number, style, false, at)?
+    doc.notes.aliases.push((original, marker))
+}
+
+fn Cursor.footnote(mut c: Cursor, mut doc: Document, ctx: Context, move args: Vec<Arg>, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    doc.note_context(style, at)?
+    if doc.notes.rendering { fail Unsupported { at, reason: "nested footnotes" } }
+    doc.notes.init()
+    let body_index: u64 = 0
+    let pattern = doc.notes.options[0].pattern.clone()
+    if args.len() == 2 {
+        if args[0].key == "numbering" { body_index = 1 }
+        let opt = args[1-body_index]
+        if opt.key != "numbering" { fail Unsupported { at, reason: "unsupported footnote parameter" } }
+        pattern = footnote_pattern(opt.val, at)?
+    } else if args.len() != 1 { fail Unsupported { at, reason: "expected one footnote body" } }
+    if args[body_index].key != "" { fail Unsupported { at, reason: "named footnote body" } }
+    let value = std.mem.replace(mut args[body_index].val, Value.None)
+    if value is .Label(key) {
+        // Unlike @name, an explicit footnote(<name>) uses the new
+        // marker's own numbering style. Neither advances the counter.
+        let id = doc.refs.target(key.clone(), at)?
+        let note = doc.refs.targets[id].note.to_u64()
+        if note == 0 {
+            if doc.refs.targets[id].defined || doc.refs.replay {
+                fail Unsupported { at, reason: "expected a footnote label" }
+            }
+            doc.refs.forward = true
+            doc.hspace(0.0)
+            let _ = doc.note_marker("1", style, false, at)?
+            return
+        }
+        let number = footnote_number(pattern, note-1, at)?
+        doc.repeat_note(note-1, number, style, at)?
+        return
+    }
+    if doc.notes.items.len() >= 512 { fail Unsupported { at, reason: "too many footnotes" } }
+    if !(value is .Content(_) | .Text(_) | .Bound { code: false, .. }) {
+        fail Unsupported { at, reason: "expected footnote text" }
+    }
+    // The main document always measures each entry after composing the
+    // body. Capture its lexical scope here and lay it out once there.
+    // A temporary validation document can be discarded without ever
+    // measuring its notes, so it must still check their contents now.
+    let body: Value = if doc.notes.defer_body {
+        ctx.check(at)?
+        match move value {
+            .Content(text) => {
+                let bindings = ctx.capture(text, at)?
+                .Bound { body: text, bindings, path: ctx.path.clone(), show_bit: 0, code: false, site: 0 }
+            },
+            other => move other,
+        }
+    } else { ctx.freeze_owned(move value, at)? }
+    let number = footnote_number(pattern, doc.notes.items.len(), at)?
+    let leading = !doc.has_text() && !doc.row.trailing_gap && !doc.row.blank
+    // A footnote consumes the preceding weak space.
+    doc.hspace(0.0)
+    let marker = doc.note_marker(number, style, false, at)?
+    let next = c
+    next.skip()
+    let label: u64 = 0
+    if next.take('<') {
+        if next.pos > c.pos + 1 { doc.space(style) }
+        let key = next.label_name(false, at)?
+        doc.define_label(key, "footnote", "", number.clone(), "", doc.lines.len(), at)?
+        let id = doc.refs.target(key, at)?
+        let ordinal = (doc.notes.items.len() + 1).to_u16()
+        if doc.refs.replay && doc.refs.targets[id].note != ordinal {
+            fail Unsupported { at, reason: "unstable footnote reference" }
+        }
+        doc.refs.targets[id].note = ordinal
+        label = id + 1
+        c.pos = next.pos
+    }
+    doc.notes.items.push(Footnote { at, body: move body, number: move number, marker, label, leading })
+}
+
+fn Document.measure_notes(mut doc: Document, mut ctx: Context) needs { std.sys.Fs, std.sys.Env }
+    fails { Unsupported } {
+    let at = doc.notes.items[0].at
+    if !doc.sections.is_empty() || doc.pending_number != .Inherit || doc.vertical_flow || doc.page.columns != 1 ||
+       !doc.column_tags.is_empty() || !doc.placements.is_empty() || doc.page.auto_width || doc.page.auto_height ||
+       doc.cfg.align_y != 0 || doc.cfg.align != 0 || doc.notes.changed || doc.cfg.collect_lines ||
+       doc.cfg.text.face != 0 || doc.cfg.text.spaced() || doc.cfg.inline_rules != 0 {
+        fail Unsupported { at, reason: "footnotes with nonuniform page or text settings" }
+    }
+    doc.pending_list = PendingList {}
+    let settings = doc.cfg
+    if !doc.numbers.styles.is_empty() { doc.cfg.line_style = doc.common_line_style() }
+    let body = std.mem.replace(mut doc.lines, Vec.new<Line>())
+    let extra = doc.extra
+    let text = settings.text
+    let indent = doc.note_dimensions(mut text, at)?
+    doc.cfg.text = text
+    doc.cfg.paragraph_em = -1.0
+    doc.cfg.leading = 0.0
+    doc.cfg.leading_em = 0.5
+    doc.notes.rendering = true
+    let labels = doc.refs.targets.len()
+    for i in 0..doc.notes.items.len() {
+        let mark = doc.notes.items[i].at
+        let first = doc.lines.len()
+        doc.notes.items[i].first = first
+        doc.notes.items[i].pair = doc.pairs.len()
+        doc.notes.items[i].gap = doc.link_gaps.len()
+        doc.start = first
+        doc.last_paragraph = 0
+        doc.extra = 0.0
+        doc.after = -1.0
+        doc.previous_gap = 0.0
+        doc.hspace(indent)
+        let number = doc.notes.items[i].number.clone()
+        let link = doc.note_marker(number, text, true, mark)?
+        doc.notes.items[i].backlink = link
+        doc.hspace(text.size * 0.05)
+        let value = std.mem.replace(mut doc.notes.items[i].body, Value.None)
+        ctx.emit(mut doc, move value, text, mark)?
+        doc.finish()
+        doc.check_lines(mark)?
+        if first == doc.lines.len() || doc.refs.targets.len() != labels || doc.list != 0 || doc.heading != 0 {
+            fail Unsupported { at: mark, reason: "non-text footnote entry" }
+        }
+        let height = 0.0
+        for j in first..doc.lines.len() {
+            let line = doc.lines[j]
+            if line.page_break || line.heading || line.frame != 0 || line.image != 0 ||
+               line.math || line.first == line.end || line.width > doc.width() + 0.000001 {
+                fail Unsupported { at: mark, reason: "unsupported footnote layout" }
+            }
+            if j != first { height += line.gap }
+            height += line.ascent
+            doc.lines[j].y = height
+            height += line.depth
+        }
+        doc.notes.items[i].height = height
+        doc.notes.items[i].end = doc.lines.len()
+    }
+    doc.notes.rendering = false
+    doc.notes.lines = std.mem.replace(mut doc.lines, move body)
+    doc.start = doc.lines.len()
+    doc.cfg = settings
+    doc.extra = extra
+    doc.index_notes()?
+}
+
+// Wrapping can move a marker to the following line. Index the settled
+// runs once, keeping the empty-document and ordinary-line paths small.
+fn Document.index_notes(mut doc: Document) fails { Unsupported } {
+    let next: u64 = 0
+    for i in 0..doc.lines.len() {
+        let line = doc.lines[i]
+        for j in line.first..line.end {
+            let run = doc.runs[j]
+            if run.link.to_u64() != doc.notes.items[next].marker + 1 { continue }
+            doc.notes.items[next].x = run.x + doc.paper.left
+            doc.notes.items[next].line = i
+            let target = doc.notes.items[next].label
+            if target != 0 { doc.refs.targets[target-1].line = i }
+            next += 1
+            if next == doc.notes.items.len() {
+                doc.notes.prepared = true
+                return
+            }
+        }
+    }
+    fail Unsupported { at: doc.notes.items[next].at, reason: "unplaced footnote" }
+}
+
+// Typst first fits the marker's line, then inserts its entries and
+// retries the body with a smaller region. An entry that fits stays
+// here even if orphan prevention subsequently moves the marker. Only
+// the two preceding lines can have lookahead spanning this line.
+fn Document.insert_notes(mut doc: Document, i: u64, body: u64, page: u64, y: f64, limit: f64,
+                         mut next: u64, mut reserved: f64) -> u64 {
+    let line = doc.lines[i]
+    let bottom = y + line.ascent + line.depth
+    let first = next
+    let room = if reserved == 0.0 { doc.notes.clearance } else { 0.0 }
+    while next < doc.notes.items.len() && doc.notes.items[next].line == i {
+        room += doc.notes.gap
+        if bottom + reserved + room + doc.notes.items[next].height > limit + 0.000001 {
+            let start = doc.notes.items[next].first
+            let last = doc.notes.lines[start + doc.notes.lines[start].keep.to_u64()]
+            let required = last.y + last.depth
+            if first == next && i > body && bottom + reserved + room + required > limit + 0.000001 {
+                return i
+            }
+            // More than one entry on a line, or an entry with a
+            // nonempty first fragment. Leave split entries to Typst.
+            doc.notes.split = true
+            return i + 1
+        }
+        room += doc.notes.items[next].height
+        doc.notes.items[next].entry_page = page
+        next += 1
+    }
+    reserved += room
+    let start = if i > body + 2 { i - 2 } else { body }
+    for j in start..=i {
+        let current = doc.lines[j]
+        let end = j + current.keep.to_u64()
+        if end <= i { continue }
+        let need = current.ascent + current.depth
+        for k in (j + 1)..=end {
+            need += doc.lines[k].gap + doc.lines[k].ascent + doc.lines[k].depth
+        }
+        let pos = if j == i { y } else { current.y - current.ascent }
+        if doc.paper.top + need <= limit + 0.000001 && pos + need + reserved > limit + 0.000001 {
+            if j == body || doc.lines[j-1].heading { doc.notes.split = true }
+            return j
+        }
+    }
+    i + 1
+}
+
+fn Document.note_target(mut doc: Document, id: u64, page: u64, x: f64, y: f64) {
+    doc.refs.targets.push(Destination {
+        key: "#", at: 0, defined: true, page, left: x - doc.paper.bleed.left,
+        top: (y - doc.paper.bleed.top - 10.0).max(0.0), height: doc.paper.height,
+    })
+    doc.links[id].target = doc.refs.targets.len()
+}
+
+fn Document.note_band(mut doc: Document, mut page: Page, k: u64, mut next: u64) fails { Unsupported } {
+    let gap = doc.notes.gap
+    let limit = doc.paper.height - doc.paper.bottom
+    let count = doc.notes.items.len()
+    let first = next
+    let y = limit
+    while next < count && doc.notes.items[next].entry_page == k {
+        y -= doc.notes.items[next].height + gap
+        next += 1
+    }
+    if next == first { return }
+    if page.first == page.end {
+        fail Unsupported { at: doc.notes.items[first].at, reason: "page of only footnotes" }
+    }
+    let last = doc.lines[page.end - 1]
+    if last.y + last.depth + doc.notes.clearance > y + 0.000001 {
+        fail Unsupported { at: doc.notes.items[first].at, reason: "footnote needs repagination" }
+    }
+    let rule = doc.notes.rule
+    rule.y = y
+    let begin = doc.lines.len()
+    if doc.notes.leader != 0 {
+        let end = doc.notes.leader
+        doc.lines.push(Line { first: end-1, end, y, gap: 0.0, ascent: doc.ascent(doc.runs[end-1].style), width: doc.width() })
+    }
+    for i in first..next {
+        y += gap
+        doc.note_target(doc.notes.items[i].marker, k, doc.paper.left, y)
+        let target = doc.notes.items[i].label
+        let x = doc.notes.items[i].x
+        let baseline = doc.lines[doc.notes.items[i].line].y - doc.notes.items[i].frame_ascent
+        if target == 0 { doc.note_target(doc.notes.items[i].backlink, doc.notes.items[i].origin_page, x, baseline) }
+        else {
+            doc.links[doc.notes.items[i].backlink].target = target
+            doc.refs.targets[target-1].left = x - doc.paper.bleed.left
+            doc.refs.targets[target-1].top = (baseline - doc.paper.bleed.top - 10.0).max(0.0)
+        }
+        for j in doc.notes.items[i].first..doc.notes.items[i].end {
+            let line = doc.notes.lines[j]
+            line.y += y
+            doc.lines.push(line)
+        }
+        y += doc.notes.items[i].height
+    }
+    doc.notes.pages.push(NoteBand {
+        first: begin, end: doc.lines.len(),
+        gap: doc.notes.items[first].gap, rule,
+    })
+    page.notes = doc.notes.pages.len()
+    page.annotations = PageAnnotations {
+        first: begin, end: doc.lines.len(), pair: doc.notes.items[first].pair,
+    }
+    doc.start = doc.lines.len()
+}
+
+fn Document.annotate_pages(mut doc: Document, mut pages: Vec<Page>, path: str)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if doc.notes.split { fail Unsupported { at: doc.notes.items[0].at, reason: "footnote needs a page split" } }
+    let current: u64 = 0
+    for item in mut doc.notes.items {
+        while current < pages.len() && pages[current].end <= item.line { current += 1 }
+        if current == pages.len() || pages[current].first > item.line {
+            fail Unsupported { at: item.at, reason: "unplaced footnote marker" }
+        }
+        item.origin_page = current
+    }
+    let next: u64 = 0
+    let count = doc.notes.items.len()
+    let counter: u64 = 0
+    for k in 0..pages.len() {
+        if next < count { doc.note_band(mut pages[k], k, mut next)? }
+        if !doc.numbers.styles.is_empty() { doc.number_lines(mut pages[k], mut counter, path)? }
+    }
+    if next != count { fail Unsupported { at: doc.notes.items[next].at, reason: "unplaced footnote" } }
+    for (origin, marker) in doc.notes.aliases {
+        if origin >= count { fail Unsupported { at: 0, reason: "unknown footnote label" } }
+        let link = doc.notes.items[origin].marker
+        doc.links[marker].target = doc.links[link].target
+    }
+}

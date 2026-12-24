@@ -1,0 +1,845 @@
+namespace typrst
+
+// Shape auto cells against the available width. Keep simple measurements
+// for placement when they also fit the final column.
+@derive(Copy)
+struct Column {
+    auto: bool = false
+    empty_auto: bool = false
+    fraction: f64 = 0.0
+    width: f64 = 0.0
+    measured: f64 = 0.0
+    // Both axes inherit from the surrounding block.
+    align: u8 = 15
+}
+
+struct Frame {
+    edges: Vec<f64>
+    stroke: f64
+    color: u32 = 0
+    header: u32 = 0
+    matrices: Vec<TextMatrix> = Vec.new()
+    shared_matrix: bool = false
+    multirow: bool = false
+    stroke_mask: u8 = 0
+    separated: bool = false
+    joined: u16 = 0
+    used_code: bool = false
+    ruled_heading: bool = false
+    colors: Vec<CellInk>
+    borders: Vec<Border>
+    first: u64 = 0
+    gutter: f64 = 0.0
+    rectangles: Vec<Rectangle>
+}
+
+@derive(Copy)
+struct Insets {
+    left: f64
+    right: f64
+    top: f64
+    bottom: f64
+}
+
+fn insets(v: Value, em: f64, at: u64, default_pad: f64) -> Insets fails { Unsupported } {
+    if v is .Tuple(fields) {
+        if fields.is_empty() { fail Unsupported { at, reason: "empty inset" } }
+        // Validate before resolving so an overridden side cannot hide a
+        // malformed value. More specific keys win regardless of order.
+        for f in fields {
+            match f.key {
+                "rest" | "x" | "y" | "left" | "right" | "top" | "bottom" => (),
+                _ => fail Unsupported { at, reason: "unsupported inset" },
+            }
+            if f.val.length(em, at)? < 0.0 { fail Unsupported { at, reason: "negative inset" } }
+        }
+        let pad = Insets { left: default_pad, right: default_pad, top: default_pad, bottom: default_pad }
+        for key in ["rest", "x", "y", "left", "right", "top", "bottom"] {
+            if lookup(fields, key) is .Some(value) {
+                let n = value.length(em, at)?
+                if key == "left" || key == "x" || key == "rest" { pad.left = n }
+                if key == "right" || key == "x" || key == "rest" { pad.right = n }
+                if key == "top" || key == "y" || key == "rest" { pad.top = n }
+                if key == "bottom" || key == "y" || key == "rest" { pad.bottom = n }
+            }
+        }
+        return pad
+    }
+    let n = v.length(em, at)?
+    if n < 0.0 { fail Unsupported { at, reason: "negative inset" } }
+    Insets { left: n, right: n, top: n, bottom: n }
+}
+
+fn column(v: Value, width: f64, em: f64, at: u64) -> Column fails { Unsupported } {
+    if v is .Name(name) && name == "auto" { return Column { auto: true } }
+    if v is .Number { n, unit } && unit == "fr" && n > 0.0 { return Column { fraction: n } }
+    Column { width: v.relative(width, em, at)? }
+}
+
+fn columns(v: Value, width: f64, em: f64, at: u64) -> Vec<Column> fails { Unsupported } {
+    let cols = Vec.new<Column>()
+    if v is .Tuple(specs) {
+        for spec in specs {
+            if spec.key != "" { fail Unsupported { at, reason: "named column" } }
+            cols.push(column(spec.val, width, em, at)?)
+        }
+    } else if v is .Number { unit, .. } && unit == "" {
+        let n = v.natural(1024, at)?
+        for _ in 0..n { cols.push(Column { auto: true }) }
+    } else { cols.push(column(v, width, em, at)?) }
+    if cols.is_empty() || cols.len() > 1024 {
+        fail Unsupported { at, reason: "invalid column count" }
+    }
+    cols
+}
+
+fn cell_align(v: Value, at: u64) -> u8 fails { Unsupported } {
+    // Each two-bit axis can inherit independently (3). This keeps
+    // explicit top distinct from a missing vertical component.
+    if v is .Name(name) {
+        if name == "auto" { return 15 }
+        if alignment_name(name) {
+            let (x, y) = alignment_axes(v, at)?
+            return x + 4 * y
+        }
+    }
+    fail Unsupported { at, reason: "unsupported cell alignment" }
+}
+
+fn resolved_cell_align(value: u8, fallback: u8) -> u8 {
+    let x = (if value & 3 == 3 { fallback } else { value }) & 3
+    let y = (if value & 12 == 12 { fallback } else { value }) & 12
+    x | y
+}
+
+fn align_columns(mut cols: Vec<Column>, v: Value, at: u64) fails { Unsupported } {
+    if v is .Tuple(specs) {
+        for i in 0..specs.len() {
+            if specs[i].key != "" { fail Unsupported { at, reason: "named alignment" } }
+            let align = cell_align(specs[i].val, at)?
+            let j = i
+            while j < cols.len() {
+                cols[j].align = align
+                j += specs.len()
+            }
+        }
+    } else {
+        let align = cell_align(v, at)?
+        for col in mut cols { col.align = align }
+    }
+}
+
+// One work document holds the cells of this table. Ranges stay valid
+// when its buffers grow. A simple auto cell can be placed directly from
+// its measurement if it still fits after redistribution.
+@derive(Copy)
+struct Cell {
+    lo: u64
+    hi: u64
+    first: u64
+    end: u64
+    pair: u64
+    pairs: u64
+    natural: f64
+    trailing: f64
+}
+
+// A bottom- or horizon-aligned row needs the tallest cell before it
+// can place its runs. Top-aligned tables still stream cells directly.
+@derive(Copy)
+struct AlignedCell {
+    rows: u16 = 1
+    pos: u16
+    cell: Cell
+    x: f64
+    height: f64
+    vertical: u8
+}
+
+fn Document.cell_height(d: Document, c: Cell, pad: Insets) -> f64 {
+    let y = pad.top
+    for i in c.first..c.end {
+        let line = d.lines[i]
+        y += if i > c.first { line.gap } else { line.explicit }
+        y += line.ascent + line.depth
+    }
+    y + pad.bottom + c.trailing
+}
+
+fn Document.layout_cell(mut d: Document, mut ctx: Context, val: Value, cfg: Settings, width: f64, align: u8, at: u64) -> Cell
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let lo = d.glyphs.len()
+    let first = d.lines.len()
+    let pair = d.pairs.len()
+    d.after = -1.0
+    d.weak_at = 0
+    d.last_paragraph = 0
+    d.previous_gap = 0.0
+    d.pending_list = PendingList {}
+    d.extra = 0.0
+    d.in_cell = true
+    d.cfg = cfg
+    d.cfg.align = align & 3
+    if d.table_math { d.cfg.align_y = align / 4 }
+    d.paper = Paper { left: 0.0, right: 0.0, width }
+    if d.cell_room >= 0.0 {
+        d.paper.top = 0.0
+        d.paper.bottom = 0.0
+        d.paper.height = d.cell_room
+        d.cell_flow = CellFlow { first, next: first }
+    }
+    if val is .Content(body) { ctx.content(mut d, body, cfg.text, at)? }
+    else { ctx.emit(mut d, val.clone(), cfg.text, at)? }
+    if !d.has_text() && d.row.trailing_gap { fail Unsupported { at, reason: "empty horizontal spacer" } }
+    d.finish()
+    if !d.page_gaps.is_empty() { d.cell_gaps(first, at)? }
+    d.check_lines(at)?
+    if d.page.in_margin && (d.lines.len() > first + 1 || !d.frames.is_empty() || d.extra != 0.0 ||
+       (d.lines.len() > first && d.lines[first].width > width + 0.000001)) {
+        fail Unsupported { at, reason: "complex page grid cell" }
+    }
+    if d.block_slot is .Open(n) && n != 0 {
+        if d.lines.len() != n.to_u64() || d.extra != 0.0 {
+            fail Unsupported { at, reason: "mixed content inside a nested block" }
+        }
+        for i in 1..d.lines.len() {
+            if d.lines[i].gap < -0.000001 { fail Unsupported { at, reason: "overlapping blocks" } }
+        }
+    } else if d.block_slot is .Rules(n) && n != 0 {
+        if d.frames.len() > n.to_u64() { fail Unsupported { at, reason: "unexpected separator frame" } }
+    } else if !d.frames.is_empty() && !d.cell_graphics() { fail Unsupported { at, reason: "nested table" } }
+    let natural: f64 = 0.0
+    for line in d.lines[first..] {
+        if line.page_break { fail Unsupported { at, reason: "page break in table" } }
+        if ctx.spacing_at is .Some(_) && line.width > width + 0.000001 {
+            fail Unsupported { at, reason: "cell overflow with explicit spacing" }
+        }
+        natural = natural.max(line.width)
+    }
+    // A whole styled paragraph can use a different font size for its
+    // leading. Inline spans and single-line cells need no such adjustment.
+    if d.lines.len() > first + 1 {
+        let ordinary = false
+        let sized = false
+        let uniform: f64 = 0.0
+        for line in d.lines[first..] {
+            if line.ascent == 0.0 { continue }
+            for run in d.runs[line.first..line.end] {
+                if is_math_face(run.style.face) { continue }
+                if uniform == 0.0 { uniform = run.style.size }
+                else if uniform != run.style.size { uniform = -1.0 }
+                if run.style.size == cfg.text.size { ordinary = true } else { sized = true }
+            }
+        }
+        if sized && !d.separate_cell_lines(first, cfg) {
+            if !d.table_math || (!ordinary && uniform <= 0.0) {
+                fail Unsupported { at, reason: "mixed text sizes in a multiline cell" }
+            }
+            let paragraph = cfg
+            if !ordinary && !cfg.explicit_par { paragraph.paragraph_em = uniform }
+            for line in d.lines[first+1..] {
+                if line.gap != paragraph.line_gap() {
+                    fail Unsupported { at, reason: "variable leading between cell paragraphs" }
+                }
+            }
+        }
+    }
+    Cell {
+        lo, hi: d.glyphs.len(), first, end: d.lines.len(),
+        pair, pairs: d.pairs.len(), natural, trailing: d.extra,
+    }
+}
+
+fn measure_columns(mut cols: Vec<Column>, items: Vec<view Value>, plan: CellSlots, pad: Insets,
+                   gap: f64, weight: f64, heights: Vec<f64>,
+                   width: f64, cfg: Settings, selector: u8, aligns: Vec<u8>, mut ctx: Context, mut d: Document,
+                   mut measured: Vec<Option<Cell>>, at: u64) -> Frame
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let free = width - gap * (cols.len() - 1).to_f64()
+    let fr = weight * (cols.len() - 1).to_f64()
+    let fractions: u64 = 0
+    let auto: u64 = 0
+    for col in cols {
+        if col.auto { auto += 1 }
+        else { free -= col.width }
+        fr += col.fraction
+        if col.fraction > 0.0 { fractions += 1 }
+    }
+    if auto > 0 {
+        measured = Vec.with_capacity(items.len())
+        let pending = Vec.new<AutoSpan>()
+        d.fit_width = true
+        for i in 0..items.len() {
+            let idx = i % cols.len()
+            let span = plan.span(i)
+            let target = idx
+            if span != 1 {
+                let covered: u64 = 0
+                target = cols.len()
+                for j in idx..(idx + span) {
+                    if cols[j].auto { target = j }
+                    if cols[j].fraction > 0.0 { covered += 1 }
+                }
+                // When all fractional columns are inside this span,
+                // they already claim the entire remaining region.
+                if target == cols.len() || (fractions > 0 && covered == fractions) {
+                    measured.push(.None)
+                    continue
+                }
+            }
+            if cols[target].auto {
+                let axes = if aligns.is_empty() { cols[idx].align } else { aligns[i] }
+                let placement = plan.alignment(i, axes)
+                let align = placement & 3
+                let warnings = d.warnings.len()
+                let sites = d.shape_warnings.len()
+                let p = plan.padding(i, pad)
+                let room = free - p.left - p.right
+                if room <= 0.0 { fail Unsupported { at, reason: "no room for auto columns" } }
+                d.cell_room = cell_room(row_track(heights, i / cols.len(), -1.0), p)
+                let c = d.table_cell(mut ctx, items[plan.source(i)], cfg, room, placement, selector, i, cols.len(), at)?
+                let needed = c.natural + p.left + p.right
+                if span > 1 {
+                    pending.push(AutoSpan { start: idx, end: idx + span, target, width: needed })
+                } else { cols[idx].width = cols[idx].width.max(needed) }
+                if d.warnings.len() > warnings {
+                    // Automatic columns are measured out of order. Revisit
+                    // a warning-bearing cell in source order during layout.
+                    d.warnings.truncate(warnings)
+                    d.shape_warnings.truncate(sites)
+                    measured.push(.None)
+                    continue
+                }
+                if c.first == c.end && c.lo == c.hi && c.trailing == 0.0 {
+                    // A column of empty cells can shrink to just its inset.
+                    cols[idx].empty_auto = true
+                    measured.push(.Some(c))
+                    continue
+                }
+                if c.end == c.first + 1 && c.natural < room {
+                    let line = d.lines[c.first]
+                    // A percentage-sized shape must use the actual cell width.
+                    if line.frame == 0 && line.image == 0 && line.first < line.end && line.align == align &&
+                       (align != 0 || d.runs[line.first].x == 0.0) {
+                        cols[idx].measured = free
+                        measured.push(.Some(c))
+                        continue
+                    }
+                }
+            }
+            measured.push(.None)
+        }
+        if !pending.is_empty() { resolve_spans(mut cols, mut pending, gap) }
+        d.fit_width = false
+        d.plan = LastParagraph {}
+    }
+    // Small auto columns keep their natural width. Split any remaining
+    // space fairly among columns whose contents need to wrap.
+    let flexible = auto
+    while flexible > 0 {
+        let share = free / flexible.to_f64()
+        let before = flexible
+        for col in mut cols {
+            if col.auto && col.width <= share {
+                free -= col.width
+                col.auto = false
+                flexible -= 1
+            }
+        }
+        if flexible == before {
+            for col in mut cols {
+                if col.auto { col.width = share }
+            }
+            free = 0.0
+            break
+        }
+    }
+    let frame = Frame { edges: Vec.with_capacity(cols.len() + 1), stroke: 0.0, colors: Vec.new(), borders: Vec.new(), rectangles: Vec.new() }
+    // Fractional gutters and columns divide the same remaining space.
+    frame.gutter = if weight > 0.0 && fr > 0.0 { free.max(0.0) * weight / fr } else { gap }
+    frame.edges.push(0.0)
+    let x: f64 = 0.0
+    for col in cols {
+        let w = if col.fraction > 0.0 { free * col.fraction / fr } else { col.width }
+        if w < 0.0 || (!plan.spans && plan.insets.is_empty() &&
+           (w < pad.left + pad.right || (w == pad.left + pad.right && !col.empty_auto))) {
+            fail Unsupported { at, reason: "table cells too narrow" }
+        }
+        x += w
+        frame.edges.push(x)
+        x += frame.gutter
+    }
+    frame
+}
+
+fn Document.place_cell(mut doc: Document, d: Document, c: Cell, x: f64, pad: Insets) -> f64 {
+    let offset = doc.glyphs.len()
+    doc.glyphs.push_bytes(d.glyphs.view_range(c.lo, c.hi))
+    for pair in d.pairs[c.pair..c.pairs] {
+        doc.pairs.push(Adjustment { at: offset + (pair.at - c.lo), by: pair.by })
+    }
+    let y = pad.top
+    for i in c.first..c.end {
+        let line = d.lines[i]
+        y += if i > c.first { line.gap } else { line.explicit }
+        y += line.ascent
+        if line.math { doc.row.math = true }
+        // Match Frame.cell_art's ordering without adding a graphics
+        // field to every run in text-only documents.
+        if (line.frame != 0 || line.image != 0) && d.cell_graphics() {
+            let lo = if line.first == line.end { offset } else { offset + (d.runs[line.first].lo - c.lo) }
+            doc.runs.push(Run { lo, hi: lo, x, style: Style {}, spaces: 0, adjusted: false, escaped: false })
+        }
+        for j in line.first..line.end {
+            let run = d.runs[j]
+            run.x += x
+            run.dy += y
+            if run.math != 0 { run.math = doc.cell_formula(d, run.math, y) }
+            run.lo = offset + (run.lo - c.lo)
+            run.hi = offset + (run.hi - c.lo)
+            doc.runs.push(run)
+        }
+        y += line.depth
+    }
+    y + pad.bottom + c.trailing
+}
+
+// Rows with multiple paragraphs or a long paragraph may split across
+// pages. Only keep those rows when the prefix fits in one region.
+fn Document.check_unsplit_prefix(doc: Document, end: u64, at: u64, reason: str) fails { Unsupported } {
+    let remaining = doc.paper.height - doc.paper.top - doc.paper.bottom
+    let first = doc.section_first()
+    let i = end
+    while i > first {
+        i -= 1
+        let line = doc.lines[i]
+        if line.page_break { break }
+        remaining -= line.ascent + line.depth
+        remaining -= if i == first || doc.lines[i - 1].page_break { line.explicit } else { line.gap }
+        if remaining < -0.000001 { fail Unsupported { at, reason: reason.clone() } }
+    }
+}
+
+fn Document.table(mut doc: Document, mut ctx: Context, args: Vec<Arg>, grid: bool, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let em = style.size
+    let cols = Vec.new<Column>()
+    let base: f64 = if grid { 0.0 } else { 5.0 }
+    let pad = Insets { left: base, right: base, top: base, bottom: base }
+    let gap: Option<f64> = .None
+    let horizontal_gap: Option<f64> = .None
+    let fraction: f64 = 0.0
+    let column_fraction: f64 = 0.0
+    let row_fraction: f64 = 0.0
+    let vertical_gaps = Vec.new<f64>()
+    let heights = Vec.new<f64>()
+    let alignment_arg = args.len()
+    let fill_arg = args.len()
+    let stroke: f64 = if grid { 0.0 } else { 1.0 }
+    let color: u32 = 0
+    let header: u64 = 0
+    let footer: u64 = 0
+    let repeat_footer = true
+    let edits = Vec.new<TableEdit>()
+    let unruled = grid
+    let detailed = false
+    let repeat = true
+    let items = Vec.with_capacity<view Value>(args.len())
+    let plan = CellSlots { cells: Vec.new(), strokes: Vec.new(), order: Vec.new() }
+    for idx in 0..args.len() {
+        let arg = args[idx]
+        match arg.key {
+            "columns" => { cols = columns(arg.val, doc.width(), em, at)? },
+            "inset" => { pad = insets(arg.val, em, at, base)? },
+            "align" => { alignment_arg = idx },
+            "fill" => { fill_arg = idx },
+            "column-gutter" => { horizontal_gap = .Some(track_gutter(arg.val, mut column_fraction, em, at)?) },
+            "row-gutter" => {
+                if arg.val is .Number { unit, .. } && unit == "fr" {
+                    let _ = track_gutter(arg.val, mut row_fraction, em, at)?
+                } else { vertical_gaps = doc.row_tracks(arg.val, true, em, at)? }
+            },
+            "rows" => { heights = doc.row_tracks(arg.val, false, em, at)? },
+            "gutter" => { gap = .Some(track_gutter(arg.val, mut fraction, em, at)?) },
+            "stroke" => {
+                if arg.val is .Tuple(_) | .EmptyDict | .Function { .. } {
+                    detailed = true
+                    continue
+                }
+                let (width, paint) = stroke_style(arg.val, em, at)?
+                unruled = arg.val is .None
+                stroke = width
+                color = paint
+            },
+            "" => {
+                if footer != 0 { fail Unsupported { at, reason: "footer must end a table" } }
+                let cell: view Value = args[idx].val
+                if cell is .TableElement { grid: owner, kind, args: fields } {
+                    if owner != grid { fail Unsupported { at, reason: "mismatched table or grid child" } }
+                    if kind == "cell" {
+                        let (body, span) = plan.register(fields, items.len(), em, at)?
+                        for _ in 0..span {
+                            let content: view Value = fields[body].val
+                            items.push(move content)
+                        }
+                        continue
+                    }
+                    if kind == "hline" || kind == "vline" {
+                        edits.push(TableEdit { index: idx, slot: items.len() })
+                        continue
+                    }
+                    let tail = kind == "footer"
+                    if (!tail && (kind != "header" || !items.is_empty())) || fields.is_empty() {
+                        fail Unsupported { at, reason: "expected one leading header or trailing footer" }
+                    }
+                    let start = items.len()
+                    for j in 0..fields.len() {
+                        match fields[j].key {
+                            "repeat" if tail => { repeat_footer = fields[j].val.boolean(at)? },
+                            "repeat" => { repeat = fields[j].val.boolean(at)? },
+                            "level" if !tail => {
+                                if fields[j].val.natural(64, at)? == 0 {
+                                    fail Unsupported { at, reason: "header level" }
+                                }
+                            },
+                            "" => {
+                                let v: view Value = fields[j].val
+                                if v is .TableElement { grid: g, kind: k, args: values } && g == grid && k == "cell" {
+                                    let (body, span) = plan.register(values, items.len(), em, at)?
+                                    for _ in 0..span {
+                                        let content: view Value = values[body].val
+                                        items.push(move content)
+                                    }
+                                    continue
+                                }
+                                if !cell_body(v) {
+                                    fail Unsupported { at, reason: "expected header or footer cell content" }
+                                }
+                                items.push(move v)
+                            },
+                            _ => fail Unsupported { at, reason: "unsupported header or footer option" },
+                        }
+                    }
+                    if items.len() == start { fail Unsupported { at, reason: "empty table header or footer" } }
+                    if tail { footer = items.len() - start } else { header = items.len() }
+                    continue
+                }
+                let v: view Value = args[idx].val
+                if !cell_body(v) {
+                    fail Unsupported { at, reason: "expected table cell content" }
+                }
+                items.push(move v)
+            },
+            _ => fail Unsupported { at, reason: "unsupported table option: ${arg.key}" },
+        }
+    }
+    // Even a zero-width gutter splits a ruled table into individual boxes.
+    if !plan.strokes.is_empty() { detailed = true }
+    let gutters = gap is .Some(_) || horizontal_gap is .Some(_) || !vertical_gaps.is_empty()
+    let weight = if horizontal_gap is .Some(_) { column_fraction } else { fraction }
+    let dx = horizontal_gap ?? (gap ?? 0.0)
+    let dy = gap ?? 0.0
+    if gutters && stroke > 0.0 { detailed = true }
+    if dx < 0.0 || dy < 0.0 || stroke < 0.0 ||
+       doc.heading != 0 || doc.list != 0 ||
+       (style.spaced() && !doc.external_text(style) && !doc.table_weight(style)) {
+        fail Unsupported { at, reason: "unsupported table geometry" }
+    }
+    // A nested unpainted grid only contributes positioned text and
+    // formula runs. Its parent can flatten those rows into the cell.
+    let margin = doc.in_cell && doc.page.in_margin && !doc.table_math && doc.table_depth == 0
+    if margin {
+        if !grid || cols.is_empty() || items.len() != cols.len() || doc.page.grid_row ||
+           doc.page.custom_grid || doc.page.auto_width || doc.page.auto_height || doc.has_text() {
+            fail Unsupported { at, reason: "unsupported grid in page margin" }
+        }
+        for col in cols {
+            if col.fraction <= 0.0 { fail Unsupported { at, reason: "page grid columns" } }
+        }
+        for arg in args {
+            if !arg.key.is_empty() && arg.key != "columns" && arg.key != "align" {
+                fail Unsupported { at, reason: "page grid style" }
+            }
+        }
+        doc.page.grid_row = true
+    }
+    if doc.in_cell && ((!doc.table_math && !margin) || doc.table_depth >= 5 || doc.fit_width ||
+       doc.linking || !unruled || detailed || fill_arg < args.len() || plan.fill ||
+       !edits.is_empty() || header != 0) {
+        fail Unsupported { at, reason: "nested grid geometry" }
+    }
+    let external = style.face >= 8
+    if external && (style.face >= 32 || !doc.families[(style.face.to_u64() - 8) / 4].modern) {
+        fail Unsupported { at, reason: "custom table font" }
+    }
+    if cols.is_empty() { cols.push(Column { auto: true }) }
+    if footer != 0 && (footer != cols.len() || items.len() <= header + footer ||
+       items.len() % cols.len() != 0 || plan.positioned || plan.multirow ||
+       doc.page.columns != 1 || doc.cfg.align_y != 0 || doc.in_cell || doc.fit_width ||
+       doc.page.auto_height || doc.page.auto_width || gutters || detailed || !edits.is_empty() ||
+       !heights.is_empty() || doc.page.in_margin || doc.stack_depth != 0) {
+        fail Unsupported { at, reason: "expected one complete footer row on a simple table" }
+    }
+    let minimum = cols.len() * heights.len()
+    if minimum > 8192 { fail Unsupported { at, reason: "too many row tracks" } }
+    let empty = Value.None
+    if plan.positioned {
+        plan.arrange(items.len(), cols.len(), header, mut edits, at)?
+        if plan.order.len() > minimum { minimum = plan.order.len() }
+    }
+    // The last row also supplies empty cells. Their insets contribute
+    // to the natural width of auto columns, including under a span.
+    minimum = ((std.num.max(minimum, items.len()) + cols.len() - 1) / cols.len()) * cols.len()
+    while items.len() < minimum {
+        let cell: view Value = empty
+        items.push(move cell)
+    }
+    plan.check(cols.len(), items.len(), at)?
+    if ((fraction != 0.0 || row_fraction != 0.0) && vertical_gaps.is_empty() && items.len() > cols.len()) ||
+       (weight != 0.0 && (plan.spans || doc.fit_width || doc.page.auto_width || doc.in_cell)) {
+        fail Unsupported { at, reason: "complex fractional gutters" }
+    }
+    if plan.multirow && (!plan.insets.is_empty() || gutters || detailed || !edits.is_empty() || !heights.is_empty() || doc.in_cell ||
+                         doc.page.columns != 1 || doc.page.auto_height || doc.extra != 0.0) {
+        fail Unsupported { at, reason: "unsupported row span layout" }
+    }
+    if header != 0 && (header % cols.len() != 0 || header > 254 * cols.len()) {
+        fail Unsupported { at, reason: "header with incomplete rows" }
+    }
+    let aligns = Vec.new<u8>()
+    let vertical_align = if margin && ctx.query.above { 2u8 } else { doc.cfg.align_y }
+    let inherited = doc.cfg.align | (vertical_align * 4)
+    let vertical = plan.vertical
+    if alignment_arg < args.len() {
+        let v = args[alignment_arg].val
+        if v is .Function { .. } {
+            // Measurements and final placement must use the same answer.
+            let n = cols.len()
+            let slots = ((items.len() + n - 1) / n) * n
+            aligns.reserve(slots)
+            let callback = CellCallback.new(n, v, ctx, at)?
+            for i in 0..slots {
+                if plan.span(i) == 0 { aligns.push(0); continue }
+                let value = callback.resolve(v, i, ctx, at)?
+                let align = resolved_cell_align(cell_align(value, at)?, inherited)
+                aligns.push(align)
+                if align >= 4 { vertical = true }
+            }
+        } else { align_columns(mut cols, v, at)? }
+    }
+    for col in mut cols {
+        col.align = resolved_cell_align(col.align, inherited)
+        if col.align >= 4 { vertical = true }
+    }
+    doc.finish()
+    if items.is_empty() { fail Unsupported { at, reason: "empty table" } }
+    let cfg = doc.cfg
+    cfg.text = style
+    let d = Document.new(18 * items.len())
+    d.allow_emoji = !margin && !doc.notes.rendering && !doc.linking && (doc.allow_emoji || doc.validating_stack)
+    d.table_math = true
+    if margin {
+        d.page.in_margin = true
+        d.page.pattern = doc.page.pattern.clone()
+    }
+    d.table_depth = doc.table_depth + 1
+    d.table_links = header == 0 && footer == 0 && (!doc.in_cell || doc.table_links)
+    let formats = doc.list_formats.len()
+    let patterns = doc.headings.patterns.len()
+    if formats != 0 {
+        std.mem.swap(mut doc.list_formats, mut d.list_formats)
+        std.mem.swap(mut doc.headings.patterns, mut d.headings.patterns)
+    }
+    if cfg.shape_rules != 0 { std.mem.swap(mut doc.shape_rules, mut d.shape_rules) }
+    doc.cell_resources(mut d)
+    std.mem.swap(mut doc.lettering_rules, mut d.lettering_rules)
+    std.mem.swap(mut doc.warnings, mut d.warnings)
+    std.mem.swap(mut doc.shape_warnings, mut d.shape_warnings)
+    if external {
+        std.mem.swap(mut doc.families, mut d.families)
+        std.mem.swap(mut doc.index, mut d.index)
+    }
+    if cfg.show_rules != 0 { std.mem.swap(mut doc.show_rules, mut d.show_rules) }
+    let measured = Vec.new<Option<Cell>>()
+    let selector: u8 = if grid { 16 } else { 8 }
+    if cfg.inline_rules & selector != 0 && (!plan.insets.is_empty() || has_em(args)) {
+        // An em inset or rule can resolve to different sizes in adjacent
+        // cells. The ordinary geometry path assumes one set of lengths.
+        let active = cfg.show_rules.to_u64()
+        if active > d.show_rules.len() { fail Unsupported { at, reason: "missing cell rules" } }
+        for rule in d.show_rules[..active] {
+            if (rule.selector == selector || rule.selector == 1 || rule.selector == 2) && rule.size is .Some(_) {
+                fail Unsupported { at, reason: "em geometry with variable cell size" }
+            }
+        }
+    }
+    let frame = measure_columns(mut cols, items, plan, pad, dx, weight, heights, doc.width(), cfg, selector, aligns, mut ctx, mut d, mut measured, at)?
+    dx = frame.gutter
+    let natural = frame.edges[cols.len()]
+    // Move the whole grid before resolving fills, borders and cell origins.
+    if cfg.align != 0 {
+        let shift = (doc.width() - frame.edges[cols.len()]).max(0.0) * cfg.align.to_f64() / 2.0
+        for x in mut frame.edges { x += shift }
+    }
+    frame.multirow = plan.multirow
+    frame.stroke = stroke
+    frame.color = color
+    frame.first = doc.lines.len()
+    if detailed || !edits.is_empty() || (plan.spans && stroke > 0.0) {
+        if (gutters && !edits.is_empty()) || (!unruled && stroke == 0.0) {
+            fail Unsupported { at, reason: "line with gutters or zero-width stroke" }
+        }
+        frame.separated = gutters
+        frame.resolve_lines(args, edits, items.len(), doc.line_defaults(grid, em, at)?, em, at)?
+        if detailed { frame.cell_strokes(args, plan, grid, items.len(), vertical_gaps, ctx, em, at)? }
+        if plan.spans && !gutters { frame.hide_seams(plan, items.len()) }
+    }
+    let pairs = doc.pairs.len()
+    let footer_pair: u64 = 0
+    if fill_arg < args.len() {
+        frame.paint(args[fill_arg].val, items.len(), plan, ctx, at)?
+    }
+    if plan.fill || (plan.spans && !frame.colors.is_empty()) {
+        frame.cell_paints(mut d, plan, items.len(), header, doc.paper.height, at)?
+    }
+    let frame_id = if doc.in_cell { 0 } else { doc.frames.len() + 1 }
+    let pos: u64 = 0
+    let sensitive: u64 = 0
+    let row_gap = doc.gap_before_block(cfg.above())
+    let saved = Vec.new<AlignedCell>()
+    let spans = SpanningRows {}
+    while pos < items.len() {
+        let row_index = pos / cols.len()
+        if footer != 0 && pos == items.len() - footer { footer_pair = doc.pairs.len() }
+        let paint_first = frame.rectangles.len()
+        let height_setting = row_track(heights, row_index, -1.0)
+        d.cell_room = cell_room(height_setting, pad)
+        let first = doc.runs.len()
+        doc.row.math = false
+        let height: f64 = 0.0
+        for j in 0..cols.len() {
+            let span = plan.span(pos)
+            if span == 0 { pos += 1; continue }
+            let p = plan.padding(pos, pad)
+            if !plan.insets.is_empty() { d.cell_room = cell_room(height_setting, p) }
+            let x = frame.edges[j] + p.left + (if j == 0 { 0.0 } else { dx })
+            let w = frame.edges[j + span] - p.right - x
+            if (plan.spans || !plan.insets.is_empty()) && (w < -0.000001 || (w <= 0.0 && !cols[j].empty_auto)) {
+                fail Unsupported { at, reason: "table cell too narrow" }
+            }
+            let axes = plan.alignment(pos, if aligns.is_empty() { cols[j].align } else { aligns[pos] })
+            let align = axes & 3
+            let c = if !measured.is_empty() && measured[pos] is .Some(m) && m.natural <= w + 0.000001 {
+                // A single aligned line can be translated from the measured
+                // width without repeating text shaping or punctuation hanging.
+                if align != 0 && m.end != m.first {
+                    let room = cols[j].measured - p.left - p.right
+                    x += (w - room) * align.to_f64() / 2.0
+                }
+                m
+            } else { d.table_cell(mut ctx, items[plan.source(pos)], cfg, w, axes, selector, pos, cols.len(), at)? }
+            if c.trailing != 0.0 || (c.end > c.first && c.end - c.first > d.lines[c.first].keep.to_u64() + 1) {
+                sensitive = doc.lines.len() + 1
+            }
+            if vertical {
+                let h = d.cell_height(c, p)
+                let rows: u16 = if plan.multirow && pos < plan.cells.len() { plan.cells[pos].rows } else { 1 }
+                saved.push(AlignedCell { cell: c, pos: pos.to_u16(), x, height: h, vertical: axes / 4, rows })
+                if rows == 1 { height = height.max(h) }
+            } else {
+                let from = doc.runs.len()
+                frame.cell_art(doc, first, d, c, x, p.top, at)?
+                height = height.max(doc.place_cell(d, c, x, p))
+                if !d.links.is_empty() && doc.runs.len() > from {
+                    doc.cell_links(d, c, from, at)?
+                }
+            }
+            pos += 1
+        }
+        if height_setting >= 0.0 { height = height_setting }
+        if vertical {
+            if plan.multirow {
+                let repeated = repeat && row_index < header / cols.len()
+                doc.span_row(mut spans, mut frame, d, pad, height, repeated, at)?
+                first = doc.runs.len()
+                if !spans.pending.is_empty() { doc.close_spans(mut spans, mut frame, d, pad, height, at)? }
+            }
+            for placed in saved {
+                if placed.rows > 1 {
+                    spans.add(d, placed, doc.lines.len(), at)?
+                    continue
+                }
+                let p = plan.padding(placed.pos.to_u64(), pad)
+                p.top += (height - placed.height) * placed.vertical.to_f64() / 2.0
+                let from = doc.runs.len()
+                frame.cell_art(doc, first, d, placed.cell, placed.x, p.top, at)?
+                let _ = doc.place_cell(d, placed.cell, placed.x, p)
+                if !d.links.is_empty() && doc.runs.len() > from {
+                    doc.cell_links(d, placed.cell, from, at)?
+                }
+            }
+            saved.truncate(0)
+        }
+        // Even empty padding can split at a page boundary.
+        if doc.runs.len() == first { sensitive = doc.lines.len() + 1 }
+        // A leading spacer remains on the page containing the previous
+        // block if this table is moved to the next one.
+        let explicit = if doc.page_start(frame.first) { doc.extra } else { 0.0 }
+        if height + explicit.max(0.0) > doc.paper.height - doc.paper.top - doc.paper.bottom {
+            fail Unsupported { at, reason: "table row exceeds a page" }
+        }
+        let painted = frame.rectangles.len()
+        if painted > 65535 { fail Unsupported { at, reason: "too many cell graphics" } }
+        doc.lines.push(Line {
+            paint_first: paint_first.to_u16(), paint_end: painted.to_u16(),
+            first, end: doc.runs.len(), ascent: 0.0, depth: height,
+            gap: row_gap + doc.extra, explicit, frame: frame_id, math: doc.row.math,
+            width: natural, align: cfg.align, align_y: cfg.align_y,
+        })
+        row_gap = row_track(vertical_gaps, row_index, dy).max(0.0)
+        doc.extra = 0.0
+    }
+    if margin && (d.page.split is .Some(_) || !frame.rectangles.is_empty() || !d.formulas.is_empty()) {
+        fail Unsupported { at, reason: "complex grid in page margin" }
+    }
+    if !frame.rectangles.is_empty() || detailed || (gutters && header != 0) { sensitive = doc.lines.len() }
+    if !doc.in_cell && sensitive > 0 { doc.check_unsplit_prefix(sensitive, at, "table row could span pages")? }
+    if header != 0 && !gutters { doc.mark_header(mut frame, header / cols.len(), pairs, repeat, at)? }
+    if footer != 0 && repeat_footer { doc.mark_footer(mut frame, header / cols.len(), footer_pair, at)? }
+    doc.cell_resources(mut d)
+    std.mem.swap(mut doc.lettering_rules, mut d.lettering_rules)
+    std.mem.swap(mut doc.warnings, mut d.warnings)
+    std.mem.swap(mut doc.shape_warnings, mut d.shape_warnings)
+    if external {
+        std.mem.swap(mut doc.families, mut d.families)
+        std.mem.swap(mut doc.index, mut d.index)
+    }
+    if cfg.show_rules != 0 { std.mem.swap(mut doc.show_rules, mut d.show_rules) }
+    if formats != 0 {
+        std.mem.swap(mut doc.list_formats, mut d.list_formats)
+        std.mem.swap(mut doc.headings.patterns, mut d.headings.patterns)
+        doc.list_formats.truncate(formats)
+        doc.headings.patterns.truncate(patterns)
+    }
+    if cfg.shape_rules != 0 { std.mem.swap(mut doc.shape_rules, mut d.shape_rules) }
+    if !doc.in_cell { doc.frames.push(frame) }
+    doc.start = doc.lines.len()
+    doc.row = Row { first: doc.runs.len() }
+    doc.after = doc.cfg.below()
+    doc.previous_gap = doc.cfg.par_gap()
+}
+
+// A positive explicit spacer ends a paragraph. Sizes on its two sides
+// may differ independently. Any wrapped continuations still need the
+// base text size and its ordinary leading.
+fn Document.separate_cell_lines(d: Document, first: u64, cfg: Settings) -> bool {
+    let gap = false
+    for line in d.lines[first+1..] {
+        if line.explicit > 0.0 { gap = true; continue }
+        if line.gap != cfg.line_gap() { return false }
+        for run in d.runs[line.first..line.end] {
+            if run.style.size != cfg.text.size { return false }
+        }
+    }
+    gap
+}

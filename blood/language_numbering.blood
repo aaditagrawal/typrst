@@ -1,0 +1,301 @@
+namespace typrst
+
+// Pattern IDs 1..64 are shared with other counters. Reserve the high
+// bit for heading callbacks, which receive all levels as arguments.
+const HEADING_CALLBACK: u8 = 128
+
+@derive(Copy)
+struct HeadingOptions {
+    supplement: u8 = 0
+    pattern: u8 = 0
+    offset: u8 = 0
+    depth: u8 = 1
+    level: u8 = 0
+    outlined: bool = true
+    bookmarked: Option<bool> = .None
+}
+
+// Options are scoped by Settings. The heading counter advances across
+// nested scopes in layout order, independently of the list counter.
+struct Headings {
+    english: bool = true
+    smallcaps: bool = false
+    count: u64 = 0
+    formatters: Vec<Value>
+    wrappers: Vec<Value>
+    transforming: bool = false
+    omitted: bool = false
+    patterns: Vec<str>
+    numbers: Vec<u64>
+    marks: Vec<Bookmark>
+    hidden: Vec<HiddenHeading>
+    parents: Vec<u64>
+    titles: std.bytes.Bytes
+    prefix: u64 = 0
+    complex_outline: bool = false
+    start: u64 = 0
+    capture: bool = false
+    body: bool = false
+    invalid: bool = false
+    last_tail: u64 = 0
+    quote: u8 = 0
+}
+
+fn Headings.new() -> Headings {
+    Headings {
+        formatters: Vec.new(), wrappers: Vec.new(), patterns: Vec.new(), numbers: Vec.new(), marks: Vec.new(), parents: Vec.new(),
+        titles: std.bytes.Bytes.new(), hidden: Vec.new(),
+    }
+}
+
+fn Headings.formatter_key(mut h: Headings, value: Value, at: u64) -> u8 fails { Unsupported } {
+    if h.formatters.len() >= 64 { fail Unsupported { at, reason: "too many numbering callbacks" } }
+    let key = HEADING_CALLBACK + h.formatters.len().to_u8()
+    h.formatters.push(value.clone())
+    key
+}
+
+fn Headings.pattern(mut h: Headings, value: Value, at: u64) -> u8 fails { Unsupported } {
+    if value is .None { return 0 }
+    let .Text(pattern) = value else { fail Unsupported { at, reason: "custom heading numbering" } }
+    check_numbering(pattern, at)?
+    for i in 0..h.patterns.len() {
+        if h.patterns[i] == pattern { return (i + 1).to_u8() }
+    }
+    if h.patterns.len() >= 64 { fail Unsupported { at, reason: "too many numbering patterns" } }
+    h.patterns.push(pattern.clone())
+    h.patterns.len().to_u8()
+}
+
+fn heading_depth(v: Value, at: u64) -> u8 fails { Unsupported } {
+    let n = v.natural(32, at)?
+    if n == 0 { fail Unsupported { at, reason: "expected a positive heading depth" } }
+    n.to_u8()
+}
+
+fn Document.set_heading(mut doc: Document, args: Vec<Arg>, at: u64) fails { Unsupported } {
+    if doc.in_cell { fail Unsupported { at, reason: "heading in a table" } }
+    let h = doc.cfg.heading
+    for arg in args {
+        match arg.key {
+            "supplement" => { h.supplement = doc.refs.supplement(arg.val, at)? },
+            "numbering" => {
+                if arg.val.user_function() {
+                    h.pattern = doc.headings.formatter_key(arg.val, at)?
+                } else { h.pattern = doc.headings.pattern(arg.val, at)? }
+            },
+            "offset" => { h.offset = arg.val.natural(31, at)?.to_u8() },
+            "depth" => { h.depth = heading_depth(arg.val, at)? },
+            "level" => {
+                if arg.val is .Name(k) && k == "auto" { h.level = 0 }
+                else { h.level = heading_depth(arg.val, at)? }
+            },
+            "outlined" => { h.outlined = arg.val.boolean(at)? },
+            "bookmarked" => {
+                if arg.val is .Name(k) && k == "auto" { h.bookmarked = .None }
+                else { h.bookmarked = .Some(arg.val.boolean(at)?) }
+            },
+            _ => fail Unsupported { at, reason: "unsupported heading option: ${arg.key}" },
+        }
+    }
+    doc.cfg.heading = h
+}
+
+fn HeadingOptions.resolve(h: HeadingOptions, depth: u64) -> u64 {
+    if h.level == 0 { depth + h.offset.to_u64() } else { h.level.to_u64() }
+}
+
+fn Document.begin_heading(mut doc: Document, at: u64) fails { Unsupported } {
+    if doc.in_cell || doc.headings.marks.len() > 65535 {
+        fail Unsupported { at, reason: "heading inside a table or bookmark limit" }
+    }
+    doc.headings.body = false
+    doc.headings.english = doc.cfg.text.lang == 0
+    doc.headings.start = doc.headings.titles.len()
+    doc.headings.prefix = 0
+    doc.headings.capture = true
+}
+
+// Use the same value for the visible prefix, bookmark and references.
+// Rich content can alter spacing or include its own counters. Leave
+// those callbacks to Typst until we can preserve that content.
+fn Headings.format(h: Headings, key: u8, ctx: Context, at: u64) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if key >= HEADING_CALLBACK {
+        let index = (key - HEADING_CALLBACK).to_u64()
+        if index >= h.formatters.len() { fail Unsupported { at, reason: "heading callback scope" } }
+        let args = Vec.with_capacity<Arg>(h.numbers.len())
+        for n in h.numbers { args.push(Arg { key: "", val: integer(n) }) }
+        let output = invoke(h.formatters[index], mut args, ctx, 0, at, false)?
+        let prefix = display(output, at)?
+        if prefix.is_empty() || prefix.len() > 4096 {
+            fail Unsupported { at, reason: "heading callback length" }
+        }
+        let bytes: [u8] = prefix
+        for ch in bytes {
+            if ch <= 32 || ch >= 127 { fail Unsupported { at, reason: "multi-word heading callback" } }
+        }
+        return prefix
+    }
+    if key == 0 || key.to_u64() > h.patterns.len() {
+        fail Unsupported { at, reason: "heading numbering scope" }
+    }
+    format_numbering(h.patterns[key.to_u64() - 1], h.numbers, at)?
+}
+
+// Explicit steps and automatically numbered headings update the same
+// vector. A shallower step discards descendants, while skipped parent
+// levels remain at zero.
+fn Headings.step(mut h: Headings, level: u64) {
+    h.numbers.truncate(level)
+    while h.numbers.len() < level { h.numbers.push(0) }
+    h.numbers[level - 1] += 1
+}
+
+// Show-set rules affect this heading's numbering, including its
+// reference and bookmark, without changing the surrounding counter style.
+@inline
+fn Document.heading_pattern(doc: Document) -> u8 {
+    if doc.heading != 0 && doc.heading_layout is .Some(layout) { return layout.pattern }
+    doc.cfg.heading.pattern
+}
+
+fn Document.heading_prefix(mut doc: Document, ctx: Context, at: u64) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let key = doc.heading_pattern()
+    if key == 0 { return "" }
+    let level = doc.heading
+    if doc.in_cell || level == 0 || level > 32 {
+        fail Unsupported { at, reason: "heading counter scope or depth" }
+    }
+    doc.headings.step(level)
+    doc.headings.format(key, ctx, at)?
+}
+
+fn Document.number_heading(mut doc: Document, ctx: Context, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    doc.begin_heading(at)?
+    if doc.heading_pattern() == 0 { return }
+    let prefix = doc.heading_prefix(ctx, at)?
+    doc.word(prefix, style, at)?
+    doc.headings.prefix = doc.headings.titles.len() - doc.headings.start
+    doc.headings.titles.push_byte(' ')
+    doc.headings.body = false
+    doc.hspace(0.3 * style.size)
+    if doc.row.x >= doc.width() { fail Unsupported { at, reason: "heading numbering wider than line" } }
+    let align = if doc.heading_layout is .Some(h) { h.align } else { doc.cfg.align }
+    if align == 0 { doc.indent = doc.row.x }
+}
+
+fn Cursor.heading_call(mut c: Cursor, mut doc: Document, mut ctx: Context, move args: Vec<Arg>, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if doc.heading != 0 || doc.list != 0 || doc.in_cell {
+        fail Unsupported { at, reason: "nested heading" }
+    }
+    let body = if c.peek() == '[' { Value.Content(c.content()?) } else { take_body(mut args, at)? }
+    let follows_text = doc.has_text()
+    doc.finish()
+    let saved = doc.cfg
+    doc.set_heading(args, at)?
+    if follows_text && doc.omits_level(doc.cfg.heading.resolve(doc.cfg.heading.depth.to_u64())) {
+        fail Unsupported { at, reason: "inline heading call replaced with none" }
+    }
+    let style = doc.title(doc.cfg.heading.depth.to_u64())?
+    // An argument on the element itself has priority over every rule.
+    if doc.heading_layout is .Some(h) && lookup(args, "numbering") is .Some(_) {
+        let layout = h
+        layout.pattern = doc.cfg.heading.pattern
+        doc.heading_layout = .Some(layout)
+    }
+    if doc.heading_layout is .Some(h) && h.wrapper != 0 {
+        doc.replaced_heading(mut ctx, move body, style, h, at)?
+        doc.cfg = saved
+        return
+    }
+    doc.prepare_face(style, at)?
+    doc.number_heading(ctx, style, at)?
+    ctx.emit(mut doc, move body, style, at)?
+    let next = c
+    next.skip()
+    if next.take('<') {
+        if doc.heading == 0 || !doc.headings.body {
+            fail Unsupported { at, reason: "label on complex heading" }
+        }
+        let key = next.label_name(false, at)?
+        doc.label(key, false, doc.start, at)?
+        c.pos = next.pos
+    }
+    doc.finish()
+    doc.cfg = saved
+}
+
+// Immediate style reads and heading counts use the current scope.
+// Label positions and final counter values are resolved on replay.
+fn Cursor.heading_context(mut c: Cursor, mut doc: Document, mut ctx: Context, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if doc.in_cell && ctx.placed_number != 0 && doc.list == 0 && doc.heading == 0 &&
+       lookup(ctx.bindings, "counter") is .None {
+        c.inline_trivia()?
+        let block = c.take('{')
+        if block { c.trivia()? }
+        if !c.keyword("counter")? || !c.page_counter_call()? {
+            fail Unsupported { at, reason: "expected placed page counter" }
+        }
+        c.page_read(mut doc, mut ctx, style, block, false, at)?
+        return
+    }
+    if doc.in_cell || doc.list != 0 || doc.heading != 0 ||
+       lookup(ctx.bindings, "heading") is .Some(_) || lookup(ctx.bindings, "counter") is .Some(_) {
+        fail Unsupported { at, reason: "heading counter scope" }
+    }
+    c.inline_trivia()?
+    let block = c.take('{')
+    if block { c.trivia()? }
+    if c.keyword("document")? {
+        c.document_context(mut doc, mut ctx, block, style, at)?
+        return
+    }
+    if c.peek() == 'h' || c.peek() == 'l' || c.peek() == 'q' {
+        let probe = c
+        let name = probe.binding()?
+        if (name == "query" || name == "here" || name == "locate") && probe.peek() == '(' &&
+           lookup(ctx.bindings, name) is .None {
+            c.pos = probe.pos
+            c.location_read(mut doc, mut ctx, name, style, block, false, at)?
+            return
+        }
+    }
+    let peek = c
+    if block && !peek.keyword("counter")? {
+        c.query_expression(mut doc, mut ctx, style, at)?
+        return
+    }
+    if c.keyword("text")? {
+        if lookup(ctx.bindings, "text") is .Some(_) { fail Unsupported { at, reason: "shadowed text field" } }
+        c.require('.')?
+        let field = c.binding()?
+        let saved = ctx.query
+        ctx.query = StyleQuery { lang: style.lang, em: style.size }
+        let value = if ctx.checking { Value.None } else { ctx.query.read(field, at)? }
+        let chain: u64 = 0
+        while c.has_field() { value = c.access(value, ctx, 0, at, true, mut chain)? }
+        ctx.query = saved
+        if !ctx.checking { ctx.emit_query(mut doc, move value, style, at)? }
+        return
+    }
+    if !c.keyword("counter")? { fail Unsupported { at, reason: "context expression" } }
+    if c.page_counter_call()? {
+        c.page_read(mut doc, mut ctx, style, block, false, at)?
+        return
+    }
+    c.heading_read(mut doc, mut ctx, style, block, false, at)?
+}
+
+fn Cursor.context_end(mut c: Cursor, block: bool, at: u64) fails { Unsupported } {
+    if block { c.trivia()?; c.require('}')? }
+    let probe = c
+    probe.inline_trivia()?
+    if probe.pos < c.src.len() && !newline(probe.peek()) && probe.peek() != ';' {
+        fail Unsupported { at, reason: "context expression suffix" }
+    }
+}

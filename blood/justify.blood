@@ -1,0 +1,693 @@
+namespace typrst
+
+@derive(Copy, Eq)
+enum BreakMode { Auto, Simple, Optimized }
+
+// A possible break in an unwrapped paragraph. Measure prefixes at the
+// *two* sides of a break so that a space drops out, an inserted hyphen
+// contributes to just one line, and kerning never carries to the next.
+@derive(Copy)
+struct Cut {
+    end: u64
+    next: u64
+    left: f64
+    right: f64
+    before: u64
+    after: u64
+    penalty: f64 = 0.0
+    dash: bool = false
+    separate_space: bool = false
+    glued: bool = false
+    long_word: bool = false
+    ambiguous: bool = false
+    rival: u8 = 0
+    prefix: u8 = 0
+    suffix: u8 = 0
+    total: f64 = 0.0
+    prev: u64 = 0
+}
+
+@inline(always)
+fn letters_in(code: u8) -> u64 {
+    if code > 15 || code == 13 || code == 14 { 1 }
+    else if code >= 8 && code <= 12 { 3 }
+    else { 2 }
+}
+
+@inline
+fn hyphen_penalty(left: u64, total: u64) -> f64 {
+    let steps = 10 - std.num.min(5, left) - std.num.min(5, total - left)
+    135.0 * (1.0 + 0.15 * steps.to_f64())
+}
+
+// The left and right halves of a broken ligature are shaped separately.
+// Store a replacement at each edge and account for any new pair kerning
+// with the adjoining glyph. Unselected cuts never touch the glyph buffer.
+fn ligature_break(glyphs: [u8], i: u64, run: Run, split: u64, x: f64, spaces: u64, penalty: f64) -> Cut {
+    let code = glyphs[i]
+    let letters: [u8] = glyph_string(code)
+    let prefix: u8 = if split == 1 { 'f' } else { 1 }
+    let j = split + 1
+    let suffix = if code == 15 { 14u8 }
+                 else if j < letters.len() { ligature(letters, mut j) }
+                 else { letters[split] }
+    let face = run.style.face
+    let scale = run.style.size / 1000.0
+    let prev = if i > run.lo { metric(face, glyphs[i-1]) } else { 0 }
+    let next = if i + 1 < run.hi { metric(face, glyphs[i+1]) } else { 0 }
+    let m = metric(face, code)
+    let a = metric(face, prefix)
+    let b = metric(face, suffix)
+    let full = (m & 4095).to_f64() + kern(prev, m).to_f64() + kern(m, next).to_f64()
+    let left = (a & 4095).to_f64() + kern(prev, a).to_f64() + (metric(face, '-') & 4095).to_f64()
+    let right = (b & 4095).to_f64() + kern(b, next).to_f64()
+    Cut {
+        end: i + 1, next: i, left: x + left * scale, right: x + (full - right) * scale,
+        before: spaces, after: spaces, penalty, dash: true, prefix, suffix,
+    }
+}
+
+fn opportunities(runs: Vec<Run>, glyphs: [u8], formulas: Vec<MathBox>, families: Vec<Family>,
+                 mut cuts: Vec<Cut>, mut cache: Vec<Hyphenation>) -> bool {
+    let glued = false
+    let first = runs[0].lo
+    cuts.push(Cut { end: first, next: first, left: 0.0, right: 0.0, before: 0, after: 0 })
+    let x: f64 = 0.0
+    let spaces: u64 = 0
+    let seen: u64 = 0
+    let length: u64 = 0
+    let end = first
+    let mask: u64 = 0
+    let window: u64 = 0
+    let refresh: u64 = 0
+    let next: u64 = 0
+    for run in runs {
+        next += 1
+        if is_math_face(run.style.face) {
+            // A math frame is indivisible even if its private glyph
+            // encoding contains an ASCII space or a hyphen. Only the
+            // first run holds the frame's natural width and break.
+            if run.math != 0 {
+                let frame = formulas[run.math.to_u64() - 1]
+                if frame.continuation || run.spaces > spaces {
+                    cuts.push(Cut {
+                        end: run.lo, next: run.lo, left: x, right: frame.left,
+                        before: spaces, after: run.spaces, separate_space: run.separate_space,
+                    })
+                }
+                spaces = run.spaces
+                x = frame.right
+            }
+            continue
+        }
+        let gap = run.spaces > spaces
+        if gap {
+            let keep = run.lo < run.hi && no_break_before(glyphs[run.lo])
+            if keep { glued = true }
+            cuts.push(Cut {
+                end: run.lo, next: run.lo, left: x, right: run.x,
+                before: spaces, after: run.spaces, separate_space: run.separate_space, glued: keep,
+            })
+        } else if run.link != 0 && run.lo > first && run.lo < run.hi && glyphs[run.lo] == '[' &&
+                  citation_break(glyphs[run.lo-1]) {
+            cuts.push(Cut {
+                end: run.lo, next: run.lo, left: x, right: run.x,
+                before: spaces, after: spaces, dash: glyphs[run.lo-1] == '-',
+            })
+        }
+        spaces = run.spaces
+        x = run.x
+        let face = run.style.face
+        if form_face(face) {
+            // A superscript citation is one indivisible shaping item.
+            for i in run.lo..run.hi { x += semibold_advance(face, glyphs[i]) * run.style.size }
+            continue
+        }
+        if face >= 8 && face < 32 {
+            let lo = if next > 1 && !gap && runs[next-2].hi == run.lo && !is_math_face(runs[next-2].style.face) {
+                runs[next-2].lo
+            } else { run.lo }
+            let hi = if next < runs.len() && runs[next].lo == run.hi && !is_math_face(runs[next].style.face) {
+                runs[next].hi
+            } else { run.hi }
+            let after = if next < runs.len() { runs[next].spaces } else { spaces }
+            let result = external_face(families, face).breaks(run, glyphs, lo, hi, after, mut cuts, mut cache)
+            x = result.0
+            spaces = result.1
+            if result.2 { glued = true }
+            continue
+        }
+        let scale = run.style.size / 1000.0
+        let hyphen = advance(face, '-') * run.style.size
+        let previous: u32 = 0
+        for i in run.lo..run.hi {
+            let code = glyphs[i]
+            let m = metric(face, code)
+            let k = kern(previous, m).to_f64() * scale
+            let w = (m & 4095).to_f64() * scale
+            if code == ' ' || code == 160 {
+                let keep = code == 160 || (i + 1 < run.hi && no_break_before(glyphs[i+1]))
+                if keep { glued = true }
+                cuts.push(Cut {
+                    end: i, next: i + 1, left: x, right: x + w,
+                    before: spaces, after: spaces + 1,
+                    glued: keep,
+                    dash: i > run.lo && glyphs[i-1] == '-',
+                })
+                spaces += 1
+            } else if run.style.tune & NO_HYPHENS == 0 && alphabetic(code) {
+                if i >= end {
+                    seen = 0
+                    length = 0
+                    end = i
+                    // A change of fill or size does not split a word.
+                    // Stop at a real space, including an implicit gap
+                    // at the beginning of the following run.
+                    let limit = run.hi
+                    let q = next
+                    loop {
+                        while end < limit && alphabetic(glyphs[end]) {
+                            length += letters_in(glyphs[end])
+                            end += 1
+                        }
+                        if end < limit || q >= runs.len() || runs[q].lo != end ||
+                           runs[q].spaces != spaces || runs[q].style.tune & NO_HYPHENS != 0 ||
+                           is_math_face(runs[q].style.face) || form_face(runs[q].style.face) { break }
+                        limit = runs[q].hi
+                        q += 1
+                    }
+                    // A numeral joined to the end of a word makes it
+                    // ineligible for hyphenation, even in a superscript.
+                    let suffix = end == limit && q < runs.len() && runs[q].lo == end &&
+                                 runs[q].spaces == spaces && form_face(runs[q].style.face)
+                    let lo = if i == run.lo && next > 1 && !gap && runs[next-2].hi == i &&
+                                !is_math_face(runs[next-2].style.face) { runs[next-2].lo } else { run.lo }
+                    let skip = suffix || length < 4 || joined_word(glyphs, i, end, lo, limit)
+                    window = 0
+                    mask = if skip { 0 } else if length > 60 {
+                        window = i + 1
+                        refresh = 0
+                        0
+                    } else if run.style.lang == FRENCH_LANG { french_mask(glyphs[i..end], false) }
+                    else if length < 5 { 0 } else { word_hyphens(glyphs, i, end, mut cache) }
+                }
+                if mask != 0 || window != 0 {
+                    if window != 0 && seen >= refresh {
+                        mask = hyphen_window(glyphs, window - 1, i, end, run.style.lang == FRENCH_LANG, false)
+                        refresh = seen + 24
+                    }
+                    if mask & 1 != 0 {
+                        let dash = hyphen
+                        if i == run.lo && next > 1 {
+                            let prev = runs[next - 2].style
+                            dash = advance(prev.face, '-') * prev.size
+                        }
+                        cuts.push(Cut {
+                            end: i, next: i, left: x + dash, right: x + k,
+                            before: spaces, after: spaces, dash: true,
+                            penalty: hyphen_penalty(seen, length), long_word: window != 0,
+                        })
+                    }
+                    let step = letters_in(code)
+                    if step > 1 && (mask & 2 != 0 || (step == 3 && mask & 4 != 0)) {
+                        let split: u64 = if mask & 2 != 0 { 1 } else { 2 }
+                        let penalty = hyphen_penalty(seen + split, length)
+                        let cut = ligature_break(glyphs, i, run, split, x, spaces, penalty)
+                        cut.long_word = window != 0
+                        cuts.push(cut)
+                    }
+                    mask >>= step
+                    seen += step
+                }
+            } else if code == 151 {
+                // UAX #14 permits breaks on both sides of an em dash
+                // between words. Exclude the pair across each break.
+                if i > run.lo && (alphabetic(glyphs[i-1]) || digit(glyphs[i-1])) {
+                    cuts.push(Cut {
+                        end: i, next: i, left: x, right: x + k,
+                        before: spaces, after: spaces,
+                    })
+                }
+                if i + 1 < run.hi && (alphabetic(glyphs[i+1]) || digit(glyphs[i+1])) {
+                    let cross = kern(m, metric(face, glyphs[i+1])).to_f64() * scale
+                    cuts.push(Cut {
+                        end: i + 1, next: i + 1, left: x + k + w, right: x + k + w + cross,
+                        before: spaces, after: spaces, dash: true,
+                    })
+                }
+            } else if code == 150 && i + 1 == run.hi && next < runs.len() &&
+                      form_face(runs[next].style.face) {
+                cuts.push(Cut {
+                    end: i + 1, next: i + 1, left: x + k + w, right: x + k + w,
+                    before: spaces, after: spaces, dash: true,
+                })
+            } else if i + 1 < run.hi && (((code == '-' || code == '/') && alphabetic(glyphs[i+1])) ||
+                      (code == 150 && (digit(glyphs[i+1]) || alphabetic(glyphs[i+1]))) || (code == '+' && glyphs[i+1] == '+')) {
+                let cross = kern(m, metric(face, glyphs[i+1])).to_f64() * scale
+                cuts.push(Cut {
+                    end: i + 1, next: i + 1, left: x + k + w, right: x + k + w + cross,
+                    before: spaces, after: spaces, dash: code == '-' || code == 150,
+                })
+            }
+            x += k + w
+            previous = m
+        }
+    }
+    let last = runs[runs.len()-1].hi
+    cuts.push(Cut { end: last, next: last, left: x, right: x, before: spaces, after: spaces })
+    glued
+}
+
+// With mixed font sizes, the stretch and shrink budgets depend on
+// each space's original width. This includes a space between runs that
+// never appears as a glyph. The common uniform case needs no prefix.
+fn space_prefix(cuts: Vec<Cut>, runs: Vec<Run>, em: f64, mut sums: Vec<f64>) {
+    let mixed = false
+    for run in runs {
+        if run.style.size != em || run.separate_space || (run.style.face >= 8 && run.style.face < 32) { mixed = true; break }
+    }
+    if !mixed { return }
+    sums.reserve(cuts[cuts.len() - 1].before + 1)
+    let total = 0.0
+    sums.push(total)
+    for cut in cuts {
+        if cut.after <= cut.before { continue }
+        let width = (cut.right - cut.left).max(0.0) / (cut.after - cut.before).to_f64()
+        for _ in cut.before..cut.after {
+            total += width
+            sums.push(total)
+        }
+    }
+}
+
+// Minimize the sum of squared line demerits (Knuth-Plass). The default
+// Typst limits allow spaces to shrink by 1/3 and stretch by 1/2. A third
+// stretch regime distributes any excess relative to half an em.
+fn choose_breaks(mut cuts: Vec<Cut>, width: f64, em: f64, sums: Vec<f64>,
+                 justify: bool, limits: BreakOptions) {
+    let active: u64 = 0
+    let least: u64 = 0
+    let min_ratio = if justify { -limits.shrink } else { 0.0 }
+    let max_ratio = limits.stretch
+    for i in 1..cuts.len() {
+        // Track a lower bound for the preceding lines. The minimum
+        // changes only when a new winner is appended or the old winner
+        // no longer fits. No separate priority queue is needed.
+        let minimum = cuts[i-1].total
+        if least < active {
+            least = i-1
+            for j in active..i - 1 {
+                let value = cuts[j].total
+                if value < minimum { minimum = value; least = j }
+            }
+        } else if minimum <= cuts[least].total { least = i-1 }
+        else { minimum = cuts[least].total }
+        let to = cuts[i]
+        let final_line = i + 1 == cuts.len()
+        let best = 1.0e100
+        let index = i - 1
+        let ambiguous = false
+        let rival: u8 = 0
+        for j in active..i {
+            let from = cuts[j]
+            // Always check the width, even when from.total is already
+            // expensive. This retires overfull starts immediately and
+            // lets the stretch bound below stop the scan earlier.
+            let n = (to.before.to_i64() - from.after.to_i64()).to_f64()
+            let space = if sums.is_empty() { em * 0.25 * n }
+                        else { sums[to.before] - sums[from.after] }
+            let delta = width - (to.left - from.right)
+            let badness: f64 = 0.0
+            if delta < min_ratio * space - 0.000001 {
+                if j == active { active += 1 }
+                badness = 1.0e6
+            } else if !final_line || delta < -0.000001 {
+                let ratio: f64 = 0.0
+                if delta > space * max_ratio {
+                    let excess = (delta - space * max_ratio) / (n.max(1.0) * em * 0.5)
+                    ratio = if excess > 9.0 { 10.0 } else { 1.0 + excess }
+                } else if delta < -0.000001 {
+                    ratio = delta / (min_ratio * space)
+                } else if delta > 0.000001 {
+                    ratio = delta / (max_ratio * space)
+                }
+                badness = 100.0 * ratio * ratio * ratio
+            }
+            let cost = 1.0 + badness + to.penalty * limits.hyphen
+            // From the first underfull line, moving the start to the
+            // right only increases stretch per remaining space. Omit
+            // non-negative consecutive-dash and runt penalties here.
+            if delta > 0.0 && minimum + cost * cost > best * 1.000000001 && !to.long_word { break }
+            if to.dash && from.dash { cost += 135.0 * limits.hyphen }
+            if final_line && j == i - 1 { cost += limits.runt }
+            let total = from.total + cost * cost
+            // In long words, repeated syllables can give multiple
+            // layouts indistinguishable costs. Prefix subtraction can
+            // then reverse the choice compared with line-local shaping.
+            if to.long_word {
+                if n == 0.0 && (total - best).abs() <= 1.0e-9 * best { ambiguous = true }
+                else if total < best { ambiguous = false }
+            }
+            if total <= best {
+                rival = if best - total <= 1.0e-9 * best { rival_cut(rival, i - index) } else { 0u8 }
+                best = total
+                index = j
+            } else if total - best <= 1.0e-9 * best { rival = rival_cut(rival, i - j) }
+        }
+        cuts[i].rival = rival
+        cuts[i].ambiguous = ambiguous
+        cuts[i].total = best
+        cuts[i].prev = index
+    }
+}
+
+// Simple paragraphs use the last fitting opportunity, even
+// when automatic hyphenation is enabled. A single overfull
+// fragment must still make forward progress.
+fn first_fit(mut cuts: Vec<Cut>, width: f64) {
+    let first: u64 = 0
+    let limit = width + 0.000001
+    for i in 1..cuts.len() {
+        if i > first + 1 && cuts[i].left - cuts[first].right > limit { first = i - 1 }
+        cuts[i].prev = first
+        if cuts[i].left - cuts[first].right > limit { first = i }
+    }
+}
+
+fn hang(code: u8) -> f64 {
+    match code {
+        '.' | ',' => 0.8,
+        ':' | ';' => 0.3,
+        '-' | 173 => 0.55,
+        150 | 151 => 0.2,
+        _ => 0.0,
+    }
+}
+
+// Reuse a line plan inside this render only. The old glyph range is
+// immutable, so comparison is exact and requires neither a hash nor a copy.
+// Spacing before the paragraph and pagination still depend on context.
+// Consecutive ASCII spaces inside an evaluated string are all retained
+// when the words share a line. A break trims the whole group. Collapse
+// only their break opportunities, after recording the per-space widths.
+fn group_space_cuts(mut cuts: Vec<Cut>, glyphs: [u8]) {
+    let n: u64 = 0
+    let previous = false
+    for i in 0..cuts.len() {
+        let cut = cuts[i]
+        let space = cut.next == cut.end + 1 && cut.after > cut.before && glyphs[cut.end] == ' '
+        if previous && space && cuts[n-1].next == cut.end {
+            cuts[n-1].next = cut.next
+            cuts[n-1].right = cut.right
+            cuts[n-1].after = cut.after
+            cuts[n-1].glued = cut.glued
+            continue
+        }
+        if i != n { cuts[n] = cut }
+        previous = space
+        n += 1
+    }
+    cuts.truncate(n)
+}
+
+@derive(Copy)
+struct LastParagraph {
+    indent: f64 = 0.0
+    lo: u64 = 0
+    len: u64 = 0
+    width: f64 = 0.0
+    em: f64 = 0.0
+    first: u64 = 0
+    end: u64 = 0
+}
+
+fn Document.repeat_paragraph(mut doc: Document, run: Run) -> bool {
+    let plan = doc.plan
+    if plan.len != run.hi - run.lo || plan.width != doc.width() ||
+       plan.indent != run.x || plan.em != doc.cfg.em() || plan.end <= plan.first { return false }
+    let style = doc.runs[doc.lines[plan.first].first].style
+    if style.face != run.style.face || style.size != run.style.size || style.tune != run.style.tune { return false }
+    let old = doc.glyphs.view_range(plan.lo, plan.lo + plan.len)
+    if std.bytes.cmp(old, doc.glyphs.view_range(run.lo, run.hi)) != .Equal { return false }
+    let delta = run.lo - plan.lo
+    doc.runs.truncate(doc.row.first)
+    for i in plan.first..plan.end {
+        let line = doc.lines[i]
+        let piece = doc.runs[line.first]
+        piece.style.fill = run.style.fill
+        piece.lo += delta
+        piece.hi += delta
+        doc.runs.push(piece)
+        doc.row.ascent = line.ascent
+        doc.row.x = line.width
+        doc.end_line(doc.runs.len(), false)
+    }
+    true
+}
+
+fn Document.balance(mut doc: Document) {
+    // A list marker belongs to the first output row but sits outside
+    // the paragraph. Keep it out of the break search and space budgets.
+    let original = doc.row.first
+    let line_start = doc.lines.len()
+    let item = doc.list != 0 && doc.list != '/'
+    let first = original + (if item && doc.start == line_start { 1 } else { 0 })
+    if first >= doc.runs.len() { doc.end_line(doc.runs.len(), false); return }
+    let hanging = if doc.heading == 0 && (doc.list == 0 || item) { doc.indent } else { 0.0 }
+    let limits = doc.cfg.costs
+    let single = doc.flow_depth == 0 && hanging == 0.0 && doc.cfg.justify && doc.cfg.breaks != .Simple && !limits.custom &&
+                 !doc.row.math && doc.heading == 0 && doc.runs.len() == first + 1 && doc.cfg.align == 0
+    let initial = doc.runs[first]
+    if single && doc.repeat_paragraph(initial) { return }
+    let fragments = std.mem.replace(mut doc.break_runs, Vec.new<Run>())
+    fragments.reserve(doc.runs.len() - first)
+    for i in first..doc.runs.len() {
+        let run = doc.runs[i]
+        // An external PDF run can start with a retained space.
+        // Count it only as a gap between styles until we know where
+        // the line breaks. A fitting paragraph bypasses this step.
+        if run.separate_space && run.style.face >= 8 && run.style.face < 32 &&
+           run.lo < run.hi && doc.glyphs.byte(run.lo) == ' ' {
+            run.lo += 1
+            run.x += doc.space_width(run.style)
+        }
+        // Automatic hyphenation follows justification independently
+        // of the line breaking algorithm.
+        if !doc.cfg.justify && !run.style.hyphenating() { run.style.tune |= NO_HYPHENS }
+        fragments.push(run)
+    }
+    doc.runs.truncate(first)
+    let length = doc.glyphs.len() - fragments[0].lo
+    let cuts = std.mem.replace(mut doc.break_cuts, Vec.new<Cut>())
+    cuts.reserve(length / 3 + 2)
+    let glued = opportunities(fragments, doc.glyphs, doc.formulas, doc.families, mut cuts, mut doc.hyphens)
+    // Treat the first line as having a negative hanging indent.
+    // The same break search then sees a full first line and a reduced
+    // measure for every continuation. Keep the original run positions.
+    cuts[0].right = hanging
+    let width = doc.width() - hanging
+    let em = if doc.heading == 0 { doc.cfg.em() } else { initial.style.size }
+    let sums = std.mem.replace(mut doc.break_sums, Vec.new<f64>())
+    space_prefix(cuts, fragments, em, mut sums)
+    if doc.row.repeated_spaces { group_space_cuts(mut cuts, doc.glyphs) }
+    if glued {
+        // A space before closing punctuation still expands and shrinks.
+        // Exclude the cut only after recording its full space budget.
+        let n: u64 = 0
+        for i in 0..cuts.len() {
+            if cuts[i].glued {
+                // A regular space following U+00A0 can trim both at a
+                // break, including across style and annotation boundaries.
+                // A sequence of no-break spaces alone stays indivisible.
+                let gap = cuts[i]
+                if gap.end < gap.next && doc.glyphs.byte(gap.end) == 160 && i+1 < cuts.len() {
+                    let next = cuts[i+1]
+                    if next.end == gap.next && next.after > next.before &&
+                       (next.end == next.next || doc.glyphs.byte(next.end) == ' ') {
+                        doc.ambiguous_break = true
+                    }
+                }
+                continue
+            }
+            if n != i { cuts[n] = cuts[i] }
+            n += 1
+        }
+        cuts.truncate(n)
+    }
+    // Explicit full-width blocks expand a list to its available measure.
+    // Shrink-to-fit blocks still need the widest item's natural width.
+    let fit_body = item && doc.flow_depth != 0 && !doc.full_flow
+    if fit_body { width = doc.fit_list_body(mut cuts, width, em, sums, fragments) }
+    if doc.cfg.collect_lines && doc.cfg.breaks != .Simple {
+        choose_breaks(mut cuts, width, em, sums, doc.cfg.justify, limits)
+        doc.resolve_ties(mut cuts, width, em, fragments)
+    }
+    else { first_fit(mut cuts, width) }
+
+    // The search has finished. Reverse its winning links in place so
+    // lines can be emitted in source order without a separate index list.
+    // Measure auto-sized blocks along this same path, before stretching.
+    let fit = !fit_body && (doc.heading != 0 || doc.fit_width || (doc.flow_depth != 0 && !doc.full_flow))
+    let widest: f64 = 0.0
+    let cur = cuts.len() - 1
+    let following: u64 = 0
+    while cur != 0 {
+        if cuts[cur].ambiguous { doc.ambiguous_break = true }
+        let previous = cuts[cur].prev
+        if fit { widest = widest.max(cuts[cur].left - cuts[previous].right) }
+        cuts[cur].prev = following
+        following = cur
+        cur = previous
+    }
+    if fit { width = width.min(widest) }
+    // Decoration indices normally stay fixed. A justified list link
+    // can move past split runs, but may not itself cross a line break.
+    let deco = doc.decorations.len()
+    while deco > 0 && doc.decorations[deco - 1].line == line_start { deco -= 1 }
+    doc.row = Row { first: original }
+    let part: u64 = 0
+    while following != 0 {
+        let previous = cur
+        let from = cuts[previous]
+        let to = cuts[following]
+        cur = following
+        following = to.prev
+        let spaces = (to.before - from.after).to_f64()
+        let natural = to.left - from.right
+        let last = if to.penalty > 0.0 { '-' } else { doc.glyphs.byte(to.end - 1) }
+        let extra = width - natural
+        let spacing: f64 = 0.0
+        let ratio: f64 = 0.0
+        let budget: f64 = 0.0
+        if spaces > 0.0 {
+            // Typst sums glyph advances in units of 1/127 pt. At the
+            // exact shrink limit a rounding difference in those sums
+            // can switch a line from feasible to overfull. Check only
+            // the chosen breaks, before punctuation overhang is added.
+            if extra < 0.0 && doc.cfg.justify && doc.cfg.breaks != .Simple && limits.shrink > 0.0 {
+                let shrink = if sums.is_empty() { em * spaces * 0.25 * limits.shrink }
+                             else { (sums[to.before] - sums[from.after]) * limits.shrink }
+                if (extra + shrink).abs() < 0.000001 && !doc.shrink_fits(fragments, part, from, to, width) {
+                    doc.ambiguous_break = true
+                }
+            }
+            let end = part
+            while end + 1 < fragments.len() && fragments[end].hi < to.end { end += 1 }
+            let style = fragments[end].style
+            // A trailing space in a different style is a distinct empty
+            // text item after trimming. It hides the preceding punctuation
+            // from the right-edge overhang rule.
+            if !to.separate_space && !is_math_face(style.face) && !form_face(style.face) &&
+               (!style.spaced() || !doc.lettering(style).no_overhang) {
+                let width = if style.face >= 8 && style.face < 32 {
+                    let face = external_face(doc.families, style.face)
+                    face.widths[last.to_u64()].to_f64() / face.units
+                } else { advance(style.face, last) }
+                extra += hang(last) * width * style.size
+            }
+            if (doc.cfg.justify && following != 0) || extra < 0.0 {
+                if sums.is_empty() { spacing = (extra / spaces).max(-em * 0.25 * limits.shrink) }
+                else {
+                    // Adjust each space in proportion to its original width.
+                    // Distribute any remaining excess equally.
+                    budget = sums[to.before] - sums[from.after]
+                    if budget > 0.0 { ratio = (extra / budget).min(limits.stretch).max(-limits.shrink) }
+                    spacing = (extra - budget * ratio).max(0.0) / spaces
+                }
+            }
+        }
+        while part < fragments.len() && fragments[part].lo < to.end {
+            let run = fragments[part]
+            if is_math_face(run.style.face) {
+                // Keep the placement of the glyphs within the frame.
+                // Justification moves the frame as a unit.
+                doc.row.math = true
+                if run.lo > from.next { doc.row.ascent = doc.row.ascent.max(run.gap_ascent) }
+                if run.math != 0 {
+                    doc.row.ascent = doc.row.ascent.max(doc.formulas[run.math.to_u64() - 1].ascent)
+                }
+                run.x += (run.spaces - from.after).to_f64() * spacing - from.right + hanging
+                if ratio != 0.0 { run.x += (sums[run.spaces] - sums[from.after]) * ratio }
+                doc.runs.push(run)
+                part += 1
+                continue
+            }
+            if run.lo <= from.next {
+                run.lo = from.next
+                if previous != 0 { run.x = hanging }
+            }
+            else {
+                // A space between two styles has its own metrics, even
+                // when represented in the PDF by the next text origin.
+                doc.row.ascent = doc.row.ascent.max(run.gap_ascent)
+                run.x += (run.spaces - from.after).to_f64() * spacing - from.right + hanging
+                if ratio != 0.0 { run.x += (sums[run.spaces] - sums[from.after]) * ratio }
+            }
+            run.hi = std.num.min(run.hi, to.end)
+            // One escaped glyph in a long paragraph should not force
+            // the exporter to inspect every byte of every line.
+            if run.escaped {
+                let bytes = doc.glyphs.view_of()
+                run.escaped = bytes.find_byte(run.lo, run.hi, 13) < run.hi ||
+                              bytes.find_byte3(run.lo, run.hi, '(', ')', '\\') < run.hi
+            }
+            if run.lo == from.next { run.first_glyph = from.suffix }
+            if run.hi == to.end { run.last_glyph = to.prefix }
+            run.word_spacing = if ratio == 0.0 { spacing } else { spacing + doc.space_width(run.style) * ratio }
+            // Restore the space reserved between external runs only
+            // when it is on this line. Its advance includes Tw.
+            if run.separate_space && run.style.face >= 8 && run.style.face < 32 &&
+               part > 0 && run.lo > from.next && fragments[part-1].hi + 1 == run.lo &&
+               doc.glyphs.byte(run.lo-1) == ' ' {
+                run.lo -= 1
+                run.x -= doc.space_width(run.style) + run.word_spacing
+            }
+            run.hyphen = run.hi == to.end && to.penalty != 0.0
+            if run.link != 0 && doc.links[run.link.to_u64() - 1].reflow {
+                let id = run.link.to_u64() - 1
+                if doc.links[id].breakable {
+                    if run.hi != fragments[part].hi { doc.links[id].fragments += 1 }
+                    if run.hyphen {
+                        doc.links[id].fragments += 1
+                        doc.links[id].hyphens += 1
+                    }
+                } else if run.lo != fragments[part].lo || run.hi != fragments[part].hi || run.hyphen {
+                    doc.split_link = true
+                }
+                while deco < doc.decorations.len() && doc.decorations[deco].run == first + part {
+                    doc.decorations[deco].line = doc.lines.len()
+                    doc.decorations[deco].run = doc.runs.len()
+                    deco += 1
+                }
+            }
+            doc.row.ascent = doc.row.ascent.max(doc.ascent(run.style))
+            doc.runs.push(run)
+            if fragments[part].hi > to.end { break }
+            part += 1
+        }
+        doc.row.x = hanging + natural + spaces * spacing + budget * ratio
+        // Retain a trimmed, separately styled space for the alignment
+        // pass too. The preceding punctuation cannot hang through it.
+        doc.row.trailing_gap = to.separate_space
+        doc.end_line(doc.runs.len(), false)
+        // Hanging punctuation and hyphens can paint outside the
+        // measured cell. Keep genuine overfull lines distinguishable.
+        if doc.fit_width || doc.flow_depth != 0 {
+            let i = doc.lines.len() - 1
+            if doc.lines[i].width <= hanging + natural + extra + 0.000001 {
+                doc.lines[i].width = doc.lines[i].width.min(hanging + width)
+            }
+        }
+    }
+    // Reuse small paragraph buffers only. A single exceptionally long
+    // paragraph should not pin its full workspace for later pages.
+    if fragments.cap() <= 256 { fragments.clear(); doc.break_runs = move fragments }
+    if cuts.cap() <= 2048 { cuts.clear(); doc.break_cuts = move cuts }
+    if sums.cap() <= 2048 { sums.clear(); doc.break_sums = move sums }
+    if single {
+        doc.plan = LastParagraph {
+            lo: initial.lo, len: initial.hi - initial.lo, width, em, indent: initial.x,
+            first: line_start, end: doc.lines.len(),
+        }
+    }
+}

@@ -1,0 +1,238 @@
+namespace typrst
+
+// Dotted assignments and table headers can both create a parent table.
+// Only an implicit parent created by [a.b] can later be declared as [a].
+// Indexed tables let a parent keep its children when declared later.
+enum TomlOrigin { Header, Implicit, Dotted }
+
+struct TomlTable {
+    origin: TomlOrigin
+    depth: u64 = 0
+    parent: u64 = 0
+    slot: u64 = 0
+    children: Vec<u64>
+    fields: Vec<Arg>
+}
+
+fn toml_child(mut tables: Vec<TomlTable>, parent: u64, move key: str, origin: TomlOrigin,
+              mut count: u64, at: u64) -> u64 fails { Unsupported } {
+    let fields = tables[parent].fields.len()
+    if lookup(tables[parent].fields, key) is .Some(_) {
+        let found: u64 = 0
+        for i in tables[parent].children {
+            if tables[parent].fields[tables[i].slot].key == key { found = i; break }
+        }
+        if found == 0 ||
+           (origin is .Header && !(tables[found].origin is .Implicit)) ||
+           (origin is .Dotted && !(tables[found].origin is .Dotted)) {
+            fail Unsupported { at, reason: "conflicting TOML table" }
+        }
+        if origin is .Header {
+            tables[found].origin = .Header
+            // Typst places an implicit table at its explicit declaration.
+            // Move only that slot and preserve the order of its siblings.
+            let old = tables[found].slot
+            if old + 1 < fields {
+                let entry = try { tables[parent].fields.remove(old)? } catch {
+                    std.NotFound { .. } => fail Unsupported { at, reason: "missing TOML table" }
+                }
+                tables[parent].fields.push(move entry)
+                for i in 0..tables[parent].children.len() {
+                    let child = tables[parent].children[i]
+                    if tables[child].slot > old { tables[child].slot -= 1 }
+                }
+                tables[found].slot = fields - 1
+            }
+        }
+        return found
+    }
+    let depth = tables[parent].depth + 1
+    if fields >= 256 || depth > 32 || count >= 65536 {
+        fail Unsupported { at, reason: "TOML table limit" }
+    }
+    count += 1
+    let node = tables.len()
+    tables[parent].children.push(node)
+    tables[parent].fields.push(Arg { key: move key, val: .None })
+    tables.push(TomlTable { origin: origin.clone(), depth, parent, slot: fields, children: Vec.new(), fields: Vec.new() })
+    node
+}
+
+fn toml_data(text: [u8], at: u64) -> Value fails { Unsupported } {
+    let c = Cursor { src: text }
+    let tables = Vec.new<TomlTable>()
+    tables.push(TomlTable { origin: .Header, children: Vec.new(), fields: Vec.new() })
+    let section: u64 = 0
+    let count: u64 = 0
+    loop {
+        c.toml_space(at)?
+        if c.pos == text.len() { break }
+        let header = c.take('[')
+        section = c.toml_entry(mut tables, section, header, mut count, at)?
+        c.skip()
+        if c.pos < text.len() && c.peek() != '#' && c.peek() != '\r' && c.peek() != '\n' {
+            fail Unsupported { at, reason: "unexpected TOML suffix" }
+        }
+    }
+    finish_toml(move tables)
+}
+
+fn Cursor.toml_entry(mut c: Cursor, mut tables: Vec<TomlTable>, section: u64, header: bool,
+                     mut count: u64, at: u64) -> u64 fails { Unsupported } {
+    let parent: u64 = if header { 0 } else { section }
+    loop {
+        c.skip()
+        let key = c.toml_key(at)?
+        c.skip()
+        if c.take('.') {
+            let origin: TomlOrigin = if header { .Implicit } else { .Dotted }
+            parent = toml_child(mut tables, parent, move key, origin, mut count, at)?
+            continue
+        }
+        if header {
+            c.require(']')?
+            return toml_child(mut tables, parent, move key, .Header, mut count, at)?
+        } else {
+            c.require('=')?
+            c.skip()
+            if tables[parent].fields.len() >= 256 || lookup(tables[parent].fields, key) is .Some(_) {
+                fail Unsupported { at, reason: "unsupported or duplicate TOML field" }
+            }
+            let val = c.toml_value(mut count, tables[parent].depth, at)?
+            tables[parent].fields.push(Arg { key: move key, val: move val })
+        }
+        return section
+    }
+}
+
+// Inline tables share the dotted-key rules of an ordinary table, but are
+// sealed once closed. A later assignment cannot extend them. Only spaces
+// and tabs separate entries and a trailing comma is invalid in TOML 1.0.
+fn Cursor.inline_table(mut c: Cursor, mut count: u64, depth: u64, at: u64) -> Value fails { Unsupported } {
+    c.skip()
+    if c.take('}') { return .EmptyDict }
+    let tables = Vec.new<TomlTable>()
+    tables.push(TomlTable { origin: .Header, depth, children: Vec.new(), fields: Vec.new() })
+    loop {
+        let _ = c.toml_entry(mut tables, 0, false, mut count, at)?
+        c.skip()
+        if c.take('}') { break }
+        c.require(',')?
+    }
+    finish_toml(move tables)
+}
+
+fn finish_toml(move tables: Vec<TomlTable>) -> Value {
+    // Parents precede children, so reassemble each table exactly once.
+    let i = tables.len()
+    loop {
+        i -= 1
+        let fields = std.mem.replace(mut tables[i].fields, Vec.new<Arg>())
+        let value: Value = if fields.is_empty() { .EmptyDict } else { .Tuple(move fields) }
+        if i == 0 { return move value }
+        let parent = tables[i].parent
+        let slot = tables[i].slot
+        tables[parent].fields[slot].val = move value
+    }
+}
+
+fn Cursor.toml_space(mut c: Cursor, at: u64) fails { Unsupported } {
+    loop {
+        c.skip()
+        if c.take('#') {
+            while c.pos < c.src.len() && c.peek() != '\r' && c.peek() != '\n' {
+                if (c.peek() < 32 && c.peek() != '\t') || c.peek() == 127 {
+                    fail Unsupported { at, reason: "control character in TOML comment" }
+                }
+                c.pos += 1
+            }
+        }
+        if c.take('\r') { c.require('\n')? }
+        else if !c.take('\n') { break }
+    }
+}
+
+fn Cursor.toml_key(mut c: Cursor, at: u64) -> str fails { Unsupported } {
+    if c.peek() == '"' || c.peek() == '\'' {
+        let key = c.toml_string(at)?
+        if key.is_empty() || key.len() > 4096 { fail Unsupported { at, reason: "unsupported TOML key" } }
+        return move key
+    }
+    let first = c.pos
+    while letter(c.peek()) || digit(c.peek()) || c.peek() == '-' || c.peek() == '_' { c.pos += 1 }
+    let key = c.string_from(first)?
+    if key.is_empty() || key.len() > 4096 {
+        fail Unsupported { at, reason: "unsupported TOML key" }
+    }
+    key
+}
+
+fn Cursor.toml_string(mut c: Cursor, at: u64) -> str fails { Unsupported } {
+    let quote = c.peek()
+    c.pos += 1
+    let start = c.pos
+    let escaped = false
+    while c.pos < c.src.len() && c.peek() != quote {
+        if c.peek() < 32 || c.peek() == 127 { fail Unsupported { at, reason: "control in TOML string" } }
+        if quote == '"' && c.take('\\') {
+            // The common escapes shared with JSON have identical meanings.
+            match c.peek() {
+                '"' | '\\' | 'b' | 't' | 'n' | 'f' | 'r' => escaped = true,
+                _ => fail Unsupported { at, reason: "unsupported TOML escape" },
+            }
+        }
+        c.pos += 1
+    }
+    if c.pos == c.src.len() { fail Unsupported { at, reason: "unterminated TOML string" } }
+    if escaped {
+        c.pos = start - 1
+        return try { std.json.get_str(c.src, mut c.pos)? } catch {
+            std.json.Bad { .. } => fail Unsupported { at, reason: "invalid TOML escape" }
+        }
+    }
+    let text = c.string_from(start)?
+    c.pos += 1
+    text
+}
+
+fn Cursor.toml_value(mut c: Cursor, mut count: u64, depth: u64, at: u64) -> Value fails { Unsupported } {
+    count += 1
+    if count > 65536 || depth > 32 { fail Unsupported { at, reason: "TOML value limit" } }
+    if c.take('{') {
+        if depth >= 32 { fail Unsupported { at, reason: "TOML table limit" } }
+        return c.inline_table(mut count, depth + 1, at)?
+    }
+    if c.take('[') {
+        let items = Vec.new<Arg>()
+        c.toml_space(at)?
+        while !c.take(']') {
+            let val = c.toml_value(mut count, depth + 1, at)?
+            items.push(Arg { key: "", val })
+            c.toml_space(at)?
+            if c.take(']') { break }
+            c.require(',')?
+            c.toml_space(at)?
+        }
+        return .Tuple(items)
+    }
+    if c.peek() == '"' || c.peek() == '\'' { return .Text(c.toml_string(at)?) }
+    if c.keyword("true")? { return .Bool(true) }
+    if c.keyword("false")? { return .Bool(false) }
+    let negative = c.take('-')
+    if !negative { let _ = c.take('+') }
+    if !digit(c.peek()) { fail Unsupported { at, reason: "unsupported TOML value" } }
+    if c.peek() == '0' && c.pos + 1 < c.src.len() && digit(c.src[c.pos + 1]) {
+        fail Unsupported { at, reason: "leading zero in TOML number" }
+    }
+    let start = c.pos
+    while digit(c.peek()) { c.pos += 1 }
+    let real = c.take('.')
+    if real {
+        if !digit(c.peek()) { fail Unsupported { at, reason: "invalid TOML number" } }
+        while digit(c.peek()) { c.pos += 1 }
+    }
+    let n = try { std.num.parse_f64_bytes(c.src[start..c.pos])? } catch {
+        std.Malformed { .. } => fail Unsupported { at, reason: "invalid TOML number" }
+    }
+    numeric_value(if negative { -n } else { n }, real, at)?
+}

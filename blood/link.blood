@@ -1,0 +1,564 @@
+namespace typrst
+
+@derive(Copy)
+enum PageLabel { Spaced, Omitted, Bare(bool) }
+
+// The glyph buffer is append-only even when a word moves to another
+// line. Store ranges in that buffer so links survive line and page breaks
+// without a pointer or destination string on every text run.
+struct Hyperlink {
+    begin: u64
+    end: u64
+    leading: f64
+    leading_em: f64
+    uri: str
+    target: u64 = 0
+    width: f64 = 0.0
+    marker_size: f64 = 0.0
+    whole_line: bool = false
+    page_label: PageLabel = .Spaced
+    reflow: bool = false
+    breakable: bool = false
+    fragments: u32 = 1
+    hyphens: u32 = 0
+    action: u32 = 0
+}
+
+fn url_byte(c: u8) -> bool {
+    if letter(c) || digit(c) { return true }
+    match c {
+        '!' | '#' | '$' | '%' | '&' | '*' | '+' | ',' | '-' | '.' | '/' | ':' |
+        ';' | '=' | '?' | '@' | '_' | '~' | '\'' => true,
+        _ => false,
+    }
+}
+
+// Called only at a colon, after scanning an ordinary text fragment.
+fn Cursor.web_prefix(c: Cursor, at: u64) -> u64 {
+    if c.pos + 2 >= c.src.len() || c.src[c.pos+1] != '/' || c.src[c.pos+2] != '/' { return c.pos }
+    if c.pos >= at + 5 && std.bytes.cmp(c.src[c.pos-5..c.pos], "https") == .Equal { return c.pos - 5 }
+    if c.pos >= at + 4 && std.bytes.cmp(c.src[c.pos-4..c.pos], "http") == .Equal { return c.pos - 4 }
+    c.pos
+}
+
+fn Cursor.web_link(mut c: Cursor, mut doc: Document, mut ctx: Context, style: Style, begin: u64)
+    fails { Unsupported } {
+    let stack: u64 = 0
+    let bracket: u64 = 0
+    while c.pos < c.src.len() {
+        let ch = c.peek()
+        if ch == '[' || ch == '(' {
+            if stack >> 61 != 0 { fail Unsupported { at: begin, reason: "deep URL nesting" } }
+            bracket = if ch == '[' { 1 } else { 2 }
+            stack = (stack << 2) | bracket
+        } else if ch == ']' || ch == ')' {
+            bracket = if ch == ']' { 1 } else { 2 }
+            if stack & 3 != bracket { break }
+            stack >>= 2
+        } else if !url_byte(ch) { break }
+        c.pos += 1
+    }
+    if stack != 0 { fail Unsupported { at: begin, reason: "unbalanced link" } }
+    while c.pos > begin {
+        match c.src[c.pos-1] {
+            '!' | ',' | '.' | ':' | ';' | '?' | '\'' => c.pos -= 1,
+            _ => break,
+        }
+    }
+    let dst = c.string_from(begin)?
+    c.url_text(mut doc, mut ctx, move dst, style, begin, true)?
+}
+
+fn Document.check_link(doc: Document, uri: str, at: u64, scanned: bool) fails { Unsupported } {
+    if doc.linking || doc.in_cell && !doc.table_links || uri.len() > 8000 ||
+       !(uri.starts_with("https://") || uri.starts_with("http://") ||
+         uri.starts_with("mailto:") || uri.starts_with("tel:")) {
+        fail Unsupported { at, reason: "link target or layout" }
+    }
+    if scanned { return }
+    let bytes: [u8] = uri
+    let phone = uri.starts_with("tel:")
+    for ch in bytes {
+        if phone && ch == ' ' { continue }
+        if !url_byte(ch) && ch != '(' && ch != ')' && ch != '[' && ch != ']' {
+            fail Unsupported { at, reason: "URL encoding" }
+        }
+    }
+}
+
+fn Document.mark_link(mut doc: Document, start: u64, move uri: str, width: f64) {
+    if start != doc.glyphs.len() {
+        // Keep the index on each shaped fragment. A later wrap that
+        // splits a run copies the index along with its style.
+        let i = doc.runs.len()
+        let index = (doc.links.len() + 1).to_u32()
+        while i > 0 && doc.runs[i-1].lo >= start {
+            i -= 1
+            doc.runs[i].link = index
+        }
+        doc.links.push(Hyperlink {
+            begin: start, end: doc.glyphs.len(), leading: doc.cfg.leading, leading_em: doc.cfg.leading_em,
+            fragments: (doc.runs.len() - i).to_u32(), uri: move uri, width, reflow: doc.row.balance,
+        })
+    }
+    doc.row.separate = true
+}
+
+fn url_class(ch: u8) -> u8 {
+    if letter(ch) { return 1 }
+    if digit(ch) { return 2 }
+    if ch == '[' || ch == '(' { return 3 }
+    0
+}
+
+// Break after the scheme, then before a different character class
+// or between punctuation marks. Keep an opening bracket with the next
+// fragment. Typst splits long internal pieces at character boundaries,
+// but the last piece must still bind to any punctuation outside the link.
+fn Document.web_words(mut doc: Document, text: [u8], scheme: u64, style: Style, at: u64)
+    fails { Unsupported } {
+    // A slash preceding a digit binds to the number under Unicode
+    // line breaking. In this case there is no break after "://" and
+    // the remainder follows ordinary punctuation rules.
+    if scheme < text.len() && digit(text[scheme]) {
+        let start: u64 = 0
+        for i in scheme..text.len() {
+            let ch = text[i]
+            let last = text[i-1]
+            if ((last == '/' || last == '-') && (letter(ch) || ch == '#')) ||
+               ((last == '!' || last == '?') && (letter(ch) || digit(ch))) {
+                doc.word(text[start..i], style, at)?
+                doc.row.after_separator = true
+                start = i
+            }
+        }
+        doc.word(text[start..], style, at)?
+        return
+    }
+    doc.word(text[..scheme], style, at)?
+    let start = scheme
+    let prev: u8 = 0
+    for i in scheme..text.len() {
+        let next = url_class(text[i])
+        if i > scheme && prev != 3 && (if next == 0 { prev == 0 } else { next != prev }) {
+            if i - start < 16 {
+                doc.row.after_separator = true
+                doc.word(text[start..i], style, at)?
+            } else {
+                for j in start..i {
+                    doc.row.after_separator = true
+                    doc.word(text[j..j+1], style, at)?
+                }
+            }
+            start = i
+        }
+        prev = next
+    }
+    if start < text.len() {
+        doc.row.after_separator = true
+        doc.word(text[start..], style, at)?
+    }
+}
+
+// If the complete label and adjacent punctuation fit, shape them
+// without visiting internal break candidates. Require a real word
+// boundary so later markup cannot force a rollback into the link.
+fn Cursor.url_fits(c: Cursor, doc: Document, depth: u64, text: [u8], style: Style) -> bool {
+    let i = c.pos
+    while i < c.src.len() && (closing_punctuation(c.src[i]) || c.src[i] == ';') { i += 1 }
+    if i == c.src.len() {
+        if depth != 0 { return false }
+    } else if !horizontal(c.src[i]) && !newline(c.src[i]) { return false }
+    let room = (doc.width() - doc.row.x - doc.row.pending) / style.size
+    let length = text.len() + i - c.pos
+    // Conservative bounds, including positive kerning and ligatures,
+    // over all four bundled serif and monospaced variants.
+    if length.to_f64() * 1.15 <= room { return true }
+    if length.to_f64() * 0.67 > room { return false }
+    let wide: u64 = i - c.pos
+    for ch in text {
+        if (ch >= 'A' && ch <= 'Z') || ch == 'm' || ch == 'w' || ch == '%' || ch == '&' || ch == '@' {
+            wide += 1
+        }
+    }
+    length.to_f64() * 0.67 + wide.to_f64() * 0.48 <= room
+}
+
+// Link show rules apply to URL elements and explicit label links. Typst
+// generates other destinations (references, outlines, notes) separately.
+fn Document.link_style(doc: Document, base: Style, at: u64) -> (Style, bool) fails { Unsupported } {
+    let n = doc.cfg.show_rules.to_u64()
+    let style = base
+    let underline = false
+    if n > doc.show_rules.len() { fail Unsupported { at, reason: "link rule scope" } }
+    for rule in doc.show_rules[..n] {
+        if rule.selector != 64 { continue }
+        if doc.cfg.text_fill is .Some(_) || (underline && rule.underline) {
+            fail Unsupported { at, reason: "overlapping link transformations" }
+        }
+        if rule.fill is .Some(color) { style.fill = color }
+        if rule.underline { underline = true }
+    }
+    (style, underline)
+}
+
+// A compact external label can move with a justified list item. Its
+// underline and annotation are relative to the run, which must stay whole.
+fn Document.list_link(doc: Document, style: Style) -> bool {
+    doc.list == '-' && doc.cfg.justify && doc.row.balance && doc.linkable_text(style) &&
+    !doc.row.math && doc.row.frame == 0 && !doc.in_cell &&
+    ((style.face >= 8 && doc.row.external_breaks) ||
+     (style.face < 4 && !doc.row.external_breaks && doc.row.x == doc.indent && doc.row.pending == 0.0))
+}
+
+fn Document.underline_link(mut doc: Document, first: u64, line: u64, x: f64,
+                           base: Style, at: u64) fails { Unsupported } {
+    if doc.in_cell && !doc.table_links || doc.heading != 0 || (base.face >= 4 && base.face < 8) || base.hyphenating() ||
+       doc.row.math || doc.row.frame != 0 || ((doc.list != 0 || doc.row.balance) && !doc.list_link(base)) ||
+       doc.lines.len() != line || first >= doc.runs.len() || doc.runs[first].x != x ||
+       doc.cfg.decoration_rules.to_u64() > doc.decoration_rules.len() {
+        fail Unsupported { at, reason: "nested or wrapping underlined link" }
+    }
+    if base.face >= 8 { return doc.modern_underline(first, base, at)? }
+    let options = doc.decoration_style(Vec.new(), "underline", at)?
+    doc.decorate_span(options, first, base, at)?
+}
+
+// External links use the actual font's advance and cap height. A
+// custom pair on either side of a space can move the annotation edge.
+fn Document.linkable_text(doc: Document, style: Style) -> bool {
+    if style.face < 8 { return !style.spaced() || (doc.table_links && doc.medium_regular(style)) }
+    if !doc.external_text(style) { return false }
+    let face = external_face(doc.families, style.face)
+    face.modern && !face.space_pairs
+}
+
+fn Cursor.url_text(c: Cursor, mut doc: Document, mut ctx: Context, move uri: str,
+                   base: Style, at: u64, scanned: bool) fails { Unsupported } {
+    doc.check_link(uri, at, scanned)?
+    doc.single_inline_line(at)?
+    let (style, underline) = doc.link_style(base, at)?
+    let first = doc.runs.len()
+    let x = doc.row.x + doc.row.pending
+    let skip: u64 = if uri.starts_with("mailto:") { 7 } else if uri.starts_with("tel:") { 4 } else { 0 }
+    if skip == uri.len() { fail Unsupported { at, reason: "empty link label" } }
+    let text: [u8] = uri
+    let start = doc.glyphs.len()
+    if !doc.linkable_text(style) || style.hyphenating() {
+        fail Unsupported { at, reason: "complex URL text metrics" }
+    }
+    let lines = doc.lines.len()
+    doc.row.separate = true
+    if skip == 0 && style.face < 8 && !c.url_fits(doc, ctx.depth, text, style) {
+        doc.web_words(text, if uri.starts_with("https://") { 8 } else { 7 }, style, at)?
+        // Each new annotation repeats the complete URI.
+        if doc.lines.len() > lines { ctx.expand(uri.len() * (doc.lines.len() - lines), at)? }
+    } else {
+        doc.word(text[skip..], style, at)?
+        if lines != doc.lines.len() || doc.row.x > doc.width() {
+            fail Unsupported { at, reason: "wrapping an indivisible link label" }
+        }
+    }
+    let last = doc.runs[doc.runs.len()-1]
+    let width = if last.lo == start { doc.row.x - last.x } else { -1.0 }
+    if underline { doc.underline_link(first, lines, x, style, at)? }
+    doc.mark_link(start, move uri, width)
+}
+
+fn Cursor.link(c: Cursor, mut doc: Document, mut ctx: Context, args: Vec<Arg>, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if args.len() == 0 || args.len() > 2 || args[0].key != "" {
+        fail Unsupported { at, reason: "link options" }
+    }
+    if args.len() == 1 {
+        let .Text(uri) = args[0].val else { fail Unsupported { at, reason: "expected URL" } }
+        ctx.expand(uri.len(), at)?
+        c.url_text(mut doc, mut ctx, uri.clone(), style, at, false)?
+        return
+    }
+    if args[1].key != "" || !(args[1].val is .Content(_) | .Bound { .. } | .Text(_)) {
+        fail Unsupported { at, reason: "link body" }
+    }
+    if args[0].val is .Text(uri) {
+        doc.check_link(uri, at, false)?
+        c.link_body(mut doc, mut ctx, args[1].val.clone(), uri, 0, style, at)?
+        return
+    }
+    if doc.linking || doc.in_cell || doc.cfg.collect_lines || doc.cfg.text_fill is .Some(_) {
+        fail Unsupported { at, reason: "complex internal link" }
+    }
+    let idx = match args[0].val {
+        .Tuple(fields) => doc.refs.coordinate(fields, at)?,
+        .Label(key) if !key.is_empty() => doc.refs.target(key, at)?,
+        _ => fail Unsupported { at, reason: "link destination" },
+    }
+    if doc.refs.targets[idx].citation != 0 { fail Unsupported { at, reason: "link to a bibliography key" } }
+    c.link_body(mut doc, mut ctx, args[1].val.clone(), "", idx + 1, style, at)?
+}
+
+fn Cursor.link_body(c: Cursor, mut doc: Document, mut ctx: Context, move body: Value, uri: str, target: u64,
+                    base: Style, at: u64) needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let (style, underline) = doc.link_style(base, at)?
+    // A plain external link can be measured again after justification.
+    // Underlines, tables and internal destinations need stable fragments.
+    let wrap = target == 0 && !underline && (doc.list == 0 || doc.list_link(style)) && doc.heading == 0 &&
+               !doc.in_cell && doc.cfg.justify && doc.cfg.collect_lines &&
+               (!doc.has_text() || (doc.row.balance && doc.row.external_breaks)) &&
+               !doc.row.unwrapped && !doc.row.math && doc.row.frame == 0 &&
+               !doc.cfg.indented() && style.face >= 8 && doc.linkable_text(style)
+    if target == 0 && !wrap && !doc.list_link(style) { doc.single_inline_line(at)? }
+    let x = doc.row.x + doc.row.pending
+    let lines = doc.lines.len()
+    let start = doc.glyphs.len()
+    let first = doc.runs.len()
+    let paragraph = doc.start
+    let reflow = doc.list_link(style)
+    let heading = doc.heading
+    let list = doc.list
+    let gaps = doc.link_gaps.len()
+    let frames = doc.frames.len()
+    let images = doc.images.len()
+    doc.row.separate = !wrap || doc.has_text()
+    doc.linking = true
+    c.emit_scoped(mut doc, mut ctx, move body, style, at)?
+    doc.linking = false
+    if paragraph != doc.start || heading != doc.heading || list != doc.list ||
+       frames != doc.frames.len() || images != doc.images.len() {
+        fail Unsupported { at, reason: "block inside link" }
+    }
+    if start == doc.glyphs.len() && gaps != doc.link_gaps.len() {
+        fail Unsupported { at, reason: "whitespace-only link" }
+    }
+    if doc.runs.len() < first { fail Unsupported { at, reason: "changing link layout" } }
+    if wrap {
+        // The initial run owns all its interior spaces. A leading or
+        // trailing space would need a separate adjusted hit rectangle.
+        if !doc.row.balance || !doc.row.external_breaks || first + 1 != doc.runs.len() ||
+           doc.runs[first].lo != start || doc.row.pending != 0.0 ||
+           (gaps < doc.link_gaps.len() && doc.link_gaps[gaps].at == start) {
+            doc.single_inline_line(at)?
+            wrap = false
+        }
+    }
+    if reflow && !wrap {
+        // Interior spaces in one bundled run expand with justification.
+        // A later split is detected by Document.balance before export.
+        if !doc.row.balance || first + 1 != doc.runs.len() || doc.runs[first].lo != start ||
+           (gaps != doc.link_gaps.len() && (style.face >= 4 || underline || doc.link_gaps[gaps].at == start)) ||
+           doc.row.pending != 0.0 {
+            fail Unsupported { at, reason: "complex justified link" }
+        }
+        for code in doc.glyphs.view_range(start, doc.glyphs.len()) {
+            if style.face < 4 && !underline && code == ' ' { continue }
+            if !letter(code) && !digit(code) && code != '.' && code != '@' {
+                fail Unsupported { at, reason: "breakable justified link" }
+            }
+        }
+    }
+    for i in first..doc.runs.len() {
+        let r = doc.runs[i]
+        if !doc.linkable_text(r.style) || r.word_spacing != 0.0 || r.hyphen ||
+           ((r.style.face >= 8 || doc.cfg.collect_lines) && lines != doc.lines.len()) {
+            fail Unsupported { at, reason: "complex link contents" }
+        }
+    }
+    // The PDF has an annotation for each fragment. Charge the same
+    // expansion budget as any other repeated user-provided string.
+    ctx.expand(uri.len() * (doc.runs.len() - first + doc.link_gaps.len() - gaps), at)?
+    for i in lines..doc.lines.len() {
+        if doc.lines[i].first == doc.lines[i].end {
+            fail Unsupported { at, reason: "empty link fragment" }
+        }
+    }
+    if underline {
+        if doc.row.pending > 0.0 {
+            // A trailing space is discarded at the end of the document.
+            // Its decoration can otherwise extend beyond the last glyph.
+            let rest = c
+            rest.trivia()?
+            if ctx.depth != 0 || rest.pos != rest.src.len() {
+                fail Unsupported { at, reason: "trailing underlined link space" }
+            }
+        }
+        doc.underline_link(first, lines, x, style, at)?
+    }
+    if target != 0 { doc.mark_destination(start, target-1) }
+    else {
+        doc.mark_link(start, uri.clone(), 0.0)
+        if wrap && start < doc.glyphs.len() { doc.links[doc.links.len()-1].breakable = true }
+    }
+}
+
+fn Run.link_width(run: Run, glyphs: [u8]) -> f64 {
+    if run.style.face >= 4 { return (run.hi - run.lo).to_f64() * run.style.size * (1233.0 / 2048.0) }
+    let prev: u32 = 0
+    let units: i64 = 0
+    let extra: f64 = 0.0
+    for j in run.lo..run.hi {
+        if glyphs[j] == 32 || glyphs[j] == 160 { extra += run.word_spacing }
+        let m = metric(run.style.face, glyphs[j])
+        units += (m & 4095).to_i64() + kern(prev, m).to_i64()
+        prev = m
+    }
+    units.to_f64() * run.style.size / 1000.0 + extra
+}
+
+// Only spaces that survive line breaking are clickable. When adjacent
+// runs have different styles, the space belongs to the style in which
+// it was written. Keep this information off the hot path for ordinary text.
+@derive(Copy)
+struct LinkGap {
+    at: u64
+    index: u64
+    style: Style
+}
+
+fn same_style(a: Style, b: Style) -> bool {
+    a.face == b.face && a.size == b.size && a.fill == b.fill && a.tune == b.tune
+}
+
+fn Pdf.gap(mut p: Pdf, doc: Document, at: u64) -> Option<Style> {
+    while p.link_gap < doc.link_gaps.len() {
+        let g = doc.link_gaps[p.link_gap]
+        if g.at >= at {
+            if g.at == at && g.index == p.link { return .Some(g.style) }
+            break
+        }
+        p.link_gap += 1
+    }
+    .None
+}
+
+// Reuse a PDF action across fragments of a wrapped or styled link,
+// and across consecutive references to the same URI. Each fragment
+// retains its own annotation rectangle on the correct physical page.
+fn Pdf.uri_actions(mut p: Pdf, mut links: Vec<Hyperlink>, first: u64) -> u64 {
+    let next = first
+    for i in 0..links.len() {
+        if links[i].target != 0 { continue }
+        let id: u32 = 0
+        if i > 0 && links[i-1].action != 0 && links[i-1].uri == links[i].uri {
+            id = links[i-1].action
+        } else if links[i].fragments >= 3 ||
+                  (links[i].fragments == 2 && links[i].uri.len() > 24) ||
+                  (i+1 < links.len() && links[i+1].uri == links[i].uri) {
+            id = next.to_u32()
+            p.object(next)
+            p.out.push_str("<< /S /URI /URI (")
+            escape_literal(mut p.out, links[i].uri)
+            p.out.push_str(") >>")
+            p.close()
+            next += 1
+        }
+        links[i].action = id
+    }
+    next
+}
+
+fn Pdf.annotation(mut p: Pdf, doc: Document, link: Hyperlink, style: Style, x: f64, y: f64, w: f64) {
+    let padding = if link.leading < 0.0 { 0.325 * style.size } else { (link.leading + link.leading_em * style.size) * 0.5 }
+    p.object(p.next)
+    p.next += 1
+    p.out.push_str("<< /Type /Annot /Subtype /Link /Border [0 0 0] /Rect [")
+    pdf_point(mut p.out, x, y - padding, " ")
+    if link.target != 0 {
+        let dest = doc.refs.targets[link.target-1]
+        // A footnote marker encloses the unshifted text strut even
+        // when its superscript uses a synthetic baseline and scale.
+        let height = if link.marker_size > 0.0 { cap(style) } else { doc.ascent(style) }
+        pdf_point(mut p.out, x + w, y + height + padding, "] /Dest [")
+        ref_id(mut p.out, 5 + dest.page * 3)
+        p.out.push_str("/XYZ ")
+        pdf_point(mut p.out, dest.left, dest.height.max(3.0) - dest.top, " null] >>")
+    } else if link.action != 0 {
+        pdf_point(mut p.out, x + w, y + doc.ascent(style) + padding, "] /A ")
+        ref_id(mut p.out, link.action.to_u64())
+        p.out.push_str(">>")
+    } else {
+        pdf_point(mut p.out, x + w, y + doc.ascent(style) + padding, "] /A << /S /URI /URI (")
+        escape_literal(mut p.out, link.uri)
+        p.out.push_str(") >> >>")
+    }
+    p.close()
+}
+
+fn Pdf.links(mut p: Pdf, doc: Document, page: Page) {
+    p.link_lines(doc, page.first, page.end)
+    if page.notes != 0 {
+        let band = doc.notes.pages[page.notes-1]
+        let saved = p.link_gap
+        p.link_gap = band.gap
+        p.link_lines(doc, band.first, band.end)
+        p.link_gap = saved
+    }
+}
+
+fn Pdf.link_lines(mut p: Pdf, doc: Document, first: u64, end: u64) {
+    for i in first..end {
+        let line = doc.lines[i]
+        for j in line.first..line.end {
+            let run = doc.runs[j]
+            if run.link == 0 { continue }
+            // A table row has a common top and one baseline per cell line.
+            // Unpainted blocks keep their child baselines relative to
+            // the frame top even when there is no rectangle to draw.
+            let framed = line.frame != 0 || line.ascent == 0.0
+            let y = doc.paper.height - line.y - (if framed { run.dy } else { 0.0 })
+            p.link = run.link.to_u64() - 1
+            let link = doc.links[p.link]
+            if link.marker_size > 0.0 {
+                let anchor = run.style
+                anchor.size = link.marker_size
+                p.annotation(doc, link, anchor, doc.paper.left + run.x, y, link.width)
+                continue
+            }
+            if link.whole_line {
+                if run.lo == link.begin {
+                    p.annotation(doc, link, run.style, doc.column_left(i), y, link.width)
+                }
+                continue
+            }
+            let x = doc.paper.left + run.x
+            let w = if link.width > 0.0 && run.lo == link.begin && run.hi == link.end { link.width }
+                    else if run.style.face >= 8 && run.style.face < 32 {
+                        external_face(doc.families, run.style.face).run_width(doc.glyphs, run)
+                    } else { run.link_width(doc.glyphs) }
+            if j > line.first && (!framed || doc.runs[j-1].dy == run.dy) &&
+               p.gap(doc, run.lo) is .Some(space) {
+                let prev = doc.runs[j-1]
+                if prev.hi <= link.begin || !same_style(space, prev.style) {
+                    let gap = doc.space_width(space)
+                    if same_style(space, run.style) { x -= gap; w += gap }
+                    else { p.annotation(doc, link, space, x - gap, y, gap) }
+                }
+            }
+            if j + 1 < line.end && (!framed || doc.runs[j+1].dy == run.dy) &&
+               p.gap(doc, run.hi) is .Some(space) {
+                let gap = doc.space_width(space)
+                if same_style(space, run.style) { w += gap }
+                else if run.hi == link.end {
+                    p.annotation(doc, link, run.style, x, y, w)
+                    p.annotation(doc, link, space, x + w, y, gap)
+                    continue
+                }
+            }
+            p.annotation(doc, link, run.style, x, y, w)
+            if run.hyphen && link.breakable {
+                // Typst places a generated hyphen in a separate text
+                // item and gives it an adjacent link annotation.
+                let face = external_face(doc.families, run.style.face)
+                p.annotation(doc, link, run.style, x + w, y,
+                             face.widths[45].to_f64() * run.style.size / face.units)
+            }
+        }
+        if line.split_entry {
+            // Typst also annotates the empty first fragment of a
+            // split outline block. Its rectangle has zero height.
+            let next = doc.lines[i + 1]
+            let id = doc.runs[next.first].link
+            let link = doc.links[id.to_u64() - 1]
+            let apply_y = doc.paper.height - line.y - line.depth - next.gap
+            p.annotation(doc, link, Style { size: 0.0 }, doc.column_left(i), apply_y, link.width)
+        }
+    }
+}

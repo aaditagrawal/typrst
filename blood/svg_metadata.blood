@@ -1,0 +1,155 @@
+namespace typrst
+
+// Validate the small RDF and editor metadata vocabulary used by static
+// Inkscape exports. Never skip unknown XML, even inside a non-painting tag:
+// the standalone preview preserves the complete original SVG.
+const SVG_RDF: u64 = 7u64 << 41
+const SVG_EDITOR: u64 = 3u64 << 44
+const SVG_XHTML: u64 = 1u64 << 48
+const SVG_INFO: u64 = SVG_RDF | SVG_EDITOR | SVG_XHTML
+
+fn svg_view_attr(key: str) -> u64 fails { BadImage } {
+    match key {
+        "pagecolor" => 1, "bordercolor" => 2, "borderopacity" => 3,
+        "inkscape:showpageshadow" => 4, "inkscape:pageopacity" => 5,
+        "inkscape:pagecheckerboard" => 6, "inkscape:deskcolor" => 7,
+        "showgrid" => 8, "inkscape:zoom" => 9, "inkscape:cx" => 10,
+        "inkscape:cy" => 11, "inkscape:window-width" => 12,
+        "inkscape:window-height" => 13, "inkscape:window-x" => 14,
+        "inkscape:window-y" => 15, "inkscape:window-maximized" => 16,
+        "inkscape:current-layer" => 17, _ => fail BadImage {},
+    }
+}
+
+// The tag name is already consumed. Return self-closing status and any ID.
+fn Cursor.svg_aux(mut c: Cursor, tag: str) -> (bool, u64, u64) fails { BadImage } {
+    let mask: u64 = 0
+    let lo: u64 = 0
+    let hi: u64 = 0
+    loop {
+        let mark = c.pos
+        c.svg_ws()
+        if c.take('>') { return (false, lo, hi) }
+        if c.svg_take(b"/>") { return (true, lo, hi) }
+        if mark == c.pos { fail BadImage {} }
+        let (key, start) = c.svg_attribute()?
+        let value = c.src[start..c.pos]
+        let bit: u64 = match key {
+            "id" if !value.is_empty() => { lo = start; hi = c.pos; 0 },
+            "rdf:about" if tag == "cc:Work" && value.is_empty() => 1,
+            "rdf:resource" if tag == "dc:type" &&
+                std.bytes.eq(value, b"http://purl.org/dc/dcmitype/StillImage") => 1,
+            "clipPathUnits" if tag == "clipPath" && std.bytes.eq(value, b"userSpaceOnUse") => 1,
+            _ if tag == "sodipodi:namedview" => svg_view_attr(key)?,
+            _ => fail BadImage {},
+        }
+        let flag = 1u64 << bit
+        if mask & flag != 0 { fail BadImage {} }
+        mask |= flag
+        c.pos += 1
+    }
+}
+
+fn Cursor.svg_close(mut c: Cursor, tag: str) fails { BadImage } {
+    if !c.svg_take(b"</") || c.svg_name()? != tag { fail BadImage {} }
+    c.svg_ws()
+    if !c.take('>') { fail BadImage {} }
+}
+
+fn Cursor.svg_text_only(mut c: Cursor) fails { BadImage } {
+    while c.peek() != '<' {
+        if c.peek() == 0 || c.peek() == '&' || c.svg_take(b"]]>") { fail BadImage {} }
+        c.pos += 1
+    }
+}
+
+// The permitted parent-child relations bound recursion to four tags.
+fn Cursor.svg_rdf(mut c: Cursor, tag: str, mut count: u64) fails { BadImage } {
+    let (empty, _, _) = c.svg_aux(tag)?
+    if empty { return }
+    if tag == "dc:title" || tag == "dc:description" || tag == "dc:format" {
+        c.svg_text_only()?
+    }
+    c.svg_skip()?
+    while !std.bytes.starts_with(c.src[c.pos..], b"</") {
+        if !c.take('<') { fail BadImage {} }
+        let child = c.svg_name()?
+        match tag {
+            "metadata" if child == "rdf:RDF" => {},
+            "rdf:RDF" if child == "cc:Work" => {},
+            "cc:Work" if child == "dc:title" || child == "dc:description" ||
+                          child == "dc:format" || child == "dc:type" => {},
+            _ => fail BadImage {},
+        }
+        count += 1
+        if count > 8192 { fail BadImage {} }
+        c.svg_rdf(child, mut count)?
+        c.svg_skip()?
+    }
+    c.svg_close(tag)?
+}
+
+fn Cursor.svg_info(mut c: Cursor, mask: u64, mut count: u64) -> bool fails { BadImage } {
+    if mask & SVG_RDF == SVG_RDF && c.svg_take(b"<metadata") {
+        c.svg_rdf("metadata", mut count)?
+        return true
+    }
+    if mask & SVG_EDITOR == SVG_EDITOR && c.svg_take(b"<sodipodi:namedview") {
+        let (empty, _, _) = c.svg_aux("sodipodi:namedview")?
+        if !empty { fail BadImage {} }
+        return true
+    }
+    if mask & SVG_XHTML != 0 && c.svg_take(b"<xhtml:style") {
+        c.svg_annotation_style()?
+        return true
+    }
+    false
+}
+
+// Recognize only the two literal W3C declarations used by Illustrator.
+// No internal subset, entity handling, URL resolution or redirects.
+fn Cursor.svg_doctype(mut c: Cursor) fails { BadImage } {
+    if !c.svg_take(b"<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.") { return }
+    let old = c.svg_take(b"0//EN\"")
+    if !old && !c.svg_take(b"1//EN\"") { fail BadImage {} }
+    let mark = c.pos
+    c.svg_ws()
+    if c.pos == mark { fail BadImage {} }
+    if old {
+        if !c.svg_take(b"\"http://www.w3.org/TR/2001/REC-SVG-20010904/DTD/svg10.dtd\">") { fail BadImage {} }
+    } else if !c.svg_take(b"\"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">") { fail BadImage {} }
+}
+
+// A foreign stylesheet can affect visible SVG in Typst. Accept only
+// generated text annotations on HTML elements absent from this grammar.
+fn Cursor.svg_css_word(mut c: Cursor) -> str fails { BadImage } {
+    let start = c.pos
+    if !letter(c.peek()) { fail BadImage {} }
+    while letter(c.peek()) || digit(c.peek()) || c.peek() == '-' || c.peek() == '_' { c.pos += 1 }
+    svg_ascii(c.src[start..c.pos])?
+}
+
+fn Cursor.svg_annotation_style(mut c: Cursor) fails { BadImage } {
+    let (empty, _, _) = c.svg_aux("xhtml:style")?
+    if empty { return }
+    c.svg_ws()
+    match c.svg_css_word()? {
+        "p" | "span" | "div" | "pre" | "code" | "ruby" | "rt" | "rp" => {},
+        _ => fail BadImage {},
+    }
+    if c.take('.') { let _ = c.svg_css_word()? }
+    if !c.svg_take(b"::before") && !c.svg_take(b"::after") { fail BadImage {} }
+    c.svg_ws()
+    if !c.take('{') { fail BadImage {} }
+    c.svg_ws()
+    if !c.svg_take(b"content:") { fail BadImage {} }
+    c.svg_ws()
+    if !c.svg_take(b"attr(data-") { fail BadImage {} }
+    let _ = c.svg_css_word()?
+    if !c.take(')') { fail BadImage {} }
+    c.svg_ws()
+    if c.take(';') { c.svg_ws() }
+    if !c.take('}') { fail BadImage {} }
+    c.svg_ws()
+    c.svg_close("xhtml:style")?
+}

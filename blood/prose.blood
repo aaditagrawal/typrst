@@ -1,0 +1,399 @@
+namespace typrst
+
+// A zero-length result returns the word to the full markup scanner
+// and shaper. The caller rolls back any speculative pair adjustments.
+@inline(always)
+fn Document.scan_word(mut doc: Document, src: [u8], begin: u64, lo: u64,
+                      style: Style, pairs_table: bool) -> (u64, i64) {
+    let i = begin
+    let previous: u32 = 0
+    let units: i64 = 0
+    while i < src.len() {
+        let c = src[i]
+        let delta: i32 = 0
+        if pairs_table {
+            // One independent lookup per adjacent pair. Zero tells
+            // us to give this word back to the full shaper.
+            let packed = ASCII_PAIRS[(previous.to_u64() << 8) | c.to_u64()]
+            if packed == 0 { break }
+            units += (packed & 65535).to_i64()
+            delta = packed.to_i32() >> 16
+            previous = (c & 63).to_u32()
+        } else {
+            if !letter(c) || c == 'f' || c == 'Q' { break }
+            let m = metric(style.face, c)
+            delta = kern(previous, m)
+            units += (m & 4095).to_i64() + delta.to_i64()
+            previous = m
+        }
+        if delta != 0 { doc.pairs.push(Adjustment { at: lo + (i - begin), by: delta }) }
+        i += 1
+    }
+    if i == begin { return (begin, 0) }
+    if i < src.len() {
+        let end = src[i]
+        // A single terminal punctuation mark belongs to this word.
+        // Aligned lines need the final glyph before the batched copy
+        // for overhang. Leave ellipses and markup to the scanner.
+        if (end == ',' || end == '.' || end == '!' || end == ';' ||
+            (end == '?' && src[i-1] != 'f')) &&
+           (i + 1 == src.len() || src[i + 1] <= 32) && doc.cfg.align == 0 && doc.heading == 0 {
+            let m = metric(style.face, end)
+            let delta = kern(metric(style.face, src[i-1]), m)
+            units += (m & 4095).to_i64() + delta.to_i64()
+            if delta != 0 { doc.pairs.push(Adjustment { at: lo + (i - begin), by: delta }) }
+            i += 1
+        } else if end == ':' || !special(end) {
+            return (begin, 0)
+        }
+    }
+    (i, units)
+}
+
+@inline(always)
+fn closed_word(src: [u8], end: u64, close: u8) -> bool {
+    close == 0 || (end < src.len() && src[end] == close &&
+        (end + 1 == src.len() || src[end+1] <= 32 || src[end+1] == '.' || src[end+1] == ','))
+}
+
+// Many spans are a single styled word. Avoid scanning their bytes twice
+// and entering the generic multi-font shaper just to start the run.
+fn Document.prose_head(mut doc: Document, src: [u8], start: u64, style: Style, close: u8) -> u64 {
+    let count = doc.runs.len()
+    let gap = doc.row.pending
+    let split = gap > 0.0
+    if (!split && count > doc.row.first) || (split && (doc.row.pending_style.face >= 8 ||
+        doc.row.pending_style.spaced())) || doc.row.after_separator || doc.row.guillemet ||
+        doc.row.glued_space || doc.row.balance || doc.row.flexible || doc.row.frame != 0 || doc.extra_text ||
+        doc.heading != 0 || doc.linking || doc.has_han || doc.case_mode != 0 || style.lang >= HAN_LANG ||
+        doc.cfg.indented() {
+        return start
+    }
+    let merge = split && !doc.row.separate && count > doc.row.first &&
+                same_style(doc.runs[count-1].style, style) && gap == style.size * advance(style.face, ' ')
+    let lo = doc.glyphs.len() + (if merge { 1 } else { 0 })
+    let pairs = doc.pairs.len()
+    let (end, units) = if style.face == 0 { doc.scan_word(src, start, lo, style, true) }
+                       else { doc.scan_word(src, start, lo, style, false) }
+    if end == start || !closed_word(src, end, close) {
+        doc.pairs.truncate(pairs)
+        return start
+    }
+    if merge { doc.glyphs.push_byte(' ') }
+    let width = units.to_f64() * style.size / 1000.0
+    let adjusted = pairs != doc.pairs.len()
+    let ascent = if split { doc.row.pending_ascent } else { 0.0 }
+    if split {
+        if doc.row.x + gap + width > doc.width() + 0.000001 {
+            doc.end_line(count, true)
+            merge = false
+        } else {
+            doc.accept_space(count, lo, gap)
+            doc.row.ascent = doc.row.ascent.max(ascent)
+            doc.row.consume_gap()
+        }
+    }
+    let hi = lo + (end - start)
+    if merge {
+        doc.runs[count-1].hi = hi
+        if adjusted { doc.runs[count-1].adjusted = true }
+    } else {
+        doc.runs.push(Run {
+            lo, hi, x: doc.row.x, style, spaces: doc.row.spaces,
+            adjusted, escaped: false, gap_ascent: ascent,
+            separate_space: split && doc.row.separate_space,
+        })
+    }
+    doc.row.x += width
+    doc.row.ascent = doc.row.ascent.max(cap(style))
+    doc.row.separate = false
+    doc.row.cyrillic = false
+    doc.row.trailing_gap = false
+    if end + 1 < src.len() && src[end] == ' ' && letter(src[end+1]) {
+        return doc.prose_words(src, start, end, style)
+    }
+    doc.glyphs.push_bytes(src[start..end])
+    end
+}
+
+// After a successful prose_head, a single space can start another span
+// without revisiting the block parser. The emphasis always changes
+// the face or closes a separate run, so each such span needs a new run.
+fn Cursor.continue_prose(mut c: Cursor, mut doc: Document, base: Style, text_end: u64) -> u64 {
+    if base.face != 0 || doc.cfg.inline_rules != 0 || doc.cfg.align != 0 ||
+       c.suppress_space || doc.headings.capture || doc.list != 0 { return text_end }
+    let plain = doc.cfg.text_style_for(base)
+    let gap = doc.space_width(base)
+    let ascent = cap(base)
+    let limit = doc.width() + 0.000001
+    let tail = text_end
+    while c.pos + 1 < c.src.len() && c.src[c.pos] == ' ' {
+        let start = c.pos + 1
+        let close = c.src[start]
+        let style = plain
+        if close == '*' || close == '_' {
+            if close == '*' && !doc.cfg.standard_strong() { break }
+            style.face = if close == '*' { 1 } else { 2 }
+            start += 1
+        } else {
+            if !doc.row.separate { break }
+            close = 0
+        }
+        if start >= c.src.len() || !letter(c.src[start]) { break }
+        let lo = doc.glyphs.len()
+        let pairs = doc.pairs.len()
+        let (end, units) = if close == 0 { doc.scan_word(c.src, start, lo, style, true) }
+                           else { doc.scan_word(c.src, start, lo, style, false) }
+        if end == start || !closed_word(c.src, end, close) {
+            doc.pairs.truncate(pairs)
+            break
+        }
+        let count = doc.runs.len()
+        let width = units.to_f64() * style.size / 1000.0
+        if doc.row.x + gap + width > limit {
+            doc.end_line(count, true)
+        } else {
+            doc.accept_space(count, lo, gap)
+            doc.row.ascent = doc.row.ascent.max(ascent)
+        }
+        doc.runs.push(Run {
+            lo, hi: lo + (end - start), x: doc.row.x, style, spaces: doc.row.spaces,
+            adjusted: pairs != doc.pairs.len(), escaped: false, gap_ascent: ascent,
+            separate_space: doc.row.separate_space,
+        })
+        doc.row.x += width
+        doc.row.ascent = doc.row.ascent.max(cap(style))
+        doc.row.separate = close != 0
+        tail = end
+        if close == 0 && end + 1 < c.src.len() && c.src[end] == ' ' && letter(c.src[end+1]) {
+            tail = doc.prose_words(c.src, start, end, style)
+        } else { doc.glyphs.push_bytes(c.src[start..end]) }
+        c.pos = if close == 0 { tail } else { tail + 1 }
+    }
+    tail
+}
+
+// The current word has just been committed by Document.word. Fuse the
+// scan, metrics, and greedy wrap for any following space-separated ASCII
+// words with identical styling. Until the next special token the source
+// bytes are already the desired glyph codes, so append them in one copy.
+fn Document.prose_words(mut doc: Document, src: [u8], start: u64, pos: u64, style: Style) -> u64 {
+    if doc.case_mode != 0 { return pos }
+    if style.face == 0 { return doc.ascii_words(src, start, pos, style, true) }
+    doc.ascii_words(src, start, pos, style, false)
+}
+
+@inline(always)
+fn Document.ascii_words(mut doc: Document, src: [u8], start: u64, first: u64, style: Style, pairs_table: bool) -> u64 {
+    let base = doc.glyphs.len()
+    let pos = first
+    let limit = doc.width() + 0.000001
+    let gap = style.size * advance(style.face, ' ')
+    while pos + 1 < src.len() && src[pos] == ' ' {
+        let i = pos + 1
+        let lo = base + (i - start)
+        let pairs = doc.pairs.len()
+        let (end, units) = doc.scan_word(src, i, lo, style, pairs_table)
+        if end == i {
+            doc.pairs.truncate(pairs)
+            break
+        }
+        i = end
+        let hi = base + (i - start)
+        let width = units.to_f64() * style.size / 1000.0
+        let adjusted = pairs != doc.pairs.len()
+        let count = doc.runs.len()
+        if doc.row.x + gap + width > limit {
+            doc.end_line(count, true)
+            doc.runs.push(Run {
+                lo, hi, x: doc.indent, style, spaces: 0, adjusted, escaped: false,
+            })
+            doc.row.ascent = cap(style)
+        } else {
+            doc.accept_space(count, lo, gap)
+            doc.runs[count-1].hi = hi
+            if adjusted { doc.runs[count-1].adjusted = true }
+        }
+        doc.row.x += width
+        pos = i
+    }
+    if pos != start { doc.glyphs.push_bytes(src[start..pos]) }
+    pos
+}
+
+// Top-level paragraphs can reuse already shaped rows within one
+// uninterrupted style scope. Cache offsets into this document only.
+// A hit must match every byte, including emphasis marks and spaces.
+const PROSE_SLOTS: u64 = 512
+struct ProseCache {
+    slots: Vec<ProseEntry>
+    active: u64 = PROSE_SLOTS
+    suffix: Option<bool> = .None
+    epoch: u64 = 0
+}
+
+fn ProseCache.finish(mut memo: ProseCache, doc: Document, at: u64) {
+    let i = memo.active
+    if memo.slots[i].end == at {
+        memo.slots[i].until = doc.lines.len()
+        memo.slots[i].pair_end = doc.pairs.len()
+        memo.slots[i].hi = doc.glyphs.len()
+    }
+    memo.active = PROSE_SLOTS
+}
+
+@derive(Copy)
+struct ProseEntry {
+    valid: bool = false
+    share: bool = false
+    first: u64 = 0
+    until: u64 = 0
+    start: u64 = 0
+    end: u64 = 0
+    pair: u64 = 0
+    pair_end: u64 = 0
+    lo: u64 = 0
+    hi: u64 = 0
+}
+
+fn Document.cached_paragraph(mut doc: Document, mut c: Cursor, mut memo: ProseCache) -> bool {
+    let from = c.pos
+    if doc.start != doc.lines.len() || doc.row.first != doc.runs.len() || doc.list != 0 ||
+       doc.row.frame != 0 || doc.row.x != 0.0 || doc.row.flexible || doc.row.blank ||
+       doc.numbers.scope_end != 0 || doc.indent != 0.0 || doc.heading != 0 || doc.cfg.text.face >= 32 || doc.cfg.text.tune != 0 ||
+       doc.cfg.show_rules != 0 || !doc.cfg.standard_strong() || doc.cfg.indented() || doc.cfg.collect_lines || doc.case_mode != 0 ||
+       doc.cfg.explicit_par || doc.cfg.line_style != 0 || doc.extra != 0.0 ||
+       doc.cfg.align != 0 || doc.linking || doc.in_cell || doc.row.separate ||
+       doc.scope_em != 0.0 || doc.mixed_base != 0.0 || doc.headings.capture ||
+       doc.can_resume() || doc.row.pending != 0.0 || doc.cfg.text.lang != 0 { return false }
+    let end = c.src.find_byte(from, c.src.len(), '\n')
+    let len = end - from
+    if len < 128 || len > 8192 || end + 1 >= c.src.len() || c.src[end + 1] != '\n' { return false }
+    if memo.slots.is_empty() { memo.slots = Vec.filled(PROSE_SLOTS, ProseEntry {}) }
+    let key = (len * 71) ^ (c.src[from].to_u64() << 5) ^ c.src[from + 5].to_u64() ^ c.src[end-3].to_u64()
+    let home = key & (PROSE_SLOTS - 1)
+    let i = home
+    let probes: u64 = 0
+    loop {
+        let candidate = memo.slots[i]
+        if candidate.start < memo.epoch || candidate.until <= candidate.first || probes == 4 {
+            // A full probe chain replaces the first entry, keeping
+            // every entry reachable within the four probes.
+            memo.active = if probes == 4 { home } else { i }
+            memo.slots[memo.active] = ProseEntry {
+                first: doc.start, start: from, end, pair: doc.pairs.len(), lo: doc.glyphs.len(),
+            }
+            return false
+        }
+        if candidate.end - candidate.start == len &&
+           std.bytes.eq(c.src[candidate.start..candidate.end], c.src[from..end]) { break }
+        probes += 1
+        i = (key + probes) & (PROSE_SLOTS - 1)
+    }
+    let m = memo.slots[i]
+    // Verify plain markup on the first hit only. This avoids an extra
+    // linear pass over paragraphs that occur just once.
+    if !m.valid {
+        let prev: u8 = 0
+        for ch in c.src[from..end] {
+            if !letter(ch) && ch != ' ' && ch != '*' && ch != '_' && ch != ',' && ch != '.' { return false }
+            if (ch == '*' || ch == '_') && ch == prev { return false }
+            prev = ch
+        }
+        // Check the actual runs once. Replaying PDF commands is only
+        // valid when all changes between runs are relative x and face.
+        let face = doc.cfg.text
+        let share = face.face < 8 && !face.spaced() && !doc.cfg.justify && !fractional_size(face.size)
+        if share {
+            for j in m.first..m.until {
+                let line = doc.lines[j]
+                if line.first == line.end || line.ascent == 0.0 || line.align != 0 ||
+                   line.frame != 0 || line.tokenized || line.indented || line.math || line.heading ||
+                   doc.runs[line.first].x != 0.0 { share = false; break }
+                for k in line.first..line.end {
+                    let run = doc.runs[k]
+                    if run.style.size != face.size || run.style.fill != face.fill ||
+                       run.style.spaced() || run.style.face >= 8 || run.dy != 0.0 ||
+                       run.word_spacing != 0.0 || run.link != 0 || run.leaders ||
+                       run.first_glyph != 0 || run.last_glyph != 0 { share = false; break }
+                }
+                if !share { break }
+            }
+        }
+        m.share = share
+        memo.slots[i].share = share
+        memo.slots[i].valid = true
+    }
+    let first = doc.lines[m.first].first
+    let tail = doc.lines[m.until-1].end
+    let offset = doc.glyphs.len() - m.lo
+    let delta = doc.runs.len() - first
+    let start = doc.lines.len()
+    let gap = doc.gap_before_block(doc.before)
+    if m.share && memo.suffix is .None {
+        let shared = !doc.page.auto_height && doc.ramps.is_empty() && !doc.refs.needs_pages &&
+            doc.page.columns == 1 && doc.sections.is_empty() && !doc.page.fit_x() &&
+            doc.links.is_empty() && doc.refs.targets.is_empty() && doc.notes.items.is_empty() &&
+            doc.frames.is_empty() && doc.decorations.is_empty() && doc.rules.is_empty() &&
+            doc.cfg.line_style == 0 && doc.cfg.show_rules == 0 && doc.numbers.styles.is_empty()
+        // A future call can consume a range of prior runs. Preserve
+        // monotone storage when the remaining source includes dynamic
+        // markup, math, labels, references or imported content.
+        if shared {
+            let end = c.src.len()
+            shared = c.src.find_byte(from, end, '#') == end &&
+                     c.src.find_byte(from, end, '@') == end &&
+                     c.src.find_byte(from, end, '<') == end &&
+                     c.src.find_byte(from, end, '$') == end
+        }
+        memo.suffix = .Some(shared)
+    }
+    if m.share && memo.suffix is .Some(true) && m.pair_end < 4294967295 {
+        doc.lines.reserve(m.until - m.first)
+        doc.repeated_bytes += (m.hi - m.lo) + 32 * (tail - first)
+        let pair = m.pair
+        for j in m.first..m.until {
+            let line = doc.lines[j]
+            let base = doc.runs[line.first].lo
+            while pair < m.pair_end && doc.pairs[pair].at < base { pair += 1 }
+            line.original_pair = (pair + 1).to_u32()
+            doc.lines.push(line)
+        }
+    } else {
+        let lo = doc.glyphs.len()
+        doc.glyphs.resize(lo + m.hi - m.lo, 0)
+        doc.glyphs.copy_within(lo, m.lo, m.hi - m.lo)
+        doc.pairs.reserve(m.pair_end - m.pair)
+        doc.runs.reserve(tail - first)
+        doc.lines.reserve(m.until - m.first)
+        for j in m.pair..m.pair_end {
+            let pair = doc.pairs[j]
+            pair.at += offset
+            doc.pairs.push(pair)
+        }
+        for j in first..tail {
+            let run = doc.runs[j]
+            run.lo += offset
+            run.hi += offset
+            doc.runs.push(run)
+        }
+        for j in m.first..m.until {
+            let line = doc.lines[j]
+            line.first += delta
+            line.end += delta
+            doc.lines.push(line)
+        }
+    }
+    doc.lines[start].gap = gap
+    doc.previous_gap = doc.cfg.par_gap()
+    doc.last_paragraph = doc.lines.len()
+    doc.before = -1.0
+    doc.after = -1.0
+    doc.start = doc.lines.len()
+    doc.quotes = 0
+    doc.counter = 0
+    doc.scope_end = 0
+    doc.row = Row { first: doc.runs.len() }
+    c.pos = end
+    true
+}

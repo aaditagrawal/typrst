@@ -1,0 +1,276 @@
+namespace typrst
+
+// Markup and value-producing loops share one grammar and binding logic.
+// The fast path can stream each markup body directly into the document.
+struct LoopSpec {
+    first: str
+    pattern: Option<Pattern>
+    seq: Value
+    rows: Vec<Arg>
+    count: u64
+    body: str
+    locals: str
+    guard: Option<LoopGuard>
+    code: bool
+    // A sequence starting with content keeps the entire statement body.
+    template: bool
+}
+
+fn Cursor.loop_spec(mut c: Cursor, ctx: Context, depth: u64, at: u64) -> LoopSpec
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    c.loop_body(ctx, depth, at, false, false)?
+}
+
+fn Cursor.loop_body(mut c: Cursor, ctx: Context, depth: u64, at: u64, edits: bool,
+                    returns: bool) -> LoopSpec
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    c.inline_trivia()?
+    let pattern: Option<Pattern> = .None
+    let first = ""
+    if c.take('(') { pattern = .Some(c.pattern(at)?) }
+    else { first = c.binding()? }
+    c.inline_trivia()?
+    if !c.keyword("in")? { fail Unsupported { at, reason: "expected in" } }
+    c.inline_trivia()?
+    let seq = c.expr(ctx, depth)?
+    if seq is .Text(text) && (!std.text.is_ascii(text) || text.contains("\r")) {
+        seq = text_parts(text, true, false, at)?
+    }
+    c.block_start()?
+    let code = c.peek() == '{'
+    let template = false
+    let locals = ""
+    let guard: Option<LoopGuard> = .None
+    let body = if edits {
+        let start = c.pos
+        let check = ctx.child(true, at)?
+        let before = c.multiline_fields
+        c.multiline_fields = true
+        let _ = c.assignment_body(mut check, 0, depth + 1, true)?
+        c.multiline_fields = before
+        c.string_from(start)?
+    } else if code {
+        let start = c.pos
+        c.pos += 1
+        c.trivia()?
+        if c.peek() == 'i' || c.peek() == 'b' || c.peek() == 'c' {
+            guard = c.loop_guard(ctx, depth, at)?
+        }
+        if guard is .None && c.local_start()? {
+            let from = c.pos
+            let check = ctx.child(true, at)?
+            let before = c.multiline_fields
+            c.multiline_fields = true
+            c.local_bindings(mut check, at)?
+            c.multiline_fields = before
+            locals = c.string_from(from)?
+        }
+        if guard is .Some(_) {
+            let begin = c.pos
+            let check = ctx.child(true, at)?
+            let before = c.multiline_fields
+            c.multiline_fields = true
+            if c.peek() != '}' { let _ = c.expr(check, depth + 1)? }
+            c.close_code()?
+            c.multiline_fields = before
+            let text = c.string_from(begin)?
+            "{${text}"
+        } else if c.peek() == '[' {
+            // A final content expression can render in the iteration
+            // scope, without capturing or validating a second document.
+            let begin = c.pos
+            let text = c.content()?
+            c.trivia()?
+            if c.take(';') { c.trivia()? }
+            if c.take('}') {
+                code = false
+                text
+            } else {
+                // Preserve all statement separators, including the one
+                // after the first expression. Check syntax even in an
+                // empty loop. The caller can stream this template or
+                // retain its iteration frame as a stored value.
+                c.pos = begin
+                let before = c.multiline_fields
+                c.multiline_fields = true
+                let check = ctx.child(true, at)?
+                let _ = c.template_value(check, depth + 1, at)?
+                c.multiline_fields = before
+                template = true
+                c.string_from(begin)?
+            }
+        } else {
+            locals = ""
+            c.pos = start
+            let check = ctx.child(true, at)?
+            let _ = c.iteration(check, depth, at, returns)?
+            c.string_from(start)?
+        }
+    } else { c.content()? }
+    let count = if ctx.checking || seq is .EmptyDict { 0u64 } else if seq is .Tuple(items) { items.len() }
+                else { sequence_length(seq, at)? }
+    if count == 0 && !code { ctx.validate(body, at)? }
+    // The sequence is already an owned snapshot. Split out its table
+    // of entries so each row can move into its own iteration scope.
+    let rows = Vec.new<Arg>()
+    let seq = match move seq {
+        .Tuple(items) => { rows = move items; Value.None },
+        other => move other,
+    }
+    LoopSpec { first, pattern, seq, rows, count, body, locals, guard, code, template }
+}
+
+fn LoopSpec.bind_item(mut spec: LoopSpec, mut ctx: Context, i: u64, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if !spec.rows.is_empty() {
+        let arg = std.mem.replace(mut spec.rows[i], Arg { key: "", val: .None })
+        if !arg.key.is_empty() {
+            if spec.pattern is .Some(p) && p.fields.len() == 2 && p.rest == 128 && !p.named {
+                if p.fields[0].name != "_" {
+                    ctx.bindings.push(Arg { key: p.fields[0].name.clone(), val: .Text(move arg.key) })
+                }
+                if p.fields[1].name != "_" {
+                    ctx.bindings.push(Arg { key: p.fields[1].name.clone(), val: move arg.val })
+                }
+            } else {
+                let item = pair(Value.Text(move arg.key), move arg.val)
+                if spec.pattern is .Some(p) { ctx.bind_pattern(p, item, at)? }
+                else { ctx.bindings.push(Arg { key: spec.first.clone(), val: item }) }
+            }
+        } else if spec.pattern is .Some(p) { ctx.bind_pattern(p, arg.val, at)? }
+        else if spec.first != "_" {
+            ctx.bindings.push(Arg { key: spec.first.clone(), val: move arg.val })
+        }
+    } else {
+        if spec.pattern is .Some(_) { fail Unsupported { at, reason: "cannot destructure a scalar" } }
+        let value = sequence_item(spec.seq, i, at)?
+        ctx.bindings.push(Arg { key: spec.first.clone(), val: value })
+    }
+    if !spec.locals.is_empty() {
+        ctx.expand(spec.locals.len(), at)?
+        let c = Cursor { src: spec.locals, multiline_fields: true }
+        c.local_bindings(mut ctx, at)?
+        if c.pos != c.src.len() { fail Unsupported { at, reason: "unparsed loop binding" } }
+    }
+}
+
+// The return belongs to the enclosing function, but only the loop
+// knows the current element's bindings. Use the same syntax path in
+// the zero-trip check and when evaluating a selected iteration.
+fn Cursor.iteration(mut c: Cursor, ctx: Context, depth: u64, at: u64, returns: bool) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if !returns { return c.block_expr(ctx, depth, at)? }
+    let before = c.multiline_fields
+    c.multiline_fields = true
+    let value = c.block_value(ctx, depth, at, 0, true)?
+    c.multiline_fields = before
+    value
+}
+
+// In an expression, the iteration results are joined, with none as the
+// identity. Collect one level of arrays for spread arguments such as
+// ..for (name, cost) in rows { ([#name], [#cost]) }.
+fn LoopSpec.collect(mut spec: LoopSpec, mut ctx: Context, depth: u64, at: u64,
+                    mut flow: FunctionFrame) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if spec.count == 0 { return .None }
+    if spec.count > 65536 { fail Unsupported { at, reason: "loop result too large" } }
+    let items = Vec.with_capacity<Arg>(spec.count)
+    let content = false
+    let mark = ctx.bindings.len()
+    for i in 0..spec.count {
+        ctx.expand(spec.body.len(), at)?
+        spec.bind_item(mut ctx, i, at)?
+        if spec.guard is .Some(g) {
+            ctx.expand(g.predicate.len(), at)?
+            if g.matches(ctx, depth, at)? {
+                ctx.bindings.truncate(mark)
+                if g.stop { break }
+                continue
+            }
+        }
+        let value = if spec.template {
+            let c = Cursor { src: spec.body, multiline_fields: true }
+            c.template_value(ctx, depth + 1, at)?
+        } else if spec.code {
+            let c = Cursor { src: spec.body }
+            let result = c.iteration(ctx, depth, at, flow is .Branch)?
+            if c.frame is .Returned {
+                if !items.is_empty() { fail Unsupported { at, reason: "return after loop output" } }
+                flow = .Returned
+                return ctx.freeze_owned(move result, at)?
+            }
+            if result is .Content(_) { ctx.freeze(result, at)? } else { move result }
+        } else { ctx.freeze_content(spec.body, false, at)? }
+        ctx.bindings.truncate(mark)
+        if value is .None { continue }
+        if value is .Bound { .. } | .Joined(_) { content = true }
+        items.push(Arg { key: "", val: move value })
+    }
+    loop_result(move items, content, ctx, at)?
+}
+
+fn loop_result(move items: Vec<Arg>, content: bool, ctx: Context, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let n = items.len()
+    if n == 0 { return .None }
+    if n == 1 { return std.mem.replace(mut items[0].val, Value.None) }
+    if content {
+        for item in items {
+            if !(item.val is .Text(_) | .Bound { .. } | .Joined(_)) {
+                fail Unsupported { at, reason: "incompatible loop results" }
+            }
+        }
+        let result = Value.Joined(items)
+        result.check_depth(0, at)?
+        return result
+    }
+    join_array(Value.Tuple(items), Vec.new(), n, ctx, at)?
+}
+
+fn Cursor.loop_expr(mut c: Cursor, ctx: Context, depth: u64, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let flow = c.frame
+    if flow is .Branch { c.frame = .None }
+    let spec = c.loop_body(ctx, depth, at, false, flow is .Branch)?
+    if spec.count == 0 { return .None }
+    let scope = ctx.child(false, at)?
+    scope.bindings = if spec.guard is .Some(g) { ctx.local_frame(spec.body, g.predicate, at)? }
+                     else { ctx.local_frame(spec.body, spec.locals, at)? }
+    let value = spec.collect(mut scope, depth, at, mut flow)?
+    if flow is .Returned { c.returned(at)? }
+    value
+}
+
+fn Cursor.each(mut c: Cursor, mut doc: Document, mut ctx: Context, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let spec = c.loop_spec(ctx, 0, at)?
+    if spec.count == 0 { return }
+    if spec.code && !spec.template {
+        let flow = FunctionFrame.None
+        let result = spec.collect(mut ctx, 0, at, mut flow)?
+        ctx.emit(mut doc, move result, style, at)?
+        return
+    }
+    // template_value consumes the final brace when storing a value.
+    // A displayed sequence runs only the statements before that brace.
+    let source = std.mem.replace(mut spec.body, "")
+    let body = if spec.template { source[..source.len()-1].clone() } else { move source }
+    let mark = ctx.bindings.len()
+    if spec.seq is .Range(range) && spec.pattern is .None && spec.locals.is_empty() {
+        // Reuse a single binding slot and keep the induction variable unboxed.
+        ctx.bindings.push(Arg { key: spec.first.clone(), val: .None })
+        for i in 0..range.count {
+            ctx.bindings[mark].val = range.item(i)
+            ctx.scoped_content(mut doc, body, spec.template, false, style, at)?
+        }
+        ctx.bindings.truncate(mark)
+        return
+    }
+    for i in 0..spec.count {
+        ctx.check(at)?
+        spec.bind_item(mut ctx, i, at)?
+        ctx.scoped_content(mut doc, body, spec.template, false, style, at)?
+        ctx.bindings.truncate(mark)
+    }
+}

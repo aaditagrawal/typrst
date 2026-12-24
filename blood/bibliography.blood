@@ -1,0 +1,364 @@
+namespace typrst
+
+// First pass assigns numbers in citation order. On replay the exact
+// marks participate in paragraph breaking.
+@derive(Copy)
+enum CitationStyle { IEEE, Superscript, Apa }
+
+@derive(Copy, Eq)
+enum CiteForm { Normal, Prose, Author, Year }
+
+fn bibliography_source(ctx: Context, args: Vec<Arg>, at: u64)
+    -> (Vec<BibEntry>, CitationStyle, bool) needs { std.sys.Fs } fails { Unsupported } {
+    let source = Vec.new<Arg>()
+    let plain = false
+    let named = false
+    let kind = CitationStyle.IEEE
+    for arg in args {
+        match arg.key {
+            "" if source.is_empty() && arg.val is .Text(spec) && spec.ends_with(".bib") => source.push(arg.clone()),
+            "title" if !plain && arg.val is .None => plain = true,
+            "style" if !named => {
+                let .Text(s) = arg.val else { fail Unsupported { at, reason: "bibliography style path" } }
+                named = true
+                kind = match s {
+                    "ieee" => .IEEE,
+                    "apa" => .Apa,
+                    "nlm-citation-sequence-superscript" | "vancouver-superscript" => .Superscript,
+                    _ => fail Unsupported { at, reason: "unsupported bibliography style" },
+                }
+            },
+            _ => fail Unsupported { at, reason: "unsupported bibliography option" },
+        }
+    }
+    if source.is_empty() { fail Unsupported { at, reason: "missing BibTeX file" } }
+    let .Text(src) = load_data("read", source, ctx, at)? else {
+        fail Unsupported { at, reason: "expected a BibTeX file" }
+    }
+    (bib_entries(src, !(kind is .Superscript), at)?, kind, !plain)
+}
+
+fn Document.check_citation(doc: Document, style: Style, at: u64) fails { Unsupported } {
+    if doc.in_cell || doc.linking || doc.heading != 0 || doc.list != 0 || doc.cfg.text_fill is .Some(_) ||
+       style.face != 0 || style.spaced() || style.lang != 0 || doc.cfg.align != 0 ||
+       doc.row.frame != 0 || doc.cfg.indented() || doc.refs.outline ||
+       !doc.notes.items.is_empty() || doc.refs.bibliography {
+        fail Unsupported { at, reason: "complex citation context" }
+    }
+}
+
+fn Document.citation_separator(mut doc: Document, dash: bool, style: Style, at: u64) fails { Unsupported } {
+    // The separator is its own shaping item. Libertinus uses dedicated
+    // numerals, but a scaled, raised comma or en dash.
+    let entry = TextSpacing { synthetic: SUPER_FORM, scale: 0.6 }
+    entry.baseline.raw = -0.35 * style.size * 127.0
+    let sup = style
+    sup.tune = doc.register_lettering(style, entry, at)?
+    doc.row.separate = true
+    doc.word(if dash { "–" } else { "," }, sup, at)?
+    if dash && !doc.cfg.collect_lines { doc.row.after_separator = true }
+}
+
+fn Document.cite_number(mut doc: Document, idx: u64, style: Style, at: u64) fails { Unsupported } {
+    let number = doc.refs.targets[idx].number.clone()
+    let link = doc.note_marker(number, style, true, at)?
+    doc.links[link].target = idx + 1
+}
+
+fn Cursor.cite_key(mut c: Cursor, ctx: Context, at: u64) -> (str, CiteForm) fails { Unsupported } {
+    c.require('(')?
+    c.trivia()?
+    let key = if c.take('<') {
+        c.label_name(false, at)?
+    } else if c.keyword("label")? && lookup(ctx.bindings, "label") is .None {
+        c.require('(')?
+        c.trivia()?
+        let name = c.string()?
+        c.trivia()?
+        c.require(')')?
+        if name.is_empty() { fail Unsupported { at, reason: "empty citation key" } }
+        name
+    } else { fail Unsupported { at, reason: "expected citation label" } }
+    c.trivia()?
+    let form = CiteForm.Normal
+    if c.take(',') {
+        c.trivia()?
+        if c.keyword("form")? {
+            c.trivia()?
+            c.require(':')?
+            c.trivia()?
+            form = match c.string()? {
+                "normal" => .Normal,
+                "prose" => .Prose,
+                "author" => .Author,
+                "year" => .Year,
+                _ => fail Unsupported { at, reason: "unsupported citation form" },
+            }
+            c.trivia()?
+            if c.take(',') { c.trivia()? }
+        }
+    }
+    c.require(')')?
+    if c.peek() == '[' { fail Unsupported { at, reason: "cite content argument" } }
+    (move key, form)
+}
+
+fn Cursor.cite_call(mut c: Cursor, mut doc: Document, ctx: Context, style: Style, at: u64) fails { Unsupported } {
+    let (key, form) = c.cite_key(ctx, at)?
+    let index = doc.refs.target(key, at)?
+    if !doc.refs.replay {
+        doc.refs.forward = true
+        doc.word("0", style, at)?
+        return
+    }
+    if doc.refs.targets[index].citation == 0 { fail Unsupported { at, reason: "missing citation key" } }
+    c.citation(mut doc, ctx, index, form, style, at)?
+}
+
+fn Cursor.citation(mut c: Cursor, mut doc: Document, ctx: Context, index: u64, form: CiteForm,
+                   style: Style, at: u64)
+    fails { Unsupported } {
+    doc.check_citation(style, at)?
+    let has_suffix = c.peek() == '['
+    let supplement = if has_suffix { c.content()? } else { "" }
+    let group = Vec.filled(1, index)
+    loop {
+        let next = c
+        next.skip()
+        if newline(next.peek()) {
+            if next.take('\r') { let _ = next.take('\n') }
+            else { next.pos += 1 }
+            next.skip()
+        }
+        let key = if next.take('@') {
+            next.label_name(true, at)?
+        } else if next.take('#') && next.keyword("cite")? && lookup(ctx.bindings, "cite") is .None {
+            let (other, kind) = next.cite_key(ctx, at)?
+            if kind != .Normal { fail Unsupported { at, reason: "mixed citation forms" } }
+            other
+        } else { break }
+        let id = doc.refs.target(key, at)?
+        if doc.refs.targets[id].citation == 0 { break }
+        if next.peek() == '[' || has_suffix || group.len() >= 128 {
+            fail Unsupported { at, reason: "complex citation group" }
+        }
+        c.pos = next.pos
+        // The style sorts the members of a group by citation number.
+        let i = group.len()
+        group.push(id)
+        while i > 0 && group[i-1] > id { group[i] = group[i-1]; i -= 1 }
+        group[i] = id
+    }
+    if doc.refs.cite_style is .Apa {
+        doc.apa_citation(mut group, form, has_suffix, supplement, style, at)?
+        return
+    }
+    if form != .Normal { fail Unsupported { at, reason: "non-numeric citation form" } }
+    let start = doc.glyphs.len() + 1
+    for id in group {
+        if doc.refs.targets[id].cite_glyph == 0 {
+            doc.refs.targets[id].cite_glyph = start
+            doc.refs.targets[id].before_space = doc.refs.cite_style is .IEEE && doc.has_text()
+        }
+    }
+    if doc.refs.cite_style is .IEEE {
+        doc.ieee_citation(group, has_suffix, supplement, style, at)?
+        return
+    }
+    if has_suffix { fail Unsupported { at, reason: "superscript citation supplement" } }
+    doc.hspace(0.0)
+    if !doc.has_text() && doc.cfg.collect_lines { doc.row.balance = true }
+    doc.refs.citing = true
+    let i: u64 = 0
+    while i < group.len() {
+        if i > 0 { doc.citation_separator(false, style, at)? }
+        doc.cite_number(group[i], style, at)?
+        let end = i + 1
+        while end < group.len() && doc.refs.targets[group[end]].citation ==
+              doc.refs.targets[group[end-1]].citation + 1 { end += 1 }
+        if end - i >= 3 {
+            doc.citation_separator(true, style, at)?
+            doc.cite_number(group[end-1], style, at)?
+            i = end
+        } else { i += 1 }
+    }
+    doc.refs.citing = false
+}
+
+fn Document.cite_backlink(mut doc: Document, idx: u64, mut line: u64, at: u64)
+    -> u64 fails { Unsupported } {
+    let start = doc.refs.targets[idx].cite_glyph
+    while line < doc.lines.len() {
+        let row = doc.lines[line]
+        for j in row.first..row.end {
+            if doc.runs[j].lo + 1 == start && doc.runs[j].link != 0 {
+                // When a bracket wraps, the group's location tag stays
+                // at the end of the previous row.
+                let wrap = j == row.first && line > 0 && doc.refs.targets[idx].before_space
+                let anchor = if wrap { line - 1 } else { line }
+                doc.refs.targets.push(Destination {
+                    key: "#", at, defined: true, text_anchor: true, line: anchor,
+                    before_space: wrap, anchor_run: if wrap { 0 } else { j + 1 },
+                })
+                doc.refs.backlinks += 1
+                return doc.refs.targets.len()
+            }
+        }
+        line += 1
+    }
+    fail Unsupported { at, reason: "missing citation backlink" }
+}
+
+fn Document.bib_item(mut doc: Document, item: BibEntry, idx: u64, link: u64,
+                     columns: f64, style: Style, at: u64) fails { Unsupported } {
+    let number = doc.refs.targets[idx].citation
+    doc.refs.targets[idx].line = doc.lines.len()
+    // Use the same hanging paragraph machinery as an enum. The width
+    // is computed from the longest label and a fixed 0.65 em gap.
+    doc.list = '+'
+    doc.list_begin = doc.lines.len()
+    doc.list_style = ListStyle { text: style, spacing: doc.cfg.par_gap(), leading: doc.cfg.line_gap() }
+    let start = doc.glyphs.len()
+    let label = if doc.refs.cite_style is .IEEE { "[${number}]" } else { "${number}." }
+    doc.word(label, style, at)?
+    doc.mark_link(start, "", doc.row.x)
+    doc.links[doc.links.len()-1].target = link
+    doc.hspace(columns - doc.row.x)
+    doc.indent = columns
+    doc.row.ascent = 0.0
+    doc.row.balance = doc.cfg.collect_lines
+    doc.bib_body(item, style, at)?
+}
+
+// Typst permits a break after the en dash in a page range. The
+// paragraph balancer already records that opportunity on its own.
+fn Document.bib_prose(mut doc: Document, text: str, style: Style, at: u64) fails { Unsupported } {
+    let dash = text.find("–") ?? text.len()
+    if !doc.cfg.collect_lines && dash < text.len() {
+        doc.plain(text[0..dash+3], style, at)?
+        doc.row.after_separator = true
+        doc.plain(text[dash+3..text.len()], style, at)?
+    } else { doc.plain(text, style, at)? }
+}
+
+fn Document.bib_body(mut doc: Document, item: BibEntry, style: Style, at: u64) fails { Unsupported } {
+    if doc.refs.cite_style is .IEEE {
+        doc.ieee_entry(item, style, at)?
+        doc.finish()
+        return
+    }
+    doc.bib_prose(item.nlm(), style, at)?
+    if !item.url.is_empty() {
+        doc.check_link(item.url, at, false)?
+        doc.space(style)
+        doc.row.separate = true
+        let begin = doc.glyphs.len()
+        doc.word(item.url, style, at)?
+        // More complex URL wrapping uses Typst's link-specific breaks.
+        if doc.lines.len() > doc.start || doc.row.x > doc.width() {
+            fail Unsupported { at, reason: "wrapped bibliography URL" }
+        }
+        doc.mark_link(begin, item.url.clone(), 0.0)
+    }
+    doc.finish()
+}
+
+// Both columns are automatic. Measure the reference bodies against the
+// available width after the gutter, then cap their shared width by the
+// region remaining beside the number column.
+fn Document.bib_width(doc: Document, items: Vec<BibEntry>, entries: Vec<u64>,
+                      columns: f64, style: Style, at: u64) -> f64 fails { Unsupported } {
+    let d = Document.new(1024)
+    d.cfg = doc.cfg
+    d.refs.cite_style = doc.refs.cite_style
+    d.paper = Paper { left: 0.0, right: 0.0, width: doc.width() - style.size * 0.65 }
+    d.fit_width = true
+    for i in entries { d.bib_body(items[i], style, at)? }
+    d.check_lines(at)?
+    let widest: f64 = 0.0
+    for line in d.lines { widest = widest.max(line.width) }
+    (columns + widest).min(doc.width())
+}
+
+fn Document.bibliography(mut doc: Document, ctx: Context, args: Vec<Arg>, style: Style, at: u64)
+    needs { std.sys.Fs } fails { Unsupported } {
+    if ctx.checking { return }
+    doc.check_citation(style, at)?
+    let (items, kind, title) = bibliography_source(ctx, args, at)?
+    // A captured body can be validated before its citing paragraphs
+    // are laid out. Read and validate the file in its lexical scope.
+    if doc.validating_stack { return }
+    let (link, underline) = doc.link_style(style, at)?
+    if underline || link.fill != style.fill {
+        fail Unsupported { at, reason: "styled bibliography links" }
+    }
+    doc.finish()
+    doc.refs.bibliography = true
+    doc.refs.cite_style = kind
+    let keys = Vec.new<u64>()
+    let entries = Vec.new<u64>()
+    for i in 0..doc.refs.targets.len() {
+        for j in 0..items.len() {
+            if items[j].key != doc.refs.targets[i].key { continue }
+            if doc.refs.targets[i].defined || keys.len() >= 128 {
+                fail Unsupported { at, reason: "conflicting or excessive bibliography keys" }
+            }
+            keys.push(i)
+            entries.push(j)
+            let n = keys.len()
+            if doc.refs.replay && doc.refs.targets[i].citation.to_u64() != n {
+                fail Unsupported { at, reason: "unstable citation order" }
+            }
+            doc.refs.targets[i].defined = true
+            doc.refs.targets[i].citation = n.to_u16()
+            if kind is .Apa {
+                let (author, _) = items[j].apa_names(at)?
+                let year = items[j].apa_year()
+                if doc.refs.replay && (doc.refs.targets[i].number != author ||
+                                        doc.refs.targets[i].supplement != year) {
+                    fail Unsupported { at, reason: "unstable author or year" }
+                }
+                doc.refs.targets[i].number = move author
+                doc.refs.targets[i].supplement = move year
+            } else { doc.refs.targets[i].number = "${n}" }
+            break
+        }
+    }
+    if keys.is_empty() { fail Unsupported { at, reason: "bibliography without earlier citations" } }
+    if !doc.refs.replay {
+        doc.refs.forward = true
+        return
+    }
+    if title {
+        let saved = doc.cfg
+        doc.cfg.heading = HeadingOptions {}
+        let top = doc.title(1)?
+        if doc.heading_layout is .Some(h) && h.wrapper != 0 {
+            fail Unsupported { at, reason: "transformed bibliography title" }
+        }
+        doc.prepare_face(top, at)?
+        doc.begin_heading(at)?
+        doc.word("Bibliography", top, at)?
+        if doc.row.x > doc.width() { fail Unsupported { at, reason: "wrapped bibliography title" } }
+        doc.finish()
+        doc.cfg = saved
+    }
+    if kind is .Apa {
+        doc.apa_references(keys, entries, items, style, at)?
+        return
+    }
+    let digits: f64 = if keys.len() >= 100 { 3.0 } else if keys.len() >= 10 { 2.0 } else { 1.0 }
+    let extra = if kind is .IEEE { advance(0, '[') + advance(0, ']') } else { advance(0, '.') }
+    let columns = (digits * advance(0, '1') + extra + 0.65) * style.size
+    if columns >= doc.width() { fail Unsupported { at, reason: "narrow bibliography" } }
+    let saved = doc.paper.width
+    let width = doc.bib_width(items, entries, columns, style, at)?
+    doc.paper.width = doc.paper.left + width + doc.paper.right
+    let line: u64 = 0
+    for i in 0..keys.len() {
+        let id = keys[i]
+        let link = doc.cite_backlink(id, mut line, at)?
+        doc.bib_item(items[entries[i]], id, link, columns, style, at)?
+    }
+    doc.paper.width = saved
+}

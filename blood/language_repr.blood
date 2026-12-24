@@ -1,0 +1,237 @@
+namespace typrst
+
+// Typst's repr uses ASCII signs and quoted strings. Displaying a collection
+// additionally syntax-highlights the representation as inline Typst code.
+fn quoted_repr(s: str, at: u64) -> str fails { Unsupported } {
+    if s.len() > 8192 { fail Unsupported { at, reason: "long quoted representation" } }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    let bytes: [u8] = s
+    for ch in bytes {
+        match ch {
+            '"' | '\\' => { out.push_byte('\\'); out.push_byte(ch) },
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            _ => {
+                // UTF-8 lead byte C3 covers printable Latin-1 letters and
+                // symbols. Other non-ASCII text can require Unicode escapes.
+                if ch < 32 || ch == 127 || (ch >= 192 && ch != 195) {
+                    fail Unsupported { at, reason: "string needs Unicode escape formatting" }
+                }
+                out.push_byte(ch)
+            },
+        }
+    }
+    out.push_byte('"')
+    try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => fail Unsupported { at, reason: "invalid string representation" }
+    }
+}
+
+fn key_repr(key: str, at: u64) -> str fails { Unsupported } {
+    if !std.text.is_ascii(key) { fail Unsupported { at, reason: "Unicode dictionary key" } }
+    let k: [u8] = key
+    for i in 0..k.len() {
+        let ch = k[i]
+        if letter(ch) || ch == '_' || (i != 0 && (digit(ch) || ch == '-')) { continue }
+        return quoted_repr(key, at)?
+    }
+    key.clone()
+}
+
+// A literal token and a single emphasis wrapper each create one element.
+// Mixed or computed markup needs a full content tree for repr.
+fn repr_literal_content(body: str, at: u64) -> str fails { Unsupported } {
+    let text: [u8] = body
+    let n = text.len()
+    let wrapped = n > 2 && (text[0] == '*' || text[0] == '_') && text[0] == text[n-1]
+    let skip: u64 = if wrapped { 1 } else { 0 }
+    for i in skip..n-skip {
+        if !letter(text[i]) && !digit(text[i]) { fail Unsupported { at, reason: "complex content repr" } }
+    }
+    if !wrapped { return "[${body}]" }
+    let name = if text[0] == '*' { "strong" } else { "emph" }
+    let word = body[1..n-1]
+    "${name}(body: [${word}])"
+}
+
+fn repr_value(v: Value, depth: u64, at: u64) -> str fails { Unsupported } {
+    if depth > 24 { fail Unsupported { at, reason: "nested collection display" } }
+    match v {
+        .HeadingRecord { level, title, standard: true, .. } if !title.is_empty() =>
+            heading_record_repr(level, title),
+        .None => "none",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Name(s) if s == "auto" || type_name(s) || direction_name(s) => s.clone(),
+        .Name(s) if color_function(s) => if s.starts_with("color.") { s[6..].clone() } else { s.clone() },
+        .Color(c) if depth == 0 => c.representation(at)?,
+        .Name(s) if alignment_name(s) => s.replace("+", " + "),
+        .Text(s) => quoted_repr(s, at)?,
+        .State { key, initial } if depth == 0 => {
+            let key_name = quoted_repr(key, at)?
+            let first = repr_value(initial.view(), 1, at)?
+            "state(${key_name}, ${first})"
+        },
+        .Counter(key) if depth == 0 => "counter(${quoted_repr(key, at)?})",
+        .Label(key) if depth == 0 => "<${key}>",
+        .Regex(rx) => "regex(${quoted_repr(rx.source, at)?})",
+        .Version(parts) if depth == 0 => version_text(parts, true, at)?,
+        .TextLeaf { text, space: false } if plain_phrase(text) => "[${text}]",
+        .Bound { body, code: false, .. } if depth == 0 => repr_literal_content(body, at)?,
+        .FunctionPreset { .. } if depth == 0 => "(..) => ..",
+        .Function { origin, .. } if depth == 0 => {
+            let definition = origin.get()
+            if definition.name.is_empty() { "(..) => .." } else { move definition.name }
+        },
+        .Bytes(data) => "bytes(${data.len()})",
+        .Datetime(_) | .Duration(_) => calendar_repr(v, depth, at)?,
+        .Decimal(d) => "decimal(\"${d.text(true)}\")",
+        .Number { n, unit } if unit == "" => "${n.to_i64()}",
+        .Wide(n) => "${n}",
+        .Special(s) if depth == 0 => match s {
+            .Nan => "float.nan", .Positive => "float.inf", .Negative => "-float.inf",
+        },
+        .Number { n, unit } if unit == "fr" => unit_label(n, unit, at)?,
+        .Number { n, unit } if unit == "rad" => unit_label(n / DEGREE, "deg", at)?,
+        .Measure(m) => m.label(at)?,
+        .Float(n) => {
+            if n != 0.0 && n.abs() < 0.0001 {
+                fail Unsupported { at, reason: "exponential float representation" }
+            }
+            let sign = if n.to_bits() >> 63 != 0 { "-" } else { "" }
+            let digits = numeric_text(n.abs(), at)?
+            if digits.contains(".") { "${sign}${digits}" } else { "${sign}${digits}.0" }
+        },
+        .EmptyDict => "(:)",
+        .Tuple(_) | .Range(_) | .Arguments(_) => collection_repr(v, depth + 1, at)?,
+        _ => fail Unsupported { at, reason: "unsupported value representation" },
+    }
+}
+
+fn collection_repr(v: Value, depth: u64, at: u64) -> str fails { Unsupported } {
+    let arguments = v is .Arguments(_)
+    let n = match v { .Tuple(items) | .Arguments(items) => items.len(), _ => sequence_length(v, at)? }
+    if arguments && n > 40 { fail Unsupported { at, reason: "long argument display" } }
+    let dict = v is .Tuple(fields) && !fields.is_empty() && !fields[0].key.is_empty()
+    let take = if n > 40 { 40u64 } else { n }
+    let pieces = Vec.with_capacity<str>(take + 1)
+    let width: u64 = 0
+    for i in 0..take {
+        let part = match v {
+            .Tuple(items) | .Arguments(items) => {
+                let text = repr_value(items[i].val, depth, at)?
+                if !items[i].key.is_empty() {
+                    let key = key_repr(items[i].key, at)?
+                    if arguments && key != items[i].key {
+                        fail Unsupported { at, reason: "unusual argument name" }
+                    }
+                    "${key}: ${text}"
+                } else { move text }
+            },
+            _ => repr_value(sequence_item(v, i, at)?, depth, at)?,
+        }
+        width += part.len()
+        if width > 32768 { fail Unsupported { at, reason: "collection representation too long" } }
+        pieces.push(move part)
+    }
+    if n > 40 {
+        let kind = if dict { "pairs" } else { "items" }
+        pieces.push(".. (${n-40} ${kind} omitted)")
+    }
+    // The 50-byte threshold excludes the parentheses and trailing comma.
+    let multiline = width + 2 * pieces.len() > 52
+    let out = std.bytes.Bytes.with_capacity(width + 5 * pieces.len() + 4)
+    if arguments { out.push_str("arguments") }
+    out.push_byte('(')
+    for i in 0..pieces.len() {
+        if multiline {
+            out.push_str("\n  ")
+            out.push_str(pieces[i].replace("\n", "\n  "))
+            out.push_byte(',')
+        } else {
+            if i > 0 { out.push_str(", ") }
+            out.push_str(pieces[i])
+        }
+    }
+    if multiline { out.push_byte('\n') }
+    else if n == 1 && !dict && !arguments { out.push_byte(',') }
+    out.push_byte(')')
+    try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => fail Unsupported { at, reason: "invalid collection representation" }
+    }
+}
+
+// Only recognize tokens emitted by repr_value. Punctuation and field names
+// keep the surrounding fill. Highlighted tokens use Typst's raw code theme.
+fn Document.code_label(mut doc: Document, text: [u8], base: Style, at: u64) fails { Unsupported } {
+    let raw = doc.raw_style(base, at)?
+    let first = doc.lines.len()
+    let starts = !doc.has_text() && doc.lines.len() == doc.start && doc.list == 0 && doc.heading == 0
+    let c = Cursor { src: text }
+    while c.pos < text.len() {
+        let start = c.pos
+        let ch = c.peek()
+        let style = raw
+        // Typst places highlighted code one syntax token at a time.
+        // Restarting at each token keeps rounded monospace widths from
+        // accumulating across the indentation, key, value and comma.
+        doc.row.separate = true
+        if ch == '\n' {
+            if doc.heading != 0 { fail Unsupported { at, reason: "multiline collection in a heading" } }
+            c.pos += 1
+            doc.line(false)
+            continue
+        } else if ch == ' ' {
+            while c.take(' ') {}
+            if c.pos == start + 1 { doc.space(raw) }
+            else { doc.word(text[start..c.pos], raw, at)? }
+            continue
+        } else if ch == '"' {
+            c.pos += 1
+            while c.pos < text.len() && !c.take('"') {
+                if c.take('\\') && c.pos == text.len() { fail Unsupported { at, reason: "invalid escape" } }
+                c.pos += 1
+            }
+            style.fill = 0x198810
+            doc.literal_spaces(text[start..c.pos], style, at)?
+            continue
+        } else if ch == '[' {
+            // The body of literal text content uses markup highlighting,
+            // so a number or keyword inside the brackets stays plain.
+            let end = text.find_byte(start + 1, text.len(), ']')
+            if end == text.len() { fail Unsupported { at, reason: "unclosed content display" } }
+            c.pos = end + 1
+            doc.word(text[start..start+1], raw, at)?
+            doc.row.separate = true
+            doc.literal_spaces(text[start+1..end], raw, at)?
+            doc.row.separate = true
+            doc.word(text[end..c.pos], raw, at)?
+            continue
+        } else if digit(ch) {
+            c.pos += 1
+            while digit(c.peek()) || letter(c.peek()) || c.peek() == '.' || c.peek() == '%' { c.pos += 1 }
+            style.fill = 0xb60157
+        } else if letter(ch) || ch == '_' {
+            let name = c.ascii_id()?
+            if reserved(name) { style.fill = 0xd73948 }
+            else if (name == "bytes" || name == "decimal" || name == "type" ||
+                     name == "datetime" || name == "duration" || name == "heading" ||
+                     name == "arguments") && c.peek() == '(' { style.fill = 0x4b69c6 }
+        } else {
+            if ch == '-' || ch == '+' || ch == '.' { style.fill = 0xd73948 }
+            c.pos += 1
+        }
+        doc.word(text[start..c.pos], style, at)?
+    }
+    if doc.row.x > doc.width() + 0.000001 { fail Unsupported { at, reason: "wide code value" } }
+    for i in first..doc.lines.len() {
+        if doc.lines[i].width > doc.width() + 0.000001 {
+            fail Unsupported { at, reason: "wide code value" }
+        }
+    }
+    if starts {
+        doc.scope_em = raw.size
+        doc.scope_end = doc.glyphs.len()
+    }
+}

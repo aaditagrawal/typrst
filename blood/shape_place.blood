@@ -1,0 +1,231 @@
+namespace typrst
+
+// Absolute and Current do not reserve space. Shifted keeps its frame in
+// flow and records the unpadded image height for painting.
+@derive(Copy)
+enum Anchor { Absolute, Current, Shifted(f64), Floating(u64) }
+
+@derive(Copy)
+struct Placement {
+    line: u64
+    dx: f64
+    dy: f64
+    anchor: Anchor
+}
+
+// Missing axes use the start of the line and the current flow position.
+@derive(Copy)
+struct PlacementStyle {
+    x: u8 = 0
+    y: u8 = 3
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+    floating: bool = false
+    automatic: bool = false
+    parent: bool = false
+    clearance: f64 = 0.0
+}
+
+fn placement_style(args: Vec<Arg>, width: f64, height: f64, em: f64, at: u64) -> PlacementStyle
+    fails { Unsupported } {
+    let pos = PlacementStyle { clearance: 1.5 * em }
+    let aligned = false
+    for arg in args {
+        match arg.key {
+            "" if !aligned && arg.val is .Name(name) && name == "auto" => {
+                pos.automatic = true
+                pos.x = 1
+                pos.y = 0
+                aligned = true
+            },
+            "" if !aligned => {
+                let (x, y) = alignment_axes(arg.val, at)?
+                pos.x = if x == 3 { 0 } else { x }
+                pos.y = y
+                aligned = true
+            },
+            "dx" => pos.dx = arg.val.relative(width, em, at)?,
+            "dy" => pos.dy = arg.val.relative(height, em, at)?,
+            "float" => pos.floating = arg.val.boolean(at)?,
+            "scope" if arg.val is .Text(scope) && (scope == "column" || scope == "parent") =>
+                pos.parent = arg.val is .Text(label) && label == "parent",
+            "clearance" => pos.clearance = arg.val.length(em, at)?,
+            _ => fail Unsupported { at, reason: "unsupported placement option" },
+        }
+    }
+    pos
+}
+
+// Add one synthetic line in reading order. It owns its paint and glyphs
+// like a normal block, but does not consume space during pagination.
+fn Document.place(mut doc: Document, mut ctx: Context, move args: Vec<Arg>, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if doc.in_cell || doc.list != 0 || doc.heading != 0 || doc.linking || doc.page.in_margin ||
+       doc.page.auto_width || doc.page.auto_height ||
+       doc.placements.len() >= 8192 || doc.vertical != 0 {
+        fail Unsupported { at, reason: "unsupported placement scope" }
+    }
+    let body = ctx.direct_element(take_body(mut args, at)?, at)?
+    let caption = body is .Content(_) | .Bound { .. } | .Text(_)
+    if doc.cfg.shape_rules != 0 { doc.inherit_shape("place", mut args, at)? }
+    let room = doc.paper.height - doc.paper.top - doc.paper.bottom
+    let pos = placement_style(args, doc.width(), room, style.size, at)?
+    doc.finish()
+    let i = doc.lines.len()
+    if doc.extra != 0.0 { fail Unsupported { at, reason: "placement at explicit spacing" } }
+    if doc.page.columns > 1 {
+        doc.parent_float(mut ctx, move body, pos, style, at)?
+        return
+    }
+    if (pos.floating && pos.y != 0 && pos.y != 2) || ((pos.parent || pos.automatic) && !pos.floating) {
+        fail Unsupported { at, reason: "unsupported floating alignment" }
+    }
+    if !pos.floating && i > 0 && doc.lines[i-1].heading {
+        fail Unsupported { at, reason: "placement after a sticky heading" }
+    }
+    let cfg = doc.cfg
+    let start = doc.float_start()
+    doc.cfg.align = pos.x
+    doc.vertical = if pos.y == 3 { 0 } else { pos.y }
+    if !pos.floating && pos.y != 3 && caption && doc.page.pattern.is_empty() {
+        // A frame's private text layout has no pages. Let its counter
+        // read the same logical sheet as the final placement line.
+        let slot = doc.refs.next_place
+        ctx.placed_number = if slot < doc.refs.places.len() { doc.refs.places[slot].page.to_u32() }
+                            else { doc.page_estimate() }
+    }
+    doc.frame_body(mut ctx, move body, false, style, at)?
+    if ctx.asked_number {
+        ctx.asked_number = false
+        let anchor = PlaceAnchor { line: i, valid: true }
+        let page = ctx.placed_number.to_u64()
+        let _ = doc.refs.read_place(PlaceRead { anchor, logical: true, placed: true, page }, at)?
+    }
+    ctx.placed_number = 0
+    if doc.lines.len() != i + 1 || doc.lines[i].ascent != 0.0 || doc.lines[i].depth > room + 0.000001 {
+        fail Unsupported { at, reason: "placed content spans a page" }
+    }
+    let line = doc.lines[i]
+    if cfg.line_style != 0 && line.first < line.end {
+        if !caption || line.frame != 0 || line.math {
+            fail Unsupported { at, reason: "line numbering in a placed shape" }
+        }
+        for j in line.first..line.end {
+            if doc.runs[j].dy != line.depth { fail Unsupported { at, reason: "multiple placed baselines" } }
+        }
+        doc.lines[i].line_style = cfg.line_style
+    }
+    let dy = pos.dy + (room - line.depth) * doc.vertical.to_f64() / 2.0
+    if pos.dx != 0.0 { doc.shift_frame(line, pos.dx, 0.0) }
+    doc.lines[i].gap = 0.0
+    doc.lines[i].explicit = 0.0
+    doc.vertical = 0
+    doc.cfg = cfg
+    if pos.floating {
+        if line.image != 0 && pos.dx != 0.0 { fail Unsupported { at, reason: "shifted floating image" } }
+        let dock: Dock = if pos.automatic { .Auto } else if pos.y == 0 { .Top } else { .Bottom }
+        doc.float_block(start, i, line.depth, pos.clearance, pos.dy, dock, at)?
+        return
+    }
+    let anchor: Anchor = if pos.y == 3 { .Current } else { .Absolute }
+    doc.placements.push(Placement { line: i, dx: pos.dx, dy, anchor })
+    doc.after = start.after
+    doc.previous_gap = start.gap
+    // Out-of-flow placements leave adjacent paragraphs contiguous.
+    if doc.last_paragraph == i && i > doc.section_first() { doc.last_paragraph = i + 1 }
+}
+
+// An isolated alphanumeric label occupies one unbroken line. Shape
+// directly into the parent's buffers, preserving the usual font metrics
+// and pair adjustments without constructing a temporary cell or block.
+fn Document.short_label(mut doc: Document, mut ctx: Context, body: Value, full: bool,
+                        style: Style, at: u64) -> bool fails { Unsupported } {
+    let .Content(text) = body else { return false }
+    if text.len() == 0 || text.len() > 96 || style.face >= 4 || style.lang != 0 ||
+       style.spaced() || style.hyphenating() || doc.cfg.collect_lines || doc.cfg.inline_rules != 0 ||
+       doc.cfg.indented() ||
+       doc.row.x != 0.0 || doc.has_text() || doc.row.pending != 0.0 {
+        return false
+    }
+    let bytes: [u8] = text
+    for ch in bytes {
+        if !letter(ch) && !digit(ch) { return false }
+    }
+    ctx.expand(text.len(), at)?
+    let first = doc.runs.len()
+    doc.word(text, style, at)?
+    let w = doc.row.x
+    let depth = doc.row.ascent
+    let align = doc.cfg.align
+    if doc.runs.len() != first + 1 || w > doc.width() + 0.000001 {
+        fail Unsupported { at, reason: "oversized frame label" }
+    }
+    doc.runs[first].x += (doc.width() - w) * align.to_f64() / 2.0
+    doc.runs[first].dy += depth
+    doc.lines.push(Line {
+        first, end: doc.runs.len(), ascent: 0.0, depth, gap: 0.0,
+        width: if full { doc.width() } else { w }, align, align_y: doc.cfg.align_y,
+    })
+    doc.end_shape(-1.0)
+    true
+}
+
+fn Document.frame_body(mut doc: Document, mut ctx: Context, move body: Value, full: bool,
+                       style: Style, at: u64) needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if body is .FigureBody { kind, .. } {
+        if !(transform_name(kind) || closed_shape(kind) || path_shape(kind) || kind == "line" || kind == "image" || kind == "block") {
+            fail Unsupported { at, reason: "unsupported frame content" }
+        }
+        ctx.emit(mut doc, move body, style, at)?
+    } else {
+        if doc.short_label(mut ctx, body, full, style, at)? { return }
+        let fields = Vec.with_capacity<Arg>(if full { 3 } else { 2 })
+        fields.push(Arg { key: "breakable", val: .Bool(false) })
+        if full { fields.push(Arg { key: "width", val: .Measure(Measure { kind: .Ratio, ratio: 1.0 }) }) }
+        fields.push(Arg { key: "", val: move body })
+        doc.rectangle(mut ctx, fields, "block", style, at)?
+    }
+}
+
+fn Document.shift_frame(mut doc: Document, line: Line, dx: f64, dy: f64) {
+    for j in line.first..line.end {
+        doc.runs[j].x += dx
+        doc.runs[j].dy += dy
+    }
+    if line.frame != 0 {
+        for r in mut doc.frames[line.frame-1].rectangles {
+            r.x += dx
+            r.y += dy
+        }
+    }
+}
+
+// A sparse list in source order keeps ordinary Line storage unchanged.
+fn Document.first_placement(doc: Document, line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = doc.placements.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if doc.placements[mid].line < line { lo = mid + 1 }
+        else { hi = mid }
+    }
+    lo
+}
+
+fn Document.placement_end(doc: Document, index: u64) -> u64 {
+    let p = doc.placements[index]
+    if p.anchor is .Floating(id) { doc.floats[id].end } else { p.line + 1 }
+}
+
+// Only weak gaps with following content survive. A placement at the
+// end of a page stays flush with the preceding block.
+fn Document.placement_gap(mut doc: Document, first: u64, end: u64, count: u64, gap: f64) {
+    let i = end
+    let k = count
+    while i > first && k > 0 && doc.placement_end(k-1) == i {
+        k -= 1
+        i = doc.placements[k].line
+        if doc.placements[k].anchor is .Shifted(_) { break }
+        if doc.placements[k].anchor is .Current { doc.lines[i].y += gap }
+    }
+}

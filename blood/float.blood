@@ -1,0 +1,322 @@
+namespace typrst
+
+@derive(Copy, Eq)
+enum Dock { Inline, Top, Bottom, Auto }
+
+// Source order stays stable through wrapping and reference resolution.
+// Floats are painted above or below body content only on final output.
+struct FloatingBlock {
+    first: u64
+    end: u64
+    pair: u64
+    height: f64
+    clearance: f64
+    at: u64
+    page: u64 = 0
+    above: bool
+    automatic: bool
+    flush: bool = false
+    band: PageAnnotations = PageAnnotations {}
+}
+
+struct FloatQueue {
+    next: u64 = 0
+    seen: u64 = 0
+}
+
+@derive(Copy)
+struct FloatStart {
+    pair: u64
+    links: u64
+    decorations: u64
+    headers: u64
+    placed: u64
+    last: u64
+    gap: f64
+    after: f64
+}
+
+fn Document.float_start(doc: Document) -> FloatStart {
+    FloatStart { pair: doc.pairs.len(), links: doc.links.len(), decorations: doc.decorations.len(),
+                 headers: doc.table_headers.len(), placed: doc.placements.len(), last: doc.last_paragraph,
+                 gap: doc.previous_gap, after: doc.after }
+}
+
+fn Document.float_block(mut doc: Document, start: FloatStart, first: u64, height: f64,
+                        clearance: f64, dy: f64, dock: Dock, at: u64) fails { Unsupported } {
+    if doc.page.columns != 1 || doc.page.auto_height || doc.page.auto_width ||
+       doc.placements.len() >= 8192 || doc.vertical != 0 || doc.fit_width ||
+       start.links != doc.links.len() || start.decorations != doc.decorations.len() ||
+       start.headers != doc.table_headers.len() || start.placed != doc.placements.len() ||
+       doc.weak_pending(first) ||
+       clearance < 0.0 || height <= 0.0 || first >= doc.lines.len() {
+        fail Unsupported { at, reason: "complex floating placement" }
+    }
+    let index = doc.floats.len()
+    let above = dock == .Top
+    let anchor = Anchor.Floating(index)
+    doc.placements.push(Placement { line: first, dx: 0.0, dy, anchor })
+    doc.floats.push(FloatingBlock {
+        first, end: doc.lines.len(), pair: start.pair, height, clearance, above, at,
+        automatic: dock == .Auto,
+    })
+    doc.after = start.after
+    doc.previous_gap = start.gap
+    doc.last_paragraph = if start.last == first && first > doc.section_first() {
+        doc.lines.len()
+    } else { start.last }
+}
+
+fn Document.figure_clearance(doc: Document, override: Option<Measure>, em: f64, at: u64) -> f64
+    fails { Unsupported } {
+    let distance = 1.5 * em
+    if doc.cfg.shape_rules != 0 {
+        let fields = Vec.new<Arg>()
+        doc.inherit_shape("place", mut fields, at)?
+        for arg in fields {
+            if arg.key != "clearance" { fail Unsupported { at, reason: "figure placement style" } }
+            distance = arg.val.length(em, at)?
+        }
+    }
+    if override is .Some(m) { m.resolve(0.0, em, at)? } else { distance }
+}
+
+// A pending float blocks all later floats. At the start of a fresh
+// region the first request always makes progress, even if the figure
+// plus its caption is taller than the available area.
+fn Document.reserve_floats(mut doc: Document, mut queue: FloatQueue, page: u64, remaining: f64,
+                           occupied: bool, mut reserved: f64) {
+    while queue.next < queue.seen {
+        let item = doc.floats[queue.next]
+        let need = item.height + item.clearance
+        if (occupied || reserved > 0.0) && reserved + need > remaining + 0.000001 { return }
+        if item.automatic {
+            let room = doc.paper.height - doc.paper.top - doc.paper.bottom
+            let used = room - remaining + reserved
+            // Automatic placement uses the float's hypothetical midpoint.
+            // The first float on an empty sheet needs no clearance to fit.
+            let span = if occupied { need } else { item.height }
+            doc.floats[queue.next].above = 2.0 * used + span <= room
+        }
+        doc.floats[queue.next].page = page
+        reserved += need
+        queue.next += 1
+    }
+}
+
+fn Document.drain_floats(mut doc: Document, mut q: FloatQueue, mut pages: Vec<Page>, i: u64, room: f64) {
+    while q.next < q.seen {
+        let reserved = 0.0
+        doc.reserve_floats(mut q, pages.len(), room, false, mut reserved)
+        pages.push(Page { first: i, end: i })
+    }
+}
+
+// A floating figure's destination belongs to its source tag, not
+// the painted rectangle. Tags move with the next ordinary frame.
+// At an explicit break, a queued float first finishes on a fresh page.
+fn Document.float_destination(doc: Document, line: u64, limit: u64, mut terminal: u64,
+                              at: u64) -> u64 fails { Unsupported } {
+    let i = doc.first_placement(line)
+    let pos = line
+    while i < doc.placements.len() && doc.placements[i].line == pos {
+        let placement = doc.placements[i]
+        if placement.anchor is .Floating(id) {
+            let item = doc.floats[id]
+            if item.end >= limit || doc.lines[item.end].page_break {
+                terminal = item.page + 1
+                return item.first
+            }
+            pos = item.end
+        } else {
+            if pos != line { fail Unsupported { at, reason: "floating target before placement" } }
+            return line
+        }
+        i += 1
+    }
+    pos
+}
+
+fn Document.validate_floats(doc: Document) fails { Unsupported } {
+    if !doc.sections.is_empty() || doc.pending_number != .Inherit || !doc.column_tags.is_empty() ||
+       !doc.notes.items.is_empty() || !doc.numbers.styles.is_empty() || doc.vertical_flow ||
+       !doc.text_paints.is_empty() {
+        fail Unsupported { at: doc.floats[0].at, reason: "floating page layout" }
+    }
+}
+
+// The page's normal band keeps the source cursor. Each floating band
+// starts at the corresponding kerning adjustment and advances in order.
+fn Document.float_band(mut doc: Document, lo: u64, hi: u64, above: bool, edge: f64)
+    -> PageAnnotations {
+    let y = edge
+    let first = doc.lines.len()
+    let pair: u64 = 0
+    for i in lo..hi {
+        let item = doc.floats[i]
+        if item.above != above { continue }
+        if first == doc.lines.len() { pair = item.pair }
+        let pos = doc.first_placement(item.first)
+        let dy = doc.placements[pos].dy
+        if !above { y += item.clearance }
+        for j in item.first..item.end {
+            let line = doc.lines[j]
+            if j != item.first { y += line.gap }
+            line.y = y + line.ascent + dy
+            y += line.ascent + line.depth
+            doc.lines.push(line)
+            // Preserve the source anchor for page and figure references.
+            doc.lines[j] = Line { first: line.first, end: line.first, gap: 0.0,
+                                  ascent: 0.0, y: doc.lines[j].y }
+        }
+        if above { y += item.clearance }
+    }
+    PageAnnotations { first, end: doc.lines.len(), pair }
+}
+
+fn Document.finish_floats(mut doc: Document, mut pages: Vec<Page>) fails { Unsupported } {
+    let k: u64 = 0
+    let bottom = doc.paper.height - doc.paper.bottom
+    while k < doc.floats.len() {
+        let page = doc.floats[k].page
+        let end = k
+        let high: f64 = 0.0
+        let low: f64 = 0.0
+        while end < doc.floats.len() && doc.floats[end].page == page {
+            let item = doc.floats[end]
+            if item.above { high += item.height + item.clearance }
+            else { low += item.height + item.clearance }
+            end += 1
+        }
+        if high > 0.0 {
+            for j in pages[page].first..pages[page].end { doc.lines[j].y += high }
+            for j in k..end {
+                let src = doc.floats[j].first
+                if src < pages[page].first { doc.lines[src].y = doc.paper.top + high }
+            }
+            let band = doc.float_band(k, end, true, doc.paper.top)
+            doc.floats[k].band = band
+            pages[page].floating = k + 1
+        }
+        if low > 0.0 { pages[page].annotations = doc.float_band(k, end, false, bottom - low) }
+        k = end
+    }
+    doc.start = doc.lines.len()
+}
+
+@derive(Copy)
+struct FloatArea {
+    columns: u64 = 1
+    right: f64 = 0.0
+}
+
+// Before any paragraph, or just after an opening heading, the first
+// parent float can be claimed without a speculative column layout.
+fn Document.parent_area(mut doc: Document, dock: Dock, at: u64) -> FloatArea fails { Unsupported } {
+    if dock == .Auto || !doc.sections.is_empty() || !doc.floats.is_empty() ||
+       (doc.lines.len() != 0 && (doc.lines.len() != 1 || !doc.lines[0].heading)) {
+        fail Unsupported { at, reason: "expected a leading full-width float" }
+    }
+    let area = FloatArea { columns: doc.page.columns, right: doc.paper.right }
+    doc.paper.right -= doc.page.step * (area.columns - 1).to_f64()
+    doc.page.columns = 1
+    area
+}
+
+fn Document.restore_area(mut doc: Document, area: FloatArea, first: u64, at: u64) fails { Unsupported } {
+    if doc.page.columns != 1 || !doc.sections.is_empty() {
+        fail Unsupported { at, reason: "page change in parent float" }
+    }
+    // Freeze the full-width image alignment before restoring column
+    // coordinates. Existing images and clipping are still shared.
+    for i in first..doc.lines.len() {
+        let line = doc.lines[i]
+        if line.image == 0 { continue }
+        let r = doc.image_rect(line, i)
+        r.x -= doc.paper.left
+        doc.frames.push(rectangle_frame(r))
+        doc.lines[i].frame = doc.frames.len()
+        doc.lines[i].image = 0
+    }
+    doc.paper.right = area.right
+    doc.page.columns = area.columns
+}
+
+// A parent-scoped header is shaped once at full width. Keep its lines in
+// reading order until both the column packing and the page break pass end.
+fn Document.parent_float(mut doc: Document, mut ctx: Context, move body: Value, pos: PlacementStyle,
+                         style: Style, at: u64) needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if !pos.parent || !pos.floating || pos.automatic || (pos.y != 0 && pos.y != 2) ||
+       pos.dx != 0.0 || pos.dy != 0.0 || !doc.lines.is_empty() {
+        fail Unsupported { at, reason: "expected a leading full-width float" }
+    }
+    let dock: Dock = if pos.y == 0 { .Top } else { .Bottom }
+    let area = doc.parent_area(dock, at)?
+    let cfg = doc.cfg
+    let start = doc.float_start()
+    doc.cfg.align = pos.x
+    let spacing = ctx.spacing_at
+    let inline = ctx.inline_spacing
+    ctx.emit(mut doc, move body, style, at)?
+    doc.finish()
+    // The title's explicit spacing is checked against its own full-width
+    // box below. It cannot make a later paragraph in a column overfull.
+    ctx.spacing_at = spacing
+    ctx.inline_spacing = inline
+    if doc.lines.is_empty() || doc.lines.len() > 256 || doc.extra != 0.0 ||
+       doc.page.columns != 1 || !doc.sections.is_empty() {
+        fail Unsupported { at, reason: "unsupported parent float body" }
+    }
+    let need = 0.0
+    for i in 0..doc.lines.len() {
+        let line = doc.lines[i]
+        if line.page_break || line.heading || (i == 0 && line.explicit != 0.0) {
+            fail Unsupported { at, reason: "break in parent float" }
+        }
+        if line.width > doc.width() + 0.000001 && !doc.hanging_width(line, doc.width()) {
+            fail Unsupported { at, reason: "overfull parent float" }
+        }
+        if i > 0 { need += line.gap }
+        need += line.ascent + line.depth
+    }
+    if need + pos.clearance > doc.paper.height - doc.paper.top - doc.paper.bottom + 0.000001 {
+        fail Unsupported { at, reason: "parent float fills the page" }
+    }
+    doc.cfg = cfg
+    doc.float_block(start, 0, need, pos.clearance, 0.0, dock, at)?
+    doc.restore_area(area, 0, at)?
+}
+
+fn Document.flush_floats(mut doc: Document, at: u64) fails { Unsupported } {
+    if doc.in_cell || doc.list != 0 || doc.heading != 0 || doc.page.in_margin || doc.page.columns != 1 ||
+       doc.linking || doc.has_text() || doc.extra != 0.0 || doc.floats.is_empty() ||
+       doc.floats[doc.floats.len()-1].end != doc.lines.len() {
+        fail Unsupported { at, reason: "expected flush immediately after float" }
+    }
+    doc.floats[doc.floats.len()-1].flush = true
+}
+
+fn Cursor.takes_flush(mut c: Cursor) -> bool fails { Unsupported } {
+    let probe = c
+    if !probe.take('.') || !probe.keyword("flush")? { return false }
+    c.pos = probe.pos
+    true
+}
+
+// Justification may stretch through the final punctuation. A measured
+// overhang is part of a fitting line, even when a nearby block uses #v.
+fn Document.hanging_width(doc: Document, line: Line, width: f64) -> bool {
+    if line.first == line.end { return false }
+    let run = doc.runs[line.end - 1]
+    let style = run.style
+    if run.word_spacing == 0.0 || run.leaders || run.hi <= run.lo || run.hi > doc.glyphs.len() ||
+       style.face >= 32 || (style.face >= 4 && style.face < 8) || run.paired_latin { return false }
+    let code = if run.hyphen { '-' } else { doc.glyphs.byte(run.hi - 1) }
+    let ratio = hang(code)
+    if ratio == 0.0 { return false }
+    let unit = if style.face < 4 { advance(style.face, code) } else {
+        let face = external_face(doc.families, style.face)
+        face.widths[code.to_u64()].to_f64() / face.units
+    }
+    line.width <= width + ratio * unit * style.size + 0.000001
+}

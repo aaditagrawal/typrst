@@ -1,0 +1,256 @@
+namespace typrst
+
+// A syntax-only pass may have followed the assignment grammar because
+// the same branch writes a local before setting the style of its result.
+fn Cursor.style_declaration(c: Cursor) -> bool fails { Unsupported } {
+    if c.peek() != 's' { return false }
+    let probe = c
+    let name = probe.id()?
+    name == "set" || name == "show"
+}
+
+// These expressions return content. Other blocks, e.g. arithmetic or a
+// shadowed text() function, still use the ordinary value evaluator.
+fn Cursor.template_start(c: Cursor, ctx: Context) -> bool fails { Unsupported } {
+    if !c.id_start() { return false }
+    let probe = c
+    let name = probe.id()?
+    if ctx.rendering_ref && (name == "counter" || name == "link") { return false }
+    if name == "set" || name == "show" { return true }
+    if name == "context" && probe.context_locals()? { return true }
+    if name == "counter" && probe.heading_counter_call()? && lookup(ctx.bindings, name) is .None {
+        return true
+    }
+    if probe.update_target(ctx.bindings, name)? { return true }
+    name != "lorem" && markup_call(name) && (probe.peek() == '(' || probe.peek() == '[') &&
+        lookup(ctx.bindings, name) is .None
+}
+
+// A final standalone content binding is not read again. Only consume
+// values from private frames, never from exported module bindings.
+fn Context.take_terminal(mut ctx: Context, name: str) -> Option<Value> {
+    let i = ctx.bindings.len()
+    while i != 0 {
+        i -= 1
+        if ctx.bindings[i].key == name {
+            if ctx.bindings[i].val is .Bound { .. } | .Joined(_) | .FigureBody { .. } | .Contextual { .. } {
+                return .Some(std.mem.replace(mut ctx.bindings[i].val, Value.None))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+// A code block joins content expressions with no implicit spaces. Parse
+// the original source directly. A rule or local binding consumes its own
+// statement terminator, while a final expression may end at the brace.
+fn Cursor.template_body(mut c: Cursor, mut doc: Document, mut ctx: Context, depth: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let suppress = c.suppress_space
+    let floor = ctx.bindings.len()
+    while c.pos < c.src.len() && c.peek() != '}' {
+        // Style rules can precede local declarations and updates. Keep
+        // the same lexical write boundary as an ordinary code block.
+        let at = c.pos
+        if (ctx.checking || ctx.bindings.len() > floor) &&
+           (c.local_edit(mut ctx, floor, depth, at)?.changed(at)? || c.markup_write(mut ctx, floor, depth, at)?) {
+            continue
+        }
+        if !ctx.checking && ctx.bindings.len() > floor && c.peek() == 'f' &&
+           c.template_loop(mut doc, mut ctx, floor, depth, at)? { continue }
+        c.template_statement(mut doc, mut ctx, depth)?
+        c.trivia()?
+    }
+    c.suppress_space = suppress
+}
+
+fn Cursor.template_statement(mut c: Cursor, mut doc: Document, mut ctx: Context, depth: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let at = c.pos
+    ctx.check(at)?
+    let probe = c
+    let name = if letter(probe.peek()) { probe.id()? } else { "" }
+    let style = doc.cfg.text
+    if name == "set" || name == "let" || name == "show" || name == "import" {
+        probe.inline_trivia()?
+        if name == "show" && probe.peek() == ':' {
+            fail Unsupported { at, reason: "nested show transformation" }
+        }
+        let floor = ctx.bindings.len()
+        let changed = c.code(mut doc, mut ctx, style, floor, at)?
+        if changed && doc.heading != 0 {
+            fail Unsupported { at, reason: "rule within a heading" }
+        }
+        return
+    }
+    let end = probe
+    end.inline_trivia()?
+    if end.take(';') { end.trivia()? }
+    if c.owns_bindings && !ctx.checking && !name.is_empty() && end.pos == c.src.len() &&
+       ctx.take_terminal(name) is .Some(last) {
+        c.pos = end.pos
+        c.emit_scoped(mut doc, mut ctx, move last, style, at)?
+        return
+    }
+    if name == "context" && probe.state_context(mut doc, mut ctx, style, at)? {
+        c.pos = probe.pos
+    } else if name == "counter" && probe.page_counter_call()? && lookup(ctx.bindings, name) is .None {
+        c.pos = probe.pos
+        c.update_page_counter(mut doc, ctx, at)?
+    } else if name == "counter" && probe.heading_counter_call()? && lookup(ctx.bindings, name) is .None {
+        c.pos = probe.pos
+        c.update_heading_counter(mut doc, ctx, at)?
+    } else if !ctx.checking && markup_call(name) && (probe.peek() == '(' || probe.peek() == '[') &&
+              lookup(ctx.bindings, name) is .None {
+        c.pos = probe.pos
+        c.call(mut doc, mut ctx, name, style, at)?
+    } else {
+        let v = if name == "if" {
+            c.pos = probe.pos
+            c.select(ctx, depth + 1, at, true)?
+        } else { c.expr(ctx, depth + 1)? }
+        if !ctx.checking {
+            if !(v is .Content(_) | .Text(_) | .None) && !content_part(v) &&
+               !(v is .Symbol { key, .. } && key == "wj") {
+                fail Unsupported { at, reason: "non-content expression in a template" }
+            }
+            c.emit_tail(mut doc, mut ctx, move v, style, true, at)?
+        }
+    }
+    c.inline_trivia()?
+    if c.pos < c.src.len() && c.peek() != '}' && !newline(c.peek()) && !c.take(';') {
+        fail Unsupported { at: c.pos, reason: "expected statement separator" }
+    }
+}
+
+// Validation works on an isolated copy. Its original binding prefix
+// remains intact, so move matching values out after parsing reveals the
+// exact end of the call. Keep only the innermost binding of each name.
+fn close_frame(move frame: Vec<Arg>, mark: u64, source: str) -> Vec<Arg> {
+    frame.truncate(mark)
+    if mark == 0 { return Vec.new() }
+    if mark == 1 && source.contains(frame[0].key) { return frame }
+    let bindings = Vec.new<Arg>()
+    while (try frame.pop()) is .Ok(item) {
+        if source.contains(item.key) && lookup(bindings, item.key) is .None {
+            bindings.push(move item)
+        }
+    }
+    bindings
+}
+
+// A template used as a value can be discarded by its caller. Execute it
+// in isolation before binding it so that hidden errors still delegate.
+fn Cursor.template_value(mut c: Cursor, ctx: Context, depth: u64, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let start = c.pos
+    let inner = ctx.child(ctx.checking, at)?
+    if !ctx.checking {
+        inner.bindings = ctx.local_frame(c.src[c.pos..], b"", at)?
+        inner.show_scope = .Whole(inner.depth.to_u8())
+    }
+    let mark = inner.bindings.len()
+    let scratch = Document.new(0)
+    scratch.validating_stack = true
+    if ctx.query.physical != 0 {
+        scratch.page.in_margin = true
+        scratch.in_cell = true
+    }
+    c.template_body(mut scratch, mut inner, depth)?
+    let body = c.string_from(start)?
+    c.require('}')?
+    if ctx.checking { return .None }
+    let captured = close_frame(move inner.bindings, mark, body)
+    .Bound { body, bindings: move captured, path: move inner.path, show_bit: 0, code: true, site: 0 }
+}
+
+// A constructor nested inside a value expression still needs its usual
+// argument checks. Reuse the same dispatch and retain its lexical scope.
+fn Cursor.bind_call(mut c: Cursor, ctx: Context, name: str, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let inner = ctx.child(false, at)?
+    inner.bindings = ctx.local_frame(c.src[c.pos..], b"", at)?
+    let mark = inner.bindings.len()
+    let scratch = Document.new(0)
+    scratch.validating_stack = true
+    if ctx.query.physical != 0 {
+        scratch.page.in_margin = true
+        scratch.in_cell = true
+    }
+    let style = scratch.cfg.text
+    c.call(mut scratch, mut inner, name, style, at)?
+    let body = c.string_from(at)?
+    let captured = close_frame(move inner.bindings, mark, body)
+    .Bound { body, bindings: move captured, path: move inner.path, show_bit: 0, code: true, site: at.to_u32() }
+}
+
+// A branch returned directly to the renderer can refer to the surrounding
+// document, e.g. if subject != none { title() }. Check the syntax here and
+// emit it in that document. Stored values still need full eager validation.
+fn Cursor.direct_branch(mut c: Cursor, ctx: Context, check: Context, depth: u64, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let probe = c
+    if probe.take('{') {
+        probe.trivia()?
+        if probe.template_start(ctx)? {
+            let begin = probe.pos
+            let _ = probe.template_value(check, depth, at)?
+            c.pos = probe.pos - 1
+            let body = c.string_from(begin)?
+            c.require('}')?
+            if c.has_field() { fail Unsupported { at, reason: "field after a template branch" } }
+            let bindings = ctx.local_frame(body, b"", at)?
+            return .Bound { body, bindings, path: ctx.path.clone(), show_bit: 0, code: true, site: 0 }
+        }
+    }
+    c.atom(ctx, depth, false)?
+}
+
+// A template may append a block and then update a local before its next
+// iteration. Detect a top-level write with the parser in check mode. No
+// sequence, condition or constructor should be evaluated twice.
+fn Cursor.template_loop(mut c: Cursor, mut doc: Document, mut ctx: Context,
+                        floor: u64, depth: u64, at: u64) -> bool
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let head = c
+    if !head.keyword("for")? { return false }
+    let probe = head
+    let check = ctx.child(true, at)?
+    let syntax = probe.loop_spec(check, depth, at)?
+    if !syntax.code || syntax.guard is .Some(_) || !syntax.locals.is_empty() { return false }
+    let p = Cursor { src: syntax.body, multiline_fields: true }
+    if !syntax.template { p.require('{')? }
+    p.trivia()?
+    let writes = false
+    while p.peek() != '}' {
+        if p.local_start()? || p.style_declaration()? { return false }
+        if p.assignment_head()? {
+            if !p.assignment(mut check, 0, depth)? { return false }
+            writes = true
+        } else {
+            let _ = p.statement(check, depth + 1, false)?
+            p.statement_gap()?
+        }
+    }
+    if !writes { return false }
+    let spec = head.loop_spec(ctx, depth, at)?
+    let mark = ctx.bindings.len()
+    for i in 0..spec.count {
+        ctx.expand(spec.body.len(), at)?
+        spec.bind_item(mut ctx, i, at)?
+        let item = Cursor { src: spec.body, multiline_fields: true }
+        if !spec.template { item.require('{')? }
+        item.trivia()?
+        while item.peek() != '}' {
+            if item.assignment(mut ctx, floor, depth)? { continue }
+            item.template_statement(mut doc, mut ctx, depth + 1)?
+            item.trivia()?
+        }
+        ctx.bindings.truncate(mark)
+    }
+    c.pos = head.pos
+    c.inline_trivia()?
+    if c.pos < c.src.len() { c.statement_gap()? }
+    true
+}

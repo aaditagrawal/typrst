@@ -1,0 +1,323 @@
+namespace typrst
+
+// A document-local Type 3 font. Codes 192..255 are free of PDF string
+// escapes, ASCII whitespace and the break/overhang punctuation slots.
+const EMOJI_FACE: u8 = 127
+
+struct EmojiGlyph {
+    spelling: str
+    ligature: u16 = 0
+    bitmap: Option<Raster> = .None
+}
+
+fn emoji_scalar(cp: u32) -> bool {
+    // The regular Libertinus face has no entries in these ranges.
+    // A regional indicator can start a pair, never a standalone glyph.
+    cp == 0x2728 || (cp >= 0x1f1e6 && cp <= 0x1f1ff) || (cp >= 0x1f300 && cp <= 0x1faff &&
+                    !(cp >= 0x1f3fb && cp <= 0x1f3ff) && !(cp >= 0x1f9b0 && cp <= 0x1f9b3))
+}
+
+fn Document.emoji_word(mut doc: Document, text: [u8], style: Style, at: u64) -> Word fails { Unsupported } {
+    if text.len() > 16384 || (!doc.allow_emoji && !doc.validating_stack) ||
+       (doc.page.in_margin && !doc.validating_stack) || doc.notes.rendering || doc.has_han ||
+       doc.heading != 0 || doc.linking || doc.cfg.collect_lines || doc.row.balance ||
+       style.spaced() || style.lang != 0 || (style.fill & 0xff000000) == TEXT_RAMP {
+        fail Unsupported { at, reason: "complex color emoji fallback" }
+    }
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos < text.len() {
+        let start = pos
+        let end = std.text.next_grapheme_bytes(text, pos)
+        if end - pos > 40 || !emoji_scalar(extended_scalar(text, mut pos)?) {
+            fail Unsupported { at, reason: "complex emoji sequence" }
+        }
+        let bytes = text[start..end]
+        pos = end
+        let index: u64 = 0
+        while index < doc.emojis.len() && std.bytes.cmp(doc.emojis[index].spelling, bytes) != .Equal {
+            index += 1
+        }
+        if index == doc.emojis.len() {
+            if index >= 64 { fail Unsupported { at, reason: "too many color emoji" } }
+            let spelling = try { std.bytes.to_str(bytes)? } catch {
+                std.Malformed { .. } => fail Unsupported { at, reason: "invalid UTF-8" }
+            }
+            doc.emojis.push(EmojiGlyph { spelling: move spelling })
+        }
+        doc.glyphs.push_byte((192 + index).to_u8())
+        n += 1
+    }
+    let width = n.to_f64() * style.size * (2550.0 / 2048.0)
+    if doc.row.x + doc.row.pending + width > doc.width() + 0.000001 {
+        fail Unsupported { at, reason: "line break inside color emoji" }
+    }
+    Word { width, adjusted: false, escaped: false }
+}
+
+// CBLC index format 1 stores one pair of neighboring offsets per glyph.
+// CBDT image format 17 contains SmallGlyphMetrics, length and a PNG.
+fn emoji_image(fd: std.os.Fd, loc: [u8], glyph: u64, base_offset: u64, image_bytes: u64) -> Raster
+    needs { std.sys.Fs } fails { std.sys.IoError, BadFont, BadImage } {
+    let base = be32(loc, 8)?
+    let count = be32(loc, 16)?
+    if count > 64 || base + 8 * count > loc.len() { fail BadFont {} }
+    for i in 0..count {
+        let item = base + 8 * i
+        let first = be16(loc, item)?
+        if glyph < first || glyph > be16(loc, item + 2)? { continue }
+        let index = base + be32(loc, item + 4)?
+        if be16(loc, index)? != 1 || be16(loc, index + 2)? != 17 { fail BadFont {} }
+        let image = be32(loc, index + 4)?
+        let pair = index + 8 + (glyph - first) * 4
+        let start = image + be32(loc, pair)?
+        let end = image + be32(loc, pair + 4)?
+        if end > image_bytes || end < start + 9 || end - start > 65536 { fail BadFont {} }
+        let data = read_font_region(fd, base_offset + start, end - start)?
+        if be32(data, 0)? != 0x80880065 || data[4] != 136 ||
+           be32(data, 5)? != data.len() - 9 || be32(data, 25)? != 136 ||
+           be32(data, 29)? != 128 || be16(data, 33)? & 255 != 3 { fail BadFont {} }
+        let bitmap = png("", data.slice(9, data.len()))?
+        if bitmap.width != 136 || bitmap.height != 128 || bitmap.channels != 3 ||
+           bitmap.mask is .None { fail BadFont {} }
+        return move bitmap
+    }
+    fail BadFont {}
+}
+
+// Only the font's declared default emoji presentation sequences
+// share the unmodified scalar's glyph. The first cmap record of the
+// pinned font is its format 14 table, with one selector (U+FE0F).
+fn emoji_presentation(cmap: [u8], scalar: u32) -> bool fails { BadFont } {
+    let start = be32(cmap, 8)?
+    if be16(cmap, start)? != 14 || be32(cmap, start+6)? != 1 ||
+       (be32(cmap, start+10)? >> 8) != 0xfe0f { return false }
+    let base = start + be32(cmap, start+13)?
+    let lo: u64 = 0
+    let hi = be32(cmap, base)?
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        let entry = be32(cmap, base+4+4*mid)?
+        let first = entry >> 8
+        if scalar.to_u64() < first { hi = mid }
+        else if scalar.to_u64() > first + (entry & 255) { lo = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+// Both verified fonts put their default ccmp ligatures in lookup 0.
+// The later contextual rules concern tag characters or unmatched regional
+// indicators. Accept only complete substitutions, never a partial prefix.
+fn emoji_ligature(gsub: [u8], ids: [u16]) -> u64 fails { BadFont } {
+    let lookups = be16(gsub, 8)?
+    let first = lookups + be16(gsub, lookups + 2)?
+    if be16(gsub, first)? != 4 || be16(gsub, first+4)? != 1 { fail BadFont {} }
+    let pos = first + be16(gsub, first+6)?
+    let index = coverage(gsub, pos + be16(gsub, pos+2)?, ids[0].to_u64())?
+    if index >= be16(gsub, pos+4)? { fail BadFont {} }
+    let set = pos + be16(gsub, pos+6+2*index)?
+    let n = be16(gsub, set)?
+    if n > 1024 { fail BadFont {} }
+    for j in 0..n {
+        let lig = set + be16(gsub, set+2+2*j)?
+        if be16(gsub, lig+2)? != ids.len() { continue }
+        let k: u64 = 1
+        while k < ids.len() && be16(gsub, lig+2+2*k)? == ids[k].to_u64() { k += 1 }
+        if k == ids.len() { return be16(gsub, lig)? }
+    }
+    fail BadFont {}
+}
+
+fn emoji_glyph(spelling: str, cmap: [u8], sub: [u8], gsub: [u8]) -> (u64, bool) fails { BadFont } {
+    let ids = [0u16; 10]
+    let n: u64 = 0
+    let pos: u64 = 0
+    let previous: u32 = 0
+    let flag = false
+    while pos < spelling.len() {
+        let ch = std.text.decode_char(spelling, pos)
+        let cp = ch.c.to_u64().to_u32()
+        pos += ch.len
+        if cp == 0xfe0f {
+            if !emoji_presentation(cmap, previous)? { fail BadFont {} }
+        } else {
+            // These four joined components have glyphs in Libertinus
+            // Serif itself, changing the first fallback run in Typst.
+            if cp == 0x2640 || cp == 0x2642 || cp == 0x2695 || cp == 0x26a7 { fail BadFont {} }
+            let regional = cp >= 0x1f1e6 && cp <= 0x1f1ff
+            if n == 0 { flag = regional }
+            if flag != regional || n >= 10 ||
+               (!regional && cp != 0x200d && !(cp >= 0x1f300 && cp <= 0x1faff) &&
+                !(cp >= 0x2600 && cp <= 0x27bf)) { fail BadFont {} }
+            let id = cmap_glyph(sub, cp.to_u64())?
+            if id == 0 || id > 65535 { fail BadFont {} }
+            ids[n] = id.to_u16()
+            n += 1
+        }
+        previous = cp
+    }
+    if n == 0 || (flag && n != 2) { fail BadFont {} }
+    if n == 1 { (ids[0].to_u64(), false) } else { (emoji_ligature(gsub, ids[..n])?, true) }
+}
+
+fn emoji_load(path: str, mut glyphs: Vec<EmojiGlyph>)
+    needs { std.sys.Fs } fails { std.sys.IoError, BadFont, BadImage } {
+    // Noto Color Emoji v2.051, single 109 ppem strike. Pin every
+    // metadata and shaping table, including the SFNT directory, cmap,
+    // metrics, GSUB and CBLC. The 11 MiB of CBDT image bytes are read
+    // on demand from this same file, at most once per distinct spelling.
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let file = std.sys.Fs.stat_fd(fd)?
+    if file.kind != .File { fail BadFont {} }
+    // The official release and the Debian rebuild have different glyph
+    // indices and variation sequences. Keep complete metadata pairs.
+    let (bitmaps, strike, size, before, after) = match file.len {
+        10673480 => (15768u64, 10595540u64, 16056u64,
+            "404bf6fb52a361228d9c3d15b236d759cb7af2a1c9e766505530d9631498b4bd",
+            "8924eb7998a08a8cf820d94a9e90dccbfde8be3ca78b8ce37489231480bedb6d"),
+        11260748 => (15944u64, 11180604u64, 16444u64,
+            "5d4e54649a2f8d1f0cb221110ad76041253df4ed8c4482e39807389259991fc4",
+            "e61de9dc1dfeb0937d819677dfb3bdb7c7bb357dc0aaca1e43ac54125ef166b2"),
+        _ => fail BadFont {},
+    }
+    let header = read_font_region(fd, 0, bitmaps + 4)?
+    let tail = read_font_region(fd, strike, file.len - strike)?
+    if std.enc.hex_32(std.crypto.sha256(header)) != before ||
+       std.enc.hex_32(std.crypto.sha256(tail)) != after { fail BadFont {} }
+    let cmap = table(header, b"cmap")?
+    let sub = cmap_subtable(cmap)?
+    let gsub_region = table_region(header, b"GSUB", file.len)?
+    if gsub_region.offset < strike { fail BadFont {} }
+    let start = gsub_region.offset - strike
+    let gsub = tail[start..start + gsub_region.length]
+    let loc = tail[..size]
+    for i in 0..glyphs.len() {
+        if glyphs[i].bitmap is .Some(_) { continue }
+        let (gid, combined) = emoji_glyph(glyphs[i].spelling, cmap, sub, gsub)?
+        if combined {
+            // Alternative spellings of the same ligature need ActualText.
+            // Keep a single Unicode mapping for each combined glyph.
+            for j in 0..i {
+                if glyphs[j].ligature == gid.to_u16() { fail BadFont {} }
+            }
+            glyphs[i].ligature = gid.to_u16()
+        }
+        glyphs[i].bitmap = .Some(emoji_image(fd, loc, gid, bitmaps, strike - bitmaps)?)
+    }
+}
+
+fn Document.load_emoji(mut doc: Document) needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    // The Typst 0.15.1 text fallback chain tries Twitter before Noto.
+    // Do not guess if the higher-priority face or duplicate faces exist.
+    doc.index.discover("Libertinus Serif")
+    doc.index.discover("Twitter Color Emoji")
+    doc.index.discover("Noto Color Emoji")
+    let selected = doc.index.faces.len()
+    for i in 0..doc.index.faces.len() {
+        let face = doc.index.faces[i]
+        if face.family.eq_ignore_ascii_case("Libertinus Serif") || face.family.eq_ignore_ascii_case("Twitter Color Emoji") {
+            fail Unsupported { at: 0, reason: "alternate color emoji font" }
+        }
+        if face.family.eq_ignore_ascii_case("Noto Color Emoji") {
+            if face.index != 0 || selected != doc.index.faces.len() {
+                fail Unsupported { at: 0, reason: "ambiguous color emoji font" }
+            }
+            selected = i
+        }
+    }
+    if selected == doc.index.faces.len() {
+        fail Unsupported { at: 0, reason: "missing color emoji font" }
+    }
+    let path = doc.index.faces[selected].path
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => fail Unsupported { at: 0, reason: "unreadable color emoji font" }
+    }
+    if st.file_id() is .Some(id) && (doc.outputs.pdf == .Some(id) || doc.outputs.svg == .Some(id)) {
+        fail Unsupported { at: 0, reason: "output would replace emoji font", output_alias: true }
+    }
+    try { emoji_load(path, mut doc.emojis)? } catch {
+        BadFont { .. } | BadImage { .. } | std.sys.IoError { .. } =>
+            fail Unsupported { at: 0, reason: "unsupported color emoji font or glyph" },
+    }
+}
+
+fn Pdf.emoji_map(mut p: Pdf, id: u64, glyphs: Vec<EmojiGlyph>) {
+    let buf = std.bytes.Bytes.with_capacity(512 + 16 * glyphs.len())
+    buf.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Typrst-Emoji def\n/CMapType 2 def\n1 begincodespacerange\n<c0><ff>\nendcodespacerange\n")
+    buf.push_str("${glyphs.len()} beginbfchar\n")
+    for i in 0..glyphs.len() {
+        buf.push_byte('<')
+        map_hex(mut buf, 192 + i.to_u32())
+        buf.push_str("><")
+        let pos: u64 = 0
+        let text = glyphs[i].spelling
+        while pos < text.len() {
+            let ch = std.text.decode_char(text, pos)
+            pos += ch.len
+            let n = ch.c.to_u64().to_u32()
+            if n > 65535 {
+                n -= 65536
+                let high = 0xd800 + (n >> 10)
+                map_hex(mut buf, high >> 8)
+                map_hex(mut buf, high)
+                n = 0xdc00 + (n & 1023)
+            }
+            map_hex(mut buf, n >> 8)
+            map_hex(mut buf, n)
+        }
+        buf.push_str(">\n")
+    }
+    buf.push_str("endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    p.object(id)
+    p.out.push_str("<< /Length ${buf.len()} >>\nstream\n")
+    p.out.push_bytes(buf)
+    p.out.push_str("\nendstream")
+    p.close()
+}
+
+fn Pdf.emoji_font(mut p: Pdf, id: u64, glyphs: Vec<EmojiGlyph>, profile: u64) {
+    let n = glyphs.len()
+    let first = id + 3
+    p.object(id)
+    p.out.push_str("<< /Type /Font /Subtype /Type3 /Name /NotoColorEmoji /FontBBox [0 -507.30274 2555.3028 1897.688] /FontMatrix [.00048828125 0 0 .00048828125 0 0] /FontDescriptor ")
+    ref_id(mut p.out, id + 1)
+    p.out.push_str("/ToUnicode ")
+    ref_id(mut p.out, id + 2)
+    p.out.push_str("/FirstChar 192 /LastChar ${191 + n} /Widths [")
+    for _ in 0..n { p.out.push_str("2550 ") }
+    p.out.push_str("] /Encoding << /Type /Encoding /Differences [192")
+    for i in 0..n { p.out.push_str("/g${i}") }
+    p.out.push_str("] >> /CharProcs << ")
+    for i in 0..n {
+        p.out.push_str("/g${i} ")
+        ref_id(mut p.out, first + 3 * i)
+    }
+    p.out.push_str(">> /Resources << /XObject << ")
+    for i in 0..n {
+        p.out.push_str("/e${i} ")
+        ref_id(mut p.out, first + 3 * i + 1)
+    }
+    p.out.push_str(">> >> >>")
+    p.close()
+    p.object(id + 1)
+    p.out.push_str("<< /Type /FontDescriptor /FontName /NotoColorEmoji /Flags 131077 /FontBBox [0 -507.30274 2555.3028 1897.688] /ItalicAngle 0 /Ascent 1897.688 /Descent -507.30274 /CapHeight 1900 /StemV 0 >>")
+    p.close()
+    p.emoji_map(id + 2, glyphs)
+    for i in 0..n {
+        let code = first + 3 * i
+        // The 136 x 128 PNG is positioned relative to the strike's
+        // 101-pixel top bearing. The advance stays 2550 design units.
+        let body = "2550 0 d0\nq 2555.3027 0 0 2404.9907 0 -507.30273 cm /e${i} Do Q"
+        p.object(code)
+        p.out.push_str("<< /Length ${body.len()} >>\nstream\n")
+        p.out.push_str(body)
+        p.out.push_str("\nendstream")
+        p.close()
+        if glyphs[i].bitmap is .Some(image) && image.mask is .Some(mask) {
+            p.image_plane(code + 1, image, image.packed, 3, code + 2, profile)
+            p.image_plane(code + 2, image, mask, 1, 0, 0)
+        }
+    }
+}

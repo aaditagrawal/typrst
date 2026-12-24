@@ -1,0 +1,236 @@
+namespace typrst
+
+// Retain only the settings needed for a detached paragraph. A missing
+// face marks a style that needs the full layout context.
+fn StyleQuery.allow_measure(mut q: StyleQuery, s: Settings, style: Style) {
+    if style.face >= 8 || style.tune != 0 || style.lang != 0 || s.em() != style.size ||
+       s.show_rules != 0 || s.line_style != 0 || s.decoration_rules != 0 || s.shape_rules != 0 ||
+       s.indent_pt != 0.0 || s.indent_em != 0.0 || s.hanging.pt != 0.0 || s.hanging.em != 0.0 ||
+       s.justify || s.collect_lines || s.spacing >= 0.0 || s.spacing_em != 0.0 ||
+       s.emphasis != 0 || s.strong_delta != 300 || !s.smart || s.alternative || s.single_quotes != 0 || s.double_quotes != 0 {
+        return
+    }
+    q.measure_face = style.face
+}
+
+fn extent_value(width: f64, height: f64, at: u64) -> Value fails { Unsupported } {
+    .Tuple([Arg { key: "width", val: Measure { raw: width }.checked(at)? },
+            Arg { key: "height", val: Measure { raw: height }.checked(at)? }])
+}
+
+// Layout can work in points, but a measured width is a value in the
+// user's code. Sum glyph advances in Typst's raw units, in shaping order,
+// so a width near a decimal rounding boundary has the same representation.
+fn measured_advance(glyphs: [u8], lo: u64, hi: u64, style: Style,
+                    pairs: Vec<Adjustment>, mut index: u64) -> f64 {
+    let size = style.size * 127.0
+    let width: f64 = 0.0
+    for i in lo..hi {
+        let extent = if style.face < 4 { (metric(style.face, glyphs[i]) & 4095).to_f64() }
+                     else { 1233.0 }
+        while index < pairs.len() && pairs[index].at <= i { index += 1 }
+        if i + 1 < hi && index < pairs.len() && pairs[index].at == i + 1 {
+            extent += pairs[index].by.to_f64()
+        }
+        width += size * (extent / (if style.face < 4 { 1000.0 } else { 2048.0 }))
+    }
+    width
+}
+
+// Isolated ASCII labels need no paragraph buffers. Keep one pending
+// glyph so that the next pair's kerning goes on the correct advance.
+fn label_advance(src: [u8], style: Style) -> Option<f64> {
+    if src.is_empty() || src.len() > 256 { return .None }
+    let size = style.size * 127.0
+    let w: f64 = 0.0
+    let previous: u32 = 0
+    let i: u64 = 0
+    while i < src.len() {
+        let code = src[i]
+        if !letter(code) && !digit(code) { return .None }
+        i += 1
+        if style.face >= 4 { w += size * (1233.0 / 2048.0); continue }
+        if i < src.len() {
+            if code == 'f' { code = ligature(src, mut i) }
+            else if code == 'Q' && (src[i] == 'u' || src[i] == 'v') { code = 13 }
+        }
+        let m = metric(style.face, code)
+        if (m & 4095) == 0 { return .None }
+        if previous != 0 {
+            let units = (previous & 4095).to_i32() + kern(previous, m)
+            w += size * (units.to_f64() / 1000.0)
+        }
+        previous = m
+    }
+    if previous != 0 { w += size * ((previous & 4095).to_f64() / 1000.0) }
+    .Some(w)
+}
+
+fn measured_cap(style: Style) -> f64 {
+    (style.size * 127.0) * cap(Style { face: style.face, size: 1.0 })
+}
+
+fn Context.measure_content(ctx: Context, args: Vec<Arg>, at: u64)
+    -> Value needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let q = ctx.query
+    if q.em <= 0.0 || q.measure_face >= 8 { fail Unsupported { at, reason: "measurement style or context" } }
+    let width = AUTO_SPAN
+    let index = args.len()
+    for i in 0..args.len() {
+        if args[i].key == "width" { width = args[i].val.length(q.em, at)? }
+        else if args[i].key == "" && index == args.len() { index = i }
+        else { fail Unsupported { at, reason: "measure arguments" } }
+    }
+    if index == args.len() { fail Unsupported { at, reason: "missing measure content" } }
+    let value: view Value = args[index].val
+    if width <= 0.0 { fail Unsupported { at, reason: "measurement width" } }
+    let limit = width
+    if value is .FigureBody { kind, args: inner, .. } && kind == "block" {
+        let body = inner.len()
+        let fixed = false
+        for i in 0..inner.len() {
+            if inner[i].key == "width" { width = inner[i].val.length(q.em, at)?; fixed = true }
+            else if inner[i].key == "" && body == inner.len() { body = i }
+            else { fail Unsupported { at, reason: "measured block options" } }
+        }
+        if body == inner.len() { fail Unsupported { at, reason: "empty measured block" } }
+        return ctx.measure_paragraph(inner[body].val, width, limit, fixed, at)?
+    }
+    ctx.measure_paragraph(value, width, limit, false, at)?
+}
+
+fn Context.measure_paragraph(ctx: Context, value: Value, width: f64, limit: f64, fixed: bool, at: u64)
+    -> Value needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let q = ctx.query
+    if width <= 0.0 { fail Unsupported { at, reason: "measurement width" } }
+    let style = Style { face: q.measure_face, size: q.em }
+    let advance_hint = match value {
+        .Text(t) => label_advance(t, style),
+        .Content(body) | .Bound { body, code: false, show_bit: 0, .. } => {
+            if body.contains("#") || body.contains("\n") || body.contains("$") ||
+               body.contains("://") || body.contains("`") || body.contains("\\") ||
+               (q.measure_face & 1 != 0 && body.contains("*")) ||
+               body.contains("<") || body.contains("@") || body.contains("=") ||
+               body.contains("- ") || body.contains("+ ") || body.contains("/ ") {
+                fail Unsupported { at, reason: "complex measured content" }
+            }
+            label_advance(body, style)
+        },
+        _ => fail Unsupported { at, reason: "expected a measured paragraph" },
+    }
+    if advance_hint is .Some(raw) && raw <= width * 127.0 {
+        return extent_value(if fixed { width.min(limit) * 127.0 } else { raw }, measured_cap(style), at)?
+    }
+    let cfg = Settings { text: style, leading: q.leading, leading_em: q.leading_em }
+    let inner = ctx.child(false, at)?
+    let d = Document.new(0)
+    d.fit_width = !fixed
+    let cell = d.layout_cell(mut inner, value, cfg, width, 0, at)?
+    if cell.natural > width + 0.000001 || d.lines.len() > 4096 {
+        fail Unsupported { at, reason: "overflowing measured content" }
+    }
+    let pair: u64 = 0
+    let maximum: f64 = 0.0
+    let h: f64 = 0.0
+    let space = advance(style.face, ' ') * (style.size * 127.0)
+    for i in 0..d.lines.len() {
+        let line = d.lines[i]
+        if line.depth != 0.0 || line.first == line.end {
+            fail Unsupported { at, reason: "complex measured line" }
+        }
+        let ascent: f64 = 0.0
+        let w: f64 = 0.0
+        for j in line.first..line.end {
+            let r = d.runs[j]
+            if r.style.face >= 8 || r.style.tune != 0 || r.dy != 0.0 {
+                fail Unsupported { at, reason: "measured text feature" }
+            }
+            if r.x * 127.0 - w > 0.000001 { w += space }
+            if (r.x * 127.0 - w).abs() > 0.000001 {
+                fail Unsupported { at, reason: "measured text gap" }
+            }
+            ascent = ascent.max(measured_cap(r.style))
+            w += measured_advance(d.glyphs, r.lo, r.hi, r.style, d.pairs, mut pair)
+        }
+        if (w - line.width * 127.0).abs() > 0.000001 || (ascent - line.ascent * 127.0).abs() > 0.000001 {
+            fail Unsupported { at, reason: "measured line has adjustments" }
+        }
+        maximum = maximum.max(w)
+        if i > 0 {
+            if (line.gap - cfg.line_gap()).abs() > 0.000001 { fail Unsupported { at, reason: "measured paragraph gap" } }
+            h += q.leading * 127.0 + q.leading_em * (q.em * 127.0)
+        }
+        h += ascent
+    }
+    extent_value(if fixed { width.min(limit) * 127.0 } else { maximum }, h, at)?
+}
+
+fn raw_margin(side: Option<Measure>, basis: f64, em: f64, default_gap: f64) -> f64 {
+    if side is .Some(m) { m.ratio * basis + (m.raw + m.em * em) } else { default_gap }
+}
+
+// Keep margin arithmetic in raw units as well. Converting the paper to
+// points before subtracting margins would affect size.width.pt().
+fn Document.layout_region(doc: Document, at: u64) -> Value fails { Unsupported } {
+    let em = doc.page.text.size * 127.0
+    let w = doc.page.width.raw + doc.page.width.em * em
+    let h = doc.page.height.raw + doc.page.height.em * em
+    let x = if doc.page.flipped { h } else { w }
+    let y = if doc.page.flipped { w } else { h }
+    let gap = x.min(y) * (2.5 / 21.0)
+    let width = x - (raw_margin(doc.page.margins.left, x, em, gap) + raw_margin(doc.page.margins.right, x, em, gap))
+    let height = y - (raw_margin(doc.page.margins.top, y, em, gap) + raw_margin(doc.page.margins.bottom, y, em, gap))
+    if (width / 127.0 - doc.width()).abs() > 0.000001 ||
+       (height / 127.0 - (doc.paper.height - doc.paper.top - doc.paper.bottom)).abs() > 0.000001 {
+        fail Unsupported { at, reason: "layout in custom region" }
+    }
+    extent_value(width, height, at)?
+}
+
+// A layout callback sees its complete text region, even mid-page.
+fn Document.layout_call(mut doc: Document, mut ctx: Context, args: Vec<Arg>, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if doc.in_cell || doc.page.in_margin || doc.page.fit_x() || doc.page.fit_y() ||
+       doc.page.columns > 1 || doc.linking || doc.heading != 0 || doc.list != 0 ||
+       doc.flow_depth != 0 || ctx.query.em != 0.0 || doc.cfg.indent_all ||
+       doc.cfg.indent_pt != 0.0 || doc.cfg.indent_em != 0.0 ||
+       doc.cfg.block_above.pt >= 0.0 || doc.cfg.block_below.pt >= 0.0 {
+        fail Unsupported { at, reason: "layout outside ordinary page flow" }
+    }
+    let f = single(args, at)?
+    if !(f is .Function { .. }) { fail Unsupported { at, reason: "expected a layout callback" } }
+    let arg = doc.layout_region(at)?
+    let params: Vec<Arg> = [Arg { key: "", val: move arg }]
+    let saved = ctx.query
+    ctx.query = StyleQuery { lang: style.lang, em: style.size, layout: true }
+    ctx.query.paragraph(doc.cfg)
+    ctx.query.allow_measure(doc.cfg, style)
+    doc.finish()
+    let start = doc.lines.len()
+    let gap = doc.gap_before_block(doc.cfg.above())
+    let placements = doc.placements.len()
+    let sections = doc.sections.len()
+    let notes = doc.notes.items.len()
+    let loc = doc.refs.next_place
+    if doc.extra != 0.0 { fail Unsupported { at, reason: "placed layout spacing" } }
+    let value = invoke(f, mut params, ctx, 0, at, true)?
+    let read = doc.reading_state
+    doc.reading_state = true
+    ctx.emit(mut doc, move value, style, at)?
+    doc.finish()
+    doc.reading_state = read
+    ctx.query = saved
+    if doc.lines.len() <= start || doc.extra != 0.0 || doc.placements.len() != placements ||
+       doc.sections.len() != sections || doc.notes.items.len() != notes || doc.refs.next_place != loc ||
+       doc.list_fit.invalid {
+        fail Unsupported { at, reason: "non-paragraph layout callback" }
+    }
+    for i in start..doc.lines.len() {
+        let line = doc.lines[i]
+        if line.page_break || line.heading || line.explicit != 0.0 || line.frame != 0 {
+            fail Unsupported { at, reason: "complex layout callback" }
+        }
+    }
+    doc.lines[start].gap = gap
+    doc.end_shape(doc.cfg.below())
+}

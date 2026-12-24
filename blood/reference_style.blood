@@ -1,0 +1,149 @@
+namespace typrst
+
+// Indices 1..128 are plain supplements. A callback receives the element
+// that owns the label once the forward-reference pass has found it.
+const REF_CALLBACK: u8 = 129
+const REF_AUTO: u8 = 255
+
+fn reference_element(name: str) -> bool {
+    name == "heading" || name == "figure" || name == "math.equation" ||
+    name == "text" || name == "footnote"
+}
+
+fn References.ref_format(mut refs: References, value: Value, at: u64) -> u8 fails { Unsupported } {
+    if !value.user_function() { return refs.supplement(value, at)? }
+    let n = refs.ref_callbacks.len()
+    if n >= 64 { fail Unsupported { at, reason: "too many reference callbacks" } }
+    refs.ref_callbacks.push(value.clone())
+    REF_CALLBACK + n.to_u8()
+}
+
+fn Document.reference_format(doc: Document, page: bool) -> u8 {
+    let show = if page { doc.cfg.ref_paged } else { doc.cfg.ref_normal }
+    if show == 0 { doc.cfg.ref_supplement } else if show == REF_AUTO { 0 } else { show }
+}
+
+fn References.format_supplement(refs: References, ctx: Context, idx: u64, format: u8, at: u64)
+    -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if format < REF_CALLBACK {
+        if format == 0 || format.to_u64() > refs.supplements.len() {
+            fail Unsupported { at, reason: "reference supplement scope" }
+        }
+        return .Some(refs.supplements[format.to_u64() - 1].clone())
+    }
+    let index = (format - REF_CALLBACK).to_u64()
+    let target = refs.targets[idx].element
+    if index >= refs.ref_callbacks.len() || !reference_element(target) {
+        fail Unsupported { at, reason: "reference callback target" }
+    }
+    let args = Vec.with_capacity<Arg>(1)
+    args.push(Arg { key: "", val: .Reference { kind: target.clone(), part: .Element } })
+    let result = invoke(refs.ref_callbacks[index], mut args, ctx, 0, at, false)?
+    // Metadata conversion strips styling. Preserve raw markup here so
+    // plain_supplement can decline rich content before it loses styles.
+    if result is .None { return .Some("") }
+    if result is .Text(text) { return .Some(text.clone()) }
+    if result is .Content(text) { return .Some(text.clone()) }
+    if result is .Bound { body, code: false, .. } { return .Some(body.clone()) }
+    fail Unsupported { at, reason: "expected a plain reference supplement" }
+}
+
+// Show-set rules take priority over global settings. An explicit option
+// on a particular reference, including auto, takes priority over both.
+fn Cursor.reference_rule(mut c: Cursor, mut doc: Document, ctx: Context, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let normal = true
+    let page = true
+    if c.take('.') {
+        if !c.keyword("where")? { fail Unsupported { at, reason: "reference selector" } }
+        let filters = c.args(ctx, 0)?
+        if !ctx.checking {
+            if filters.len() != 1 || filters[0].key != "form" {
+                fail Unsupported { at, reason: "expected a reference form filter" }
+            }
+            let .Text(name) = filters[0].val else { fail Unsupported { at, reason: "reference form" } }
+            page = page_form(name, at)?
+            normal = !page
+        }
+    }
+    c.inline_trivia()?
+    c.require(':')?
+    c.inline_trivia()?
+    if !c.keyword("set")? {
+        let callback = c.value_expr(ctx, 0, false)?
+        c.end_statement()?
+        if ctx.checking { return }
+        if !callback.user_function() || (normal && doc.cfg.ref_transform != 0) ||
+           (page && doc.cfg.ref_page_transform != 0) {
+            fail Unsupported { at, reason: "overlapping or non-functional reference transforms" }
+        }
+        let index = doc.refs.ref_format(callback, at)?
+        if normal { doc.cfg.ref_transform = index }
+        if page { doc.cfg.ref_page_transform = index }
+        return
+    }
+    c.inline_trivia()?
+    if !c.keyword("ref")? { fail Unsupported { at, reason: "reference show setting" } }
+    let args = c.args(ctx, 0)?
+    c.end_statement()?
+    if ctx.checking { return }
+    if args.len() != 1 || args[0].key != "supplement" {
+        fail Unsupported { at, reason: "expected a reference supplement" }
+    }
+    let id = doc.refs.ref_format(args[0].val, at)?
+    if id == 0 { id = REF_AUTO }
+    if normal { doc.cfg.ref_normal = id }
+    if page { doc.cfg.ref_paged = id }
+}
+
+// A reference transform can keep the original reference or link to the
+// target's own counter. The evaluator handles conditions, bindings and
+// closures. Keep the resulting operation symbolic until the target is
+// known, and reject a counter for another kind of element.
+@derive(Copy, Eq)
+enum RefPart { Original, Element, Location, Counter, Number, Link }
+
+fn ref_action(id: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    if id == "counter" && args.len() == 1 && args[0].key.is_empty() &&
+       args[0].val is .Name(kind) && (kind == "math.equation" || kind == "heading") {
+        return .Reference { kind: kind.clone(), part: .Counter }
+    }
+    if id == "link" && args.len() == 2 && args[0].key.is_empty() && args[1].key.is_empty() &&
+       args[0].val is .Reference { kind: dest, part: .Location } &&
+       args[1].val is .Reference { kind: number, part: .Number } && dest == number {
+        return .Reference { kind: dest.clone(), part: .Link }
+    }
+    fail Unsupported { at, reason: "unsupported reference action" }
+}
+
+fn ref_method(kind: str, part: RefPart, name: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    if part == .Element && args.is_empty() {
+        if name == "func" { return .Name(kind.clone()) }
+        if name == "location" { return .Reference { kind: kind.clone(), part: .Location } }
+    }
+    if part == .Counter && name == "display" && args.len() == 1 && args[0].key == "at" &&
+       args[0].val is .Reference { kind: dest, part: .Location } && dest == kind {
+        return .Reference { kind: kind.clone(), part: .Number }
+    }
+    fail Unsupported { at, reason: "unsupported reference method" }
+}
+
+fn References.counter_link(refs: References, ctx: Context, idx: u64, transform: u8, at: u64)
+    -> bool needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let target = refs.targets[idx].element
+    if transform < REF_CALLBACK || (transform - REF_CALLBACK).to_u64() >= refs.ref_callbacks.len() ||
+       !reference_element(target) {
+        fail Unsupported { at, reason: "reference transform scope" }
+    }
+    let inner = ctx.child(false, at)?
+    inner.rendering_ref = true
+    let args = Vec.with_capacity<Arg>(1)
+    args.push(Arg { key: "", val: .Reference { kind: target.clone(), part: .Original } })
+    let index = (transform - REF_CALLBACK).to_u64()
+    let result = invoke(refs.ref_callbacks[index], mut args, inner, 0, at, false)?
+    if result is .Reference { kind, part } && kind == target {
+        if part == .Original { return false }
+        if part == .Link { return true }
+    }
+    fail Unsupported { at, reason: "custom reference content" }
+}

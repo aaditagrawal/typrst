@@ -1,0 +1,332 @@
+namespace typrst
+
+@derive(Copy)
+struct Highlight {
+    fill: Option<u32>
+    alpha: bool
+    height: f64
+    contour: Contour
+}
+
+@derive(Copy)
+struct Decoration {
+    line: u64
+    run: u64
+    left: f64 = 0.0
+    right: f64 = 0.0
+    offset: f64
+    thickness: f64
+    color: u32
+    background: bool
+    highlight: Option<Highlight> = .None
+}
+
+@derive(Copy)
+struct DecorationStyle {
+    kind: u64
+    color: Option<u32> = .None
+    thickness: Option<Measure> = .None
+    offset: Option<Measure> = .None
+    extent: Measure = Measure {}
+    radius: Option<Measure> = .None
+    background: bool = false
+    evade: bool = true
+    fill: Option<u32> = .Some(0xfffd11)
+    alpha: bool = true
+    top: u64 = 0
+    bottom: u64 = 4
+}
+
+fn Document.set_decoration(mut doc: Document, name: str, args: Vec<Arg>, at: u64) fails { Unsupported } {
+    let active = doc.cfg.decoration_rules.to_u64()
+    if doc.in_cell || active >= 64 { fail Unsupported { at, reason: "decoration rule scope" } }
+    let style = doc.decoration_style(args, name, at)?
+    doc.decoration_rules.truncate(active)
+    doc.decoration_rules.push(style)
+    doc.cfg.decoration_rules += 1
+}
+
+// Like heading rules, set rules inherit the active prefix in Settings.
+// Resolve lengths against the decorated text, including later size changes.
+fn Document.decoration_style(doc: Document, args: Vec<Arg>, name: str, at: u64) -> DecorationStyle fails { Unsupported } {
+    // The first three indices select metrics in DECO_OFFSETS.
+    let kind: u64 = match name { "underline" => 0, "overline" => 1, "strike" => 2, _ => 3 }
+    let s = DecorationStyle { kind, evade: kind < 2 }
+    for i in 0..doc.cfg.decoration_rules.to_u64() {
+        if doc.decoration_rules[i].kind == kind { s = doc.decoration_rules[i] }
+    }
+    for arg in args {
+        match arg.key {
+            "stroke" => {
+                match arg.val {
+                    .None if kind == 3 => { s.color = .None; s.thickness = .None },
+                    .Name(n) if kind != 3 && n == "auto" => { s.color = .None; s.thickness = .None },
+                    .Color(color) => s.color = .Some(color.paint(at)?),
+                    .Measure(m) if m.kind == .Length => s.thickness = .Some(m),
+                    .Stroke { width, color } => {
+                        s.color = .Some(color.paint(at)?)
+                        s.thickness = .Some(width)
+                    },
+                    _ => fail Unsupported { at, reason: "unsupported decoration stroke" },
+                }
+            },
+            "radius" if kind == 3 => {
+                let .Measure(m) = arg.val else { fail Unsupported { at, reason: "highlight radius" } }
+                s.radius = .Some(m)
+            },
+            "fill" if kind == 3 => {
+                s.fill = cell_color(arg.val, at)?
+                s.alpha = false
+            },
+            "top-edge" | "bottom-edge" if kind == 3 => {
+                let .Text(edge) = arg.val else { fail Unsupported { at, reason: "highlight edge" } }
+                if arg.key == "top-edge" {
+                    s.top = match edge {
+                        "ascender" => 0, "cap-height" => 1, "x-height" => 2, "baseline" => 3,
+                        _ => fail Unsupported { at, reason: "unsupported highlight top edge" },
+                    }
+                } else if edge == "baseline" { s.bottom = 3 }
+                else if edge == "descender" { s.bottom = 4 }
+                else { fail Unsupported { at, reason: "unsupported highlight bottom edge" } }
+            },
+            "offset" | "extent" if kind != 3 || arg.key == "extent" => {
+                if arg.key == "offset" && arg.val is .Name(n) && n == "auto" { s.offset = .None; continue }
+                let .Measure(m) = arg.val else { fail Unsupported { at, reason: "expected decoration length" } }
+                if m.kind != .Length { fail Unsupported { at, reason: "expected decoration length" } }
+                if arg.key == "offset" { s.offset = .Some(m) } else { s.extent = m }
+            },
+            "background" | "evade" if kind != 3 => {
+                let .Bool(b) = arg.val else { fail Unsupported { at, reason: "expected boolean" } }
+                if arg.key == "background" { s.background = b }
+                else if kind != 2 { s.evade = b }
+                else { fail Unsupported { at, reason: "strike has no evade option" } }
+            },
+            _ => fail Unsupported { at, reason: "unsupported text decoration option" },
+        }
+    }
+    s
+}
+
+fn Cursor.decoration(mut c: Cursor, mut doc: Document, mut ctx: Context, move args: Vec<Arg>,
+                     name: str, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    // A plain one-line box or block transfers its final runs to the
+    // outer document together with the rules and link annotations.
+    let framed = doc.in_cell && doc.table_links && doc.edge_scope && !doc.page.in_margin && name != "highlight"
+    if framed { doc.single_inline_line(at)? }
+    if !framed && (doc.in_cell || doc.cfg.collect_lines) || style.hyphenating() || doc.list != 0 || doc.heading != 0 ||
+       doc.linking || doc.row.frame != 0 || doc.row.math || style.face >= 4 {
+        fail Unsupported { at, reason: "complex decorated text" }
+    }
+    let body = take_body(mut args, at)?
+    if style.face & 1 != 0 && !(body is .Text(_) ||
+       (body is .Content(t) && !t.contains("*") && !t.contains("#"))) {
+        fail Unsupported { at, reason: "nested styles in a bold decoration" }
+    }
+    let options = doc.decoration_style(args, name, at)?
+    let line = doc.lines.len()
+    let first = doc.runs.len()
+    let saved = doc.decorations.len()
+    let links = doc.links.len()
+    let x = doc.row.x + doc.row.pending
+    doc.row.separate = true
+    c.emit_scoped(mut doc, mut ctx, move body, style, at)?
+    let limit = doc.runs.len()
+    if doc.row.pending > 0.0 {
+        let rest = c
+        rest.trivia()?
+        if ctx.depth > 0 || rest.pos < rest.src.len() {
+            fail Unsupported { at, reason: "trailing decorated space" }
+        }
+    }
+    let linked = framed && name == "underline" && limit == first + 1 && doc.links.len() == links + 1 &&
+                 doc.runs[first].link.to_u64() == links + 1 && doc.decorations.len() == saved
+    if limit <= first || doc.lines.len() != line || doc.row.math || doc.row.balance || doc.row.frame != 0 ||
+       (doc.decorations.len() != saved && limit != first + 1) || (!linked && doc.links.len() != links) ||
+       doc.runs[first].x != x {
+        fail Unsupported { at, reason: "nested or wrapping decorated text" }
+    }
+    let inner = doc.decorations.len()
+    doc.decorate_span(options, first, style, at)?
+    if saved != inner && inner != doc.decorations.len() {
+        // Nested backgrounds are painted inside out. Foreground strokes
+        // are painted outside in. Insert the outer layer between them.
+        let index = saved
+        while index < inner && doc.decorations[index].background { index += 1 }
+        if index != inner {
+            let later = Vec.with_capacity<Decoration>(inner - index)
+            for i in index..inner { later.push(doc.decorations[i]) }
+            for i in inner..doc.decorations.len() {
+                doc.decorations[index] = doc.decorations[i]
+                index += 1
+            }
+            for d in later {
+                doc.decorations[index] = d
+                index += 1
+            }
+        }
+    }
+}
+
+// An underlined link and an explicit underline share glyph measurements,
+// descender evasion, and the ownership of spaces between styled runs.
+fn Document.decorate_span(mut doc: Document, options: DecorationStyle, first: u64,
+                          style: Style, at: u64) fails { Unsupported } {
+    let limit = doc.runs.len()
+    let space: f64 = 0.0
+    for i in first..limit {
+        let run = doc.runs[i]
+        if run.style.face >= 4 || run.style.spaced() || run.style.size != style.size || run.hi <= run.lo {
+            fail Unsupported { at, reason: "styled or empty decorated text" }
+        }
+        let width = run.link_width(doc.glyphs)
+        if width > doc.width() + 0.000001 { fail Unsupported { at, reason: "oversized decoration" } }
+        let left = -space
+        let right = width
+        space = 0.0
+        let next = if i + 1 == limit { doc.row.x } else { doc.runs[i + 1].x }
+        let gap = next - (run.x + width)
+        if gap.abs() > 0.000001 {
+            if i + 1 == limit || (gap - doc.space_width(style)).abs() > 0.000001 {
+                fail Unsupported { at, reason: "non-text gap in a decoration" }
+            }
+            if same_style(style, run.style) { right += gap }
+            else if same_style(style, doc.runs[i+1].style) { space = gap }
+            else { fail Unsupported { at, reason: "mixed styles around a decorated space" } }
+        }
+        doc.decorate_run(options, i, left, right, at)?
+    }
+    doc.row.separate = true
+}
+
+fn Document.decorate_run(mut doc: Document, s: DecorationStyle, i: u64,
+                         left: f64, right: f64, at: u64) fails { Unsupported } {
+    let run = doc.runs[i]
+    let face = run.style.face.to_u64()
+    let size = run.style.size
+    // Typst splits runs at changes of script. Greek glyphs in the
+    // extended encoding can introduce additional segment boundaries.
+    for code in doc.glyphs.view_range(run.lo, run.hi) {
+        if (code >= 21 && code < 32) || code == 127 || code == 129 || code == 141 {
+            fail Unsupported { at, reason: "script boundaries in a decoration" }
+        }
+    }
+    let extent = s.extent.resolve(0.0, size, at)?
+    if left - extent >= right + extent { fail Unsupported { at, reason: "inverted decoration extent" } }
+    if s.kind == 3 {
+        let above = DECO_EDGES[face*5+s.top].to_f64() * size / 1000.0
+        let below = DECO_EDGES[face*5+s.bottom].to_f64() * size / 1000.0
+        if above + below <= 0.0 { fail Unsupported { at, reason: "empty highlight" } }
+        let thickness = if s.thickness is .Some(m) { m.resolve(0.0, size, at)? }
+                        else if s.color is .Some(_) { 1.0 } else { 0.0 }
+        if thickness < 0.0 { fail Unsupported { at, reason: "negative highlight stroke" } }
+        let r = Rectangle { width: right - left + 2.0 * extent, height: above + below, stroke: thickness }
+        if s.radius is .Some(radius) { r.round(radius, size, at)? }
+        let mark = Highlight { fill: s.fill, alpha: s.alpha, height: r.height, contour: r.contour }
+        if s.alpha { doc.highlight_alpha = true }
+        doc.decorations.push(Decoration {
+            line: doc.lines.len(), run: i, offset: -above, thickness, color: s.color ?? 0,
+            left: left - extent, right: right + extent, background: true, highlight: .Some(mark),
+        })
+        return
+    }
+    let metric_id = face * 3 + s.kind
+    let offset = if s.offset is .Some(m) { m.resolve(0.0, size, at)? }
+                 else { DECO_OFFSETS[metric_id].to_f64() * size / 1000.0 }
+    let thickness = if s.thickness is .Some(m) { m.resolve(0.0, size, at)? }
+                    else { DECO_WEIGHTS[metric_id].to_f64() * size / 1000.0 }
+    let rule = Decoration {
+        line: doc.lines.len(), run: i, offset, thickness, color: s.color ?? run.style.fill,
+        left: left - extent, right: right + extent, background: s.background,
+    }
+    if thickness <= 0.0 { return }
+    if !s.evade { doc.decorations.push(rule); return }
+    // At default offsets the glyph outlines are fixed. Store their crossings
+    // once in font units. Custom offsets are safe outside the glyph bounds.
+    let pad = 0.08 * size
+    let minimum = 0.162 * size
+    let end = rule.right
+    let x: f64 = 0.0
+    let previous: u32 = 0
+    for j in run.lo..run.hi {
+        let code = doc.glyphs.byte(j)
+        let m = metric(run.style.face, code)
+        x += kern(previous, m).to_f64() * size / 1000.0
+        if s.offset is .Some(_) {
+            let k = 2 * (face * 256 + code.to_u64())
+            let y = -offset * 1000.0 / size
+            if y >= DECO_BOUNDS[k].to_f64() && y <= DECO_BOUNDS[k + 1].to_f64() {
+                fail Unsupported { at, reason: "custom decoration crosses a glyph" }
+            }
+        } else {
+            let k = (2 * face + s.kind) * 256 + code.to_u64()
+            let first = DECO_STARTS[k].to_u64()
+            if first >= 32768 { fail Unsupported { at, reason: "unstable decoration contour" } }
+            let stop = DECO_STARTS[k + 1].to_u64() & 32767
+            for index in first..stop {
+                let hit = x + DECO_CROSSINGS[index].to_f64() * size / 1000000.0
+                if hit < left || hit > right { continue }
+                if hit < rule.left - pad || hit > end + pad {
+                    fail Unsupported { at, reason: "overlapping decoration contours" }
+                }
+                rule.right = hit - pad
+                if rule.right - rule.left >= minimum { doc.decorations.push(rule) }
+                rule.left = hit + pad
+            }
+        }
+        x += (m & 4095).to_f64() * size / 1000.0
+        previous = m
+    }
+    rule.right = end
+    if rule.right - rule.left >= minimum { doc.decorations.push(rule) }
+}
+
+// Decorations and body runs are emitted in matching order. Paint each
+// group immediately beside its text so wide or adjacent fills stack correctly.
+@inline(always)
+fn Document.decoration_layer(doc: Document, j: u64, k: u64) -> u8 {
+    if k == doc.decorations.len() || doc.decorations[k].run != j { return 0 }
+    if doc.decorations[k].background { 1 } else { 2 }
+}
+
+fn Document.paint_decorations(doc: Document, mut out: std.bytes.Bytes, j: u64, mut k: u64,
+                              svg: bool, top: f64) {
+    if !svg { out.push_str("ET\n") }
+    let behind = doc.decorations[k].background
+    while k < doc.decorations.len() && doc.decorations[k].run == j && doc.decorations[k].background == behind {
+        let d = doc.decorations[k]
+        k += 1
+        let x = doc.paper.left + doc.runs[d.run].x
+        let y = doc.lines[d.line].y + d.offset
+        if d.highlight is .Some(mark) {
+            let r = Rectangle {
+                x: doc.runs[d.run].x + d.left, width: d.right - d.left, height: mark.height,
+                stroke: d.thickness, color: d.color, fill: mark.fill, contour: mark.contour,
+            }
+            if svg {
+                if mark.alpha { out.push_str("<g fill-opacity=\"0.631373\">") }
+                r.svg(mut out, doc, y + top)
+                if mark.alpha { out.push_str("</g>\n") }
+            } else {
+                if mark.alpha { out.push_str("q /HL gs ") }
+                r.pdf(mut out, doc, y, 0)
+                if mark.alpha { out.push_str("Q\n") }
+            }
+        } else if svg {
+            let baseline = svg_number(top + y)
+            out.push_str("<line x1=\"${svg_number(x+d.left)}\" y1=\"${baseline}\" x2=\"${svg_number(x+d.right)}\" y2=\"${baseline}\" stroke=\"${svg_color(d.color)}\" stroke-width=\"${svg_number(d.thickness)}\"/>\n")
+        } else {
+            // Stroke in a local frame. At a hinting boundary, adding
+            // the half-width to a full page coordinate before the
+            // transform can move a complete row of raster samples.
+            out.push_str("q 1 0 0 -1 ")
+            shape_point(mut out, x + d.left, pdf_y(doc.paper.height, y), " cm ")
+            if d.color != 0 { pdf_stroke_color(mut out, d.color) }
+            pdf_precise(mut out, d.thickness)
+            out.push_str(" w 0 0 m ")
+            pdf_precise(mut out, d.right - d.left)
+            out.push_str(" 0 l S Q\n")
+        }
+    }
+    if !svg { out.push_str("BT\n") }
+}

@@ -1,0 +1,177 @@
+namespace typrst
+
+// A full turn painted in local point coordinates. The domain must cover
+// both the original shape and its inverse rotation about the center.
+@derive(Copy)
+struct Sweep {
+    cx: f64
+    cy: f64
+    cosine: f64
+    sine: f64
+    domain: [f64; 4]
+}
+
+fn Gradient.sweep(g: Gradient, area: RampArea) -> Sweep {
+    let cx = (area.width.to_f32() * g.circles[3].to_f32()).to_f64()
+    let cy = (area.height.to_f32() * g.circles[4].to_f32()).to_f64()
+    let a = calc_trig("cos", g.angle + CALC_PI)
+    let b = calc_trig("sin", g.angle + CALC_PI)
+    // The shape and its PDF transform use f32 components. Invert
+    // their rounded matrix, then round the inverse before mapping
+    // corners. Even a tiny domain change can shift a hard color edge.
+    let cos = a.to_f32().to_f64()
+    let sin = b.to_f32().to_f64()
+    let tx = (cx - a*cx + b*cy).to_f32().to_f64()
+    let ty = (cy - a*cy - b*cx).to_f32().to_f64()
+    let determinant = cos*cos + sin*sin
+    let u = (cos / determinant).to_f32()
+    let v = (sin / determinant).to_f32()
+    let dx = ((-cos*tx - sin*ty) / determinant).to_f32()
+    let dy = ((sin*tx - cos*ty) / determinant).to_f32()
+    let bounds = RampBounds { x0: 0.0, y0: 0.0, x1: area.width, y1: area.height }
+    for x in [0.0f32, area.width.to_f32()] {
+        for y in [0.0f32, area.height.to_f32()] {
+            bounds.add(Vertex { x: (u*x + v*y + dx).to_f64(), y: (u*y - v*x + dy).to_f64() })
+        }
+    }
+    Sweep { cx, cy, cosine: a, sine: b, domain: [bounds.x0, bounds.x1, bounds.y0, bounds.y1] }
+}
+
+fn sweep_stop(color: Color, offset: f64, at: u64) -> RampStop fails { Unsupported } {
+    let angle = (offset.to_f32() * 360.0f32).to_f64()
+    RampStop { rgb: color.srgb(at)?.rgb_bits(false), offset: angle }
+}
+
+fn matching_sweeps(a: Option<Sweep>, b: Option<Sweep>) -> bool {
+    let .Some(x) = a else { return b is .None }
+    let .Some(y) = b else { return false }
+    if x.cx != y.cx || x.cy != y.cy { return false }
+    for i in 0..4 { if x.domain[i] != y.domain[i] { return false } }
+    true
+}
+
+fn sweep_stops(g: Gradient, at: u64) -> Vec<RampStop> fails { Unsupported } {
+    let source = Vec.with_capacity<RampStop>(g.stops.len() * 2 + 24)
+    source.push(sweep_stop(g.stops[0].color, 0.0, at)?)
+    for i in 1..g.stops.len() {
+        let a = g.stops[i-1]
+        let b = g.stops[i]
+        let width = b.offset - a.offset
+        let constant = a.color.x == b.color.x && a.color.y == b.color.y && a.color.z == b.color.z
+        let step = width.min(if constant { 0.25 } else { 0.05 })
+        let current = a.offset
+        while current < b.offset {
+            let next = (current + step).min(b.offset)
+            if next <= current || source.len() >= 2048 { fail Unsupported { at, reason: "sweep stop limit" } }
+            let color = mix_stop(a.color, b.color, (next - a.offset) / width)
+            source.push(sweep_stop(color, next, at)?)
+            current = next
+        }
+        source.push(sweep_stop(b.color, b.offset, at)?)
+    }
+
+    // Keep the reference PDF's angular sampling bound, including its
+    // repeated endpoints. A final constant interval pads a trimmed tail.
+    let stops = Vec.with_capacity<RampStop>(98)
+    let stride = (source.len().to_f32() / 97.0f32).max(1.0f32)
+    let cursor: f32 = 0.0f32
+    while cursor.round().to_u64() < source.len() {
+        let stop = source[cursor.round().to_u64()]
+        if !stops.is_empty() {
+            let span = stop.offset - stops[stops.len()-1].offset
+            if span > 0.0 && span < 0.001 { fail Unsupported { at, reason: "tiny angular stop" } }
+        }
+        stops.push(stop)
+        cursor += stride
+    }
+    let end = stops[stops.len()-1]
+    if end.offset < 360.0 { stops.push(RampStop { offset: 360.0, rgb: end.rgb }) }
+    move stops
+}
+
+fn Sweep.domain_array(s: Sweep, mut out: std.bytes.Bytes) {
+    out.push_str("/Domain [")
+    for coordinate in s.domain { svg_operand(mut out, coordinate); out.push_byte(' ') }
+    out.push_str("] ")
+}
+
+fn Pdf.sweep_pattern(mut p: Pdf, s: Sweep, pos: PatternPosition, smooth: bool, rgb: u64, function: u64) {
+    let a = s.cosine
+    let b = s.sine
+    let x = pos.x.to_f32() + (s.cx - a*s.cx + b*s.cy).to_f32()
+    let vertical = if pos.tile_id == 0 { -1.0 } else { 1.0 }
+    let y = pos.y.to_f32() + (vertical * (s.cy - b*s.cx - a*s.cy)).to_f32()
+    p.out.push_str("<< /Type /Pattern /PatternType 2 /Matrix [")
+    for n in [a, b * vertical, -b, a * vertical, x.to_f64(), y.to_f64()] {
+        svg_operand(mut p.out, n)
+        p.out.push_byte(' ')
+    }
+    p.out.push_str("] /Shading << /ShadingType 1 /ColorSpace [/ICCBased ")
+    ref_id(mut p.out, rgb)
+    p.out.push_str("] ")
+    if smooth { p.out.push_str("/AntiAlias true ") }
+    s.domain_array(mut p.out)
+    p.out.push_str("/Function ")
+    ref_id(mut p.out, function)
+    p.out.push_str(">> >> ")
+}
+
+// A PDF Type 4 calculator has a fixed instruction vocabulary. Only finite
+// decimal operands derived from validated geometry and byte colors vary.
+// Every leaf consumes one angle and leaves exactly three sRGB channels.
+fn sweep_interval(mut out: std.bytes.Bytes, stops: Vec<RampStop>, lo: u64, hi: u64) {
+    if hi > lo + 1 {
+        let mid = (lo + hi) / 2
+        out.push_str("dup ")
+        svg_operand(mut out, stops[mid].offset)
+        out.push_str(" le { ")
+        sweep_interval(mut out, stops, lo, mid)
+        out.push_str("} { ")
+        sweep_interval(mut out, stops, mid, hi)
+        out.push_str("} ifelse ")
+        return
+    }
+    let a = stops[lo]
+    let b = stops[hi]
+    if a.offset == b.offset || a.rgb == b.rgb {
+        out.push_str("pop ")
+        gradient_color(mut out, a.rgb)
+        out.push_byte(' ')
+        return
+    }
+    svg_operand(mut out, a.offset)
+    out.push_str(" sub ")
+    svg_operand(mut out, b.offset - a.offset)
+    out.push_str(" div ")
+    for shift in [16u32, 8u32, 0u32] {
+        let first = (a.rgb >> shift) & 255
+        let last = (b.rgb >> shift) & 255
+        let delta = last.to_f32() / 255.0f32 - first.to_f32() / 255.0f32
+        if shift != 0 { out.push_str("dup ") }
+        svg_operand(mut out, delta.to_f64())
+        out.push_str(" mul ")
+        pdf_channel(mut out, first)
+        out.push_str(" add ")
+        if shift != 0 { out.push_str("exch ") }
+    }
+}
+
+fn Pdf.sweep_function(mut p: Pdf, id: u64, s: Sweep, stops: Vec<RampStop>) {
+    let data = std.bytes.Bytes.with_capacity(160 + 180 * stops.len())
+    data.push_str("{ ")
+    svg_operand(mut data, s.cy)
+    data.push_str(" sub exch ")
+    svg_operand(mut data, s.cx)
+    data.push_str(" sub dup abs 0.0001 lt { pop 0.0001 } if atan ")
+    sweep_interval(mut data, stops, 0, stops.len() - 1)
+    data.push_byte('}')
+    p.object(id)
+    p.out.push_str("<< /FunctionType 4 /Range [0 1 0 1 0 1] ")
+    s.domain_array(mut p.out)
+    p.out.push_str("/Length ")
+    p.out.push_u64(data.len())
+    p.out.push_str(" >>\nstream\n")
+    p.out.push_bytes(data.view_of())
+    p.out.push_str("\nendstream")
+    p.close()
+}

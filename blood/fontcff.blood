@@ -1,0 +1,324 @@
+namespace typrst
+
+// Name-keyed OpenType CFF1 can be embedded as a complete Type1C font.
+// The PDF encoding must use the glyph names in the CFF charset. cmap
+// and GSUB select glyph IDs, which are not necessarily character codes.
+// See Adobe Technical Note #5176, sections 4–6 and 12–13, Appendix A.
+
+@derive(Copy)
+struct CffIndex {
+    count: u64
+    width: u64
+    offsets: u64
+    base: u64
+    end: u64
+}
+
+// The caller bounds the entire offset array and checks its width.
+@inline(always)
+fn cff_value(data: [u8], pos: u64, width: u64) -> u64 {
+    match width {
+        1 => data[pos].to_u64(),
+        2 => std.bytes.load_u16_be(data, pos).to_u64(),
+        3 => std.bytes.load_u24_be(data, pos).to_u64(),
+        _ => std.bytes.load_u32_be(data, pos).to_u64(),
+    }
+}
+
+@inline
+fn CffIndex.offset(index: CffIndex, data: [u8], n: u64) -> u64 fails { BadFont } {
+    if n > index.count || index.width == 0 || index.width > 4 { fail BadFont {} }
+    let pos = index.offsets + index.width * n
+    if pos + index.width > data.len() { fail BadFont {} }
+    let value = cff_value(data, pos, index.width)
+    if value == 0 { fail BadFont {} }
+    index.base + value - 1
+}
+
+fn cff_index(data: [u8], pos: u64) -> CffIndex fails { BadFont } {
+    cff_offsets(data, pos, data.len())?
+}
+
+// The CID path reads the offset array and selected programs separately.
+fn cff_offsets(data: [u8], pos: u64, limit: u64) -> CffIndex fails { BadFont } {
+    let count = be16(data, pos)?
+    if count == 0 { return CffIndex { count, width: 0, offsets: 0, base: pos + 2, end: pos + 2 } }
+    if pos + 3 > data.len() { fail BadFont {} }
+    let width = data[pos + 2].to_u64()
+    let offsets = pos + 3
+    let base = offsets + width * (count + 1)
+    if width == 0 || width > 4 || base > data.len() { fail BadFont {} }
+    let index = CffIndex { count, width, offsets, base, end: base }
+    if cff_value(data, offsets, width) != 1 { fail BadFont {} }
+    // A nondecreasing array beginning at 1 cannot contain a zero.
+    // Only the last entry needs comparison with the file limit.
+    let current: u64 = 1
+    let cursor = offsets + width
+    while cursor < base {
+        let next = cff_value(data, cursor, width)
+        if next < current { fail BadFont {} }
+        current = next
+        cursor += width
+    }
+    index.end = base + current - 1
+    if index.end > limit { fail BadFont {} }
+    index
+}
+
+// DICT operands needed here are non-negative integer offsets. Skip real
+// and negative operands in unrelated fields, using an out-of-range value.
+fn cff_operand(data: [u8], mut pos: u64, b: u64) -> u64 fails { BadFont } {
+    if b == 28 {
+        let value = be16(data, pos)?
+        pos += 2
+        if value >= 32768 { return 4294967296 }
+        return value
+    }
+    if b == 29 {
+        let value = be32(data, pos)?
+        pos += 4
+        return value
+    }
+    if b == 30 {
+        while pos < data.len() {
+            let v = data[pos]
+            pos += 1
+            if v & 15 == 15 || v >= 240 { return 4294967296 }
+        }
+        fail BadFont {}
+    }
+    if b < 32 || b == 255 { fail BadFont {} }
+    if b < 139 { return 4294967296 }
+    if b <= 246 { return b - 139 }
+    if pos >= data.len() { fail BadFont {} }
+    let tail = data[pos].to_u64()
+    pos += 1
+    if b >= 251 { return 4294967296 }
+    (b - 247) * 256 + tail + 108
+}
+
+@derive(Copy)
+struct CffDict {
+    charset: u64 = 0
+    chars: u64 = 0
+    private_at: u64 = 0
+    private_size: u64 = 0
+    subrs: u64 = 0
+    patch: u64 = 0
+}
+
+fn cff_dict(dict: [u8], limit: u64, local: bool) -> CffDict fails { BadFont } {
+    let count: u64 = 0
+    let first: u64 = 0
+    let second: u64 = 0
+    let top = CffDict {}
+    let operand: u64 = 0
+    let pos: u64 = 0
+    while pos < dict.len() {
+        let b = dict[pos].to_u64()
+        pos += 1
+        if b >= 28 {
+            operand = pos - 1
+            let value = cff_operand(dict, mut pos, b)?
+            if count == 0 { first = value } else if count == 1 { second = value }
+            count += 1
+            if count > 48 { fail BadFont {} }
+            continue
+        }
+        if b == 12 {
+            if pos >= dict.len() { fail BadFont {} }
+            let op = dict[pos]
+            pos += 1
+            // Decline non-Type2, explicit matrices, synthetic and CID fonts.
+            if !local && ((op == 6 && (count != 1 || first != 2)) || op == 7 || op == 20 || op >= 30) {
+                fail BadFont {}
+            }
+        } else if b > 21 { fail BadFont {} }
+        else if local {
+            if b == 19 {
+                if count != 1 || first < dict.len() || first >= limit { fail BadFont {} }
+                top.subrs = first
+            }
+        } else if b >= 15 && b <= 17 {
+            if count != 1 || first >= limit { fail BadFont {} }
+            if b == 15 { top.charset = first }
+            // A custom font encoding is outside our Latin path.
+            if b == 16 && first != 0 { fail BadFont {} }
+            if b == 17 { top.chars = first }
+        } else if b == 18 {
+            if count != 2 || first + second > limit || top.private_at != 0 { fail BadFont {} }
+            top.private_at = second
+            top.private_size = first
+            if dict[operand] == 28 || dict[operand] == 29 { top.patch = operand }
+        }
+        count = 0
+    }
+    if count != 0 || (!local && (top.chars == 0 || top.charset == 1 || top.charset == 2)) { fail BadFont {} }
+    top
+}
+
+fn cff_charset(data: [u8], pos: u64, glyphs: u64, strings: u64) -> Vec<u16> fails { BadFont } {
+    if glyphs == 0 || glyphs > 65535 || pos >= data.len() { fail BadFont {} }
+    let names = Vec.filled(glyphs, 0u16)
+    if pos == 0 {
+        if glyphs > 229 { fail BadFont {} }
+        for i in 1..glyphs { names[i] = i.to_u16() }
+        return names
+    }
+    let fmt = data[pos]
+    if fmt > 2 { fail BadFont {} }
+    let cursor = pos + 1
+    if fmt == 0 {
+        // Format 0 assigns one SID to each glyph after .notdef.
+        if data.len() - cursor < (glyphs - 1) * 2 { fail BadFont {} }
+        for id in 1..glyphs {
+            let sid = std.bytes.load_u16_be(data, cursor)
+            if sid == 0 || sid.to_u64() >= 391 + strings { fail BadFont {} }
+            names[id] = sid
+            cursor += 2
+        }
+        return names
+    }
+    let gid: u64 = 1
+    while gid < glyphs {
+        let sid = be16(data, cursor)?
+        cursor += 2
+        let count: u64 = 1
+        if fmt == 1 {
+            if cursor == data.len() { fail BadFont {} }
+            count += data[cursor].to_u64()
+            cursor += 1
+        } else {
+            count += be16(data, cursor)?
+            cursor += 2
+        }
+        if sid == 0 || sid + count > 391 + strings || sid + count > 65536 || gid + count > glyphs {
+            fail BadFont {}
+        }
+        for i in 0..count { names[gid + i] = (sid + i).to_u16() }
+        gid += count
+    }
+    names
+}
+
+struct CffFace {
+    strings: CffIndex
+    programs: CffIndex
+    sids: Vec<u16>
+    patch: u64
+}
+
+fn cff_face(data: [u8], ps: str, glyphs: u64) -> CffFace fails { BadFont } {
+    if data.len() < 4 || data[0] != 1 || data[1] != 0 || data[2] < 4 || data[3] < 1 || data[3] > 4 {
+        fail BadFont {}
+    }
+    let names = cff_index(data, data[2].to_u64())?
+    if names.count != 1 || std.bytes.cmp(data[names.base..names.end], ps) != .Equal { fail BadFont {} }
+    let top = cff_index(data, names.end)?
+    if top.count != 1 { fail BadFont {} }
+    let strings = cff_index(data, top.end)?
+    let globals = cff_index(data, strings.end)?
+    let dict = cff_dict(data[top.base..top.end], data.len(), false)?
+    if dict.chars < globals.end || (dict.charset != 0 && dict.charset < globals.end) { fail BadFont {} }
+    let programs = cff_index(data, dict.chars)?
+    if programs.count != glyphs { fail BadFont {} }
+    // Keep the rewrite to the conventional layout: charset, charstrings,
+    // private data, then local subroutines. Validate their absolute and
+    // private-relative offsets before using any of the byte ranges.
+    if dict.charset >= dict.chars || dict.private_at < programs.end { fail BadFont {} }
+    let sids = cff_charset(data[..dict.chars], dict.charset, glyphs, strings.count)?
+    let private = data[dict.private_at..dict.private_at + dict.private_size]
+    let loc = cff_dict(private, data.len() - dict.private_at, true)?
+    if loc.subrs != 0 { let _ = cff_index(data, dict.private_at + loc.subrs)? }
+    let patch = if dict.patch != 0 && dict.private_at == programs.end && programs.width >= 2 {
+        top.base + dict.patch
+    } else { 0 }
+    CffFace { strings, programs, sids, patch }
+}
+
+fn cff_encoding(mut spec: std.bytes.Bytes, data: [u8], ids: Vec<u16>, font: CffFace) fails { BadFont } {
+    let strings = font.strings
+    let next: u64 = 0
+    for i in 1..256u64 {
+        let gid = ids[i].to_u64()
+        if gid == 0 { continue }
+        let sid = font.sids[gid].to_u64()
+        if next != i { spec.push_u64(i); spec.push_byte(' ') }
+        next = i + 1
+        spec.push_byte('/')
+        if sid < 229 { spec.push_str(CFF_NAMES[sid]) }
+        else if sid == 266 { spec.push_str("ff") }
+        else if sid == 267 { spec.push_str("ffi") }
+        else if sid == 268 { spec.push_str("ffl") }
+        else if sid >= 391 {
+            let lo = strings.offset(data, sid - 391)?
+            let hi = strings.offset(data, sid - 390)?
+            let name = data[lo..hi]
+            if !pdf_name(name) { fail BadFont {} }
+            spec.push_bytes(name)
+        } else { fail BadFont {} }
+        spec.push_byte(' ')
+    }
+}
+
+// Preserve all glyph IDs and subroutine indices. Replace unused Type 2
+// charstrings with endchar, retaining the complete ISOAdobe repertoire
+// for seac composites. Restrict rewriting to the case where only the
+// Private DICT moves, with its local subroutine offsets relative to it.
+fn subset_cff(data: [u8], ids: Vec<u16>, font: CffFace) -> Vec<u8> fails { BadFont } {
+    let chars = font.programs
+    let keep = Vec.filled(chars.count, false)
+    for id in ids { keep[id.to_u64()] = true }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data[..chars.base])
+    let pos = chars.base
+    for gid in 0..chars.count {
+        let end = chars.offset(data, gid + 1)?
+        if pos >= end { fail BadFont {} }
+        if keep[gid] || font.sids[gid] < 229 { out.push_bytes(data[pos..end]) }
+        else { out.push_byte(14) }
+        let off = out.len() - chars.base + 1
+        let patch = chars.offsets + chars.width * (gid + 1)
+        if chars.width == 2 { out.put_u16_be(patch, off.to_u16()) }
+        else if chars.width == 3 { out.put_u24_be(patch, off.to_u32()) }
+        else { out.put_u32_be(patch, off.to_u32()) }
+        pos = end
+    }
+    if data[font.patch] == 28 { out.put_u16_be(font.patch + 1, out.len().to_u16()) }
+    else { out.put_u32_be(font.patch + 1, out.len().to_u32()) }
+    out.push_bytes(data[chars.end..])
+    out.into_vec()
+}
+
+// CFF ISOAdobe standard strings, SIDs 0 through 228.
+const CFF_NAMES: [str; 229] = [
+    ".notdef", "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand",
+    "quoteright", "parenleft", "parenright", "asterisk", "plus", "comma", "hyphen", "period",
+    "slash", "zero", "one", "two", "three", "four", "five", "six",
+    "seven", "eight", "nine", "colon", "semicolon", "less", "equal", "greater",
+    "question", "at", "A", "B", "C", "D", "E", "F",
+    "G", "H", "I", "J", "K", "L", "M", "N",
+    "O", "P", "Q", "R", "S", "T", "U", "V",
+    "W", "X", "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum",
+    "underscore", "quoteleft", "a", "b", "c", "d", "e", "f",
+    "g", "h", "i", "j", "k", "l", "m", "n",
+    "o", "p", "q", "r", "s", "t", "u", "v",
+    "w", "x", "y", "z", "braceleft", "bar", "braceright", "asciitilde",
+    "exclamdown", "cent", "sterling", "fraction", "yen", "florin", "section", "currency",
+    "quotesingle", "quotedblleft", "guillemotleft", "guilsinglleft", "guilsinglright", "fi", "fl", "endash",
+    "dagger", "daggerdbl", "periodcentered", "paragraph", "bullet", "quotesinglbase", "quotedblbase", "quotedblright",
+    "guillemotright", "ellipsis", "perthousand", "questiondown", "grave", "acute", "circumflex", "tilde",
+    "macron", "breve", "dotaccent", "dieresis", "ring", "cedilla", "hungarumlaut", "ogonek",
+    "caron", "emdash", "AE", "ordfeminine", "Lslash", "Oslash", "OE", "ordmasculine",
+    "ae", "dotlessi", "lslash", "oslash", "oe", "germandbls", "onesuperior", "logicalnot",
+    "mu", "trademark", "Eth", "onehalf", "plusminus", "Thorn", "onequarter", "divide",
+    "brokenbar", "degree", "thorn", "threequarters", "twosuperior", "registered", "minus", "eth",
+    "multiply", "threesuperior", "copyright", "Aacute", "Acircumflex", "Adieresis", "Agrave", "Aring",
+    "Atilde", "Ccedilla", "Eacute", "Ecircumflex", "Edieresis", "Egrave", "Iacute", "Icircumflex",
+    "Idieresis", "Igrave", "Ntilde", "Oacute", "Ocircumflex", "Odieresis", "Ograve", "Otilde",
+    "Scaron", "Uacute", "Ucircumflex", "Udieresis", "Ugrave", "Yacute", "Ydieresis", "Zcaron",
+    "aacute", "acircumflex", "adieresis", "agrave", "aring", "atilde", "ccedilla", "eacute",
+    "ecircumflex", "edieresis", "egrave", "iacute", "icircumflex", "idieresis", "igrave", "ntilde",
+    "oacute", "ocircumflex", "odieresis", "ograve", "otilde", "scaron", "uacute", "ucircumflex",
+    "udieresis", "ugrave", "yacute", "ydieresis", "zcaron",
+]

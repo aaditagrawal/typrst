@@ -1,0 +1,909 @@
+namespace typrst
+
+// A block can contain a row of child blocks or text separated
+// by horizontal rules. Ordinary cells don't accept either.
+@derive(Copy)
+enum BlockSlot { Closed, Open(u8), Rules(u8), Text }
+
+@derive(Copy)
+struct Rectangle {
+    // Run offset of the placeholder in a row that mixes text and graphics.
+    before: u32 = 0
+    // Process colors occupy all four bytes. Their packed values are
+    // separate from the RGB, gray and gradient namespaces.
+    process_fill: bool = false
+    process_stroke: bool = false
+    plate: u16 = 0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    width: f64 = 0.0
+    height: f64 = 0.0
+    fill: Option<u32> = .None
+    contour: Contour = .Rect
+    stroke: f64 = 1.0
+    color: u32 = 0
+    line_paint: u32 = 0
+    alpha: u8 = 255
+    side: u8 = 0
+    image: u16 = 0
+    image_detail: u16 = 0
+    gradient: u16 = 0
+}
+
+fn shape_size(value: Value, span: f64, em: f64, at: u64) -> Option<f64> fails { Unsupported } {
+    if value is .Name(name) && name == "auto" { return .None }
+    let n = value.relative(span, em, at)?
+    if n <= 0.0 || n > span + 0.000001 { fail Unsupported { at, reason: "shape outside page area" } }
+    .Some(n)
+}
+
+// Share one scratch document across separate rectangles. Discard
+// previous contents while preserving the allocated storage.
+fn Document.shape_layout(mut doc: Document) -> Vec<Document> {
+    let temp = std.mem.replace(mut doc.workspace, Vec.new())
+    if temp.is_empty() { temp.push(Document.new(64)) }
+    else { temp[0].clear_layout() }
+    move temp
+}
+
+fn Document.clear_layout(mut doc: Document) {
+    // Stale paragraph plans and list state can refer into any of these
+    // buffers. Start fresh, retaining only the capacities.
+    let fresh = Document.new(0)
+    std.mem.swap(mut doc.glyphs, mut fresh.glyphs)
+    std.mem.swap(mut doc.runs, mut fresh.runs)
+    std.mem.swap(mut doc.pairs, mut fresh.pairs)
+    std.mem.swap(mut doc.lines, mut fresh.lines)
+    std.mem.swap(mut doc.frames, mut fresh.frames)
+    std.mem.swap(mut doc.flex, mut fresh.flex)
+    // A nested shape clears its own document before use. Keep that
+    // workspace as well, without retaining references to layout data.
+    std.mem.swap(mut doc.workspace, mut fresh.workspace)
+    fresh.flex.truncate(0)
+    fresh.frames.truncate(0)
+    fresh.glyphs.clear()
+    fresh.runs.truncate(0)
+    fresh.pairs.truncate(0)
+    fresh.lines.truncate(0)
+    doc = move fresh
+}
+
+// A direct rectangle in a sized block resolves percentages against
+// the content area. Its paint can share the parent's frame.
+fn Document.layout_rectangle(mut d: Document, mut ctx: Context, value: Value, cfg: Settings,
+                             width: f64, height: f64, at: u64) -> Cell
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if height <= 0.0 { fail Unsupported { at, reason: "empty block interior" } }
+    d.cfg = cfg
+    d.paper = Paper { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0, width, height }
+    // Direct children use the current file. Borrow their arguments
+    // unless we have defaults to merge or a lexical path to restore.
+    if cfg.shape_rules == 0 && value is .FigureBody { kind, args, path } &&
+       closed_shape(kind) && path == ctx.path {
+        d.rectangle(mut ctx, args, kind, cfg.text, at)?
+    } else { ctx.emit(mut d, value.clone(), cfg.text, at)? }
+    if d.lines.len() != 1 || d.lines[0].image != 0 || !d.floats.is_empty() ||
+       (!d.frames.is_empty() && (d.frames.len() != 1 || d.frames[0].rectangles.len() != 1)) {
+        fail Unsupported { at, reason: "complex nested rectangle" }
+    }
+    // A placed child is relative to this fixed content area. Flatten
+    // its offset into the parent instead of paginating it independently.
+    if !d.placements.is_empty() && !(d.placements[0].anchor is .Shifted(_)) {
+        let dy = d.placements[0].dy
+        for run in mut d.runs { run.dy += dy }
+        if !d.frames.is_empty() { d.frames[0].rectangles[0].y += dy }
+        d.lines[0].depth = 0.0
+    }
+    Cell {
+        lo: 0, hi: d.glyphs.len(), first: 0, end: 1, pair: 0, pairs: d.pairs.len(),
+        natural: d.lines[0].width, trailing: 0.0,
+    }
+}
+
+// Reusing a shape inside a loop should not emit the same missing-font
+// warning for every instance of the same body and source file.
+struct ShapeWarning {
+    path: SourcePath
+    body: str
+    index: u64
+    ordinal: u64
+}
+
+fn Document.shape_warning(mut doc: Document, path: SourcePath, body: str, warning: str) {
+    doc.body_warning(path, body, warning, 0)
+}
+
+fn Document.body_warning(mut doc: Document, path: SourcePath, body: str, warning: str, ordinal: u64) {
+    for site in doc.shape_warnings {
+        if site.ordinal == ordinal && site.path == path && site.body == body &&
+           doc.warnings[site.index] == warning { return }
+    }
+    // Cache only a bounded number of short warning sites. Overflow
+    // retains diagnostics and can repeat them for a reused shape.
+    if doc.shape_warnings.len() < 128 && body.len() <= 65536 {
+        doc.shape_warnings.push(ShapeWarning { path: path.clone(), body: body.clone(), index: doc.warnings.len(), ordinal })
+    }
+    doc.warnings.push(warning.clone())
+}
+
+fn Document.rectangle(mut doc: Document, mut ctx: Context, args: Vec<Arg>, kind: str, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let inline = kind == "box"
+    let block = kind == "block"
+    if doc.list != 0 || doc.heading != 0 || doc.linking ||
+       (style.spaced() && (doc.in_cell || (!doc.cell_edges(style) && !doc.external_text(style) && !doc.medium_regular(style)))) {
+        fail Unsupported { at, reason: "nested rectangle" }
+    }
+    if doc.cell_graphics() {
+        doc.check_cell_graphic(args, at)?
+    } else if doc.in_cell {
+        let .Open(n) = doc.block_slot else { fail Unsupported { at, reason: "nested rectangle" } }
+        if !block || n >= 32 || doc.has_text() || doc.lines.len() != n.to_u64() ||
+           doc.row.trailing_gap || (n == 0 && doc.extra != 0.0) {
+            fail Unsupported { at, reason: "mixed content inside a nested block" }
+        }
+        ctx.check(at)?
+        doc.block_slot = .Open(n + 1)
+    }
+    let oval = kind == "circle" || kind == "ellipse"
+    let equal = kind == "circle" || kind == "square"
+    let scale = if oval { INSCRIBED } else { 1.0 }
+    let radius = args.len()
+    // An isolated, non-wrapping box has no justification opportunities.
+    if inline && ((doc.cfg.collect_lines && doc.has_text() && !(doc.row.unwrapped && doc.row.frame != 0)) ||
+       style.hyphenating() || doc.row.balance || doc.row.math) {
+        fail Unsupported { at, reason: "box in a justified or mathematical paragraph" }
+    }
+    let r = Rectangle {}
+    if oval { r.contour = .Oval }
+    let base: f64 = if inline || block { 0.0 } else { 5.0 }
+    let nested = Vec.new<Rectangle>()
+    let breakable = true
+    let clip = false
+    let spacing: Option<f64> = .None
+    let before: Option<f64> = .None
+    let after: Option<f64> = .None
+    let inset = Insets { left: base, right: base, top: base, bottom: base }
+    let outset = Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 }
+    let em = style.size
+    let area = doc.paper.height - doc.paper.top - doc.paper.bottom
+    let width: Option<f64> = .None
+    let height: Option<f64> = .None
+    let index = args.len()
+    let shift_y = Measure {}
+    for i in 0..args.len() {
+        let arg = args[i]
+        match arg.key {
+            "size" | "radius" if side_shorthand(kind, arg.key) => {
+                width = shape_side(kind, args, arg.val, em, at)?
+            },
+            "radius" if !oval => { radius = i },
+            "width" => { width = shape_size(arg.val, doc.width(), em, at)? },
+            "height" if block && !(arg.val is .Name(n) && n == "auto") => {
+                let size = arg.val.relative(area, em, at)?
+                if size < 0.0 || size > 64.0 * area { fail Unsupported { at, reason: "block height" } }
+                height = .Some(size)
+            },
+            "height" => { height = shape_size(arg.val, area, em, at)? },
+            "breakable" if block => { breakable = arg.val.boolean(at)? },
+            "sticky" if block && arg.val is .Bool(b) && !b => (),
+            "spacing" | "above" | "below" if block => {
+                let size = -1.0
+                if !(arg.val is .Name(n) && n == "auto") {
+                    size = arg.val.length(em, at)?
+                    if size < 0.0 { fail Unsupported { at, reason: "negative block spacing" } }
+                }
+                if arg.key == "spacing" { spacing = .Some(size) }
+                else if arg.key == "above" { before = .Some(size) }
+                else { after = .Some(size) }
+            },
+            "inset" => { inset = insets(arg.val, em, at, base)? },
+            "baseline" if inline => {
+                let .Measure(m) = arg.val else { fail Unsupported { at, reason: "unsupported box baseline" } }
+                shift_y = m
+            },
+            "clip" if inline || block => { clip = arg.val.boolean(at)? },
+            "outset" => { outset = insets(arg.val, em, at, 0.0)? },
+            "fill" => {
+                if arg.val is .Color(c) {
+                    r.shape_fill(c, at)?
+                } else if arg.val is .Spot(ink) {
+                    r.spot_fill(mut doc, ink, at)?
+                } else if arg.val is .Gradient(_) | .Tiling(_) {
+                    r.gradient = 1
+                    r.fill = .Some(0)
+                } else { r.fill = cell_color(arg.val, at)? }
+            },
+            "stroke" => (),
+            "" => {
+                let child = arg.val is .FigureBody { kind: inner, .. } &&
+                    (inner == "par" || ((inline || block || kind == "rect") && inner == "image") ||
+                     (inline && args.len() == 1 && transform_name(inner)) ||
+                     ((inline || block) && closed_shape(inner)) ||
+                     (inner == "block" && block && doc.shape_depth == 0) ||
+                     ((inner == "move" || inner == "pad") && (inline || block || kind == "rect")) ||
+                     ((inner == "columns" || inner == "place") && (block || kind == "rect")))
+                if index < args.len() || !(child || arg.val is .Content(_) | .Bound { .. } | .Text(_) | .None) {
+                    fail Unsupported { at, reason: "expected rectangle body" }
+                }
+                index = i
+            },
+            _ => fail Unsupported { at, reason: "unsupported rectangle option: ${arg.key}" },
+        }
+    }
+    if doc.in_cell && !doc.cell_graphics() && height is .Some(_) {
+        fail Unsupported { at, reason: "fixed height in a nested block" }
+    }
+    if inline || block || r.fill is .Some(_) { r.stroke = 0.0 }
+    if lookup(args, "stroke") is .Some(v) && (inline || block || !(v is .Name(name) && name == "auto")) {
+        // Rectangular elements also accept a dictionary of sides.
+        // With no sides and no inherited border there is no stroke.
+        if !oval && v is .EmptyDict { r.stroke = 0.0 }
+        else if v is .Gradient(_) | .RampStroke { .. } { r.gradient_stroke(v, em, at)? }
+        else if !oval && side_dictionary(v) {
+            if !r.single_side(v, em, at)? { r.resolve_sides(v, em, at)? }
+        } else {
+            let paint = line_stroke(mut r, v, em, at)?
+            if move paint is .Some(data) { r.line_paint = doc.add_line_paint(move data, at)? }
+        }
+    }
+    if r.plate != 0 && (r.process_stroke || r.gradient != 0 || r.side != 0 ||
+       (r.contour is .SquareSides(_) | .RoundSides(_))) {
+        fail Unsupported { at, reason: "mixed paints with spot ink" }
+    }
+    if equal && (width is .Some(_) || height is .Some(_)) {
+        let side = width ?? (height ?? 0.0)
+        if (height ?? side) != side || side > doc.width() + 0.000001 || side > area + 0.000001 {
+            fail Unsupported { at, reason: "unequal or oversized sides" }
+        }
+        width = .Some(side)
+        height = .Some(side)
+    }
+    if !inline { doc.finish() }
+    let first = doc.runs.len()
+    let decoration_start = doc.decorations.len()
+    let align = doc.cfg.align
+    let frame_width = width ?? (if inline || block { inset.left + inset.right } else { doc.width().min(45.0) })
+    let frame_height = height ?? (if inline || block { inset.top + inset.bottom } else { area.min(30.0) })
+    if equal && width is .None {
+        frame_width = frame_width.min(frame_height)
+        frame_height = frame_width
+    }
+    let sensitive = height is .Some(_)
+    let ruled_heading = false
+    let baseline: Option<f64> = .None
+    if index < args.len() && args[index].val is .FigureBody { kind: item, args: fields, path } && item == "image" {
+        if (doc.in_cell && !doc.cell_graphics()) || (clip && (radius < args.len() || r.line_paint != 0 ||
+                       inset.left + inset.right + inset.top + inset.bottom != 0.0 ||
+                       outset.left + outset.right + outset.top + outset.bottom != 0.0)) {
+            fail Unsupported { at, reason: "nonrectangular image clip" }
+        }
+        if doc.cell_graphics() && height is .None { doc.check_cell_graphic(fields, at)? }
+        let saved = std.mem.replace(mut ctx.path, path.clone())
+        let available = (width ?? doc.width()) - inset.left - inset.right
+        let room = (height ?? area) - inset.top - inset.bottom
+        let image = doc.prepare_image(mut ctx, fields, em, available, room, clip, at)?
+        ctx.path = move saved
+        frame_width = width ?? (image.width + inset.left + inset.right)
+        frame_height = height ?? (image.height + inset.top + inset.bottom)
+        if width is .Some(_) { image.x += (available - image.width) * align.to_f64() / 2.0 }
+        if height is .Some(_) {
+            let vertical = if doc.vertical != 0 { doc.vertical } else { doc.cfg.align_y }
+            image.y += (room - image.height) * vertical.to_f64() / 2.0
+        }
+        if clip {
+            doc.image_details[image.image_detail.to_u64()-1].clip_box(image.x, image.y, frame_width,
+                                                                      frame_height, r.stroke, at)?
+        }
+        nested.push(image)
+    } else if clip { fail Unsupported { at, reason: "clip without an image" } }
+    else if index < args.len() && !(args[index].val is .None) {
+        let external = style.face >= 8
+        if external && (style.face >= 32 || !doc.families[(style.face.to_u64() - 8) / 4].modern) {
+            fail Unsupported { at, reason: "custom font in a rectangle" }
+        }
+        let room = (width ?? doc.width()) * scale - inset.left - inset.right
+        if room <= 0.0 { fail Unsupported { at, reason: "rectangle inset too large" } }
+        let cfg = doc.cfg
+        cfg.text = style
+        let temp = doc.shape_layout()
+        // Inherit the page's vertical alignment inside a fixed frame.
+        // An enclosing explicit placement can supply its own axis.
+        temp[0].vertical = if doc.vertical != 0 { doc.vertical } else { cfg.align_y }
+        // A child layout sees the same defaults. Its cell content
+        // cannot register new rules, so lend the rule vectors instead
+        // of cloning every active dictionary for every child.
+        let shapes = cfg.shape_rules != 0 && (block || args[index].val is .FigureBody { .. })
+        if shapes { std.mem.swap(mut doc.shape_rules, mut temp[0].shape_rules) }
+        if ((inline || block) && cfg.show_rules != 0) || cfg.inline_rules != 0 { std.mem.swap(mut doc.show_rules, mut temp[0].show_rules) }
+        // A plain shape can introduce text edges of its own. Keep
+        // lettering indices stable when the runs are moved back.
+        let plain = !(args[index].val is .FigureBody { kind: item, .. } && item != "par")
+        if external {
+            if !plain { fail Unsupported { at, reason: "external font in nested shapes" } }
+            std.mem.swap(mut doc.families, mut temp[0].families)
+            std.mem.swap(mut doc.index, mut temp[0].index)
+        }
+        if !plain && style.spaced() { fail Unsupported { at, reason: "nested text edges" } }
+        if plain {
+            temp[0].arabic_frame = closed_shape(kind) && !doc.in_cell && (doc.validating_stack || cfg.arabic_rtl)
+            temp[0].text_edges = style.spaced()
+            temp[0].edge_scope = true
+            temp[0].allow_emoji = (doc.allow_emoji || doc.validating_stack) && !doc.page.in_margin && !doc.linking && !doc.notes.rendering
+            std.mem.swap(mut doc.emojis, mut temp[0].emojis)
+            std.mem.swap(mut doc.lettering_rules, mut temp[0].lettering_rules)
+        }
+        let c = if args[index].val is .FigureBody { kind: inner, args: fields, .. } && inner == "columns" {
+            if width is .None { fail Unsupported { at, reason: "columns need a frame width" } }
+            let h = (height ?? area) - inset.top - inset.bottom
+            sensitive = true
+            temp[0].column_cell(mut ctx, fields, cfg, room, h, doc.page.gutter, at)?
+        } else if args[index].val is .FigureBody { kind: item, .. } && item != "par" {
+            if item == "block" {
+                temp[0].shape_depth = 1
+                sensitive = true
+            }
+            if item == "pad" && width is .None { temp[0].fit_width = true }
+            if item == "place" && (width is .None || height is .None || doc.vertical != 0) {
+                fail Unsupported { at, reason: "placements need fixed frame dimensions" }
+            }
+            let h = (height ?? area) - inset.top - inset.bottom
+            temp[0].layout_rectangle(mut ctx, args[index].val, cfg, room, h, at)?
+        } else {
+            if block {
+                temp[0].block_slot = if doc.shape_depth == doc.flow_depth { .Open(0) } else { .Rules(0) }
+            }
+            // A single line owns a stable set of runs. As for a
+            // table cell, copy only the final external annotations.
+            temp[0].table_links = (inline || block) && !doc.in_cell && !doc.page.in_margin &&
+                                  !doc.notes.rendering && doc.stack_depth == 0
+            temp[0].frame_equations = block && width is .Some(_) && !external && !doc.page.in_margin &&
+                                      !doc.in_cell && doc.vertical == 0 && cfg.align_y == 0
+            temp[0].fit_width = width is .None && !(block && doc.validating_stack)
+            temp[0].shape_depth = (ctx.depth + 1).to_u8()
+            let cell = temp[0].layout_cell(mut ctx, args[index].val, cfg, room, align, at)?
+            if temp[0].block_slot is .Text && temp[0].lines.len() != 1 {
+                fail Unsupported { at, reason: "text following nested frame" }
+            }
+            cell
+        }
+        if shapes { std.mem.swap(mut doc.shape_rules, mut temp[0].shape_rules) }
+        if ((inline || block) && cfg.show_rules != 0) || cfg.inline_rules != 0 { std.mem.swap(mut doc.show_rules, mut temp[0].show_rules) }
+        if external {
+            std.mem.swap(mut doc.families, mut temp[0].families)
+            std.mem.swap(mut doc.index, mut temp[0].index)
+        }
+        if plain {
+            std.mem.swap(mut doc.emojis, mut temp[0].emojis)
+            std.mem.swap(mut doc.lettering_rules, mut temp[0].lettering_rules)
+            for warning in temp[0].warnings {
+                match args[index].val {
+                    .Bound { path, body, .. } => doc.shape_warning(path, body, warning),
+                    .Content(body) => doc.shape_warning(ctx.path, body, warning),
+                    _ => doc.warnings.push(warning.clone()),
+                }
+            }
+        }
+        if temp[0].block_slot is .Open(n) && n != 0 { sensitive = true }
+        if temp[0].block_slot is .Rules(n) && n != 0 { sensitive = true }
+        if c.natural > room + 0.000001 { fail Unsupported { at, reason: "rectangle content overflow" } }
+        let natural = c.natural
+        if equal || oval || temp[0].vertical != 0 {
+            let tall = c.extent(temp[0])
+            let px = inset.left + inset.right
+            let py = inset.top + inset.bottom
+            if equal && width is .None {
+                natural = natural.max(tall)
+                if natural > room + 0.000001 || (cfg.collect_lines && c.end > c.first + 1) {
+                    fail Unsupported { at, reason: "shape needs a second measurement" }
+                }
+                height = .Some((natural + py) / scale)
+            } else if equal && (px - py).abs() > 0.000001 {
+                fail Unsupported { at, reason: "asymmetric inset on a fixed square or circle" }
+            }
+            let w = width ?? ((natural + px) / scale)
+            let h = height ?? ((tall + py) / scale)
+            let extra = h * scale - tall - py
+            if extra < -0.000001 { fail Unsupported { at, reason: "shape content overflow" } }
+            if oval {
+                inset.left += w * (1.0 - scale) * 0.5
+                inset.right += w * (1.0 - scale) * 0.5
+                inset.top += h * (1.0 - scale) * 0.5
+                inset.bottom += h * (1.0 - scale) * 0.5
+            }
+            inset.top += extra * temp[0].vertical.to_f64() / 2.0
+        }
+        if width is .None {
+            frame_width = natural + inset.left + inset.right
+            // Breaks were chosen at the available width. Alignment at
+            // the final natural width changes each origin by a constant.
+            for i in c.first..c.end {
+                let line = temp[0].lines[i]
+                if line.align == 0 { continue }
+                let offset = (natural - room) * line.align.to_f64() / 2.0
+                for j in line.first..line.end { temp[0].runs[j].x += offset }
+            }
+        }
+        if inline && c.end > c.first && plain {
+            let line = temp[0].lines[c.first]
+            baseline = .Some(inset.top + line.explicit + line.ascent)
+        }
+        if block && c.end > c.first + 1 && c.end - c.first > temp[0].lines[c.first].keep.to_u64() + 1 {
+            sensitive = true
+        }
+        if !temp[0].frames.is_empty() {
+            let shrink = if width is .None { natural - room } else { 0.0 }
+            nested = doc.take_rectangles(mut temp[0], c, shrink, at)?
+            // A heading transform containing a text line followed by
+            // a horizontal rule need not be on the first page. Keep
+            // the complete frame and check its actual break at pagination.
+            ruled_heading = block && doc.headings.transforming && !doc.in_cell && !doc.page.in_margin &&
+                doc.page.columns == 1 && height is .None && width is .Some(_) && !clip &&
+                r.stroke == 0.0 && r.fill is .None && r.contour is .Rect && nested.len() == 1 &&
+                temp[0].block_slot is .Rules(1) && c.end == c.first + 2 &&
+                temp[0].lines[c.first].ascent > 0.0 && temp[0].lines[c.first].frame == 0 &&
+                temp[0].lines[c.first+1].frame != 0 && temp[0].lines[c.first+1].depth == 0.0
+        }
+        let inner = doc.place_cell(temp[0], c, inset.left, inset)
+        if !temp[0].links.is_empty() || !temp[0].decorations.is_empty() {
+            if !temp[0].table_links || !plain || c.end != c.first + 1 || first == doc.runs.len() {
+                fail Unsupported { at, reason: "complex link in rectangle" }
+            }
+            doc.cell_links(temp[0], c, first, at)?
+            if inline && doc.cfg.justify && !doc.cfg.indented() { doc.row.unwrapped = true }
+        }
+        if inline && !plain && first < doc.runs.len() {
+            if !temp[0].formulas.is_empty() || is_math_face(doc.runs[first].style.face) {
+                fail Unsupported { at, reason: "math baseline in nested shape" }
+            }
+            // Moving the ink leaves the original baseline intact.
+            let dy = if args[index].val is .FigureBody { kind: item, .. } && item == "move" &&
+                        !temp[0].placements.is_empty() { temp[0].placements[0].dy } else { 0.0 }
+            baseline = .Some(doc.runs[first].dy - dy)
+        }
+        doc.workspace = move temp
+        frame_height = height ?? inner
+        if inner > frame_height + 0.000001 { fail Unsupported { at, reason: "rectangle content overflow" } }
+    }
+    if !block && (frame_width <= 0.0 || frame_height <= 0.0 || frame_height > area + 0.000001) {
+        fail Unsupported { at, reason: "empty or oversized rectangle" }
+    }
+    let shift = if inline { doc.row.x + doc.row.pending }
+                else { (doc.width() - frame_width) * align.to_f64() / 2.0 }
+    if shift != 0.0 {
+        for j in first..doc.runs.len() { doc.runs[j].x += shift }
+    }
+    // Outsets enlarge the painted rectangle without moving its contents
+    // or changing the space reserved in the body.
+    r.x = shift - outset.left
+    r.y = -outset.top
+    r.width = frame_width + outset.left + outset.right
+    r.height = frame_height + outset.top + outset.bottom
+    if r.contour is .SquareSides(paints) {
+        if clip || r.width <= 0.0 || r.height <= 0.0 || r.gradient != 0 || frame_height > area + 0.000001 {
+            fail Unsupported { at, reason: "unsupported side geometry" }
+        }
+        if radius < args.len() { r.round_sides(paints, args[radius].val, em, at)? }
+    } else if r.side != 0 {
+        if clip || r.width <= 0.0 || r.height <= 0.0 || frame_height > area + 0.000001 {
+            fail Unsupported { at, reason: "unsupported single border geometry" }
+        }
+        // With an unpainted neighboring side the maximum outer
+        // radius is half the shorter dimension.
+        let thickness = r.stroke
+        r.stroke = 0.0
+        if radius < args.len() { r.corners(args[radius].val, em, at)? }
+        r.stroke = thickness
+        r.side_radii(at)?
+    } else if radius < args.len() { r.corners(args[radius].val, em, at)? }
+    if r.gradient != 0 {
+        if r.side != 0 || frame_height > area + 0.000001 {
+            fail Unsupported { at, reason: "split or side-stroked gradient" }
+        }
+        r.gradient = doc.shape_pattern(args, r, at)?
+    }
+    if inline {
+        if !doc.text_paints.is_empty() && outset.top + outset.bottom + outset.left + outset.right > 0.0 {
+            fail Unsupported { at, reason: "outset on a gradient text box" }
+        }
+        let y = (baseline ?? frame_height) - shift_y.resolve(frame_height, em, at)?
+        if r.stroke == 0.0 && r.fill is .None && nested.len() == 1 {
+            r = nested[0]
+            r.x += inset.left + shift
+            r.y += inset.top
+            nested.truncate(0)
+        }
+        r.y -= y
+        if doc.row.paint_end != 0 && !nested.is_empty() {
+            fail Unsupported { at, reason: "layered content after transformed graphics" }
+        }
+        doc.add_box(r, first, style, shift + frame_width, y, frame_height, at)?
+        // cell_links measures underline offsets from the top of the
+        // cell, while add_box places its runs relative to the baseline.
+        for j in decoration_start..doc.decorations.len() { doc.decorations[j].offset -= y }
+        for child in move nested {
+            child.x += inset.left + shift
+            child.y += inset.top - y
+            doc.frames[doc.row.frame-1].rectangles.push(child)
+        }
+        return
+    }
+    let above = before ?? (spacing ?? doc.cfg.above())
+    let gap = doc.gap_before_block(above)
+    let page_top = doc.page_start(doc.lines.len())
+    let explicit = if block && !page_top { 0.0 } else { doc.extra }
+    if block && doc.cell_graphics() && doc.cell_room >= 0.0 && height is .None {
+        let room = if breakable { doc.block_room(gap + doc.extra, explicit) } else { doc.cell_room }
+        if frame_height > room {
+            if !nested.is_empty() || r.side != 0 || r.contour is .SquareSides(_) || radius < args.len() ||
+                outset.top + outset.bottom != 0.0 || clip {
+                fail Unsupported { at, reason: "complex block overflowing a fixed row" }
+            }
+            let dy = (room - frame_height) * doc.cfg.align_y.to_f64() * 0.5
+            for j in first..doc.runs.len() { doc.runs[j].dy += dy }
+            // Keep the signed extent for flow. The painted rectangle
+            // always uses increasing coordinates, including for SVG.
+            r.y += room.min(0.0)
+            r.height = room.abs()
+            frame_height = room
+        }
+    }
+    if frame_height > area + 0.000001 && !doc.cell_graphics() {
+        if !block || !breakable || !page_top || index < args.len() || area <= 0.0 ||
+           height is .None || radius < args.len() || doc.extra != 0.0 || outset.top + outset.bottom != 0.0 {
+            fail Unsupported { at, reason: "block could span pages" }
+        }
+        while frame_height > area + 0.000001 {
+            r.height = area
+            doc.add_frame(r, first, area, 0.0, 0.0, frame_width, align)
+            frame_height -= area
+        }
+        r.height = frame_height
+    }
+    doc.add_frame(r, first, frame_height, gap + doc.extra, explicit, frame_width, align)
+    if doc.row.math { doc.lines[doc.lines.len()-1].math = true }
+    for child in move nested {
+        child.x += inset.left + shift
+        child.y += inset.top
+        let last = doc.lines.len() - 1
+        let frame = doc.lines[last].frame
+        if frame == 0 {
+            doc.frames.push(rectangle_frame(child))
+            doc.lines[last].frame = doc.frames.len()
+        } else { doc.frames[frame-1].rectangles.push(child) }
+    }
+    if block && breakable && sensitive && !page_top {
+        let frame = doc.lines[doc.lines.len()-1].frame
+        if ruled_heading && frame != 0 { doc.frames[frame-1].ruled_heading = true }
+        else { doc.check_unsplit_prefix(doc.lines.len(), at, "block could span pages")? }
+    }
+    doc.end_shape(after ?? (spacing ?? doc.cfg.below()))
+}
+
+// A separator can sit closer to capital letters than to descenders.
+// Use the same signed thousandths-of-em bounds as text(bottom-edge:
+// "bounds") before allowing the rule to be painted behind the text.
+fn Document.rule_clearance(d: Document, run: Run) -> f64 {
+    if run.style.face >= 4 || run.style.spaced() || run.math != 0 || run.hyphen ||
+       run.first_glyph != 0 || run.last_glyph != 0 { return 0.5 * run.style.size }
+    let below: i16 = 0
+    let base = run.style.face.to_u64() * 512
+    for j in run.lo..run.hi {
+        let value = DECO_BOUNDS[base + d.glyphs.byte(j).to_u64() * 2]
+        if value < below { below = value }
+    }
+    -below.to_f64() * run.style.size / 1000.0
+}
+
+// Keep each child's paint in the same order as its runs. The first
+// rectangle vector can be moved, so a one-item wrapper needs no copy.
+fn Document.take_rectangles(mut doc: Document, mut d: Document, c: Cell, shrink: f64, at: u64)
+    -> Vec<Rectangle> fails { Unsupported } {
+    let children = Vec.new<Rectangle>()
+    let y = 0.0
+    let ink: f64 = 0.0
+    for i in c.first..c.end {
+        let line = d.lines[i]
+        y += if i == c.first { line.explicit } else { line.gap }
+        if line.frame != 0 {
+            if !d.frames[line.frame - 1].matrices.is_empty() {
+                fail Unsupported { at, reason: "nested transformed frame" }
+            }
+            let parts = std.mem.replace(mut d.frames[line.frame - 1].rectangles, Vec.new())
+            if parts.is_empty() || parts.len() > 33 { fail Unsupported { at, reason: "complex child paint" } }
+            for child in mut parts {
+                child.y += y
+                if ink != 0.0 && child.y - child.stroke * 0.5 < ink - 0.000001 {
+                    fail Unsupported { at, reason: "block paint could overlap earlier text" }
+                }
+                child.x += shrink * line.align.to_f64() / 2.0
+                if child.line_paint != 0 {
+                    let index = child.line_paint.to_u64() - 1
+                    if index >= d.line_paints.len() { fail Unsupported { at, reason: "missing nested stroke" } }
+                    let data = std.mem.replace(mut d.line_paints[index], LinePaint { dash: Vec.new() })
+                    child.line_paint = doc.add_line_paint(move data, at)?
+                }
+            }
+            if children.is_empty() { children = move parts }
+            else { for child in move parts { children.push(child) } }
+        }
+        // Child fills are drawn before the text of the whole frame.
+        // Keep space for descenders even when the logical depth is zero.
+        if i + 1 < c.end {
+            for j in line.first..line.end {
+                let run = d.runs[j]
+                let reserve = if d.block_slot is .Rules(_) { d.rule_clearance(run) } else { 0.5 * run.style.size }
+                ink = ink.max(y + line.ascent + run.dy + reserve)
+            }
+        }
+        y += line.ascent + line.depth
+    }
+    move children
+}
+
+fn Document.end_shape(mut doc: Document, after: f64) {
+    doc.extra = 0.0
+    doc.start = doc.lines.len()
+    doc.row = Row { first: doc.runs.len() }
+    doc.after = after
+    doc.previous_gap = doc.cfg.par_gap()
+}
+
+fn Document.add_frame(mut doc: Document, r: Rectangle, first: u64, height: f64, gap: f64, explicit: f64,
+                      width: f64, align: u8) {
+    let frame: u64 = 0
+    let paint = r
+    // A zero-width or zero-height block still has a visible stroke.
+    // Keep the closed outline for zero-height cell blocks in the PDF.
+    let cell_rect = doc.cell_graphics() && r.contour is .Rect && r.stroke > 0.0
+    if !cell_rect && !(r.contour is .Path { .. }) && r.stroke > 0.0 &&
+       ((r.width == 0.0 && r.height > 0.0) || (r.height == 0.0 && r.width > 0.0)) {
+        paint.contour = .Segment
+        paint.fill = .None
+    }
+    if (paint.stroke > 0.0 || paint.fill is .Some(_)) &&
+       (cell_rect || paint.contour is .Segment | .Path { .. } || (paint.width > 0.0 && paint.height > 0.0)) {
+        doc.frames.push(rectangle_frame(paint))
+        frame = doc.frames.len()
+    }
+    doc.lines.push(Line {
+        first, end: doc.runs.len(), ascent: 0.0, depth: height, gap, explicit, frame, width, align, align_y: doc.cfg.align_y,
+    })
+}
+
+// A graphic-only inline box reserves space with an empty run during
+// layout. Emitting an empty text command would also embed its font.
+@inline(always)
+fn Run.shape_placeholder(run: Run, frame: u64, layer: u8) -> bool {
+    frame != 0 && run.lo == run.hi && layer == 0 && run.link == 0 && run.math == 0 &&
+    !run.hyphen && !run.adjusted && run.first_glyph == 0 && run.last_glyph == 0
+}
+
+fn rectangle_frame(r: Rectangle) -> Frame {
+    Frame { edges: Vec.new(), colors: Vec.new(), borders: Vec.new(), stroke: 0.0, rectangles: [r] }
+}
+
+// A transformed box can overlap the line before it. Its mark and
+// subsequent inline graphics use the same run-order painting as cells.
+// Keep the ordinary batch path for the preceding shapes in this frame.
+fn Frame.early_marks(frame: Frame, line: Line) -> u64 {
+    if line.paint_end == 0 { frame.rectangles.len() } else { line.paint_first.to_u64() }
+}
+
+// A box is an atomic inline object whose first line supplies its baseline.
+// Preserve its full height even when the contents have no descenders.
+fn Document.add_box(mut doc: Document, r: Rectangle, first: u64, style: Style, x: f64,
+                    baseline: f64, height: f64, at: u64) fails { Unsupported } {
+    if x > doc.width() + 0.000001 { fail Unsupported { at, reason: "wrapping before an inline box" } }
+    let mark = r
+    if mark.contour is .Transformed(_) || height == 0.0 || doc.row.paint_end != 0 {
+        let n = if doc.row.frame == 0 { 0 } else { doc.frames[doc.row.frame-1].rectangles.len() }
+        if first != doc.runs.len() || doc.stack_depth != 0 || doc.in_cell || doc.fit_width ||
+           doc.page.in_margin || doc.linking || !doc.text_paints.is_empty() || n >= 65535 ||
+           first < doc.row.first || first - doc.row.first > 0xffffffff {
+            fail Unsupported { at, reason: "complex inline transform order" }
+        }
+        if doc.row.paint_end == 0 { doc.row.paint_first = n.to_u16() }
+        doc.row.paint_end = (n + 1).to_u16()
+        mark.before = (first - doc.row.first).to_u32()
+    }
+    if first == doc.runs.len() {
+        // Keep a run so even a graphic-only box starts a line.
+        let lo = doc.glyphs.len()
+        doc.runs.push(Run {
+            lo, hi: lo, x: doc.row.x, style, spaces: 0, adjusted: false, escaped: false,
+        })
+    } else {
+        for j in first..doc.runs.len() { doc.runs[j].dy -= baseline }
+    }
+    // A shape's text edges are already resolved into its own baseline
+    // and height. Do not measure its children again in the outer line.
+    for j in first..doc.runs.len() {
+        // A NewCM ligature switch changes shaping, not the box height.
+        let s = doc.runs[j].style
+        if s.spaced() && !doc.external_text(s) { doc.runs[j].style.tune &= 192 }
+    }
+    if doc.row.pending > 0.0 { doc.row.ascent = doc.row.ascent.max(doc.row.pending_ascent) }
+    doc.row.ascent = doc.row.ascent.max(baseline)
+    doc.row.box_depth = doc.row.box_depth.max(height - baseline)
+    if doc.row.ascent + doc.row.box_depth > doc.paper.height - doc.paper.top - doc.paper.bottom {
+        fail Unsupported { at, reason: "inline box exceeds a page" }
+    }
+    if doc.row.frame == 0 {
+        doc.frames.push(rectangle_frame(mark))
+        doc.row.frame = doc.frames.len()
+    } else { doc.frames[doc.row.frame - 1].rectangles.push(mark) }
+    if !doc.text_paints.is_empty() { doc.gradient_box(first, at)? }
+    doc.row.x = x
+    doc.row.consume_gap()
+    doc.row.after_separator = false
+    doc.row.trailing_gap = true
+    doc.row.box_end = true
+    doc.row.hidden_last = 0
+    doc.row.separate = true
+}
+
+fn emit_opacity(alpha: u8, mut out: std.bytes.Bytes, svg: bool) {
+    if alpha == 255 { return }
+    if svg {
+        out.push_str(" fill-opacity=\"")
+        pdf_channel(mut out, alpha.to_u32())
+        out.push_byte('"')
+    } else {
+        out.push_str("/A")
+        out.push_u64(alpha.to_u64())
+        out.push_str(" gs ")
+    }
+}
+
+fn Rectangle.pdf(r: Rectangle, mut out: std.bytes.Bytes, doc: Document, top: f64, pattern: u64) {
+    if r.fill is .None && r.stroke == 0.0 { return }
+    if r.contour is .SquareSides(_) | .RoundSides(_) | .MixedSides(_) {
+        r.paint_sides(mut out, doc, top, false)
+        return
+    }
+    let p = doc.paper
+    out.push_str("q ")
+    let outline = pattern != 0 && doc.ramps[r.gradient.to_u64() - 1].area.stroke
+    if pattern != 0 && !outline {
+        out.push_str("/Pattern cs /G")
+        out.push_u64(pattern)
+        out.push_str(" scn ")
+    } else if r.fill is .Some(color) {
+        if r.plate != 0 { pdf_spot(mut out, r.plate, color) }
+        else if r.process_fill { pdf_process(mut out, color, false) }
+        else { pdf_color(mut out, color) }
+    }
+    let x = p.left + r.x
+    let y = top + r.y
+    if r.filled_border(doc) {
+        out.push_str("1 0 0 -1 ")
+        shape_point(mut out, x, pdf_y(p.height, y), " cm ")
+        if r.fill is .Some(_) {
+            let inner = r
+            inner.stroke = 0.0
+            // This border is a filled path too. Keep the nonstroking
+            // opacity local to the interior.
+            if r.alpha != 255 { out.push_str("q "); emit_opacity(r.alpha, mut out, false) }
+            inner.path(mut out, 0.0, 0.0, false)
+            out.push_str("f ")
+            if r.alpha != 255 { out.push_str("Q ") }
+        }
+        if r.process_stroke { pdf_process(mut out, r.color, false) }
+        else { pdf_color(mut out, r.color) }
+        r.border_path(mut out, 0.0, 0.0, false)
+        out.push_str("f* Q\n")
+        return
+    }
+    emit_opacity(r.alpha, mut out, false)
+    if r.stroke > 0.0 {
+        if outline {
+            out.push_str("/Pattern CS /G")
+            out.push_u64(pattern)
+            out.push_str(" SCN ")
+        } else if r.process_stroke { pdf_process(mut out, r.color, true) }
+        else if r.color != 0 { pdf_stroke_color(mut out, r.color) }
+        pdf_precise(mut out, r.stroke)
+        out.push_str(" w ")
+        if r.line_paint != 0 { doc.line_paints[r.line_paint.to_u64()-1].pdf(mut out) }
+        else if r.contour is .Path { .. } { out.push_str("4 M ") }
+    }
+    let separate = r.stroke > 0.0 && r.fill is .Some(_) && r.contour is .Corners(_)
+    // Use local coordinates for curved or fractional paths. Rounding
+    // absolute corners can move an entire stroke by an antialiasing row.
+    if r.contour is .Rect && r.line_paint == 0 && p.height == p.height.floor() && x == x.floor() && y == y.floor() &&
+       r.width == r.width.floor() && r.height == r.height.floor() {
+        pdf_point(mut out, x, p.height - y - r.height, " ")
+        pdf_point(mut out, r.width, r.height, " re ")
+    } else {
+        if r.contour is .Transformed(m) {
+            m.emit(mut out, x, pdf_y(p.height, y), true)
+            out.push_str(" cm ")
+        } else {
+            out.push_str("1 0 0 -1 ")
+            shape_point(mut out, x, pdf_y(p.height, y), " cm ")
+        }
+        if r.contour is .Rect || (r.contour is .Transformed(axes) && !axes.oval && !axes.segment) {
+            out.push_str("0 0 ")
+            shape_point(mut out, r.width, r.height, " re ")
+        } else if r.contour is .Path { first, end, .. } {
+            doc.emit_path(mut out, first, end, 0.0, 0.0, false)
+        } else {
+            // A rounded stroke starts on the top tangent and ends at
+            // the same point with its selected cap. Paint the closed
+            // interior separately so the caps and dash phase survive.
+            if separate {
+                let inner = r
+                inner.stroke = 0.0
+                inner.path(mut out, 0.0, 0.0, false)
+                out.push_str("f ")
+            }
+            r.path(mut out, 0.0, 0.0, false)
+        }
+    }
+    if r.stroke == 0.0 { out.push_byte('f') }
+    else if separate || r.fill is .None { out.push_byte('S') }
+    else { out.push_byte('B') }
+    if r.fill is .Some(_) && r.contour is .Path { even_odd: true, .. } { out.push_byte('*') }
+    out.push_str(" Q\n")
+}
+
+fn Rectangle.svg(r: Rectangle, mut out: std.bytes.Bytes, doc: Document, top: f64) {
+    if r.fill is .None && r.stroke == 0.0 { return }
+    if r.contour is .SquareSides(_) | .RoundSides(_) | .MixedSides(_) {
+        r.paint_sides(mut out, doc, top, true)
+        return
+    }
+    // SVG disables rendering of a <rect> with either dimension zero.
+    let outline = r
+    if r.contour is .Rect && (r.width == 0.0 || r.height == 0.0) { outline.contour = .Segment }
+    let p = doc.paper
+    let painted = r.gradient != 0 && doc.ramps[r.gradient.to_u64() - 1].area.stroke
+    let fill = if r.gradient != 0 && !painted { "url(#gradient-${r.gradient})" }
+               else if r.fill is .Some(color) { svg_ink_color(color, r.process_fill) } else { "none" }
+    if r.filled_border(doc) {
+        if r.fill is .Some(_) {
+            let inner = r
+            inner.stroke = 0.0
+            out.push_str("<path d=\"")
+            inner.path(mut out, p.left + r.x, top + r.y, true)
+            out.push_str("\" fill=\"${fill}\"")
+            emit_opacity(r.alpha, mut out, true)
+            out.push_str("/>\n")
+        }
+        out.push_str("<path d=\"")
+        r.border_path(mut out, p.left + r.x, top + r.y, true)
+        out.push_str("\" fill-rule=\"evenodd\" fill=\"${svg_ink_color(r.color, r.process_stroke)}\"/>\n")
+        return
+    }
+    let local = painted || r.contour is .Transformed(_)
+    let dx = if local { 0.0 } else { p.left + r.x }
+    let dy = if local { 0.0 } else { top + r.y }
+    if outline.contour is .Rect || (r.contour is .Transformed(axes) && !axes.oval && !axes.segment) {
+        let x = svg_number(dx)
+        let y = svg_number(dy)
+        out.push_str("<rect x=\"${x}\" y=\"${y}\" width=\"${svg_number(r.width)}\" height=\"${svg_number(r.height)}\"")
+    } else {
+        out.push_str("<path d=\"")
+        if r.contour is .Path { first, end, .. } {
+            doc.emit_path(mut out, first, end, dx, dy, true)
+        } else { outline.path(mut out, dx, dy, true) }
+        out.push_byte('"')
+        if r.contour is .Path { even_odd: true, .. } { out.push_str(" fill-rule=\"evenodd\"") }
+    }
+    out.push_str(" fill=\"${fill}\"")
+    emit_opacity(r.alpha, mut out, true)
+    if r.contour is .Transformed(m) {
+        out.push_str(" transform=\"matrix(")
+        m.emit(mut out, p.left + r.x, top + r.y, false)
+        out.push_str(")\"")
+    }
+    if painted {
+        out.push_str(" transform=\"translate(${svg_number(p.left + r.x)} ${svg_number(top + r.y)})\"")
+        out.push_str(" stroke=\"url(#gradient-${r.gradient})\" stroke-width=\"${svg_number(r.stroke)}\"")
+    } else if r.stroke > 0.0 {
+        out.push_str(" stroke=\"${svg_ink_color(r.color, r.process_stroke)}\" stroke-width=\"${svg_number(r.stroke)}\"")
+    }
+    if r.line_paint != 0 { doc.line_paints[r.line_paint.to_u64()-1].svg(mut out) }
+    out.push_str("/>\n")
+}

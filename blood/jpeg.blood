@@ -1,0 +1,411 @@
+namespace typrst
+
+// Embed validated JFIF image streams verbatim as PDF DCTDecode.
+// Validate its entropy-coded blocks without dequantizing or rendering
+// pixels. Unsupported metadata, scan types and progressive restarts require Typst.
+
+// The prefix tables share one bounded allocation. There are at
+// most 176 distinct AC symbols. A symbol longer than 12 bits occupies
+// at most eight consecutive entries in the secondary table.
+const JPEG_SIZE: u64 = 4096 + 176 * 8
+
+struct JpegFrame {
+    width: u64 = 0
+    height: u64 = 0
+    channels: u64 = 0
+    h: u64 = 1
+    v: u64 = 1
+    quant: u64 = 0
+    required: u64 = 0
+    present: u64 = 0
+    fresh: u64 = 0
+    restart: u64 = 0
+    progressive: bool = false
+    huffman: Vec<u16>
+    zero_code: [u64; 4] = [0; 4]
+    zero_len: [u64; 4] = [0; 4]
+}
+
+fn JpegFrame.header(mut f: JpegFrame, data: [u8]) fails { BadImage } {
+    if f.channels != 0 || data.len() < 6 || data[0] != 8 { fail BadImage {} }
+    f.height = std.bytes.load_u16_be(data, 1).to_u64()
+    f.width = std.bytes.load_u16_be(data, 3).to_u64()
+    f.channels = data[5].to_u64()
+    check_image_size(f.width, f.height, 16777216)?
+    if (f.channels != 1 && f.channels != 3) || data.len() != 6 + 3 * f.channels { fail BadImage {} }
+    // JFIF component order: grayscale Y or Y Cb Cr. Only Y may have
+    // more than one block per minimum coded unit (4:2:2 or 4:2:0).
+    for i in 0..f.channels {
+        let p = 6 + 3 * i
+        if data[p].to_u64() != i + 1 || data[p + 2] > 3 { fail BadImage {} }
+        f.required |= 1u64 << data[p + 2].to_u64()
+        let sampling = data[p + 1]
+        if sampling != 0x11 {
+            if i != 0 || f.channels != 3 || (sampling != 0x21 && sampling != 0x22) { fail BadImage {} }
+            f.h = 2
+            f.v = (sampling & 15).to_u64()
+        }
+    }
+}
+
+fn JpegFrame.quantization(mut f: JpegFrame, data: [u8]) fails { BadImage } {
+    if data.is_empty() || data.len() % 65 != 0 { fail BadImage {} }
+    for i in 0..data.len() / 65 {
+        let start = 65 * i
+        let id = data[start].to_u64()
+        if id > 3 || f.quant & (1u64 << id) != 0 { fail BadImage {} }
+        f.quant |= 1u64 << id
+        for j in start + 1..start + 65 {
+            if data[j] == 0 { fail BadImage {} }
+        }
+    }
+}
+
+// Each 16-bit prefix selects the code's length and symbol. Reject
+// oversubscribed trees, the all-ones code, and invalid baseline symbols.
+fn JpegFrame.codes(mut f: JpegFrame, data: [u8]) fails { BadImage } {
+    if data.is_empty() { fail BadImage {} }
+    let at: u64 = 0
+    while at < data.len() {
+        if at + 17 > data.len() || (data[at] & 0xee) != 0 { fail BadImage {} }
+        let ac = data[at] >= 16
+        let id = (data[at] & 1).to_u64() + (if ac { 2u64 } else { 0 })
+        let flag = 1u64 << id
+        if f.fresh & flag != 0 { fail BadImage {} }
+        if f.present & flag != 0 {
+            // A progressive scan can replace an earlier Huffman table.
+            // Never let stale prefixes validate a code in the new scan.
+            for i in id * JPEG_SIZE..(id + 1) * JPEG_SIZE { f.huffman[i] = 0 }
+        }
+        f.present |= flag
+        f.fresh |= flag
+        let seen: [bool; 256] = [false; 256]
+        let index: u64 = 0
+        let start = at
+        let secondary: u64 = 0
+        at += 17
+        for n in 1..17u64 {
+            if n == 13 { secondary = index }
+            let count = data[start + n].to_u64()
+            let step = 65536u64 >> n
+            if index + count * step >= 65536 || at + count > data.len() { fail BadImage {} }
+            for i in at..at + count {
+                let value = data[i]
+                let size = value & 15
+                if seen[value.to_u64()] || (!ac && value > 11) ||
+                   (ac && (size > 10 || (!f.progressive && size == 0 && value != 0 && value != 0xf0))) { fail BadImage {} }
+                seen[value.to_u64()] = true
+                if !f.progressive && value == 0 {
+                    f.zero_len[id] = n
+                    f.zero_code[id] = index >> (16 - n)
+                }
+                // AC amplitudes, including progressive refinement signs,
+                // immediately follow the prefix. Consume them together.
+                // Sequential scans only need the coefficient count.
+                let payload = if ac && !f.progressive {
+                    if value == 0 { 0u16 } else { (value >> 4).to_u16() + 1 }
+                } else { value.to_u16() }
+                let bits = if ac { n.to_u16() + size.to_u16() } else { n.to_u16() }
+                let entry = (bits << 8) | payload
+                // Canonical codes of length 13..16 occupy one contiguous
+                // span. Flag their prefixes and retain just that span.
+                let base = id * JPEG_SIZE
+                if n <= 12 {
+                    for j in (index >> 4)..((index + step) >> 4) { f.huffman[base + j] = entry }
+                } else {
+                    let offset = 4096 + index - secondary
+                    if offset + step > JPEG_SIZE { fail BadImage {} }
+                    f.huffman[base + (index >> 4)] = 0x8000 | (offset & ~15u64).to_u16()
+                    for j in offset..offset + step { f.huffman[base + j] = entry }
+                }
+                index += step
+            }
+            at += count
+        }
+        if index == 0 { fail BadImage {} }
+        if ac && f.huffman.len() == 6 * JPEG_SIZE { f.group_codes(id * JPEG_SIZE) }
+    }
+}
+
+// Sequential AC scans need only the number of coefficients advanced.
+// Combine several short codes, including all amplitude bits, within
+// the same 12-bit prefix. Keep the original table for block tails.
+fn JpegFrame.group_codes(mut f: JpegFrame, base: u64) {
+    for i in 0..JPEG_SIZE {
+        let entry = f.huffman[base + i].to_u64()
+        let bits = entry >> 8
+        let skip = entry & 255
+        if bits != 0 && i < 4096 {
+            while skip != 0 && skip <= 8 && bits < 12 {
+                let next = f.huffman[base + ((i << bits) & 4095)].to_u64()
+                if next == 0 || bits + (next >> 8) > 12 { break }
+                bits += next >> 8
+                skip = if next & 255 == 0 { 0 } else { skip + (next & 255) }
+            }
+        }
+        f.huffman[base + 2 * JPEG_SIZE + i] = ((bits << 8) | skip).to_u16()
+    }
+}
+
+struct JpegBits {
+    at: u64 = 0
+    count: u64 = 0
+    bits: u64 = 0
+}
+
+// Store unread bits at the high end. A byte 0xff in the compressed
+// data must be escaped by a zero. All other markers end the scan.
+fn JpegBits.fill(mut b: JpegBits, data: [u8]) fails { BadImage } {
+    while b.count <= 56 && b.at < data.len() {
+        let c = data[b.at]
+        b.at += 1
+        if c == 255 {
+            if b.at == data.len() || data[b.at] != 0 {
+                b.at -= 1
+                return
+            }
+            b.at += 1
+        }
+        b.bits |= c.to_u64() << (56 - b.count)
+        b.count += 8
+    }
+}
+
+// Call with fewer than 32 unread bits.
+@inline(always)
+fn JpegBits.refill(mut b: JpegBits, data: [u8]) fails { BadImage } {
+    if b.at + 4 <= data.len() {
+        let word = std.bytes.load_u32_be(data, b.at)
+        let inv = ~word
+        if (inv.wrapping_sub(0x01010101) & word & 0x80808080) == 0 {
+            b.bits |= word.to_u64() << (32 - b.count)
+            b.at += 4
+            b.count += 32
+        } else { b.fill(data)? }
+    } else { b.fill(data)? }
+}
+
+@inline(always)
+fn JpegBits.symbol(mut b: JpegBits, data: [u8], table: [u16]) -> u64 fails { BadImage } {
+    // A code consumes at most 16 bits plus 11 amplitude bits. Refill
+    // four bytes at once when none could introduce a marker (0xff).
+    if b.count < 27 { b.refill(data)? }
+    let entry = table[b.bits >> 52].to_u64()
+    if entry >= 0x8000 { entry = table[(entry & 0x7fff) + ((b.bits >> 48) & 15)].to_u64() }
+    let n = entry >> 8
+    if n == 0 || n > b.count { fail BadImage {} }
+    b.bits <<= n
+    b.count -= n
+    entry & 255
+}
+
+@inline(always)
+fn JpegBits.dc_value(mut b: JpegBits, data: [u8], dc: [u16], mut predictor: i64) fails { BadImage } {
+    let n = b.symbol(data, dc)?
+    if n != 0 {
+        if n > b.count { fail BadImage {} }
+        let x = (b.bits >> (64 - n)).to_i64()
+        let span = (1u64 << n).to_i64()
+        predictor += if x < span / 2 { x + 1 - span } else { x }
+        if predictor < -1024 || predictor > 1023 { fail BadImage {} }
+        b.bits <<= n
+        b.count -= n
+    }
+}
+
+fn JpegBits.block(mut b: JpegBits, data: [u8], dc: [u16], ac: [u16], packed: [u16],
+                  mut predictor: i64) fails { BadImage } {
+    b.dc_value(data, dc, mut predictor)?
+    let k: u64 = 1
+    // At most eight slots precede the final code in a grouped entry,
+    // so a group starting at k <= 55 can never consume the next block.
+    while k <= 55 {
+        let symbol = b.symbol(data, packed)?
+        if symbol == 0 { return }
+        k += symbol
+    }
+    while k < 64 {
+        let symbol = b.symbol(data, ac)?
+        if symbol == 0 { return }
+        k += symbol
+    }
+    if k != 64 { fail BadImage {} }
+}
+
+// A flat region often repeats entire minimum coded units with zero
+// DC deltas and no AC coefficients. Their exact bit pattern follows
+// from the selected Huffman tables and the sampling order. Match in
+// the ordinary bit buffer, preserving byte stuffing and restart checks.
+fn JpegFrame.flat_unit(f: JpegFrame, dc: [u64; 3], ac: [u64; 3]) -> (u64, u64, u64) {
+    let length: u64 = 0
+    let code: u64 = 0
+    for i in 0..f.channels {
+        let count = if i == 0 { f.h * f.v } else { 1u64 }
+        for _ in 0..count {
+            for id in [dc[i] / JPEG_SIZE, ac[i] / JPEG_SIZE] {
+                let n = f.zero_len[id]
+                if n == 0 || n + length > 32 { return (0, 0, 0) }
+                length += n
+                code = (code << n) | f.zero_code[id]
+            }
+        }
+    }
+    let shift = 64 - length
+    (length, code << shift, ~0u64 << shift)
+}
+
+fn JpegFrame.scan(f: JpegFrame, header: [u8], data: [u8]) fails { BadImage } {
+    let n = f.channels
+    if n == 0 || header.len() != 4 + 2 * n || header[0].to_u64() != n ||
+       header[1 + 2 * n] != 0 || header[2 + 2 * n] != 63 || header[3 + 2 * n] != 0 ||
+       (f.quant & f.required) != f.required { fail BadImage {} }
+    let dc: [u64; 3] = [0; 3]
+    let ac: [u64; 3] = [0; 3]
+    for i in 0..n {
+        let id = header[2 + 2 * i].to_u64()
+        if header[1 + 2 * i].to_u64() != i + 1 || (id & 0xee) != 0 { fail BadImage {} }
+        let d = id >> 4
+        let a = 2 + (id & 1)
+        if f.present & (1u64 << d) == 0 || f.present & (1u64 << a) == 0 { fail BadImage {} }
+        dc[i] = d * JPEG_SIZE
+        ac[i] = a * JPEG_SIZE
+    }
+    let cols = (f.width + 8 * f.h - 1) / (8 * f.h)
+    let rows = (f.height + 8 * f.v - 1) / (8 * f.v)
+    let total = rows * cols
+    let extra: u64 = if f.huffman.len() == 6 * JPEG_SIZE { 2 * JPEG_SIZE } else { 0 }
+    let (flat, pattern, mask) = f.flat_unit(dc, ac)
+    let interval = if f.restart == 0 { total } else { f.restart }
+    let b = JpegBits {}
+    let done: u64 = 0
+    let marker: u8 = 0xd0
+    while done < total {
+        // Each restart interval starts on a byte boundary with fresh
+        // predictors. There is no marker after the final group.
+        let pred: [i64; 3] = [0; 3]
+        let end = std.num.min(done + interval, total)
+        for j in done..end {
+            if flat != 0 {
+                if b.count < flat { b.refill(data)? }
+                if b.count >= flat && b.bits & mask == pattern {
+                    b.bits <<= flat
+                    b.count -= flat
+                    continue
+                }
+            }
+            for i in 0..n {
+                let blocks = if i == 0 { f.h * f.v } else { 1 }
+                let table = f.huffman[ac[i]..]
+                let packed = f.huffman[ac[i] + extra..]
+                for k in 0..blocks {
+                    b.block(data, f.huffman[dc[i]..], table, packed, mut pred[i])?
+                }
+            }
+        }
+        if end == total { break }
+        b.padding()?
+        if b.at + 2 > data.len() || data[b.at] != 255 || data[b.at + 1] != marker { fail BadImage {} }
+        b = JpegBits { at: b.at + 2 }
+        marker = if marker == 0xd7 { 0xd0 } else { marker + 1 }
+        done = end
+    }
+    if b.at != data.len() { fail BadImage {} }
+    b.padding()?
+}
+
+// Only one bits may pad the final byte before the next marker.
+fn JpegBits.padding(b: JpegBits) fails { BadImage } {
+    if b.count > 7 ||
+       (b.count > 0 && (b.bits >> (64 - b.count)) != (1u64 << b.count) - 1) { fail BadImage {} }
+}
+
+fn jpeg(move path: str, move bytes: Vec<u8>) -> Raster fails { BadImage } {
+    if bytes.len() < 45 || bytes.len() > 8388608 ||
+       std.bytes.cmp(bytes[..12], b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01") != .Equal ||
+       bytes[12] > 2 || bytes[13] > 2 || bytes[18] != 0 || bytes[19] != 0 ||
+       std.bytes.load_u16_be(bytes, bytes.len() - 2) != 0xffd9 { fail BadImage {} }
+    // APP0 must be a JFIF 1.00..1.02 header without a thumbnail.
+    let density = std.bytes.load_u16_be(bytes, 14)
+    if density == 0 || density != std.bytes.load_u16_be(bytes, 16) { fail BadImage {} }
+    let dpi = if bytes[13] == 1 { density.to_f64() }
+              else if bytes[13] == 2 { density.to_f64() * 2.54 } else { 72.0 }
+    let f = JpegFrame { huffman: Vec.new() }
+    let pos: u64 = 20
+    let progress = Progressive { blocks: [Vec.new(), Vec.new(), Vec.new()] }
+    let app1 = false
+    let photoshop = false
+    let adobe = false
+    let pixels = (0u64, 0u64)
+    let profile_at: u64 = 0
+    let profile_size: u64 = 0
+    loop {
+        if pos + 4 > bytes.len() - 2 || bytes[pos] != 255 { fail BadImage {} }
+        let size = std.bytes.load_u16_be(bytes, pos + 2).to_u64()
+        let end = pos + 2 + size
+        if size < 2 || end > bytes.len() - 2 { fail BadImage {} }
+        let segment = bytes[pos + 4..end]
+        match bytes[pos + 1] {
+            0xe1 if !app1 && f.channels == 0 && f.quant == 0 && f.present == 0 => {
+                if std.bytes.starts_with(segment, b"Exif\x00\x00") {
+                    pixels = jpeg_exif(segment, dpi)?
+                } else { jpeg_xmp(segment)? }
+                app1 = true
+            },
+            0xe2 if profile_size == 0 && f.channels == 0 && f.quant == 0 && f.present == 0 => {
+                jpeg_profile(segment)?
+                profile_at = pos + 18
+                profile_size = segment.len() - 14
+            },
+            0xed if !photoshop && f.channels == 0 && f.quant == 0 && f.present == 0 => {
+                jpeg_photoshop(segment, dpi)?
+                photoshop = true
+            },
+            0xee if !adobe && f.channels == 0 && f.quant == 0 && f.present == 0 => {
+                // Version 100, known flags and explicit JFIF-compatible YCbCr.
+                if segment.len() != 12 || std.bytes.cmp(segment[..7], b"Adobe\x00d") != .Equal ||
+                   (segment[7] != 0 && segment[7] != 0xc0) ||
+                   std.bytes.load_u32_be(segment, 8) != 1 { fail BadImage {} }
+                adobe = true
+            },
+            0xdd if !f.progressive && f.channels != 0 && f.restart == 0 && segment.len() == 2 => {
+                f.restart = std.bytes.load_u16_be(segment, 0).to_u64()
+                if f.restart == 0 { fail BadImage {} }
+            },
+            0xdb if progress.scans == 0 => f.quantization(segment)?,
+            0xc2 if f.present == 0 => {
+                f.header(segment)?
+                f.progressive = true
+            },
+            0xc0 => f.header(segment)?,
+            0xc4 => {
+                if f.huffman.is_empty() {
+                    let n: u64 = if !f.progressive && bytes.len() >= 65536 { 6 } else { 4 }
+                    f.huffman = Vec.filled(n * JPEG_SIZE, 0u16)
+                }
+                f.codes(segment)?
+            },
+            0xda if f.progressive => {
+                pos = end + progress.scan(f, segment, bytes[end..bytes.len() - 2])?
+                if pos == bytes.len() - 2 {
+                    progress.complete(f.channels)?
+                    break
+                }
+                f.fresh = 0
+                continue
+            },
+            0xda => {
+                f.scan(segment, bytes[end..bytes.len() - 2])?
+                break
+            },
+            _ => fail BadImage {},
+        }
+        pos = end
+    }
+    if (profile_size != 0 || adobe) && f.channels != 3 { fail BadImage {} }
+    let (width, height) = pixels
+    if width != 0 && (width != f.width || height != f.height || f.channels != 3 || profile_size != 0) {
+        fail BadImage {}
+    }
+    Raster { path: move path, preview: Vec.new(), packed: move bytes, width: f.width, height: f.height,
+             channels: f.channels, dpi, profile_at, profile_size }
+}

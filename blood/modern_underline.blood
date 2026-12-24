@@ -1,0 +1,261 @@
+namespace typrst
+
+// Underlines at the default offset avoid intersections with the glyph
+// outlines. This compact Type 2 reader runs only on the four verified
+// NewCM10 faces, after subsetting. Unhandled commands, curves crossing
+// more than once and any ambiguity in the path all request full layout.
+struct ModernOutline {
+    ids: Vec<u16>
+    programs: CffIndex
+    subrs: CffIndex
+    y: f64
+    thickness: f64
+}
+
+fn modern_outline(data: [u8], post: [u8], move ids: Vec<u16>) -> ModernOutline fails { BadFont } {
+    if data.len() < 4 { fail BadFont {} }
+    let names = cff_index(data, data[2].to_u64())?
+    let top = cff_index(data, names.end)?
+    let dict = cff_dict(data[top.base..top.end], data.len(), false)?
+    let programs = cff_index(data, dict.chars)?
+    let private = data[dict.private_at..dict.private_at + dict.private_size]
+    let loc = cff_dict(private, data.len() - dict.private_at, true)?
+    if loc.subrs == 0 { fail BadFont {} }
+    let subrs = cff_index(data, dict.private_at + loc.subrs)?
+    ModernOutline { ids: move ids, programs, subrs, y: signed16(post, 8)?.to_f64(),
+                    thickness: signed16(post, 10)?.to_f64() }
+}
+
+struct UnderlineHits {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    start_x: f64 = 0.0
+    start_y: f64 = 0.0
+    cut: f64
+    xs: [f64; 16] = [0.0; 16]
+    count: u64 = 0
+}
+
+fn UnderlineHits.add(mut h: UnderlineHits, x: f64) fails { BadFont } {
+    if h.count >= 16 { fail BadFont {} }
+    let i = h.count
+    while i != 0 && h.xs[i - 1] > x {
+        h.xs[i] = h.xs[i - 1]
+        i -= 1
+    }
+    h.xs[i] = x
+    h.count += 1
+}
+
+fn UnderlineHits.edge(mut h: UnderlineHits, x: f64, y: f64) fails { BadFont } {
+    if (h.y < h.cut && y < h.cut) || (h.y > h.cut && y > h.cut) { return }
+    if h.y == y { fail BadFont {} }
+    h.add(h.x + (x - h.x) * (h.cut - h.y) / (y - h.y))?
+}
+
+@inline
+fn outline_cubic(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
+    let v = 1.0 - t
+    a*v*v*v + 3.0*t*v*(b*v + c*t) + d*t*t*t
+}
+
+fn UnderlineHits.curve(mut h: UnderlineHits, a: f64, b: f64, c: f64,
+                       d: f64, e: f64, f: f64) fails { BadFont } {
+    let x1 = h.x + a
+    let y1 = h.y + b
+    let x2 = x1 + c
+    let y2 = y1 + d
+    let x3 = x2 + e
+    let y3 = y2 + f
+    if !(h.y < h.cut && y1 < h.cut && y2 < h.cut && y3 < h.cut) &&
+       !(h.y > h.cut && y1 > h.cut && y2 > h.cut && y3 > h.cut) {
+        let rising = h.y < y3
+        if h.y == y3 || (rising && (b < 0.0 || d < 0.0 || f < 0.0)) ||
+           (!rising && (b > 0.0 || d > 0.0 || f > 0.0)) { fail BadFont {} }
+        let lo = 0.0
+        let hi = 1.0
+        for _ in 0..32u64 {
+            let mid = (lo + hi) * 0.5
+            if (outline_cubic(h.y, y1, y2, y3, mid) < h.cut) == rising { lo = mid }
+            else { hi = mid }
+        }
+        h.add(outline_cubic(h.x, x1, x2, x3, (lo + hi) * 0.5))?
+    }
+    h.x = x3
+    h.y = y3
+}
+
+fn outline_number(data: [u8], mut pos: u64, stop: u64, op: u64) -> f64 fails { BadFont } {
+    if op >= 32 && op <= 246 { return op.to_f64() - 139.0 }
+    if op >= 247 && op <= 254 && pos < stop {
+        let b = data[pos].to_f64()
+        pos += 1
+        if op < 251 { return (op - 247).to_f64() * 256.0 + b + 108.0 }
+        return -(op - 251).to_f64() * 256.0 - b - 108.0
+    }
+    if op == 28 && pos + 2 <= stop {
+        let value = signed16(data, pos)?.to_f64()
+        pos += 2
+        return value
+    }
+    if op == 255 && pos + 4 <= stop {
+        let raw = be32(data, pos)?.to_f64()
+        pos += 4
+        return (if raw >= 2147483648.0 { raw - 4294967296.0 } else { raw }) / 65536.0
+    }
+    fail BadFont {}
+}
+
+// Each glyph has a fixed work limit independent of the subroutine graph.
+// Subroutines share the operand stack, stem count and current path.
+fn UnderlineHits.read(mut h: UnderlineHits, data: [u8], font: ModernOutline, gid: u64) fails { BadFont } {
+    if gid == 0 || gid >= font.programs.count { fail BadFont {} }
+    let pos = font.programs.offset(data, gid)?
+    let stop = font.programs.offset(data, gid + 1)?
+    let stack: [f64; 48] = [0.0; 48]
+    let saved: [u64; 10] = [0; 10]
+    let ends: [u64; 10] = [0; 10]
+    let n: u64 = 0
+    let level: u64 = 0
+    let stems: u64 = 0
+    let first = true
+    let path = false
+    for _ in 0..4096u64 {
+        if pos >= stop || stop > data.len() { fail BadFont {} }
+        let op = data[pos].to_u64()
+        pos += 1
+        if op >= 32 || op == 28 {
+            if n >= 48 { fail BadFont {} }
+            stack[n] = outline_number(data, mut pos, stop, op)?
+            n += 1
+            continue
+        }
+        if op == 10 {
+            if n == 0 || level == 10 { fail BadFont {} }
+            n -= 1
+            let bias = if font.subrs.count < 1240 { 107.0 } else if font.subrs.count < 33900 { 1131.0 } else { 32768.0 }
+            let id = stack[n] + bias
+            if id < 0.0 || id >= font.subrs.count.to_f64() || id != id.to_u64().to_f64() { fail BadFont {} }
+            saved[level] = pos
+            ends[level] = stop
+            level += 1
+            pos = font.subrs.offset(data, id.to_u64())?
+            stop = font.subrs.offset(data, id.to_u64() + 1)?
+            continue
+        }
+        if op == 11 {
+            if level == 0 || pos != stop { fail BadFont {} }
+            level -= 1
+            pos = saved[level]
+            stop = ends[level]
+            continue
+        }
+        if op == 14 {
+            if pos != stop || (n != 0 && (!first || n != 1)) { fail BadFont {} }
+            if path { h.edge(h.start_x, h.start_y)? }
+            return
+        }
+        if op == 1 || op == 3 || (op >= 18 && op <= 20) || op == 23 {
+            if !first && n % 2 != 0 { fail BadFont {} }
+            stems += n / 2
+            if stems > 96 { fail BadFont {} }
+            if op == 19 || op == 20 { pos += (stems + 7) / 8 }
+        } else if op == 4 || op == 21 || op == 22 {
+            let args: u64 = if op == 21 { 2 } else { 1 }
+            if n != args && (!first || n != args + 1) { fail BadFont {} }
+            if path { h.edge(h.start_x, h.start_y)? }
+            if op != 4 { h.x += stack[n - args] }
+            if op != 22 { h.y += stack[n - 1] }
+            h.start_x = h.x
+            h.start_y = h.y
+            path = true
+        } else {
+            if !path || n == 0 { fail BadFont {} }
+            let i: u64 = 0
+            let horizontal = op == 6 || op == 31
+            while i < n {
+                if op >= 5 && op <= 7 {
+                    if op == 5 && i + 2 > n { fail BadFont {} }
+                    let x = h.x
+                    let y = h.y
+                    if op == 5 || horizontal { x += stack[i]; i += 1 }
+                    if op == 5 || !horizontal { y += stack[i]; i += 1 }
+                    h.edge(x, y)?
+                    h.x = x
+                    h.y = y
+                } else if op == 8 && i + 6 <= n {
+                    h.curve(stack[i], stack[i+1], stack[i+2], stack[i+3], stack[i+4], stack[i+5])?
+                    i += 6
+                } else if (op == 30 || op == 31) && i + 4 <= n {
+                    let extra = if i + 5 == n { stack[i+4] } else { 0.0 }
+                    if horizontal { h.curve(stack[i], 0.0, stack[i+1], stack[i+2], extra, stack[i+3])? }
+                    else { h.curve(0.0, stack[i], stack[i+1], stack[i+2], stack[i+3], extra)? }
+                    i += if i + 5 == n { 5 } else { 4 }
+                } else { fail BadFont {} }
+                horizontal = !horizontal
+            }
+        }
+        first = false
+        n = 0
+    }
+    fail BadFont {}
+}
+
+// A single-line external link is one run. Compute the gaps in font
+// units, then emit ordinary Decoration records for both PDF and SVG.
+fn Embedded.underline(face: Embedded, glyphs: [u8], run: Run, line: u64, i: u64,
+                      mut output: Vec<Decoration>) fails { BadFont } {
+    let .Some(font) = face.outline else { fail BadFont {} }
+    let scale = run.style.size / face.units
+    let rule = Decoration { line, run: i, offset: -font.y * scale,
+                            thickness: font.thickness * scale, color: run.style.fill, background: false }
+    // Typst leaves 0.08em on each side of a crossing and drops segments
+    // below 0.162em. These faces have exactly 1,000 units per em.
+    let left = 0.0
+    let x = 0.0
+    let end = face.run_width(glyphs, run) / scale
+    let prev: u64 = 0
+    for byte in glyphs[run.lo..run.hi] {
+        let code = byte.to_u64()
+        x += face.kern[prev + code].to_f64()
+        let h = UnderlineHits { cut: font.y }
+        h.read(face.data, font, font.ids[code].to_u64())?
+        for j in 0..h.count {
+            let hit = x + h.xs[j]
+            if hit < 0.0 || hit > end { continue }
+            if hit < left - 80.000001 { fail BadFont {} }
+            if hit - left >= 242.0 {
+                rule.left = left * scale
+                rule.right = (hit - 80.0) * scale
+                output.push(rule)
+            }
+            left = hit + 80.0
+        }
+        x += face.widths[code].to_f64()
+        prev = 256 * code
+    }
+    if end - left >= 162.0 {
+        rule.left = left * scale
+        rule.right = end * scale
+        output.push(rule)
+    }
+}
+
+fn Document.modern_underline(mut doc: Document, i: u64, base: Style, at: u64) fails { Unsupported } {
+    let run = doc.runs[i]
+    if i + 1 != doc.runs.len() || !same_style(run.style, base) || !doc.external_text(base) ||
+       run.hyphen || run.hi <= run.lo || run.hi - run.lo > 2048 || run.word_spacing != 0.0 ||
+       doc.cfg.decoration_rules != 0 || (!doc.row.balance && doc.row.x > doc.width() + 0.000001) {
+        fail Unsupported { at, reason: "complex external underline" }
+    }
+    let face = external_face(doc.families, base.face)
+    if (run.x + face.run_width(doc.glyphs, run) - doc.row.x).abs() > 0.000001 {
+        fail Unsupported { at, reason: "external underline spacing" }
+    }
+    try {
+        face.underline(doc.glyphs, run, doc.lines.len(), i, mut doc.decorations)?
+    } catch {
+        BadFont { .. } => fail Unsupported { at, reason: "external underline contours" },
+    }
+    doc.row.separate = true
+}

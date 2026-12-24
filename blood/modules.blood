@@ -1,0 +1,250 @@
+namespace typrst
+
+// Strip one leading UTF-8 byte order mark when interpreting a source
+// file. Data readers must continue to see all bytes of the same file.
+@inline
+fn typst_source(bytes: [u8]) -> [u8] {
+    if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { bytes[3..] }
+    else { bytes }
+}
+
+// A file's virtual root belongs to the file, not to the currently
+// executing caller. Preserve both when capturing content and functions.
+@derive(Eq)
+struct SourcePath {
+    file: str = ""
+    // Imported files always have an absolute canonical path. The root
+    // is its prefix of this many bytes (zero denotes the main file).
+    root_len: u64 = 0
+}
+
+// Without --root Typst treats the main file's directory as the project
+// root. This also handles a main-file argument frozen before the first import.
+fn Context.resolve(ctx: Context, spec: str, at: u64) -> SourcePath
+    needs { std.sys.Fs } fails { Unsupported } {
+    let base = std.path.parent(ctx.path.file) ?? ""
+    let dir = try { std.sys.Fs.resolve(if base.is_empty() { "." } else { base })? } catch {
+        std.sys.IoError { .. } => fail Unsupported { at, reason: "cannot resolve project root" }
+    }
+    let root = if ctx.path.root_len == 0 { dir.clone() } else { ctx.path.file[0..ctx.path.root_len].clone() }
+    let file = ctx.resolve_file(spec, dir, root, 16777216, at)?
+    SourcePath { file, root_len: root.len() }
+}
+
+// A leading slash starts at this project or package root. Reject a ".."
+// crossing it even if later components would happen to re-enter it.
+fn Context.resolve_file(ctx: Context, spec: str, dir: str, root: str, limit: u64, at: u64) -> str
+    needs { std.sys.Fs } fails { Unsupported } {
+    if spec.starts_with("@") || spec.is_empty() || spec.len() > 4096 ||
+       spec.contains("\\") || spec.contains("\x00") || spec.contains(":") {
+        fail Unsupported { at, reason: "expected a local file path" }
+    }
+    if ctx.imports.len() >= 32 { fail Unsupported { at, reason: "import depth exceeded" } }
+    let path = if spec.starts_with("/") { root.clone() } else { dir.clone() }
+    for part in std.text.split(spec, "/") {
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            if path == root { fail Unsupported { at, reason: "outside project root" } }
+            path = std.path.parent(path) ?? ""
+        } else { path = std.path.join(path, part) }
+    }
+    let resolved = try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { .. } => fail Unsupported { at, reason: "cannot resolve ${spec}" }
+    }
+    let st = try { std.sys.Fs.stat(resolved)? } catch {
+        std.sys.IoError { .. } => fail Unsupported { at, reason: "cannot stat module" }
+    }
+    if st.file_id() is .Some(id) && (ctx.outputs.pdf == .Some(id) || ctx.outputs.svg == .Some(id)) {
+        fail Unsupported { at, reason: "an output would replace an input file: ${spec}", output_alias: true }
+    }
+    // Check the resolved file before delegating symlinks. They can have
+    // different module bases even when the final target is in the project.
+    if resolved != path || !std.path.is_under_in(std.path.host_flavor(), resolved, root) {
+        fail Unsupported { at, reason: "non-canonical import or outside project root" }
+    }
+    if ctx.imports.contains(resolved) || ctx.path.file == resolved {
+        fail Unsupported { at, reason: "cyclic import" }
+    }
+    if st.kind != .File || st.len > limit || st.len > 16777216 - ctx.work {
+        fail Unsupported { at, reason: "module type or size outside native limits" }
+    }
+    resolved
+}
+
+fn Cursor.import_name(mut c: Cursor) -> str fails { Unsupported } {
+    c.inline_trivia()?
+    let name = c.binding()?
+    if name == "_" { fail Unsupported { at: c.pos, reason: "expected an import name" } }
+    name
+}
+
+// Dotted import items traverse module scopes. A dictionary with the same
+// field names does not provide an importable scope. The final component
+// supplies the local name unless it has an explicit alias.
+fn Cursor.import_item(mut c: Cursor, mut ctx: Context, fields: Vec<Arg>, at: u64, multi: bool, depth: u64)
+    fails { Unsupported } {
+    if depth > 32 { fail Unsupported { at, reason: "import path nesting limit" } }
+    let name = c.import_name()?
+    if multi { c.trivia()? } else { c.inline_trivia()? }
+    if c.take('.') {
+        if multi { c.trivia()? }
+        if ctx.checking { c.import_item(mut ctx, fields, at, multi, depth + 1)? }
+        else if lookup(fields, name) is .Some(value) && value is .Module(nested) {
+            c.import_item(mut ctx, nested, at, multi, depth + 1)?
+        } else { fail Unsupported { at, reason: "expected an imported module" } }
+        return
+    }
+    let alias = c.keyword("as")?
+    let key = if alias { c.import_name()? } else { name.clone() }
+    if ctx.checking { return }
+    if alias && key == name { fail Unsupported { at, reason: "redundant import rename" } }
+    let .Some(value) = lookup(fields, name) else {
+        fail Unsupported { at, reason: "missing import: ${name}" }
+    }
+    ctx.bindings.push(Arg { key, val: value.to_owned() })
+}
+
+fn Cursor.import_list(mut c: Cursor, mut ctx: Context, fields: Vec<Arg>, at: u64) fails { Unsupported } {
+    let multi = c.take('(')
+    if multi { c.trivia()? }
+    loop {
+        ctx.check(at)?
+        c.import_item(mut ctx, fields, at, multi, 0)?
+        if multi { c.trivia()? } else { c.inline_trivia()? }
+        if !c.take(',') { break }
+        if multi {
+            c.trivia()?
+            if c.peek() == ')' { break }
+        } else {
+            c.inline_trivia()?
+            if c.pos == c.src.len() || newline(c.peek()) || c.peek() == ';' { break }
+        }
+    }
+    if multi { c.require(')')? }
+}
+
+// Both imports and includes evaluate a fresh module. The caller supplies
+// its output document only for an include. An import in a value expression
+// never needs to construct an outer document or change the calling style.
+fn Context.open_module(mut ctx: Context, spec: str, at: u64) -> (Context, str, str)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let (path, module_name) = if spec.starts_with("@") { ctx.resolve_package(spec, at)? } else {
+        (ctx.resolve(spec, at)?, spec.clone())
+    }
+    let text = try { std.sys.Fs.read_text(path.file)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Unsupported { at, reason: "cannot read ${spec}" }
+    }
+    ctx.expand(text.len(), at)?
+    let inner = ctx.child(false, at)?
+    // A module evaluates its top-level code outside any calling context.
+    inner.query = StyleQuery {}
+    inner.imports.push(path.file.clone())
+    inner.path = move path
+    (move inner, move text, move module_name)
+}
+
+fn Context.parse_module(mut inner: Context, mut doc: Document, text: str, spec: str, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let parser = Cursor { src: typst_source(text), module_file: true }
+    try { parser.markup(mut doc, mut inner)? } catch {
+        Unsupported { reason, output_alias, .. } =>
+            fail Unsupported { at, reason: "${spec}: ${reason}", output_alias }
+    }
+}
+
+fn Cursor.include_rule(mut c: Cursor, mut ctx: Context, mut doc: Document, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    c.inline_trivia()?
+    let source = c.expr(ctx, 0)?
+    c.end_statement()?
+    if ctx.checking { return }
+    let .Text(spec) = source else { fail Unsupported { at, reason: "expected a local path" } }
+    let (inner, text, _) = ctx.open_module(spec, at)?
+    let saved = doc.cfg
+    doc.cfg.text = style
+    inner.parse_module(mut doc, text, spec, at)?
+    doc.cfg = saved
+    ctx.work = inner.work
+    if inner.spacing_at is .Some(_) {
+        ctx.spacing_at = .Some(at)
+        ctx.inline_spacing = ctx.inline_spacing || inner.inline_spacing
+    }
+}
+
+fn Cursor.import_rule(mut c: Cursor, mut ctx: Context, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    c.inline_trivia()?
+    // Only a literal string supplies an implicit module name. A bare
+    // dynamic import (even a bound string) needs "as" or an import list.
+    let literal_end = if c.peek() == '"' {
+        let probe = c
+        let _ = probe.string()?
+        probe.pos
+    } else { 0u64 }
+    let source = c.expr(ctx, 0)?
+    let literal = literal_end == c.pos
+    // Unused branches and function declarations must parse the import,
+    // but neither look up the module nor touch the filesystem.
+    if ctx.checking {
+        c.import_tail(mut ctx, "", Vec.new<Arg>(), at)?
+        return
+    }
+    if source is .Name(name) && (name == "emoji" || name == "table" || name == "grid") {
+        // Only explicit imports are safe with a partial symbol table.
+        // A wildcard could shadow a name the native scope does not expose.
+        c.inline_trivia()?
+        c.require(':')?
+        c.inline_trivia()?
+        let fields = if name == "emoji" { emoji_members(at)? } else {
+            let constructors = Vec.new<Arg>()
+            for kind in ["header", "footer", "cell", "hline", "vline"] {
+                let member = Value.TableConstructor { grid: name == "grid", kind: kind.clone() }
+                constructors.push(Arg { key: kind.clone(), val: move member })
+            }
+            move constructors
+        }
+        c.import_list(mut ctx, fields, at)?
+        c.end_statement()?
+        return
+    }
+    if source is .Module(fields) {
+        ctx.check(at)?
+        c.import_tail(mut ctx, "", fields.clone(), at)?
+        return
+    }
+    let .Text(spec) = source else { fail Unsupported { at, reason: "expected a local path or module" } }
+    let (inner, text, module_name) = ctx.open_module(spec, at)?
+    let scratch = Document.new(text.len())
+    inner.parse_module(mut scratch, text, spec, at)?
+    ctx.work = inner.work
+    c.import_tail(mut ctx, if literal { module_name } else { "" }, move inner.bindings, at)?
+}
+
+fn Cursor.import_tail(mut c: Cursor, mut ctx: Context, spec: str, move fields: Vec<Arg>, at: u64)
+    fails { Unsupported } {
+    c.inline_trivia()?
+    let alias = if c.keyword("as")? { c.import_name()? } else { "" }
+    c.inline_trivia()?
+    if !c.take(':') {
+        c.end_statement()?
+        if ctx.checking { return }
+        if alias.is_empty() {
+            if spec.is_empty() { fail Unsupported { at, reason: "dynamic import needs an alias" } }
+            let leaf = std.path.file_name(spec) ?? ""
+            alias = std.path.with_extension(leaf, "") ?? ""
+            let ident = Cursor { src: alias }
+            let _ = ident.import_name()?
+            if ident.pos != alias.len() { fail Unsupported { at, reason: "unsupported module name" } }
+        }
+        ctx.bindings.push(Arg { key: alias, val: .Module(move fields) })
+        return
+    }
+    if !ctx.checking && !alias.is_empty() {
+        ctx.bindings.push(Arg { key: alias, val: .Module(fields.clone()) })
+    }
+    c.inline_trivia()?
+    if c.take('*') {
+        for a in move fields { ctx.bindings.push(move a) }
+    } else { c.import_list(mut ctx, fields, at)? }
+    c.end_statement()?
+}

@@ -1,0 +1,293 @@
+namespace typrst
+
+@derive(Copy)
+struct TableEdit {
+    index: u64
+    slot: u64
+}
+
+struct TableRule {
+    grid: bool
+    horizontal: bool
+    stroke: Value
+}
+
+fn Document.set_rule(mut doc: Document, target: str, args: Vec<Arg>, at: u64) fails { Unsupported } {
+    let count = doc.cfg.table_rules.to_u64()
+    if doc.in_cell || count >= 64 || count > doc.table_rules.len() ||
+       args.len() != 1 || args[0].key != "stroke" {
+        fail Unsupported { at, reason: "table line setting" }
+    }
+    let _ = rule_stroke(args[0].val, doc.cfg.text.size, at)?
+    doc.table_rules.truncate(count)
+    doc.table_rules.push(TableRule {
+        grid: target == "grid.hline" || target == "grid.vline",
+        horizontal: target == "grid.hline" || target == "table.hline",
+        stroke: args[0].val.clone(),
+    })
+    doc.cfg.table_rules += 1
+}
+
+fn Document.line_defaults(doc: Document, grid: bool, em: f64, at: u64) -> (Border, Border) fails { Unsupported } {
+    let count = doc.cfg.table_rules.to_u64()
+    if count > doc.table_rules.len() { fail Unsupported { at, reason: "table line scope" } }
+    let h = Border { explicit: true }
+    let v = Border { explicit: true }
+    for i in 0..count {
+        let rule = doc.table_rules[i]
+        if rule.grid != grid { continue }
+        let b = rule_stroke(rule.stroke, em, at)?
+        if rule.horizontal { h = b.over(h) } else { v = b.over(v) }
+    }
+    (h, v)
+}
+
+// A rule may override only one component of a stroke. Zero is a real
+// width and black a real color, so keep unspecified values distinct.
+@derive(Copy)
+struct Border {
+    width: f64 = -1.0
+    color: u32 = 0xffffffff
+    explicit: bool = false
+    erase: bool = false
+    mask: u8 = 0
+    join_above: bool = false
+    // Resolved per-side edges have three drawing priorities.
+    // Zero retains the uniform-stroke representation.
+    priority: u8 = 0
+}
+
+fn Border.over(b: Border, base: Border) -> Border {
+    if !b.explicit { return base }
+    if b.erase || base.erase { return b }
+    let result = b
+    if b.width < 0.0 { result.width = base.width }
+    if b.color == 0xffffffff { result.color = base.color }
+    result
+}
+
+fn Frame.stroke_at(frame: Frame, b: Border) -> Border {
+    if b.priority != 0 { return b }
+    if !b.explicit { return Border { width: frame.stroke, color: frame.color } }
+    if b.erase { return Border { width: 0.0 } }
+    let width = if b.width >= 0.0 { b.width } else if frame.stroke > 0.0 { frame.stroke } else { 1.0 }
+    let color = if b.color != 0xffffffff { b.color } else { frame.color }
+    let mask = frame.stroke_mask
+    if b.width >= 0.0 { mask |= 1 }
+    if b.color != 0xffffffff { mask |= 2 }
+    Border { width, color, explicit: true, mask }
+}
+
+// Adjacent edges join only if they have matching properties. A line
+// with automatic width beside an explicit 1pt stroke retains its end cap.
+fn Border.joins(a: Border, b: Border) -> bool {
+    a.width == b.width && a.color == b.color && a.explicit == b.explicit &&
+        a.mask == b.mask && a.priority == b.priority
+}
+
+fn rule_stroke(v: Value, em: f64, at: u64) -> Border fails { Unsupported } {
+    let (width, color) = stroke_style(v, em, at)?
+    if v is .None { return Border { explicit: true, erase: true } }
+    if v is .Color(_) { return Border { color, explicit: true } }
+    if v is .Stroke { .. } { return Border { width, color, explicit: true } }
+    Border { width, explicit: true }
+}
+
+fn rule_after(v: Value, horizontal: bool, at: u64) -> bool fails { Unsupported } {
+    if v is .Name(side) {
+        if horizontal {
+            if side == "top" || side == "bottom" { return side == "bottom" }
+        } else {
+            if side == "start" || side == "left" { return false }
+            if side == "end" || side == "right" { return true }
+        }
+    }
+    fail Unsupported { at, reason: "line position" }
+}
+
+// Parse a rule once for validation and resolve it at its table slot.
+// User functions can construct and return a line before its table exists.
+fn line_options(options: Vec<Arg>, horizontal: bool, slot: u64, initial: Border, em: f64,
+                at: u64) -> (u64, u64, u64, Border) fails { Unsupported } {
+    let axis = if horizontal { "y" } else { "x" }
+    let boundary = slot
+    let after = false
+    let start: u64 = 0
+    let end: u64 = 1000000
+    let border = initial
+    for arg in options {
+        if arg.key == axis {
+            if arg.val is .Name(name) && name == "auto" { continue }
+            boundary = arg.val.natural(1000000, at)?
+        } else if arg.key == "start" {
+            start = arg.val.natural(1000000, at)?
+        } else if arg.key == "end" {
+            if arg.val is .None { continue }
+            end = arg.val.natural(1000000, at)?
+        } else if arg.key == "position" { after = rule_after(arg.val, horizontal, at)? }
+        else if arg.key == "stroke" { border = rule_stroke(arg.val, em, at)?.over(border) }
+        else { fail Unsupported { at, reason: "unexpected line option" } }
+    }
+    if after { boundary += 1 }
+    if end == 0 || end < start { fail Unsupported { at, reason: "line range" } }
+    (boundary, start, end, border)
+}
+
+// Only tables with custom borders have this array. Horizontal boundaries
+// are stored row by row, followed by vertical boundaries column by column.
+fn Frame.resolve_lines(mut frame: Frame, args: Vec<Arg>, edits: Vec<TableEdit>, count: u64,
+                       defaults: (Border, Border), em: f64, at: u64) fails { Unsupported } {
+    // Positional arguments and header cells have separate parser caps.
+    // Keep the dense edge array and overlapping edits bounded as well.
+    if frame.edges.len() < 2 || count == 0 || count > 8192 || edits.len() > 4096 {
+        fail Unsupported { at, reason: "table line limits" }
+    }
+    let cols = frame.edges.len() - 1
+    let rows = (count + cols - 1) / cols
+    let offset = (rows + 1) * cols
+    let size = if frame.separated { 6 * cols * rows } else { offset + (cols + 1) * rows }
+    if lookup(args, "stroke") is .Some(v) {
+        if v is .Measure(_) | .Stroke { .. } { frame.stroke_mask |= 1 }
+        if v is .Color(_) | .Stroke { .. } { frame.stroke_mask |= 2 }
+    }
+    frame.borders = Vec.filled(size, Border {})
+    let work: u64 = 0
+    for edit in edits {
+        let .TableElement { kind, args: options, .. } = args[edit.index].val else {
+            fail Unsupported { at, reason: "expected a line" }
+        }
+        let horizontal = kind == "hline"
+        let span = if horizontal { cols } else { rows }
+        let boundary = if horizontal { (edit.slot + cols - 1) / cols }
+                       else if edit.slot == 0 { 0 } else { (edit.slot - 1) % cols + 1 }
+        let (h, v) = defaults
+        let initial = if horizontal { h } else { v }
+        let (line, start, end, border) = line_options(options, horizontal, boundary, initial, em, at)?
+        let limit = if horizontal { rows } else { cols }
+        if line > limit {
+            fail Unsupported { at, reason: "line outside table" }
+        }
+        let base = line * span + (if horizontal { 0 } else { offset })
+        if start >= span { continue }
+        if end > span { end = span }
+        work += end - start
+        if work > 1048576 { fail Unsupported { at, reason: "too many overlapping table lines" } }
+        for slot in start..end {
+            let idx = base + slot
+            frame.borders[idx] = border.over(frame.borders[idx])
+        }
+    }
+}
+
+@derive(Copy)
+struct TableSegment {
+    x1: f64
+    y1: f64
+    x2: f64
+    y2: f64
+    edge: Border
+    index: u64
+}
+
+fn TableSegment.compare(a: TableSegment, b: TableSegment) -> std.Ordering {
+    if a.edge.width < b.edge.width { return .Less }
+    if a.edge.width > b.edge.width { return .Greater }
+    if a.edge.priority != b.edge.priority { return a.edge.priority.cmp(b.edge.priority) }
+    if a.edge.explicit != b.edge.explicit {
+        return if a.edge.explicit { .Greater } else { .Less }
+    }
+    a.index.cmp(b.index)
+}
+
+fn TableHeader.boundary(h: TableHeader, doc: Document, first: u64, end: u64, i: u64) -> f64 {
+    if i == end { doc.lines[end - 1].y + doc.lines[end - 1].depth }
+    else { h.row(doc, first, i).y }
+}
+
+// Across a page break the table's outer rules repeat. Below a repeated
+// header the original header rule takes priority over the body boundary.
+fn Frame.draw_lines(frame: Frame, mut out: std.bytes.Bytes, doc: Document, h: TableHeader,
+                    first: u64, end: u64, svg: bool, offset: f64) {
+    let paths = frame.table_segments(doc, h, first, end)
+    draw_table_lines(mut out, doc, mut paths, svg, offset)
+}
+
+fn Frame.table_segments(frame: Frame, doc: Document, h: TableHeader, first: u64, end: u64)
+    -> Vec<TableSegment> {
+    let cols = frame.edges.len() - 1
+    if frame.separated { return frame.separated_lines(doc, first, end) }
+    let rows = (frame.borders.len() - cols) / (2 * cols + 1)
+    let start = first - h.rows
+    let left = doc.paper.left
+    let paths = Vec.with_capacity<TableSegment>(cols + end - start + 2)
+    for x in 0..=cols {
+        let index = (rows + 1) * cols + x * rows
+        let edge = Border {}
+        let lo = start
+        for i in start..=end {
+            let next = if i == end { Border {} }
+                       else { frame.stroke_at(frame.borders[index + h.source(first, i) - frame.first]) }
+            if edge.joins(next) { continue }
+            if edge.width > 0.0 {
+                let x1 = left + frame.edges[x]
+                let y1 = h.boundary(doc, first, end, lo) - edge.width / 2.0
+                let y2 = h.boundary(doc, first, end, i) + edge.width / 2.0
+                paths.push(TableSegment { x1, x2: x1, y1, y2, edge, index: paths.len() })
+            }
+            lo = i
+            edge = next
+        }
+    }
+    for i in start..=end {
+        let row = h.source(first, i) - frame.first
+        let outer = if i == end { rows } else if i == first { h.rows } else { row }
+        let edge = Border {}
+        let lo: u64 = 0
+        for x in 0..=cols {
+            let next = Border {}
+            if x < cols {
+                let b = frame.borders[row * cols + x]
+                if outer != row {
+                    let line = frame.borders[outer * cols + x]
+                    // A continued vertical merge still has an outer
+                    // edge at the page boundary or repeated heading.
+                    b = if frame.multirow && b.erase { line } else { line.over(b) }
+                }
+                next = frame.stroke_at(b)
+            }
+            if edge.joins(next) { continue }
+            if edge.width > 0.0 {
+                let y1 = h.boundary(doc, first, end, i)
+                let x1 = left + frame.edges[lo] - edge.width / 2.0
+                let x2 = left + frame.edges[x] + edge.width / 2.0
+                paths.push(TableSegment { x1, x2, y1, y2: y1, edge, index: paths.len() })
+            }
+            lo = x
+            edge = next
+        }
+    }
+    move paths
+}
+
+fn draw_table_lines(mut out: std.bytes.Bytes, doc: Document, mut paths: Vec<TableSegment>,
+                    svg: bool, offset: f64) {
+    paths.sort_by { a, b => a.compare(b) }
+    if !svg { out.push_str("q ") }
+    for path in paths {
+        if svg {
+            let x1 = svg_number(path.x1)
+            let y1 = svg_number(path.y1 + offset)
+            let x2 = svg_number(path.x2)
+            let y2 = svg_number(path.y2 + offset)
+            let color = svg_color(path.edge.color)
+            let width = svg_number(path.edge.width)
+            out.push_str("<path stroke=\"${color}\" stroke-width=\"${width}\" d=\"M${x1} ${y1}L${x2} ${y2}\"/>\n")
+        } else {
+            pdf_stroke_color(mut out, path.edge.color)
+            pdf_precise(mut out, path.edge.width)
+            out.push_str(" w ")
+            pdf_segment(mut out, path.edge.width, doc.paper.height, path.x1, path.y1, path.x2, path.y2)
+        }
+    }
+    if !svg { out.push_str("Q\n") }
+}

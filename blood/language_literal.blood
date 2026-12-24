@@ -1,0 +1,250 @@
+namespace typrst
+
+// Literal selectors operate on text in a paragraph, including spaces
+// produced by a soft newline. Keep them out of the word layout hot path.
+// Accept a terminal plain paragraph and delegate other streams to Typst.
+enum LiteralTransform {
+    Replace(str),
+    Style(Style),
+    Function(Value),
+}
+
+struct LiteralRule {
+    text: str
+    transform: LiteralTransform
+}
+
+fn selector_phrase(s: str) -> bool {
+    if s.is_empty() || s.len() > 4096 || s.contains("  ") || s.starts_with(" ") || s.ends_with(" ") {
+        return false
+    }
+    let bytes: [u8] = s
+    for b in bytes {
+        if !letter(b) && !digit(b) && b != ' ' && b != '?' && b != '!' { return false }
+    }
+    true
+}
+
+fn Cursor.literal_selector(mut c: Cursor, mut doc: Document, ctx: Context, at: u64) -> LiteralRule
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let text = c.string()?
+    if !selector_phrase(text) { fail Unsupported { at, reason: "complex literal selector" } }
+    c.literal_transform(mut doc, ctx, move text, at)?
+}
+
+fn Cursor.literal_transform(mut c: Cursor, mut doc: Document, ctx: Context, move text: str, at: u64) -> LiteralRule
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    c.inline_trivia()?
+    c.require(':')?
+    c.inline_trivia()?
+    let transform: LiteralTransform = if c.peek() == '"' || c.peek() == '[' {
+        let replacement = if c.peek() == '"' { c.string()? } else { c.content()? }
+        if !selector_phrase(replacement) { fail Unsupported { at, reason: "complex literal replacement" } }
+        .Replace(replacement)
+    } else if c.has_arrow()? {
+        .Function(c.closure_expr(ctx, 0, at)?)
+    } else {
+        let name = if c.keyword("set")? { "set" } else { c.binding()? }
+        let base = doc.cfg.text
+        let style = base
+        if name == "set" {
+            c.inline_trivia()?
+            if !c.keyword("text")? || lookup(ctx.bindings, "text") is .Some(_) {
+                fail Unsupported { at, reason: "literal selector set rule" }
+            }
+            let args = c.args(ctx, 0)?
+            if !ctx.checking {
+                for arg in args {
+                    if arg.key.is_empty() && arg.val is .Color(_) { continue }
+                    if arg.key != "fill" && arg.key != "weight" && arg.key != "style" {
+                        fail Unsupported { at, reason: "literal selector text option" }
+                    }
+                }
+                style = doc.text_style(base, args, at)?
+            }
+        } else {
+            if lookup(ctx.bindings, name) is .Some(_) { fail Unsupported { at, reason: "shadowed text transform" } }
+            if name == "smallcaps" { style = doc.variant_style(name, Vec.new(), .None, base, at)? }
+            else if name == "strong" || name == "emph" {
+                let bit = if name == "strong" { 1u8 } else { 2u8 }
+                style = doc.emphasized(base, bit, bit, doc.cfg.emphasis, at)?
+            } else { fail Unsupported { at, reason: "literal selector transform" } }
+        }
+        if !ctx.checking && style.face != base.face { doc.prepare_face(style, at)? }
+        .Style(style)
+    }
+    c.end_statement()?
+    LiteralRule { text, transform }
+}
+
+fn literal_paragraph(raw: [u8], at: u64) -> str fails { Unsupported } {
+    if raw.len() > 1048576 { fail Unsupported { at, reason: "literal selector paragraph too long" } }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let gap = false
+    let lines: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if horizontal(b) || newline(b) {
+            if newline(b) && (b != '\n' || i == 0 || raw[i-1] != '\r') { lines += 1 }
+            gap = true
+            continue
+        }
+        if (!out.is_empty() && lines > 1) || (digit(b) && (out.is_empty() || lines != 0)) {
+            fail Unsupported { at, reason: "literal selector crosses a paragraph or list" }
+        }
+        if !letter(b) && !digit(b) && b != ',' && b != '.' && b != '?' && b != '!' &&
+           b != ':' && b != ';' && b != '(' && b != ')' && b != '\'' {
+            fail Unsupported { at, reason: "markup in literal selector scope" }
+        }
+        if gap && !out.is_empty() { out.push_byte(' ') }
+        gap = false
+        lines = 0
+        out.push_byte(b)
+    }
+    let text = try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => fail Unsupported { at, reason: "invalid text" }
+    }
+    if text.contains("...") { fail Unsupported { at, reason: "ellipsis in literal selector scope" } }
+    text
+}
+
+fn Document.literal_fragment(mut doc: Document, body: [u8], style: Style, at: u64) fails { Unsupported } {
+    let start: u64 = 0
+    for i in 0..body.len() {
+        if body[i] != '\'' { continue }
+        doc.plain(body[start..i], style, at)?
+        doc.quote(false, style, at)?
+        start = i + 1
+    }
+    doc.plain(body[start..], style, at)?
+}
+
+fn LiteralRule.apply_literal(rule: LiteralRule, mut doc: Document, mut scope: Context, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    scope.check(at)?
+    // A replacement has its own shaping boundaries even when it
+    // returns the matched text verbatim, as in `it => it`.
+    if doc.has_text() && (doc.row.pending == 0.0 || style.face >= 8) { doc.row.separate = true }
+    match rule.transform {
+        .Replace(text) => {
+            scope.expand(text.len(), at)?
+            doc.plain(text, style, at)?
+        },
+        .Style(inner) => doc.plain(rule.text, inner, at)?,
+        .Function(f) => {
+            // The matched value is text content. Keep it bound as content
+            // so type checks and string methods have the right semantics.
+            let matched = scope.freeze_content(rule.text, false, at)?
+            let args = Vec.with_capacity<Arg>(1)
+            args.push(Arg { key: "", val: move matched })
+            let output = invoke(f, mut args, scope, 1, at, true)?
+            if output is .Bound { body, .. } {
+                let span: [u8] = body
+                if span.is_empty() || span[0] <= 32 || span[span.len()-1] <= 32 {
+                    fail Unsupported { at, reason: "space at literal transform boundary" }
+                }
+            } else if !(output is .FigureBody { .. } | .Text(_)) {
+                fail Unsupported { at, reason: "complex literal transform result" }
+            }
+            scope.emit(mut doc, move output, style, at)?
+        },
+    }
+    doc.row.separate = true
+}
+
+fn Cursor.regex_tail(mut c: Cursor, mut doc: Document, ctx: Context, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let args = c.args(ctx, 0)?
+    let rule = c.literal_transform(mut doc, ctx, "", at)?
+    if ctx.checking { return }
+    let rx = compile_regex(args, at)?
+    if at >= c.src.len() || c.src[at] != '#' || doc.has_text() || doc.heading != 0 || doc.list != 0 ||
+       doc.in_cell || doc.cfg.show_rules != 0 || doc.page.has_margins() || !(rule.transform is .Style(_)) {
+        fail Unsupported { at, reason: "regex selector scope" }
+    }
+    c.trivia()?
+    let text = literal_paragraph(c.src[c.pos..], at)?
+    regex_subject(text, at)?
+    c.pos = c.src.len()
+    let style = doc.cfg.text
+    let scope = ctx.child(false, at)?
+    let cursor = MatchCursor {}
+    let previous: u64 = 0
+    let bytes: [u8] = text
+    while rx.next(text, mut cursor, at)? is .Some(i) {
+        doc.literal_fragment(bytes[previous..i], style, at)?
+        rule.text = text[i..cursor.pos].clone()
+        if !selector_phrase(rule.text) { fail Unsupported { at, reason: "complex regex match" } }
+        rule.apply_literal(mut doc, mut scope, style, at)?
+        previous = cursor.pos
+    }
+    doc.literal_fragment(bytes[previous..], style, at)?
+}
+
+fn Cursor.literal_tail(mut c: Cursor, mut doc: Document, ctx: Context, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let first = c.literal_selector(mut doc, ctx, at)?
+    if ctx.checking { return }
+    if at >= c.src.len() || c.src[at] != '#' || doc.has_text() || doc.heading != 0 || doc.list != 0 ||
+       doc.in_cell || doc.cfg.show_rules != 0 || doc.page.has_margins() {
+        fail Unsupported { at, reason: "literal selector scope" }
+    }
+    let rules = Vec.new<LiteralRule>()
+    rules.push(move first)
+    let text = ""
+    loop {
+        c.trivia()?
+        if !c.take('#') {
+            text = literal_paragraph(c.src[c.pos..], at)?
+            break
+        }
+        if c.keyword("show")? {
+            c.inline_trivia()?
+            if c.peek() != '"' || rules.len() == 8 {
+                fail Unsupported { at, reason: "combined literal selectors" }
+            }
+            let next = c.literal_selector(mut doc, ctx, at)?
+            for rule in rules {
+                if rule.text.contains(next.text) || next.text.contains(rule.text) ||
+                   rule.transform is .Function(_) || next.transform is .Function(_) ||
+                   (rule.transform is .Replace(s) && s.contains(next.text)) ||
+                   (next.transform is .Replace(t) && t.contains(rule.text)) {
+                    fail Unsupported { at, reason: "interacting literal selectors" }
+                }
+            }
+            rules.push(move next)
+            continue
+        }
+        let id = c.binding()?
+        c.trivia()?
+        if c.pos != c.src.len() { fail Unsupported { at, reason: "dynamic literal selector scope" } }
+        if lookup(ctx.bindings, id) is .Some(v) && v is .Bound { body, code: false, .. } {
+            text = literal_paragraph(body, at)?
+            break
+        }
+        fail Unsupported { at, reason: "expected a plain content block" }
+    }
+    c.pos = c.src.len()
+    let style = doc.cfg.text
+    let scope = ctx.child(false, at)?
+    let starts = [0u64; 8]
+    for i in 0..rules.len() { starts[i] = std.bytes.find(text, 0, text.len(), rules[i].text) }
+    let pos: u64 = 0
+    while pos < text.len() {
+        let choice: u64 = 0
+        for i in 1..rules.len() {
+            if starts[i] < starts[choice] { choice = i }
+        }
+        let start = starts[choice]
+        let bytes: [u8] = text
+        doc.literal_fragment(bytes[pos..start], style, at)?
+        if start == text.len() { break }
+        let end = start + rules[choice].text.len()
+        for i in 0..rules.len() {
+            if i != choice && starts[i] < end { fail Unsupported { at, reason: "overlapping selectors" } }
+        }
+        rules[choice].apply_literal(mut doc, mut scope, style, at)?
+        pos = end
+        starts[choice] = std.bytes.find(text, pos, text.len(), rules[choice].text)
+    }
+}

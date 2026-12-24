@@ -1,0 +1,224 @@
+namespace typrst
+
+// A paragraph owns a reference to a scoped line style. Labels are added
+// only once page breaks are final, so a page reset and horizontal alignment
+// across the widest number never change the body layout.
+@derive(Copy)
+struct LineNumberStyle {
+    parent: u16 = 0
+    pattern: u8 = 0
+    callback: u64 = 0
+    right: bool = false
+    align: u8 = 3
+    clearance: BlockGap = BlockGap {}
+    at: u64 = 0
+}
+
+struct LineNumbers {
+    styles: Vec<LineNumberStyle>
+    callbacks: Vec<Value>
+    base: Style = Style {}
+    by_page: bool = false
+    scope_end: u64 = 0
+    scope_style: u16 = 0
+}
+
+fn Document.set_line_numbers(mut doc: Document, ctx: Context, args: Vec<Arg>, at: u64)
+    fails { Unsupported } {
+    if doc.in_cell || doc.page.in_margin || doc.has_text() || doc.heading != 0 ||
+       doc.list != 0 || doc.numbers.styles.len() >= 1024 {
+        fail Unsupported { at, reason: "line numbering inside a paragraph" }
+    }
+    let prev = doc.cfg.line_style.to_u64()
+    let rule = if prev == 0 { LineNumberStyle {} } else { doc.numbers.styles[prev-1] }
+    rule.at = at
+    rule.parent = doc.cfg.line_style
+    for arg in args {
+        match arg.key {
+            "numbering" => {
+                if arg.val is .Function { .. } {
+                    doc.numbers.callbacks.push(arg.val.clone())
+                    rule.callback = doc.numbers.callbacks.len()
+                    rule.pattern = 0
+                } else {
+                    rule.pattern = doc.headings.pattern(arg.val, at)?
+                    rule.callback = 0
+                }
+            },
+            "numbering-scope" => {
+                if !ctx.whole_block() || !doc.section_empty() {
+                    fail Unsupported { at, reason: "local line numbering scope" }
+                }
+                let .Text(s) = arg.val else { fail Unsupported { at, reason: "line numbering scope" } }
+                if s != "page" && s != "document" { fail Unsupported { at, reason: "line numbering scope" } }
+                doc.numbers.by_page = s == "page"
+            },
+            "number-margin" => {
+                let .Name(name) = arg.val else { fail Unsupported { at, reason: "line number margin" } }
+                rule.right = match name {
+                    "left" | "start" => false,
+                    "right" | "end" => true,
+                    _ => fail Unsupported { at, reason: "line number margin" },
+                }
+            },
+            "number-align" => {
+                if arg.val is .Name(n) && n == "auto" { rule.align = 3 }
+                else { rule.align = alignment(arg.val, at)? }
+            },
+            "number-clearance" => {
+                if arg.val is .Name(n) && n == "auto" { rule.clearance = BlockGap {} }
+                else if arg.val is .Measure(m) && m.kind == .Length && m.raw >= 0.0 && m.em >= 0.0 {
+                    rule.clearance = BlockGap { pt: m.raw / 127.0, em: m.em }
+                } else { fail Unsupported { at, reason: "line number clearance" } }
+            },
+            _ => fail Unsupported { at, reason: "line numbering setting" },
+        }
+    }
+    doc.numbers.styles.push(rule)
+    doc.cfg.line_style = doc.numbers.styles.len().to_u16()
+}
+
+fn Document.line_label(mut doc: Document, mut ctx: Context, rule: LineNumberStyle, number: u64,
+                       mut buffer: std.bytes.Bytes, text: Style) -> bool
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let at = rule.at
+    if rule.callback != 0 {
+        let args: Vec<Arg> = [Arg { key: "", val: integer(number) }]
+        let value = invoke(doc.numbers.callbacks[rule.callback-1], mut args, ctx, 0, at, true)?
+        if value is .None { return false }
+        let line = doc.margin_line(mut ctx, move value, b"", true, 0, at)?
+        return line.line != 0
+    }
+    buffer.clear()
+    let numbers = [number]
+    write_numbering(mut buffer, doc.headings.patterns[rule.pattern.to_u64()-1], numbers, at)?
+    let lo = doc.glyphs.len()
+    let first = doc.runs.len()
+    let shaped = shape(mut doc.glyphs, mut doc.pairs, buffer, text, at, 0, false, false)?
+    doc.runs.push(Run {
+        lo, hi: doc.glyphs.len(), style: text, x: 0.0, spaces: 0,
+        adjusted: shaped.adjusted, escaped: shaped.escaped,
+    })
+    doc.lines.push(Line {
+        first, end: first + 1, width: shaped.width, ascent: cap(text), gap: 0.0,
+    })
+    doc.row.first = first + 1
+    doc.start = doc.lines.len()
+    true
+}
+
+@derive(Copy)
+struct LineMarker {
+    y: f64
+    style: u16
+}
+
+fn Document.number_lines(mut doc: Document, mut page: Page, mut next: u64, path: str)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if doc.numbers.styles.is_empty() { return }
+    let text = doc.numbers.base
+    let at = doc.numbers.styles[0].at
+    if !doc.sections.is_empty() || doc.page.columns != 1 || !doc.column_tags.is_empty() ||
+       !doc.table_headers.is_empty() || text.face >= 4 || text.spaced() || doc.cfg.text_fill is .Some(_) {
+        fail Unsupported { at, reason: "line numbering across complex pages or fonts" }
+    }
+    if doc.numbers.by_page { next = 0 }
+    let buffer = std.bytes.Bytes.with_capacity(24)
+    let begin = doc.lines.len()
+    let pair = doc.pairs.len()
+    let widest: f64 = 0.0
+    let bottom: f64 = -1000000.0
+    let saved = doc.cfg
+    let original = doc.page.text
+    doc.page.text = text
+    let ctx = Context.new()
+    if !doc.numbers.callbacks.is_empty() {
+        ctx.path.file = path.clone()
+        ctx.inputs = doc.inputs.clone()
+        ctx.outputs = doc.outputs
+    }
+    // Footnotes participate in the same counter as the body. Their
+    // frames follow the body in reading order, at the page's bottom.
+    let rows = page.end - page.first
+    let total = rows + page.annotations.end - page.annotations.first
+    let markers = Vec.with_capacity<LineMarker>(total)
+    let shifted: u64 = 0
+    for k in 0..total {
+        let i = if k < rows { page.first + k } else { page.annotations.first + k - rows }
+        let line = doc.lines[i]
+        if line.frame != 0 || line.outline_entry {
+            fail Unsupported { at, reason: "line numbering in positioned content" }
+        }
+        if line.line_style == 0 { continue }
+        let rule = doc.numbers.styles[line.line_style.to_u64()-1]
+        if rule.pattern == 0 && rule.callback == 0 { continue }
+        // Placement lines are measured from their top, normal lines from
+        // their baseline. Insert out-of-flow labels in visual order before
+        // deduplicating adjacent markers. Equal baselines retain source order.
+        let y = if line.ascent == 0.0 && line.first < line.end {
+            line.y + doc.runs[line.first].dy
+        } else { line.y }
+        let marker = LineMarker { y, style: line.line_style }
+        let j = markers.len()
+        markers.push(marker)
+        while j > 0 && markers[j-1].y > y {
+            shifted += 1
+            if shifted > 65536 { fail Unsupported { at, reason: "many reordered line markers" } }
+            markers[j] = markers[j-1]
+            j -= 1
+        }
+        markers[j] = marker
+    }
+    for marker in markers {
+        if marker.y < bottom { continue }
+        let rule = doc.numbers.styles[marker.style.to_u64()-1]
+        next += 1
+        bottom = marker.y + 1.0
+        if !doc.line_label(mut ctx, rule, next, mut buffer, text)? { continue }
+        let k = doc.lines.len() - 1
+        doc.lines[k].y = marker.y
+        doc.lines[k].line_style = marker.style
+        widest = widest.max(doc.lines[k].width)
+        bottom = bottom.max(marker.y + doc.lines[k].ascent + doc.lines[k].depth)
+    }
+    doc.cfg = saved
+    doc.page.text = original
+    if begin == doc.lines.len() { return }
+    let width = if page.width < 0.0 { doc.paper.width } else { page.width }
+    let auto = (if doc.page.auto_width { 0.0 } else { width * 0.026 }).max(text.size * 0.75).min(text.size * 2.5)
+    for i in begin..doc.lines.len() {
+        let line = doc.lines[i]
+        let rule = doc.numbers.styles[line.line_style.to_u64()-1]
+        let gap = if rule.clearance.pt < 0.0 { auto } else { rule.clearance.resolve_gap(text.size) }
+        let origin = if rule.right { width - doc.paper.left - doc.paper.right + gap } else { -widest - gap }
+        let align: u8 = if rule.align != 3 { rule.align } else if rule.right { 0 } else { 2 }
+        let offset = origin + align.to_f64() * 0.5 * (widest - line.width)
+        for j in line.first..line.end { doc.runs[j].x += offset }
+    }
+    if page.annotations.first == page.annotations.end {
+        page.annotations.first = begin
+        page.annotations.pair = pair
+    }
+    page.annotations.end = doc.lines.len()
+}
+
+// Footnotes inherit the common style chain of the document flow, not
+// a local rule at the marker or a later rule at the end of the source.
+// A new rule always has a greater index than the rule it inherits.
+fn Document.common_line_style(doc: Document) -> u16 {
+    let common: u16 = 0
+    for line in doc.lines {
+        if line.line_style == 0 {
+            if line.math { continue }
+            return 0
+        }
+        if common == 0 { common = line.line_style; continue }
+        let id = line.line_style
+        while id != common {
+            if id > common { id = doc.numbers.styles[id.to_u64()-1].parent }
+            else { common = doc.numbers.styles[common.to_u64()-1].parent }
+            if id == 0 || common == 0 { return 0 }
+        }
+    }
+    common
+}

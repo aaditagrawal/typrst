@@ -1,0 +1,226 @@
+namespace typrst
+
+// Keep one line of lookahead. In "- name: book", the dash starts a
+// sequence and the word "name" starts a nested mapping on that same
+// line. Both use the same column check as ordinary indented blocks.
+struct YamlReader {
+    pos: u64 = 0
+    line: u64 = 0
+    end: u64 = 0
+    column: u64 = 0
+    count: u64 = 0
+    started: bool = false
+    at: u64
+}
+
+fn yaml_data(text: [u8], ctx: Context, at: u64) -> Value fails { Unsupported } {
+    if text.len() > 1048576 { fail Unsupported { at, reason: "YAML size" } }
+    let r = YamlReader { at }
+    if std.bytes.starts_with(text, b"\xef\xbb\xbf") { r.pos = 3 }
+    r.advance_line(text)?
+    if r.line == text.len() { return .None }
+    let value = r.yaml_block(text, 0, false, ctx)?
+    if r.line != text.len() { fail Unsupported { at, reason: "extra YAML content" } }
+    move value
+}
+
+fn YamlReader.advance_line(mut r: YamlReader, text: [u8]) fails { Unsupported } {
+    let c = Cursor { src: text, pos: r.pos }
+    while c.pos < text.len() {
+        let begin = c.pos
+        while c.pos < text.len() && c.peek() != '\n' && c.peek() != '\r' {
+            let ch = c.peek()
+            if ch < 32 || ch == 127 ||
+               (ch == 0xc2 && c.pos + 1 < text.len() && text[c.pos + 1] < 0xa0) ||
+               (ch == 0xef && c.pos + 2 < text.len() &&
+                 ((text[c.pos + 1] == 0xbf && text[c.pos + 2] >= 0xbe) ||
+                  (text[c.pos + 1] == 0xbb && text[c.pos + 2] == 0xbf))) ||
+               (ch == 0xe2 && c.pos + 2 < text.len() && text[c.pos + 1] == 0x80 &&
+                    (text[c.pos + 2] == 0xa8 || text[c.pos + 2] == 0xa9)) {
+                fail Unsupported { at: r.at, reason: "YAML control character" }
+            }
+            c.pos += 1
+        }
+        let p = Cursor { src: text[begin..c.pos] }
+        r.end = c.pos
+        let _ = c.take('\r')
+        let _ = c.take('\n')
+        p.skip()
+        if p.pos == p.src.len() || p.peek() == '#' { continue }
+        if !r.started && p.pos == 0 && p.src.len() == 3 && std.bytes.starts_with(p.src, b"---") {
+            r.started = true
+            continue
+        }
+        r.started = true
+        r.line = begin
+        r.column = p.pos
+        r.pos = c.pos
+        return
+    }
+    r.line = text.len()
+    r.column = 0
+}
+
+fn Cursor.yaml_item(c: Cursor) -> bool {
+    c.peek() == '-' && (c.pos + 1 == c.src.len() || c.src[c.pos + 1] == ' ')
+}
+
+fn Cursor.yaml_end(mut c: Cursor, at: u64) fails { Unsupported } {
+    if c.pos != c.src.len() && c.peek() != ' ' { fail Unsupported { at, reason: "invalid YAML suffix" } }
+    c.skip()
+    if c.pos != c.src.len() && c.peek() != '#' { fail Unsupported { at, reason: "extra YAML value" } }
+}
+
+fn yaml_key(value: Value, fields: Vec<Arg>, length: u64, at: u64) -> str fails { Unsupported } {
+    let .Text(name) = value else { fail Unsupported { at, reason: "YAML key must be text" } }
+    if length > 1024 || name.is_empty() || fields.len() >= 256 || lookup(fields, name) is .Some(_) {
+        fail Unsupported { at, reason: "large, empty or duplicate YAML key" }
+    }
+    name.clone()
+}
+
+fn YamlReader.yaml_block(mut r: YamlReader, text: [u8], depth: u64, indentless: bool, ctx: Context)
+    -> Value fails { Unsupported } {
+    let at = r.at
+    if depth > 32 { fail Unsupported { at, reason: "YAML block nesting" } }
+    ctx.check(at)?
+    let indent = r.column
+    let fields = Vec.new<Arg>()
+    while r.line < text.len() && r.column == indent {
+        let c = Cursor { src: text[r.line..r.end], pos: indent }
+        let array = c.yaml_item()
+        if indentless && !array { break }
+        if !fields.is_empty() && fields[0].key.is_empty() != array {
+            fail Unsupported { at, reason: "mixed YAML block" }
+        }
+        let key = ""
+        let value: Value = .None
+        let supplied = false
+        if array {
+            r.count += 1
+            if r.count > 65536 { fail Unsupported { at, reason: "YAML sequence length" } }
+            c.pos += 1
+            c.skip()
+            if c.pos < c.src.len() && c.peek() != '#' { r.column = c.pos }
+            else { r.advance_line(text)? }
+        } else {
+            let first = c.yaml_value(mut r.count, depth, false, at)?
+            let end = c.pos
+            c.skip()
+            if !c.take(':') {
+                if !fields.is_empty() { fail Unsupported { at, reason: "multiline YAML scalar" } }
+                c.pos = end
+                c.yaml_end(at)?
+                r.advance_line(text)?
+                return move first
+            }
+            key = yaml_key(first, fields, c.pos - indent, at)?
+            if c.pos < c.src.len() && c.peek() != ' ' { fail Unsupported { at, reason: "YAML separator" } }
+            c.skip()
+            if c.pos < c.src.len() && c.peek() != '#' {
+                value = c.yaml_value(mut r.count, depth, false, at)?
+                c.yaml_end(at)?
+                supplied = true
+            }
+            r.advance_line(text)?
+        }
+        if !supplied && r.column > indent {
+            value = r.yaml_block(text, depth + 1, false, ctx)?
+        } else if !supplied && !array && r.column == indent && r.line < text.len() {
+            // A block sequence can start in the key's column. The next
+            // key at that column belongs to this mapping again.
+            let next = Cursor { src: text[r.line..r.end], pos: indent }
+            if next.yaml_item() { value = r.yaml_block(text, depth + 1, true, ctx)? }
+        }
+        if r.column > indent { fail Unsupported { at, reason: "YAML indentation or continuation" } }
+        fields.push(Arg { key: move key, val: move value })
+    }
+    .Tuple(move fields)
+}
+
+// ISO dates and identifiers such as "4PPM" are strings. Leave unrecognized
+// numeric spellings to Typst, including octal, exponents and infinities.
+fn yaml_numeric_text(raw: [u8]) -> bool {
+    let i: u64 = 0
+    while i < raw.len() && digit(raw[i]) { i += 1 }
+    if i == 0 || i == raw.len() { return false }
+    if raw[i] == '-' || raw[i] >= 128 || raw[i] == '%' || raw.find_byte(i, raw.len(), ' ') < raw.len() {
+        return true
+    }
+    if raw[0] == '0' { return false }
+    while i < raw.len() && letter(raw[i]) { i += 1 }
+    i == raw.len()
+}
+
+fn Cursor.yaml_value(mut c: Cursor, mut count: u64, depth: u64, flow: bool, at: u64)
+    -> Value fails { Unsupported } {
+    count += 1
+    if depth > 32 || count > 65536 { fail Unsupported { at, reason: "YAML value limit" } }
+    let ch = c.peek()
+    if ch == '"' { return .Text(c.toml_string(at)?) }
+    if ch == '\'' {
+        let start = c.pos + 1
+        let first = c.toml_string(at)?
+        if c.peek() != '\'' { return .Text(move first) }
+        while c.peek() == '\'' { let _ = c.toml_string(at)? }
+        let end = c
+        end.pos -= 1
+        let escaped = end.string_from(start)?
+        return .Text(escaped.replace("''", "'"))
+    }
+    if ch == '[' || ch == '{' {
+        c.pos += 1
+        let close = if ch == '[' { ']' } else { '}' }
+        let fields = Vec.new<Arg>()
+        c.skip()
+        while !c.take(close) {
+            let key = ""
+            if ch == '{' {
+                let start = c.pos
+                let name = c.yaml_value(mut count, depth + 1, true, at)?
+                c.skip()
+                c.require(':')?
+                key = yaml_key(name, fields, c.pos - start, at)?
+                c.require(' ')?
+                c.skip()
+            }
+            let val = c.yaml_value(mut count, depth + 1, true, at)?
+            fields.push(Arg { key: move key, val: move val })
+            c.skip()
+            if c.take(close) { break }
+            c.require(',')?
+            c.skip()
+        }
+        if ch == '{' && fields.is_empty() { return .EmptyDict }
+        return .Tuple(move fields)
+    }
+    let start = c.pos
+    if !letter(ch) && !digit(ch) && ch != '_' && ch != '(' && ch != '/' && ch != '+' &&
+       ch != '-' && ch != '~' && ch < 128 { fail Unsupported { at, reason: "YAML scalar" } }
+    while c.pos < c.src.len() {
+        let b = c.peek()
+        if b == ':' {
+            if c.pos + 1 == c.src.len() || c.src[c.pos + 1] == ' ' { break }
+            let next = c.src[c.pos + 1]
+            if flow && (next == ',' || next == '[' || next == ']' || next == '{' || next == '}') { break }
+        }
+        if b == '#' && c.pos > start && c.src[c.pos - 1] == ' ' { break }
+        if flow && (b == ',' || b == '[' || b == ']' || b == '{' || b == '}') { break }
+        c.pos += 1
+    }
+    while c.pos > start && c.src[c.pos - 1] == ' ' { c.pos -= 1 }
+    if ch == '+' || ch == '-' || (digit(ch) && !yaml_numeric_text(c.src[start..c.pos])) {
+        let numeric = Cursor { src: c.src[start..c.pos] }
+        let unused: u64 = 0
+        let value = numeric.toml_value(mut unused, 0, at)?
+        if numeric.pos != numeric.src.len() { fail Unsupported { at, reason: "YAML number" } }
+        return move value
+    }
+    let raw = c.string_from(start)?
+    match raw {
+        "true" | "True" | "TRUE" => .Bool(true),
+        "false" | "False" | "FALSE" => .Bool(false),
+        "~" | "null" | "Null" | "NULL" => .None,
+        _ => .Text(move raw),
+    }
+}

@@ -1,0 +1,276 @@
+namespace typrst
+
+@derive(Copy, Eq)
+enum Engine { Auto, Native, Typst }
+
+struct Options {
+    engine: Engine = .Auto
+    input: str = ""
+    output: str = ""
+    outputs: OutputFiles = OutputFiles {}
+    format: str = ""
+    svg: str = ""
+    typst: str = ""
+    timing: bool = false
+    bench: bool = false
+    watch: bool = false
+    help: bool = false
+    json: bool = false
+    n: u64 = 50
+    before: Vec<str>
+    forward: Vec<str>
+    // Keep original package flags for a later fallback. Only the Blood
+    // render sees these scoped overrides, never the child environment.
+    package_paths: std.sys.EnvPatch
+    inputs: Vec<Arg>
+    input_flags: u64 = 0
+    // Forward these only for the primary export. A second run for a
+    // stacked SVG must never rewrite dependencies or launch a viewer.
+    deps: str = ""
+    make_deps: str = ""
+    deps_format: str = ""
+    timings: str = ""
+    open: str = ""
+}
+
+struct Usage { message: str, status: u8 = 2 }
+
+fn backend(value: str) -> Engine fails { Usage } {
+    match value {
+        "auto" => .Auto,
+        "native" => .Native,
+        "typst" => .Typst,
+        _ => fail Usage { message: "expected --engine auto, native or typst" },
+    }
+}
+
+fn output_format(name: str) -> str fails { Usage } {
+    match name {
+        "pdf" | "svg" | "png" | "html" | "bundle" => name.clone(),
+        _ => fail Usage { message: "expected pdf, svg, png, html or bundle for --format" },
+    }
+}
+
+fn Options.finish_args(mut opts: Options, infer: bool) fails { Usage } {
+    if opts.input.is_empty() { fail Usage { message: "expected an input path" } }
+    // Typst still accepts --make-deps as a filename, even when it is "-".
+    // A modern --deps always wins, regardless of argument order.
+    if !opts.deps.is_empty() { opts.make_deps = "" }
+    if !opts.make_deps.is_empty() {
+        opts.deps = if opts.make_deps == "-" { "./-" } else { opts.make_deps.clone() }
+    }
+    if opts.watch {
+        if opts.engine == .Native || !opts.svg.is_empty() {
+            fail Usage { message: "watch uses Typst and does not support --engine native or --svg" }
+        }
+        if opts.output == "-" {
+            fail Usage { message: "cannot write document to stdout in watch mode", status: 1 }
+        }
+        if opts.deps == "-" {
+            fail Usage { message: "cannot write dependencies to stdout in watch mode", status: 1 }
+        }
+        opts.engine = .Typst
+    }
+    if opts.input == "-" && (opts.svg != "" || opts.bench) {
+        fail Usage { message: "--svg and bench need a file input" }
+    }
+    if opts.input == "-" && opts.output.is_empty() {
+        fail Usage { message: "stdin requires an output path (use - for stdout)" }
+    }
+    // Keep the original build command's PDF default even with custom
+    // filenames. The compile command infers formats like Typst.
+    if opts.format.is_empty() {
+        if infer && opts.output != "" && opts.output != "-" {
+            let extension = std.text.ascii_lower_str(std.path.extension(opts.output) ?? "")
+            match extension {
+                "pdf" | "svg" | "png" | "html" => { opts.format = extension.clone() },
+                _ => fail Usage { message: "could not infer output format for path ${opts.output}. Use --format/-f.", status: 1 },
+            }
+        } else { opts.format = "pdf" }
+    }
+    if opts.output.is_empty() {
+        let ext = if opts.format == "bundle" { "" } else { opts.format.clone() }
+        opts.output = std.path.with_extension(opts.input, ext) ?? "${opts.input}.${ext}"
+    }
+    if !opts.svg.is_empty() && (opts.svg == "-" || opts.format != "pdf") {
+        fail Usage { message: "--svg needs a PDF primary output and a separate preview file" }
+    }
+    if opts.bench && opts.engine == .Typst {
+        fail Usage { message: "bench measures native compilation only" }
+    }
+    if opts.output == "-" && opts.deps == "-" {
+        fail Usage { message: "cannot write both output and dependencies to stdout", status: 1 }
+    }
+    if !opts.before.is_empty() || opts.forward.len() != opts.package_paths.len() + opts.input_flags ||
+       opts.input == "-" || opts.format != "pdf" ||
+       !opts.deps.is_empty() || !opts.deps_format.is_empty() || !opts.timings.is_empty() || !opts.open.is_empty() {
+        if opts.engine == .Native || opts.bench {
+            fail Usage { message: "Typst flags, stdin and non-PDF formats require --engine auto or typst" }
+        }
+        opts.engine = .Typst
+    }
+}
+
+// Match Typst's parse_sys_input_pair. Trim both parts after splitting
+// once and keep the position of a repeated key. Leave unrecognized flags
+// uncounted so finish_args delegates the original command for diagnostics.
+fn Options.add_input(mut opts: Options, value: str) {
+    if opts.input_flags >= 256 || value.len() > 65536 { return }
+    let pos = value.find("=") ?? value.len()
+    if pos == value.len() { return }
+    let key = trimmed_text(value[..pos], true, true)
+    if key.is_empty() { return }
+    let text = trimmed_text(value[pos+1..], true, true)
+    opts.input_flags += 1
+    for i in 0..opts.inputs.len() {
+        if opts.inputs[i].key == key {
+            opts.inputs[i].val = .Text(move text)
+            return
+        }
+    }
+    opts.inputs.push(Arg { key: move key, val: .Text(move text) })
+}
+
+fn options(args: Vec<str>) -> Options fails { Usage } {
+    let opts = Options { before: Vec.new(), forward: Vec.new(), inputs: Vec.new(), package_paths: std.sys.EnvPatch.new() }
+    let i: u64 = 0
+    // Typst's global options must precede its command. Preserve their
+    // position for both the main document and an optional SVG preview.
+    while i < args.len() {
+        let arg = args[i]
+        let cut = arg.find("=") ?? arg.len()
+        let key = arg[0..cut]
+        if key != "--color" && key != "--cert" { break }
+        i += 1
+        if cut < arg.len() { opts.before.push(arg.clone()) }
+        else {
+            if i == args.len() || args[i].starts_with("-") {
+                fail Usage { message: "missing value for ${key}" }
+            }
+            opts.before.push("${key}=${args[i]}")
+            i += 1
+        }
+    }
+    if i == args.len() { fail Usage { message: "expected a command" } }
+    let command = args[i]
+    i += 1
+    if command == "-h" || command == "--help" || command == "help" { opts.help = true; return opts }
+    opts.bench = command == "bench"
+    opts.watch = command == "watch" || command == "w"
+    let infer = command == "compile" || command == "c" || opts.watch
+    if !infer && command != "build" && !opts.bench {
+        fail Usage { message: "unknown command: ${command}" }
+    }
+    let flags = true
+    let engine_seen = false
+    let n_seen = false
+    let data_seen = false
+    let cache_seen = false
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if flags && arg == "--" { flags = false; continue }
+        if !flags || !arg.starts_with("-") || arg == "-" {
+            if arg.is_empty() { fail Usage { message: "expected a non-empty path" } }
+            if opts.input == "" { opts.input = arg.clone() }
+            else if opts.output == "" && !opts.bench { opts.output = arg.clone() }
+            else { fail Usage { message: "unexpected argument: ${arg}" } }
+            continue
+        }
+        if arg == "-h" || arg == "--help" { opts.help = true; return opts }
+        if arg == "--timing" && !opts.bench && !opts.watch { opts.timing = true; continue }
+        if arg == "--json" && opts.bench { opts.json = true; continue }
+        if arg == "--ignore-system-fonts" || arg == "--ignore-embedded-fonts" ||
+           arg == "--no-pdf-tags" || arg == "--pretty" ||
+           (opts.watch && (arg == "--no-serve" || arg == "--no-reload")) {
+            opts.forward.push(arg.clone())
+            continue
+        }
+        if arg == "--open" && opts.open.is_empty() && (i == args.len() || args[i].starts_with("-")) {
+            opts.open = "--open"
+            continue
+        }
+        let cut = arg.find("=") ?? arg.len()
+        let offset = cut + 1
+        if arg.len() > 2 && cut != 2 && (arg.starts_with("-j") || arg.starts_with("-f") ||
+            arg.starts_with("-n") || arg.starts_with("-o")) {
+            cut = 2
+            offset = 2
+        }
+        let key = arg[0..cut]
+        let value = if cut < arg.len() { arg[offset..].clone() }
+                    else if i < args.len() && (args[i] == "-" || !args[i].starts_with("-")) {
+                        i += 1
+                        args[i-1].clone()
+                    } else { "" }
+        if value.is_empty() {
+            fail Usage { message: "unknown option or missing value: ${arg}" }
+        }
+        match key {
+            "-o" | "--output" if !opts.bench && opts.output.is_empty() => { opts.output = value.clone() },
+            "--svg" if !opts.bench && opts.svg.is_empty() => { opts.svg = value.clone() },
+            "--typst" if !opts.bench && opts.typst.is_empty() => { opts.typst = value.clone() },
+            "--engine" if !engine_seen => { opts.engine = backend(value)?; engine_seen = true },
+            "--format" | "-f" if !opts.bench && opts.format.is_empty() => { opts.format = output_format(value)? },
+            "-n" if opts.bench && !n_seen => {
+                n_seen = true
+                opts.n = std.num.parse_u64(value) ?? 0
+                if opts.n == 0 || opts.n > 1000000 {
+                    fail Usage { message: "-n must be an integer from 1 to 1000000" }
+                }
+            },
+            "--port" if opts.watch => opts.forward.push("--port=${value}"),
+            "--open" if opts.open.is_empty() => { opts.open = "--open=${value}" },
+            "--deps" if opts.deps.is_empty() => { opts.deps = value.clone() },
+            "--make-deps" if opts.make_deps.is_empty() => { opts.make_deps = value.clone() },
+            "--deps-format" if opts.deps_format.is_empty() => { opts.deps_format = value.clone() },
+            "--timings" if opts.timings.is_empty() => { opts.timings = value.clone() },
+            "--package-path" | "--package-cache-path" => {
+                let cache = key == "--package-cache-path"
+                // A duplicate flag needs Typst's argument diagnostic.
+                if (cache && !cache_seen) || (!cache && !data_seen) {
+                    let name = if cache { "TYPST_PACKAGE_CACHE_PATH" } else { "TYPST_PACKAGE_PATH" }
+                    let patch = std.mem.replace(mut opts.package_paths, std.sys.EnvPatch.new())
+                    opts.package_paths = try { patch.set(name, value)? } catch {
+                        std.Malformed { .. } => fail Usage { message: "invalid package path" }
+                    }
+                    if cache { cache_seen = true } else { data_seen = true }
+                }
+                opts.forward.push("${key}=${value}")
+            },
+            "--input" => {
+                opts.forward.push("--input=${value}")
+                opts.add_input(value)
+            },
+            "--root" | "--font-path" |
+            "--features" | "--pages" | "--creation-timestamp" | "--pdf-standard" |
+            "--jobs" | "-j" | "--diagnostic-format" | "--ppi" => {
+                // One argv entry keeps a value starting in '-' a value.
+                opts.forward.push("${key}=${value}")
+            },
+            _ => fail Usage { message: "unknown or repeated option: ${key}" },
+        }
+    }
+    opts.finish_args(infer)?
+    opts
+}
+
+// The native renderer has an embedded default face and uses the source
+// directory as its root. Explicit overrides belong to the official CLI.
+fn reference_environment() -> str needs { std.sys.Env } {
+    for name in ["TYPST_ROOT", "TYPST_FEATURES"] {
+        if std.sys.Env.var(name) is .Some(_) { return name.clone() }
+    }
+    if (std.sys.Env.var("TYPST_IGNORE_EMBEDDED_FONTS") ?? "false") != "false" {
+        return "TYPST_IGNORE_EMBEDDED_FONTS"
+    }
+    let ignore = std.sys.Env.var("TYPST_IGNORE_SYSTEM_FONTS") ?? "false"
+    if ignore != "false" && ignore != "true" { return "TYPST_IGNORE_SYSTEM_FONTS" }
+    // Native PDFs have no timestamp. Pass malformed epochs to the CLI for
+    // the same range and parse diagnostics as typst compile.
+    if std.sys.Env.var("SOURCE_DATE_EPOCH") is .Some(epoch) {
+        let seconds = std.num.parse_i64(epoch) ?? 9000000000000
+        if seconds < -8000000000000 || seconds > 8000000000000 { return "SOURCE_DATE_EPOCH" }
+    }
+    ""
+}

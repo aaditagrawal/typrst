@@ -1,0 +1,1356 @@
+namespace typrst
+
+// The PDF uses integer thousandths of a point for positions. Quantize
+// absolute origins before taking differences so rounding never accumulates.
+@inline
+fn milli(value: f64) -> i64 {
+    (value * 1000.0 + (if value < 0.0 { -0.5 } else { 0.5 })).to_i64()
+}
+
+// Almost every coordinate or kerning delta fits three digits. Keep
+// those cases local, with one store for a pair of decimal digits.
+@inline(always)
+fn digit_pair(n: u64) -> u16 {
+    0x3030u16 + (n / 10).to_u16() + ((n % 10).to_u16() << 8)
+}
+
+@inline(always)
+fn pdf_uint(mut out: std.bytes.Bytes, n: u64) {
+    if n < 10 { out.push_byte(48 + n.to_u8()) }
+    else if n < 100 { out.push_u16_le(digit_pair(n)) }
+    else if n < 1000 {
+        out.push_byte(48 + (n / 100).to_u8())
+        out.push_u16_le(digit_pair(n % 100))
+    } else { out.push_u64(n) }
+}
+
+fn decimal(mut out: std.bytes.Bytes, scaled: i64) {
+    let v = scaled
+    if v < 0 { out.push_byte('-'); v = -v }
+    let n = v.to_u64()
+    pdf_uint(mut out, n / 1000)
+    let frac = n % 1000
+    if frac != 0 {
+        out.push_byte('.')
+        if frac % 100 == 0 { out.push_byte(48 + (frac / 100).to_u8()) }
+        else {
+            out.push_u16_le(digit_pair(frac / 10))
+            if frac % 10 != 0 { out.push_byte(48 + (frac % 10).to_u8()) }
+        }
+    }
+}
+
+// Positions and tracking often need five decimal places.
+fn pdf_spacing(mut out: std.bytes.Bytes, scaled: i64) {
+    if scaled % 100 == 0 { decimal(mut out, scaled / 100); return }
+    if scaled < 0 { out.push_byte('-') }
+    let n = scaled.unsigned_abs()
+    // A typical page position has three integer and four or five
+    // fractional digits. Store ddd.dddd in a single write.
+    let fraction = digit_pair((n / 1000) % 100).to_u32() |
+                   (digit_pair((n / 10) % 100).to_u32() << 16)
+    if n >= 10000000 && n < 100000000 {
+        let head = 0x2e300000u32 | digit_pair(n / 1000000).to_u32()
+        let whole = head + (((n / 100000) % 10).to_u32() << 16)
+        out.push_u64_le(whole.to_u64() | (fraction.to_u64() << 32))
+    } else {
+        pdf_uint(mut out, n / 100000)
+        out.push_byte('.')
+        out.push_u32_le(fraction)
+    }
+    if n % 10 != 0 { out.push_byte(48 + (n % 10).to_u8()) }
+}
+
+// A tiny difference can change how readers group overlapping glyphs.
+// Use the fewest decimals (up to six) that preserve the f32 position.
+// Store absolute x before differencing, even when emitting a short Td.
+@inline(always)
+fn pdf_micros(value: f64) -> i64 {
+    let v = value.to_f32()
+    let d = v.to_f64()
+    let a = milli(d)
+    if (a.to_f64() * 0.001).to_f32() == v { return a * 1000 }
+    let b = milli(d * 10.0)
+    if (b.to_f64() * 0.0001).to_f32() == v { return b * 100 }
+    let c = milli(d * 100.0)
+    if (c.to_f64() * 0.00001).to_f32() == v { return c * 10 }
+    milli(d * 1000.0)
+}
+
+fn pdf_precise(mut out: std.bytes.Bytes, value: f64) {
+    pdf_micro(mut out, pdf_micros(value))
+}
+
+fn pdf_micro(mut out: std.bytes.Bytes, scaled: i64) {
+    if scaled % 10 == 0 { pdf_spacing(mut out, scaled / 10); return }
+    if scaled < 0 { out.push_byte('-') }
+    let n = scaled.unsigned_abs()
+    pdf_uint(mut out, n / 1000000)
+    out.push_byte('.')
+    out.push_u32_le(digit_pair((n / 10000) % 100).to_u32() |
+                    (digit_pair((n / 100) % 100).to_u32() << 16))
+    out.push_u16_le(digit_pair(n % 100))
+}
+
+// Typst 0.15 passes each complete glyph advance, in em, to Krilla
+// as binary32. Subtract the nominal metric in the same units and map
+// the adjustment back to a PDF word spacing. Even a sub-micropoint
+// rounding difference can accumulate over every space in a long line.
+fn pdf_word_space(value: f64, style: Style) -> i64 {
+    if style.face >= 4 || style.spaced() { return milli(value * 1000.0) * 1000 }
+    let nominal = advance(style.face, ' ')
+    let width = (nominal + value / style.size).to_f32() * 1000.0f32
+    let units = width - (nominal * 1000.0).to_f32()
+    let adjust = (units / 1000.0f32) * 1000.0f32
+    let points = adjust * style.size.to_f32() * 0.001f32
+    let coarse = milli(points.to_f64() * 1000.0)
+    if (coarse.to_f64() * 0.000001).to_f32() == points { return coarse * 1000 }
+    let fine = milli(points.to_f64() * 10000.0)
+    if (fine.to_f64() * 0.0000001).to_f32() == points { return fine * 100 }
+    milli(points.to_f64() * 1000000.0)
+}
+
+fn pdf_gap_number(mut out: std.bytes.Bytes, scaled: i64) {
+    if scaled % 1000 == 0 { pdf_micro(mut out, scaled / 1000); return }
+    if scaled < 0 { out.push_byte('-') }
+    let n = scaled.unsigned_abs()
+    pdf_uint(mut out, n / 1000000000)
+    out.push_byte('.')
+    out.push_u32_le(digit_pair((n / 10000000) % 100).to_u32() |
+                    (digit_pair((n / 100000) % 100).to_u32() << 16))
+    out.push_u16_le(digit_pair((n / 1000) % 100))
+    if n % 100 == 0 { out.push_byte(48 + ((n / 100) % 10).to_u8()) }
+    else {
+        out.push_u16_le(digit_pair((n / 10) % 100))
+        if n % 10 != 0 { out.push_byte(48 + (n % 10).to_u8()) }
+    }
+}
+
+fn fixed(mut out: std.bytes.Bytes, value: u64) {
+    let div: u64 = 1000000000
+    while div > value && div > 1 {
+        out.push_byte('0')
+        div /= 10
+    }
+    out.push_u64(value)
+}
+
+// Most pages switch among a small set of (face, size) pairs. Reuse
+// the last serialized Tf command per face. The glyph subset assigned
+// to a font resource stays the same throughout one PDF.
+@derive(Copy)
+struct FontCommand {
+    size: f64 = 0.0
+    count: u64 = 0
+    data: [u8; 16] = [0u8; 16]
+}
+
+@derive(Copy)
+struct SavedText {
+    run: u64 = 0
+    start: u64 = 0
+    len: u64 = 0
+    face: u8 = 0
+}
+
+const SAVED_TEXT: u64 = 4096
+struct Pdf {
+    fonts: [FontCommand; 128]
+    out: std.bytes.Bytes
+    offsets: Vec<u64>
+    used: u64 = 0
+    high: u64 = 0
+    pair: u64 = 0
+    link: u64 = 0
+    link_gap: u64 = 0
+    decoration: u64 = 0
+    highlight_alpha: bool = false
+    shape_alpha: [u64; 4] = [0u64; 4]
+    profiles: u8 = 0
+    next: u64 = 0
+    patterns: Vec<PatternPosition>
+    saved_text: Vec<SavedText>
+}
+
+fn Pdf.object(mut p: Pdf, id: u64) {
+    p.offsets[id] = p.out.len()
+    p.out.push_u64(id)
+    p.out.push_str(" 0 obj\n")
+}
+
+fn Pdf.close(mut p: Pdf) {
+    p.out.push_str("\nendobj\n")
+}
+
+fn ref_id(mut out: std.bytes.Bytes, id: u64) {
+    out.push_u64(id)
+    out.push_str(" 0 R ")
+}
+
+fn escape_literal(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let begin: u64 = 0
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        // In a PDF string, CR and CRLF both normalize to LF.
+        if c == '(' || c == ')' || c == '\\' || c == 13 {
+            out.push_bytes(bytes[begin..i])
+            out.push_byte('\\')
+            out.push_byte(if c == 13 { 'r' } else { c })
+            begin = i + 1
+        }
+    }
+    out.push_bytes(bytes[begin..])
+}
+
+// Most stretches between two TJ adjustments are just a few bytes.
+// A single fixed-width copy can include neighboring glyphs, provided
+// the source slice contains all eight bytes. Commit only this stretch.
+@inline(always)
+fn glyph_bytes(mut out: std.bytes.Bytes, glyphs: [u8], start: u64, end: u64) {
+    let n = end - start
+    if n <= 8 && start + 8 <= glyphs.len() {
+        let limit = out.len() + n
+        out.push_u64_le(std.bytes.load_u64_le(glyphs, start))
+        out.truncate(limit)
+    } else { out.push_bytes(glyphs[start..end]) }
+}
+
+// A joiner and its following ASCII glyph comprise one two-character
+// cluster. A space of cancelled advance supplies an inkless second glyph,
+// so text extraction assigns both scalars to the same span.
+fn Pdf.joined_cluster(mut p: Pdf, first: u8, adjust: f64, used: bool) {
+    p.out.push_str("/Span <</ActualText <FEFF206000")
+    map_hex(mut p.out, first.to_u32())
+    p.out.push_str(">>> BDC [(")
+    p.out.push_byte(first)
+    p.out.push_str(if used { ") " } else { " ) " })
+    pdf_precise(mut p.out, adjust)
+    p.out.push_str("] TJ EMC\n")
+}
+
+// Runs are visited in source order. Replay just the recorded adjustments,
+// skipping pairs that were separated by a line break.
+fn Pdf.literal(mut p: Pdf, glyphs: [u8], run: Run, pairs: Vec<Adjustment>) {
+    if run.adjusted { p.out.push_byte('[') }
+    p.out.push_byte('(')
+    let start = run.lo
+    if run.adjusted {
+        while p.pair < pairs.len() && pairs[p.pair].at < run.hi {
+            let pair = pairs[p.pair]
+            p.pair += 1
+            if pair.at <= run.lo { continue }
+            if run.escaped { escape_literal(mut p.out, glyphs[start..pair.at]) }
+            else { glyph_bytes(mut p.out, glyphs, start, pair.at) }
+            p.out.push_byte(')')
+            if pair.by == 0 && glyphs[pair.at-1] == 160 &&
+               (run.style.face < 4 || (run.style.face >= 8 && run.style.face < 32)) {
+                // PDF Tw affects byte 32 only. Keep 160 searchable
+                // while applying the same extra advance through TJ.
+                pdf_precise(mut p.out, -1000.0 * run.word_spacing / run.style.size)
+            } else if run.style.face >= MARK_FACE && run.style.face < MARK_FACE + 6 {
+                pdf_micro(mut p.out, -pair.by.to_i64())
+            } else if (run.style.face >= 8 && run.style.face < 32) || is_math_face(run.style.face) {
+                decimal(mut p.out, -pair.by.to_i64())
+            } else {
+                if pair.by > 0 { p.out.push_byte('-') }
+                pdf_uint(mut p.out, pair.by.unsigned_abs().to_u64())
+            }
+            p.out.push_byte('(')
+            start = pair.at
+        }
+    }
+    if run.escaped { escape_literal(mut p.out, glyphs[start..run.hi]) }
+    else { glyph_bytes(mut p.out, glyphs, start, run.hi) }
+    if run.hyphen { p.out.push_byte(173) }
+    if run.adjusted { p.out.push_str(")] TJ\n") } else { p.out.push_str(") Tj\n") }
+}
+
+// Some PDF readers round fractional widths for simple fonts, moving
+// the last dot of a long leader. Anchor each dot to the local origin
+// in that case. Integral widths can use ordinary character spacing.
+fn Pdf.external_leaders(mut p: Pdf, doc: Document, run: Run) {
+    let face = external_face(doc.families, run.style.face)
+    let units = face.widths[46].to_u64()
+    if (units * 1000) % face.units.to_u64() == 0 {
+        p.literal(doc.glyphs.view_of(), run, doc.pairs)
+        return
+    }
+    let step = units.to_f64() * run.style.size / face.units + run.word_spacing
+    p.out.push_str("(.) Tj\n")
+    for i in 1..(run.hi - run.lo) {
+        p.out.push_str("1 0 0 1 ")
+        pdf_precise(mut p.out, step * i.to_f64())
+        p.out.push_str(" 0 Tm (.) Tj\n")
+    }
+}
+
+// A discretionary break changed a ligature. Regenerate that run's
+// kerning without advancing the cursor for unmodified runs.
+fn Pdf.repaired(mut p: Pdf, glyphs: [u8], run: Run, families: Vec<Family>) {
+    let bytes = run.repaired(glyphs)
+    let pairs = Vec.new<Adjustment>()
+    if run.style.face >= 8 && run.style.face < 32 {
+        let face = external_face(families, run.style.face)
+        for i in 1..bytes.len() {
+            let delta = face.kern[bytes.byte(i-1).to_u64() * 256 + bytes.byte(i).to_u64()]
+            if delta != 0 { face.adjust(mut pairs, i, delta) }
+            if face.modern && bytes.byte(i-1) == 160 { pairs.push(Adjustment { at: i, by: 0 }) }
+        }
+    } else {
+        let prev: u32 = 0
+        for i in 0..bytes.len() {
+            let m = metric(run.style.face, bytes.byte(i))
+            let delta = kern(prev, m)
+            if delta != 0 { pairs.push(Adjustment { at: i, by: delta }) }
+            if bytes.byte(i) == 160 && run.style.face < 4 { pairs.push(Adjustment { at: i+1, by: 0 }) }
+            prev = m
+        }
+    }
+    let piece = run
+    piece.lo = 0
+    piece.hi = bytes.len()
+    piece.adjusted = !pairs.is_empty()
+    let cursor = p.pair
+    p.pair = 0
+    p.literal(bytes, piece, pairs)
+    p.pair = cursor
+}
+
+// Typst works down from the top in f32. Subtracting first and then
+// rounding can put a fraction rule on the other side of a pixel edge.
+@inline(always)
+fn pdf_y(height: f64, top: f64) -> f64 {
+    (height.to_f32() - top.to_f32()).to_f64()
+}
+
+// Each page emits its own text matrix. The remainder is independent
+// of page position, so replay it from the current PDF output buffer.
+fn Pdf.replay(mut p: Pdf, doc: Document, line: Line, glyphs: [u8]) -> u8 {
+    let index = line.first & (SAVED_TEXT - 1)
+    let span = p.saved_text[index]
+    if span.run == line.first && span.len != 0 {
+        let back = p.out.len() - span.start
+        let _ = p.out.write_spare(span.len, |mut w| { w.copy_within(back, span.len) })
+        return span.face
+    }
+    let origin = p.out.len()
+    let original = p.pair
+    p.pair = line.original_pair.to_u64() - 1
+    let face = doc.runs[line.first].style.face
+    let x = milli(doc.paper.left)
+    for j in line.first..line.end {
+        let run = doc.runs[j]
+        if j != line.first {
+            if face != run.style.face {
+                face = run.style.face
+                p.select_font(doc.families, face, run.style.size)
+            }
+            let next = milli(doc.paper.left + run.x)
+            decimal(mut p.out, next - x)
+            p.out.push_str(" 0 Td ")
+            x = next
+        }
+        p.literal(glyphs, run, doc.pairs)
+    }
+    p.pair = original
+    p.saved_text[index] = SavedText { run: line.first, start: origin, len: p.out.len() - origin, face }
+    face
+}
+
+@inline(always)
+fn Pdf.use_font(mut p: Pdf, doc: Document, face: u8, size: f64) {
+    let id = face.to_u64()
+    if p.fonts[id].size == size && p.fonts[id].count != 0 {
+        let length = p.fonts[id].count
+        let end = p.out.len() + length
+        p.out.push_bytes(p.fonts[id].data)
+        if length <= 16 { p.out.truncate(end) }
+        else {
+            // The final four bytes are always the same.
+            p.out.truncate(end - 4)
+            p.out.push_str(" Tf\n")
+        }
+    } else {
+        p.select_font(doc.families, face, size)
+    }
+}
+
+// A sheet of ordinary runs does not require painter state for
+// transforms, decorations, attachments, overlays or fallback faces.
+// Validate the whole band before committing to the smaller loop.
+fn Document.simple_sheet(doc: Document, page: Page) -> bool {
+    if doc.repeated_bytes != 0 || page.width >= 0.0 || page.notes != 0 ||
+       page.begin() != 1 || page.limit() != 2 || doc.refs.needs_pages ||
+       !doc.rules.is_empty() || !doc.frames.is_empty() || !doc.numbers.styles.is_empty() ||
+       !doc.decorations.is_empty() || !doc.layers.is_empty() || !doc.images.is_empty() ||
+       !doc.links.is_empty() || !doc.placements.is_empty() || !doc.table_headers.is_empty() { return false }
+    for i in page.first..page.end {
+        let line = doc.lines[i]
+        if line.math || line.align != 0 || line.indented || line.tokenized || line.ascent == 0.0 ||
+           line.first >= line.end || doc.runs[line.first].x != 0.0 ||
+           (line.first + 1 < line.end && (line.heading || fractional_size(doc.runs[line.first].style.size))) { return false }
+        for j in line.first..line.end {
+            let run = doc.runs[j]
+            if run.style.face >= 4 || run.style.fill != 0 || run.style.spaced() || run.dy != 0.0 ||
+               (run.adjusted && run.hi - run.lo >= 16 && variable_scale(run.style.size)) ||
+               run.word_spacing != 0.0 || run.first_glyph != 0 || run.last_glyph != 0 || run.leaders {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn Pdf.prose_sheet(mut p: Pdf, doc: Document, page: Page) {
+    let view = doc.glyphs.view_of()
+    let margin = pdf_micros(doc.paper.left)
+    let start = milli(doc.paper.left)
+    let face: u8 = 255
+    let size: f64 = 0.0
+    p.out.push_str("BT\n")
+    for i in page.first..page.end {
+        let line = doc.lines[i]
+        let x = start
+        for j in line.first..line.end {
+            let run = doc.runs[j]
+            if run.style.face != face || run.style.size != size {
+                face = run.style.face
+                size = run.style.size
+                p.use_font(doc, face, size)
+            }
+            if j == line.first {
+                p.out.push_str("1 0 0 1 ")
+                pdf_micro(mut p.out, margin)
+                p.out.push_byte(' ')
+                pdf_spacing(mut p.out, milli(pdf_y(doc.paper.height, line.y) * 100.0))
+                p.out.push_str(" Tm ")
+            } else {
+                let next = milli(doc.paper.left + run.x)
+                decimal(mut p.out, next - x)
+                p.out.push_str(" 0 Td ")
+                x = next
+            }
+            p.literal(view, run, doc.pairs)
+        }
+    }
+    p.out.push_str("ET\n")
+}
+
+fn Pdf.text(mut p: Pdf, doc: Document, page: Page) {
+    // Keep overlapping placements, mathematical rules and images in
+    // document order. In particular, a frame can hold an inline image.
+    let ordered = !doc.placements.is_empty() || !doc.layers.is_empty() ||
+                  (!doc.frames.is_empty() && (!doc.rules.is_empty() || !doc.images.is_empty() || !doc.path_ops.is_empty() ||
+                                              page.header.framed(doc) || page.footer.framed(doc)))
+    if page.notes != 0 {
+        let rule = doc.notes.pages[page.notes-1].rule
+        p.record_color(rule.color)
+        rule.pdf(mut p.out, doc, 0.0, 0)
+    }
+    if !doc.frames.is_empty() && !ordered { p.rules(doc, page) }
+    if !doc.rules.is_empty() && !doc.overlaid_math && !ordered { p.math_rules(doc, page) }
+    let reset = false
+    let paint = MathPaint {}
+    let assembling = false
+    let previous_piece: f64 = 0.0
+    let extent: f32 = 0.0
+    p.out.push_str("BT\n")
+    let fill: u32 = 0
+    let face: u8 = 255
+    let size: f64 = 0.0
+    let x: i64 = 0
+    let y: i64 = 0
+    let spacing: i64 = 0
+    let tracking: i64 = 0
+    // Left-aligned lines often start at the same fractional margin.
+    // Preserve it once per page. Rounding e.g. 3.374578 to 3.375 can
+    // move many glyphs across a quarter-pixel rasterization boundary.
+    let margin = pdf_micros(doc.paper.left)
+    let glyphs = doc.glyphs.view_of()
+    let bands = page.bands(doc)
+    for slot in bands.first..bands.end {
+        let part = bands.part(page, slot)
+        let (first, end) = page.band(doc, part)
+        // A superscript followed by small, styled footnote spans can
+        // move a full pixel if each new span starts at a rounded x.
+        let precise = !doc.numbers.styles.is_empty() || (part == 2 && page.notes != 0)
+        let saved = p.pair
+        if part == 0 { p.pair = page.header.pair }
+        if part == 2 && page.annotations.first != page.annotations.end { p.pair = page.annotations.pair }
+        else if part == 4 { p.pair = doc.floats[page.floating-1].band.pair }
+        else if part >= 5 { p.pair = doc.layers[page.section].layer(part).pair }
+        else if part >= 2 { p.pair = page.footer.pair }
+        let head = if part == 1 { doc.table_header(first, end) } else { TableHeader {} }
+        if head.rows != 0 { p.pair = head.pair }
+        // A repeated footer borrows pairs from later in the table.
+        // Continue at the next ordinary row on the following page.
+        let after = p.pair
+        for i in (first-head.rows)..head.limit(end) {
+            if head.rows != 0 && i == first { p.pair = saved }
+            if i == end { after = p.pair; p.pair = head.footer_pair }
+            let line = head.row(doc, first, i)
+            if ordered && line.frame != 0 &&
+               (i == first - head.rows || (i >= first && doc.lines[i-1].frame != line.frame)) {
+                let start = std.num.max(i, first)
+                let limit = start + 1
+                while limit < end && doc.lines[limit].frame == line.frame { limit += 1 }
+                p.out.push_str("ET\n")
+                p.rules(doc, Page { first: start, end: limit })
+                p.out.push_str("BT\n")
+                reset = true
+            }
+            if line.image != 0 {
+                p.paint_image(doc, line, i)
+                face = 255
+                continue
+            }
+            if line.original_pair > 0 {
+                let lead = doc.runs[line.first]
+                if fill != lead.style.fill {
+                    fill = lead.style.fill
+                    p.record_color(fill)
+                    pdf_color(mut p.out, fill)
+                }
+                if tracking != 0 { p.out.push_str("0 Tc\n"); tracking = 0 }
+                if spacing != 0 { p.out.push_str("0 Tw\n"); spacing = 0 }
+                if size != lead.style.size || face != lead.style.face {
+                    p.select_font(doc.families, lead.style.face, lead.style.size)
+                    size = lead.style.size
+                }
+                y = milli(pdf_y(doc.paper.height, line.y) * 100.0)
+                p.out.push_str("1 0 0 1 ")
+                pdf_micro(mut p.out, margin)
+                p.out.push_byte(' ')
+                pdf_spacing(mut p.out, y)
+                p.out.push_str(" Tm ")
+                face = p.replay(doc, line, glyphs)
+                reset = false
+                continue
+            }
+            // A fractional gap after an inline image can put the next
+            // word on a rasterizer's quarter-pixel boundary.
+            let precise_line = precise || line.align != 0 || line.indented ||
+                (line.frame != 0 && !doc.images.is_empty() && !doc.frames[line.frame - 1].rectangles.is_empty())
+            // Justified runs inherit a fractional space adjustment.
+            // Keep every move on a line in the same coordinate units.
+            let precise_moves = false
+            if line.end > line.first + 1 {
+                let lead = doc.runs[line.first]
+                precise_moves = lead.word_spacing != 0.0 || line.tokenized || fractional_size(lead.style.size)
+                if !precise_moves && lead.style.face >= 8 && lead.style.face < 32 &&
+                   lead.lo != lead.hi && !doc.families.is_empty() {
+                    precise_moves = external_face(doc.families, lead.style.face).units != 1000.0
+                }
+            }
+            // Round only after the PDF coordinate transform. At 144 dpi
+            // a 0.0004 pt error can move a whole row across a pixel edge.
+            let base_y = pdf_y(doc.paper.height, line.y)
+            let baseline = if line.math { pdf_micros(base_y) } else { milli(base_y * 100.0) }
+            let cell_paint = line.paint_first.to_u64()
+            let joined: Option<bool> = .None
+            for j in line.first..line.end {
+                let run = doc.runs[j]
+                let layer = doc.decoration_layer(j, p.decoration)
+                if run.shape_placeholder(line.frame, layer) {
+                    let frame = doc.frames[line.frame - 1]
+                    if cell_paint < line.paint_end.to_u64() {
+                        let limit = frame.cell_layers(line, j, cell_paint)
+                        if cell_paint < limit {
+                            p.out.push_str("ET\n")
+                            p.paint_shapes(doc, frame.rectangles[cell_paint..limit], i)
+                            p.out.push_str("BT\n")
+                            reset = true
+                            cell_paint = limit
+                        }
+                    }
+                    if frame.joined.to_u64() == j+1-line.first {
+                        joined = .Some(frame.used_code)
+                        p.select_font(doc.families, run.style.face, run.style.size)
+                        p.out.push_str("1 0 0 1 ")
+                        shape_point(mut p.out, doc.paper.left + run.x, pdf_y(doc.paper.height, line.y),
+                                    " Tm ( ) Tj\n")
+                        reset = true
+                    }
+                    continue
+                }
+                if layer == 1 {
+                    doc.paint_decorations(mut p.out, j, mut p.decoration, false, 0.0)
+                    reset = true
+                }
+                if run.style.fill != fill {
+                    fill = run.style.fill
+                    if (fill & 0xff000000) == TEXT_RAMP {
+                        p.gradient_text(doc, (fill & 0xffff).to_u16())
+                    } else {
+                        p.record_color(fill)
+                        pdf_color(mut p.out, fill)
+                    }
+                }
+                let letters = 0i64
+                if run.style.spaced() || tracking != 0 || run.leaders {
+                    let track = if run.leaders { run.word_spacing } else { doc.tracking(run.style) }
+                    let step = milli(track * 100.0)
+                    if !run.leaders && step % 12500 != 0 {
+                        let units = track * 1000.0 / run.style.size
+                        if (units - units.round()).abs() < 0.00000001 {
+                            letters = units.round().to_i64()
+                            step = 0
+                        }
+                    }
+                    if step != tracking {
+                        tracking = step
+                        // The same gap repeats across every dot in a leader.
+                        if run.leaders { pdf_precise(mut p.out, track) }
+                        else { pdf_spacing(mut p.out, tracking) }
+                        p.out.push_str(" Tc\n")
+                    }
+                }
+                let desired = if run.leaders || run.word_spacing == 0.0 { 0i64 }
+                              else { pdf_word_space(run.word_spacing, run.style) }
+                if desired != spacing {
+                    spacing = desired
+                    pdf_gap_number(mut p.out, spacing)
+                    p.out.push_str(" Tw\n")
+                }
+                let ny = if run.dy == 0.0 { baseline }
+                         else if line.math { pdf_micros(pdf_y(doc.paper.height, line.y + run.dy)) }
+                         else { milli(pdf_y(doc.paper.height, line.y + run.dy) * 100.0) }
+                if run.style.face != face || run.style.size != size {
+                    face = run.style.face
+                    size = run.style.size
+                    p.use_font(doc, face, size)
+                }
+                let nx = milli(doc.paper.left + run.x)
+                // Reset the text matrix at each baseline. Repeated relative
+                // vertical moves accumulate enough floating-point error to
+                // shift a line by a pixel in some PDF rasterizers.
+                // A local origin keeps glyph advances independent of a
+                // fractional centering or right-alignment offset. This
+                // matches Typst's rasterization on subpixel boundaries.
+                let wrapped = run.link != 0 && doc.links[run.link.to_u64()-1].width < 0.0
+                let stroked = run.style.spaced() && doc.active_lettering(run.style).stroke.active
+                let repeated = run.leaders && face < 4
+                // A kerned run with fractional word gaps can otherwise
+                // accumulate enough error to cross a subpixel boundary.
+                let fractional = run.adjusted && face < 4 &&
+                    (run.word_spacing != 0.0 || (run.hi - run.lo >= 16 && variable_scale(size)))
+                let rotated = line.frame != 0 && !doc.frames[line.frame - 1].matrices.is_empty()
+                let mark = face >= MARK_FACE && face < MARK_FACE + 6
+                let local = if mark { true }
+                            else if rotated || repeated || fractional || face == ARABIC_FACE || face == EMOJI_FACE || run.style.spaced() || line.ascent == 0.0 || page.width >= 0.0 || doc.refs.needs_pages || wrapped ||
+                               (doc.has_han && han_face(doc.families, face)) { !is_math_face(face) } else if line.math {
+                    !is_math_face(face) && (run.adjusted || run.hi - run.lo >= 6)
+                } else { precise_line }
+                let piece = ((face >= 44 && face <= 46) || (face >= 116 && face <= 118)) &&
+                            assembly_piece(3072 + glyphs[run.lo].to_u16())
+                if piece {
+                    // Use one local origin for all extenders. Rounding each
+                    // absolute y separately can shift the top piece a pixel.
+                    if !assembling {
+                        previous_piece = run.dy
+                        extent = 0.0
+                        p.out.push_str("ET q 1 0 0 1 ")
+                        pdf_precise(mut p.out, doc.paper.left + run.x)
+                        p.out.push_byte(' ')
+                        pdf_precise(mut p.out, pdf_y(doc.paper.height, line.y + previous_piece))
+                        p.out.push_str(" cm BT ")
+                        assembling = true
+                    } else {
+                        p.out.push_str("1 0 0 1 0 ")
+                        // Each OpenType advance is first converted to f32
+                        // ems. PDF positioning sums those scaled advances.
+                        extent += ((previous_piece - run.dy) / size).to_f32() * size.to_f32()
+                        previous_piece = run.dy
+                        pdf_precise(mut p.out, extent.to_f64())
+                        p.out.push_str(" Tm ")
+                    }
+                } else if local {
+                    if line.frame != 0 && doc.frames[line.frame - 1].matrix(j) is .Some(matrix) {
+                        matrix.emit(mut p.out, false)
+                    } else { p.out.push_str("ET q 1 0 0 1 ") }
+                    pdf_precise(mut p.out, doc.paper.left + run.x)
+                    p.out.push_byte(' ')
+                    pdf_precise(mut p.out, pdf_y(doc.paper.height, line.y + run.dy))
+                    p.out.push_str(" cm BT ")
+                    if stroked { p.glyph_stroke(doc.active_lettering(run.style).stroke, size) }
+                    if line.outline_entry && j + 1 == line.end && run.link != 0 &&
+                       doc.links[run.link.to_u64()-1].page_label is .Spaced {
+                        // Typst binds a page number with a space and
+                        // U+2060. Preserve the pair for text extraction
+                        // without adding an invisible glyph to the font.
+                        p.out.push_str("1 0 0 1 -")
+                        pdf_precise(mut p.out, doc.space_width(run.style))
+                        p.out.push_str(" 0 Tm /Span <</ActualText <FEFF00202060>>> BDC ( ) Tj EMC 1 0 0 1 0 0 Tm ")
+                    }
+                } else if line.math || line.heading || precise_moves {
+                    // Fractional advances can land on a subpixel boundary.
+                    // Keep that line precise without inflating the rest of the PDF.
+                    nx = pdf_micros(doc.paper.left + run.x)
+                    // At 144 dpi the midpoint between two quarter-pixel
+                    // positions is an odd multiple of 1/16 point.
+                    // A frame's equation is rebased twice. Absolute origins
+                    // also preserve PDF readers' comparisons at script edges.
+                    if ny == y && j != line.first && !reset && nx % 62500 != 0 &&
+                       !(line.math && line.ascent == 0.0 && is_math_face(face)) {
+                        pdf_micro(mut p.out, nx - x)
+                        p.out.push_str(" 0 Td ")
+                    } else {
+                        p.out.push_str("1 0 0 1 ")
+                        pdf_micro(mut p.out, nx)
+                        p.out.push_byte(' ')
+                        if line.math { pdf_micro(mut p.out, ny) }
+                        else { pdf_spacing(mut p.out, ny) }
+                        p.out.push_str(" Tm ")
+                    }
+                } else if ny != y || j == line.first || reset {
+                    p.out.push_str("1 0 0 1 ")
+                    if run.x == 0.0 { pdf_micro(mut p.out, margin) }
+                    else { decimal(mut p.out, nx) }
+                    p.out.push_byte(' ')
+                    pdf_spacing(mut p.out, ny)
+                    p.out.push_str(" Tm ")
+                } else {
+                    decimal(mut p.out, nx - x)
+                    p.out.push_str(" 0 Td ")
+                }
+                x = nx
+                y = ny
+                let finish_piece = piece && p.piece(glyphs[run.lo])
+                let bank: u64 = if face >= MARK_FACE + 3 { 256 } else { 0 }
+                if mark && MARK_EDGE[bank + glyphs[run.lo].to_u64()] == 1 {
+                    p.begin_mark(bank + glyphs[run.lo].to_u64())
+                }
+                let hyphen_x = if run.hyphen && run.style.face >= 8 && run.style.face < 32 {
+                    external_face(doc.families, run.style.face).hyphen_offset(glyphs, run)
+                } else { 0.0 }
+                if hyphen_x != 0.0 { run.hyphen = false }
+                if line.outline_entry && j + 1 == line.end && run.link != 0 &&
+                   doc.links[run.link.to_u64()-1].page_label is .Bare(reused) {
+                    joined = .Some(reused)
+                }
+                if joined is .Some(used) {
+                    let adjust = if used { 0.0 } else { doc.space_width(run.style) * 1000.0 / run.style.size }
+                    if run.adjusted {
+                        while p.pair < doc.pairs.len() && doc.pairs[p.pair].at <= run.lo+1 {
+                            if doc.pairs[p.pair].at == run.lo+1 { adjust -= doc.pairs[p.pair].by.to_f64() }
+                            p.pair += 1
+                        }
+                    }
+                    p.joined_cluster(glyphs[run.lo], adjust, used)
+                    run.lo += 1
+                    if run.lo < run.hi { p.literal(glyphs, run, doc.pairs) }
+                    joined = .None
+                } else if run.leaders && face >= 8 { p.external_leaders(doc, run) }
+                else if repeated { p.repeated_glyphs(glyphs, run) }
+                else if run.first_glyph != 0 || run.last_glyph != 0 { p.repaired(glyphs, run, doc.families) }
+                else if letters != 0 { p.lettered(glyphs, run, doc.pairs, letters) }
+                else if face == ARABIC_FACE {
+                    p.out.push_str("/ReversedChars BMC ")
+                    p.literal(glyphs, run, doc.pairs)
+                    p.out.push_str("EMC\n")
+                } else { p.literal(glyphs, run, doc.pairs) }
+                if hyphen_x != 0.0 {
+                    pdf_precise(mut p.out, hyphen_x)
+                    p.out.push_str(" 0 Td (")
+                    p.out.push_byte(173)
+                    p.out.push_str(") Tj\n")
+                }
+                if finish_piece { p.out.push_str("EMC\n"); assembling = false }
+                if mark && MARK_EDGE[bank + glyphs[run.hi-1].to_u64()] == 2 { p.out.push_str("EMC\n") }
+                if local || finish_piece { p.out.push_str("ET Q BT\n") }
+                let foreground = layer != 0 && doc.decoration_layer(j, p.decoration) == 2
+                reset = local || foreground || finish_piece
+                if foreground { doc.paint_decorations(mut p.out, j, mut p.decoration, false, 0.0) }
+                if doc.overlaid_math && line.math && paint.advance(doc, run) {
+                    p.out.push_str("ET\n")
+                    p.draw_rules(doc, line, paint)
+                    p.out.push_str("BT\n")
+                    reset = true
+                }
+            }
+            if ordered && !doc.overlaid_math && line.math && !doc.rules.is_empty() {
+                p.out.push_str("ET\n")
+                p.line_rules(doc, line)
+                p.out.push_str("BT\n")
+                reset = true
+            }
+        }
+        if part != 1 { p.pair = saved }
+        else if head.cut != 0 { p.pair = after }
+    }
+    p.out.push_str("ET\n")
+
+}
+
+// Reserve IDs 1..4 for the catalog, page tree, resources and Unicode map.
+// The page and content stream pairs follow. Stream lengths get their own
+// indirect objects so the page content can go straight into the final PDF.
+fn Pdf.page(mut p: Pdf, doc: Document, page: Page, id: u64) {
+    let start_link = p.next
+    if !doc.links.is_empty() { p.links(doc, page) }
+    p.object(id)
+    p.out.push_str("<< /Type /Page /Parent 2 0 R /Contents ")
+    ref_id(mut p.out, id + 1)
+    if page.width >= 0.0 {
+        p.out.push_str("/MediaBox [0 0 ")
+        pdf_precise(mut p.out, page.width.max(3.0))
+        p.out.push_byte(' ')
+        pdf_precise(mut p.out, page.height.max(3.0))
+        p.out.push_str("] ")
+    }
+    let bleed = doc.paper.bleed
+    if doc.paper.has_bleed() {
+        p.out.push_str("/TrimBox [")
+        shape_point(mut p.out, bleed.left, bleed.bottom, " ")
+        shape_point(mut p.out, doc.paper.width - bleed.right, doc.paper.height - bleed.top, "] ")
+    }
+    if start_link < p.next {
+        p.out.push_str("/Annots [")
+        for index in start_link..p.next { ref_id(mut p.out, index) }
+        p.out.push_str("] ")
+    }
+    p.out.push_str(">>")
+    p.close()
+    p.object(id + 1)
+    p.out.push_str("<< /Length ")
+    ref_id(mut p.out, id + 2)
+    p.out.push_str(">>\nstream\n")
+    let start = p.out.len()
+    if page.width != 0.0 && page.height != 0.0 && doc.paper.fill is .Some(rgb) {
+        p.out.push_str("q ")
+        p.record_color(rgb)
+        pdf_color(mut p.out, rgb)
+        if page.height >= 0.0 && page.height < 3.0 {
+            pdf_point(mut p.out, 0.0, 3.0 - page.height, " ")
+            pdf_point(mut p.out, page.width, page.height, " re f Q\n")
+        } else {
+            p.out.push_str("0 0 ")
+            pdf_point(mut p.out, doc.paper.width, doc.paper.height, " re f Q\n")
+        }
+    }
+    if doc.simple_sheet(page) { p.prose_sheet(doc, page) } else { p.text(doc, page) }
+    let len = p.out.len() - start
+    p.out.push_str("endstream")
+    p.close()
+    p.object(id + 2)
+    p.out.push_u64(len)
+    p.close()
+}
+
+fn Pdf.catalog(mut p: Pdf, paper: Paper, count: u64, outlines: u64, labels: Option<std.bytes.Bytes>, info: u64) {
+    p.object(1)
+    p.out.push_str("<< /Type /Catalog /Pages 2 0 R ")
+    if outlines != 0 { p.out.push_str("/Outlines "); ref_id(mut p.out, outlines) }
+    if labels is .Some(data) { p.out.push_bytes(data.view_of()) }
+    if info != 0 { p.out.push_str("/Metadata "); ref_id(mut p.out, info + 1) }
+    p.out.push_str(">>")
+    p.close()
+    p.object(2)
+    p.out.push_str("<< /Type /Pages /Resources 3 0 R /MediaBox [0 0 ")
+    pdf_precise(mut p.out, paper.width.max(3.0))
+    p.out.push_byte(' ')
+    pdf_precise(mut p.out, paper.height.max(3.0))
+    p.out.push_str("] /Count ")
+    p.out.push_u64(count)
+    p.out.push_str(" /Kids [")
+    for i in 0..count { ref_id(mut p.out, 5 + 3 * i) }
+    p.out.push_str("] >>")
+    p.close()
+}
+
+fn map_hex(mut buf: std.bytes.Bytes, n: u32) {
+    let hex: [u8] = "0123456789abcdef"
+    buf.push_byte(hex[(n.to_u64() >> 4) & 15])
+    buf.push_byte(hex[n.to_u64() & 15])
+}
+
+fn Pdf.unicode_map(mut p: Pdf, id: u64, data: [u8]) {
+    p.object(id)
+    p.out.push_str("<< /Filter /FlateDecode /Length ")
+    p.out.push_u64(data.len())
+    p.out.push_str(" >>\nstream\n")
+    p.out.push_bytes(data)
+    p.out.push_str("\nendstream")
+    p.close()
+}
+
+@inline(always)
+fn Pdf.uses(p: Pdf, id: u64) -> bool {
+    if id < 64 { p.used & (1u64 << id) != 0 }
+    else { p.high & (1u64 << (id - 64)) != 0 }
+}
+
+fn Pdf.fonts(mut p: Pdf, first: u64, families: Vec<Family>, images: Vec<Raster>, ramps: Vec<ColorRamp>, emojis: Vec<EmojiGlyph>,
+             accents: u64, spots: Vec<Spot>) {
+    let regular = (p.high >> 40) & 0x7fff
+    let math = ((p.used >> 32) & 0xffffff) | (((p.high >> 4) & 0xffffff) << 24) | regular
+    let symbols = (p.high >> 28) & 15 != 0
+    let caps = (p.high >> 32) & 15 != 0
+    let scripts = (p.high >> 37) & 7 != 0
+    let forms = scripts || p.high & 2 != 0
+    let has_math = math != 0
+    let has_modern = false
+    let has_han = false
+    let markers = (p.high >> 60) & 7 != 0
+    let limit = if markers { 127 } else if regular != 0 { 119 } else if scripts { 104 } else if caps { 100 } else if symbols { 96 }
+        else if p.high >= 16 { 44 + 3 * MATH_BANKS } else if p.high != 0 { 68 }
+        else if (p.used >> 56) != 0 { 64 } else if has_math { 56 } else { 8 + 4 * families.len() }
+    let id = first
+    p.object(3)
+    p.out.push_str("<< /Font << ")
+    for i in 0..limit {
+        if !p.uses(i) { continue }
+        if i >= 8 && i < 32 {
+            if families[(i - 8) / 4].modern { has_modern = true }
+            if families[(i - 8) / 4].han { has_han = true }
+        }
+        p.out.push_str("/F")
+        p.out.push_u64(i)
+        p.out.push_byte(' ')
+        ref_id(mut p.out, id)
+        id += 3
+    }
+    let emoji_id = id
+    if !emojis.is_empty() {
+        p.profiles |= 2
+        p.out.push_str("/F127 ")
+        ref_id(mut p.out, id)
+        id += 3 + 3 * emojis.len()
+    }
+    // Script variants share a single map with their text-size face.
+    // Only reserve maps for the encodings actually used by this PDF.
+    // Each mask has 24 math faces. Text symbols occupy 92 through 95.
+    let maps = [0u64; 16]
+    if has_math {
+        for bank in 0..MATH_BANKS {
+            if (math >> (3 * bank)) & 7 != 0 { maps[bank] = id; id += 1 }
+        }
+    }
+    let modern_map = id
+    if has_modern { id += 1 }
+    // Emit only the opacity states actually referenced by a page. The
+    // resource dictionary is shared, including the default highlighter.
+    let transparent = p.shape_alpha[0] | p.shape_alpha[1] | p.shape_alpha[2] | p.shape_alpha[3]
+    if p.highlight_alpha || transparent != 0 {
+        p.out.push_str(">> /ExtGState << ")
+        if p.highlight_alpha { p.out.push_str("/HL << /Type /ExtGState /ca 0.631373 >> ") }
+        for bank in 0..4 {
+            if p.shape_alpha[bank] == 0 { continue }
+            for bit in 0..64 {
+                if p.shape_alpha[bank] & (1u64 << bit) == 0 { continue }
+                let alpha = bank * 64 + bit
+                p.out.push_str("/A")
+                p.out.push_u64(alpha)
+                p.out.push_str(" << /Type /ExtGState /ca ")
+                pdf_channel(mut p.out, alpha.to_u32())
+                p.out.push_str(" >> ")
+            }
+        }
+    }
+    let cyrillic_map = id
+    if (p.used >> 56) & 15 != 0 { id += 1 }
+    let central_map = id
+    if (p.used >> 60) != 0 { id += 1 }
+    // All four script variants use the same Unicode mapping.
+    let form_map = id
+    if forms { id += 1 }
+    let figure_map = id
+    if p.high & 8 != 0 { id += 1 }
+    let symbol_map = id
+    if symbols { id += 1 }
+    let caps_map = id
+    if caps { id += 1 }
+    let marker_map = id
+    if markers { id += 1 }
+    let han_map = id
+    if has_han { id += 1 }
+    let profiles_id = id
+    if !spots.is_empty() { p.profiles |= 2 }
+    if p.profiles != 0 {
+        p.out.push_str(">> ")
+        id = p.profile_resources(id)
+        if !spots.is_empty() { p.spot_resources(spots, id - 1) }
+    }
+    let functions = Vec.new<u64>()
+    if !p.patterns.is_empty() {
+        p.pattern_resources(ramps, profiles_id + (p.profiles & 1).to_u64(), mut id, mut functions)
+    }
+    let images_id = id
+    if !images.is_empty() { p.image_resources(images, id) }
+    p.out.push_str(">> >>")
+    p.close()
+    if accents == 0 { p.unicode_map(4, CMAP) } else { p.accent_map(4, accents) }
+    if has_math {
+        for bank in 0..MATH_BANKS {
+            if maps[bank] != 0 { p.math_map(maps[bank], bank) }
+        }
+    }
+    if has_modern { p.unicode_map(modern_map, MODERN_CMAP) }
+    if (p.used >> 56) & 15 != 0 { p.unicode_map(cyrillic_map, CYRILLIC_CMAP) }
+    if (p.used >> 60) != 0 { p.unicode_map(central_map, CENTRAL_CMAP) }
+    if forms { p.unicode_map(form_map, FORM_CMAP) }
+    if p.high & 8 != 0 { p.unicode_map(figure_map, FIGURE_CMAP) }
+    if symbols { p.unicode_map(symbol_map, SYMBOL_CMAP) }
+    if caps { p.unicode_map(caps_map, CAPS_CMAP) }
+    if markers { p.unicode_map(marker_map, FALLBACK_CMAP) }
+    if has_han { p.han_map(han_map) }
+    if p.profiles != 0 { p.profile_objects(profiles_id) }
+    for i in 0..p.patterns.len() {
+        let pos = p.patterns[i]
+        if pos.tile_id != 0 {
+            let index = pos.id.to_u64() - 1
+            let function = if functions.is_empty() { 0 } else { functions[index] }
+            p.tile_pattern(ramps[index], pos, profiles_id, function)
+        }
+    }
+    for i in 0..functions.len() {
+        if functions[i] == 0 { continue }
+        if ramps[i].sweep is .Some(sweep) {
+            p.sweep_function(functions[i], sweep, ramps[i].stops)
+        } else {
+            p.object(functions[i])
+            p.gradient_function(ramps[i].stops)
+            p.close()
+        }
+    }
+    id = first
+    for i in 0..limit {
+        if !p.uses(i) { continue }
+        p.object(id)
+        if has_han && han_face(families, i.to_u8()) {
+            p.han_font(id, external_face(families, i.to_u8()), han_map)
+            id += 3
+            continue
+        }
+        let extra = (i >= 56 && i < 68) || (i >= 92 && i < 104)
+        if i == 124 { p.out.push_str(FALLBACK_ARABIC_SPEC) }
+        else if i == 125 { p.out.push_str(FALLBACK_MONO_SPEC) }
+        else if i == 126 { p.out.push_str(FALLBACK_MATH_SPEC) }
+        else if extra { p.out.push_str(text_spec(i.to_u8())) }
+        else if i < 8 || i >= 32 { p.out.push_str(font_spec(i.to_u8())) }
+        else { p.out.push_str(external_face(families, i.to_u8()).spec) }
+        if (i >= 32 && i < 64) || i == 65 || i >= 67 || (i >= 8 && i < 32 && families[(i - 8) / 4].modern) {
+            p.out.push_str(" /ToUnicode ")
+            let map = if i < 32 { modern_map } else if i >= 124 { marker_map }
+                      else if !extra { maps[math_index(i.to_u8()).to_u64() / 3] }
+                      else if i == 65 || i >= 101 { form_map } else if i == 67 { figure_map }
+                      else if i >= 96 { caps_map } else if i >= 92 { symbol_map }
+                      else if i >= 60 { central_map } else { cyrillic_map }
+            ref_id(mut p.out, map)
+            p.out.push_str("/FontDescriptor ")
+        } else { p.out.push_str(" /ToUnicode 4 0 R /FontDescriptor ") }
+        ref_id(mut p.out, id + 1)
+        p.out.push_str(">>")
+        p.close()
+        p.object(id + 1)
+        if i == 124 { p.out.push_str(FALLBACK_ARABIC_DESC) }
+        else if i == 125 { p.out.push_str(FALLBACK_MONO_DESC) }
+        else if i == 126 { p.out.push_str(FALLBACK_MATH_DESC) }
+        else if extra { p.out.push_str(text_descriptor(i.to_u8())) }
+        else if i < 8 || i >= 32 { p.out.push_str(font_descriptor(i.to_u8())) }
+        else { p.out.push_str(external_face(families, i.to_u8()).desc) }
+        ref_id(mut p.out, id + 2)
+        p.out.push_str(">>")
+        p.close()
+        p.object(id + 2)
+        if i == 124 { p.out.push_bytes(FALLBACK_ARABIC_PROGRAM) }
+        else if i == 125 { p.out.push_bytes(FALLBACK_MONO_PROGRAM) }
+        else if i == 126 { p.out.push_bytes(FALLBACK_MATH_PROGRAM) }
+        else if extra { text_program(mut p.out, i.to_u8()) }
+        else if i < 8 || i >= 32 { font_program(mut p.out, i.to_u8()) }
+        else {
+            let face = external_face(families, i.to_u8())
+            let length = face.data.len()
+            if face.cff { p.out.push_str("<< /Length ${length} /Subtype /Type1C >>\nstream\n") }
+            else { p.out.push_str("<< /Length ${length} /Length1 ${length} >>\nstream\n") }
+            p.out.push_bytes(face.data)
+        }
+        p.out.push_str("\nendstream")
+        p.close()
+        id += 3
+    }
+    if !emojis.is_empty() { p.emoji_font(emoji_id, emojis, profiles_id + (p.profiles & 1).to_u64()) }
+    id = images_id
+    if !images.is_empty() { id = p.image_objects(images, id, profiles_id, first) }
+    p.offsets.truncate(id)
+}
+
+fn Pdf.trailer(mut p: Pdf, info: u64) {
+    let start = p.out.len()
+    p.out.push_str("xref\n0 ")
+    p.out.push_u64(p.offsets.len())
+    p.out.push_str("\n0000000000 65535 f \n")
+    for i in 1..p.offsets.len() {
+        fixed(mut p.out, p.offsets[i])
+        p.out.push_str(" 00000 n \n")
+    }
+    p.out.push_str("trailer\n<< /Size ")
+    p.out.push_u64(p.offsets.len())
+    if info != 0 { p.out.push_str(" /Info "); ref_id(mut p.out, info) }
+    p.out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    p.out.push_u64(start)
+    p.out.push_str("\n%%EOF\n")
+}
+
+fn write_pdf(mut doc: Document, pages: Vec<Page>) -> std.bytes.Bytes {
+    let first = 5 + pages.len() * 3
+    let estimate = doc.repeated_bytes + doc.glyphs.len() + doc.runs.len() * 32 + first * 100 + 65536
+    estimate += doc.headings.titles.len() + 148 * doc.headings.marks.len()
+    // Each bundled face can use three object IDs. Reserve space for
+    // math maps, four supplementary encodings, semibold and alternate faces.
+    let bundled = 8 + 3 * MATH_BANKS + 16 + 7 + 15 + 3
+    // The bookmark vector includes the outline root when present.
+    let capacity = first + 3 * bundled + MATH_BANKS + 10 + doc.families.len() * 12 + doc.images.len() + doc.headings.marks.len()
+    // A conic or shared gradient may also need one function object.
+    capacity += doc.ramps.len()
+    if !doc.emojis.is_empty() { capacity += 3 + 3 * doc.emojis.len() }
+    if doc.metadata is .Some(_) { capacity += 2 }
+    if !doc.links.is_empty() {
+        capacity += doc.links.len() + doc.runs.len() + doc.link_gaps.len()
+        for link in doc.links {
+            capacity += link.hyphens.to_u64()
+            estimate += 135 * link.fragments.to_u64()
+        }
+    }
+    let vector_profiles: u8 = 0
+    let vector_faces: u8 = 0
+    for image in doc.images {
+        estimate += image.payload_size() + 320
+        if image.vector is .Some(vector) {
+            vector_profiles |= vector.profiles
+            vector_faces |= vector.faces
+            capacity += vector.layers.len()
+            estimate += vector.layer_bytes + vector.layers.len() * 416
+        }
+        if image.mask is .Some(mask) { estimate += mask.len() + 320; capacity += 1 }
+        if image.profile_size != 0 { estimate += image.profile_size + 128; capacity += 1 }
+    }
+    for family in doc.families {
+        if family.modern || family.han { capacity += 1 }
+        for face in family.faces { estimate += face.data.len() }
+    }
+    let p = Pdf {
+        used: vector_faces.to_u64(),
+        fonts: [FontCommand {}; 128],
+        saved_text: if doc.repeated_bytes == 0 { Vec.new() } else { Vec.filled(SAVED_TEXT, SavedText {}) },
+        out: std.bytes.Bytes.with_capacity(estimate),
+        offsets: Vec.with_capacity(capacity),
+        patterns: Vec.new(),
+        highlight_alpha: doc.highlight_alpha,
+        profiles: if doc.frames.is_empty() && doc.decorations.is_empty() { vector_profiles } else { 3 },
+    }
+    for _ in 0..capacity { p.offsets.push(0) }
+    p.out.push_bytes(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    let info: u64 = 0
+    if doc.metadata is .Some(data) {
+        info = first
+        p.metadata(data.view(), first)
+        first += 2
+    }
+    let outlines = if doc.headings.marks.is_empty() { 0u64 } else { first }
+    p.catalog(doc.paper, pages.len(), outlines, doc.page.labels, info)
+    if outlines != 0 { first += p.bookmarks(doc, pages, first) }
+    if !doc.links.is_empty() { first = p.uri_actions(mut doc.links, first) }
+    p.next = first
+    // The PDF media box has a three-point minimum in either direction.
+    // Margins and page fills still refer to the original content area.
+    let before = doc.paper
+    let fit = doc.varying_paper()
+    for i in 0..pages.len() {
+        let page = pages[i]
+        if fit { doc.use_sheet(page) }
+        if doc.paper.height < 3.0 {
+            page.width = doc.paper.width
+            page.height = doc.paper.height
+            doc.paper.height = 3.0
+        }
+        p.page(doc, page, 5 + 3 * i)
+        if !fit { doc.paper.height = before.height }
+    }
+    doc.paper = before
+    // Each pattern can require an indirect object. A tile containing
+    // a conic fill also needs a separate interpolation function.
+    let slots = p.patterns.len()
+    for ramp in doc.ramps {
+        if ramp.tile is .Some(_) && ramp.sweep is .Some(_) { slots += 1 }
+    }
+    if slots > doc.ramps.len() {
+        for _i in doc.ramps.len()..slots { p.offsets.push(0) }
+    }
+    p.fonts(p.next, doc.families, doc.images, doc.ramps, doc.emojis, doc.accent_codes, doc.spots)
+    p.trailer(info)
+    move p.out
+}
+
+fn pdf_point(mut out: std.bytes.Bytes, x: f64, y: f64, op: str) {
+    decimal(mut out, milli(x))
+    out.push_byte(' ')
+    decimal(mut out, milli(y))
+    out.push_str(op)
+}
+
+// A millipoint of rounding can move a whole border to another
+// antialiasing row. Retain the compact m/l form with exact endpoints
+// for half-point widths on integer-height pages.
+fn pdf_endpoint(mut out: std.bytes.Bytes, x: f64, y: f64, op: str) {
+    pdf_precise(mut out, x)
+    out.push_byte(' ')
+    pdf_precise(mut out, y)
+    out.push_str(op)
+}
+
+fn pdf_segment(mut out: std.bytes.Bytes, width: f64, height: f64,
+               x1: f64, y1: f64, x2: f64, y2: f64) {
+    if width * 2.0 == (width * 2.0).floor() && height == height.floor() {
+        pdf_endpoint(mut out, x1, pdf_y(height, y1), " m ")
+        pdf_endpoint(mut out, x2, pdf_y(height, y2), " l S\n")
+        return
+    }
+    out.push_str("q 1 0 0 -1 ")
+    pdf_precise(mut out, x1)
+    out.push_byte(' ')
+    pdf_precise(mut out, pdf_y(height, y1))
+    out.push_str(" cm 0 0 m ")
+    pdf_precise(mut out, x2 - x1)
+    out.push_byte(' ')
+    pdf_precise(mut out, y2 - y1)
+    out.push_str(" l S Q\n")
+}
+
+// A frame can cross a page boundary. Draw one continuous vertical
+// rule per edge on this page and each horizontal rule exactly once.
+// Painting the shared boundary of every row twice darkens antialiasing.
+fn Pdf.rules(mut p: Pdf, doc: Document, page: Page) {
+    let i = page.first
+    while i < page.end {
+        let first = i
+        let id = doc.lines[i].frame
+        i += 1
+        if id == 0 { continue }
+        while i < page.end && doc.lines[i].frame == id { i += 1 }
+        let frame = doc.frames[id - 1]
+        if !frame.edges.is_empty() { p.table_borders(doc, frame, first, i) }
+        else { p.paint_shapes(doc, frame.rectangles[..frame.early_marks(doc.lines[first])], first) }
+    }
+}
+
+fn Pdf.paint_shapes(mut p: Pdf, doc: Document, shapes: [Rectangle], first: u64) {
+    for r in shapes {
+        if r.image != 0 { p.draw_image(doc, r.on_line(doc, first)); continue }
+        if r.alpha != 255 {
+            let a = r.alpha.to_u64()
+            p.shape_alpha[a >> 6] |= 1u64 << (a & 63)
+        }
+        let pattern: u64 = 0
+        if r.gradient != 0 {
+            let ramp: view ColorRamp = doc.ramps[r.gradient.to_u64() - 1]
+            let area = ramp.area
+            let dx = (doc.paper.left + r.x).to_f32() + area.x.to_f32()
+            let dy = pdf_y(doc.paper.height, doc.lines[first].y + r.y).to_f32() - area.y.to_f32()
+            if ramp.tile is .Some(t) {
+                let tile = t.view()
+                p.profiles |= tile.profiles
+                if tile.parent {
+                    dx = 0.0f32
+                    dy = doc.paper.height.to_f32()
+                    pattern = p.repeated_tile(doc.ramps, ramp, dy.to_f64())
+                }
+                dx += tile.offset.x.to_f32()
+                dy -= tile.offset.y.to_f32()
+            } else { p.profiles |= 2 }
+            if pattern == 0 {
+                p.patterns.push(PatternPosition {
+                    id: r.gradient, x: dx.to_f64(), y: dy.to_f64(), width: area.width, height: area.height,
+                })
+                pattern = p.patterns.len()
+            }
+        }
+        r.pdf(mut p.out, doc, doc.lines[first].y, pattern)
+    }
+}
+
+fn Pdf.table_borders(mut p: Pdf, doc: Document, frame: Frame, first: u64, i: u64) {
+    let head = doc.table_header(first, i)
+    if !frame.colors.is_empty() { p.table_fills(doc, frame, head, first, i) }
+    if !frame.borders.is_empty() {
+        frame.draw_lines(mut p.out, doc, head, first, i, false, 0.0)
+        return
+    }
+    if frame.stroke == 0.0 { return }
+    if frame.color != 0 {
+        p.out.push_str("q ")
+        pdf_stroke_color(mut p.out, frame.color)
+    }
+    let half = frame.stroke / 2.0
+    let top = doc.lines[first].y - head.height
+    let bottom = doc.lines[i-1].y + doc.lines[i-1].depth + head.footer_height
+    let left = doc.paper.left
+    let right = left + frame.edges[frame.edges.len() - 1]
+    pdf_precise(mut p.out, frame.stroke)
+    p.out.push_str(" w\n")
+    for x in frame.edges {
+        pdf_segment(mut p.out, frame.stroke, doc.paper.height, left + x, top - half, left + x, bottom + half)
+    }
+    let end = head.limit(i)
+    for j in (first-head.rows)..=end {
+        let y = if j == end { bottom } else { head.row(doc, first, j).y }
+        pdf_segment(mut p.out, frame.stroke, doc.paper.height, left + frame.edges[0] - half, y, right + half, y)
+    }
+    if frame.color != 0 { p.out.push_str("Q\n") }
+}
+
+// Bundled glyph advances are expressed in thousandths of an em.
+// Even a point size such as 14.3 that is exactly representable by
+// the short PDF size syntax can put the next run between millipoints.
+@inline(always)
+fn fractional_size(size: f64) -> bool {
+    size.to_u64().to_f64() != size
+}
+
+@inline(always)
+fn variable_scale(size: f64) -> bool {
+    (milli(size).to_f64() * 0.001).to_f32() != size.to_f32()
+}
+
+// A millipoint error in the font size also scales every glyph advance
+// in a run. Keep the short form whenever it preserves Typst's f32 size.
+fn pdf_font_size(mut out: std.bytes.Bytes, size: f64) {
+    let value = size.to_f32()
+    let micros = pdf_micros(size)
+    if (micros.to_f64() * 0.000001).to_f32() == value {
+        pdf_micro(mut out, micros)
+        return
+    }
+    // Small type can require more than six decimals. It is uncommon
+    // and emitted only once per face and size in a cached sequence.
+    let n = (value.to_f64() * 1000000000.0 + 0.5).to_u64()
+    pdf_uint(mut out, n / 1000000000)
+    out.push_byte('.')
+    let digits = n % 1000000000
+    let div: u64 = 100000000
+    while div != 0 {
+        out.push_byte(48 + (digits / div).to_u8())
+        digits %= div
+        if digits == 0 { break }
+        div /= 10
+    }
+}
+
+fn Pdf.select_font(mut p: Pdf, families: Vec<Family>, face: u8, size: f64) {
+    let resource = font_resource(families, face)
+    let at = p.out.len()
+    if resource < 64 { p.used |= 1u64 << resource.to_u64() }
+    else if resource != EMOJI_FACE { p.high |= 1u64 << (resource.to_u64() - 64) }
+    p.out.push_str("/F")
+    pdf_uint(mut p.out, resource.to_u64())
+    p.out.push_byte(' ')
+    pdf_font_size(mut p.out, size)
+    p.out.push_str(" Tf\n")
+    let n = p.out.len() - at
+    if n <= 20 {
+        let id = face.to_u64()
+        p.fonts[id].size = size
+        p.fonts[id].count = n
+        for j in 0..std.num.min(n, 16) { p.fonts[id].data[j] = p.out.byte(at + j) }
+    }
+}

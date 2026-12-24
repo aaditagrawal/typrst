@@ -1,0 +1,136 @@
+namespace typrst
+
+// A positional argument can occur before or after its single optional
+// named parameter. The argument parser has rejected duplicate keys.
+fn with_option(args: Vec<Arg>, key: str, at: u64) -> view Value fails { Unsupported } {
+    if args.len() == 2 {
+        if args[0].key == "" && args[1].key == key { return args[0].val }
+        if args[1].key == "" && args[0].key == key { return args[1].val }
+    }
+    single(args, at)?
+}
+
+fn radix_text(n: i64, base: u64, at: u64) -> str fails { Unsupported } {
+    let digits: [u8] = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let buffer = [0u8; 64]
+    let i = buffer.len()
+    let rest = if n < 0 { (-(n + 1)).to_u64() + 1 } else { n.to_u64() }
+    loop {
+        i -= 1
+        buffer[i] = digits[rest % base]
+        rest /= base
+        if rest == 0 { break }
+    }
+    let out = std.bytes.Bytes.with_capacity(buffer.len() - i + 3)
+    if n < 0 { out.push_str("−") }
+    out.push_bytes(buffer[i..])
+    try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => fail Unsupported { at, reason: "invalid digit" }
+    }
+}
+
+fn parse_numeric(text: str, base: u64, real: bool, at: u64) -> Value fails { Unsupported } {
+    let s = if text.contains("−") { text.replace("−", "-") } else { text.clone() }
+    if real {
+        let b: [u8] = s
+        for ch in b {
+            if !digit(ch) && ch != '+' && ch != '-' && ch != '.' && ch != 'e' && ch != 'E' {
+                fail Unsupported { at, reason: "unsupported float string" }
+            }
+        }
+        let n = try { std.num.parse_f64_bytes(b)? } catch {
+            std.Malformed { .. } => fail Unsupported { at, reason: "invalid float" }
+        }
+        return numeric_value(n, true, at)?
+    }
+    let n = try { std.num.parse_i64_radix(s, base.to_u8())? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail Unsupported { at, reason: "invalid integer" }
+    }
+    exact_integer(n)
+}
+
+fn convert_numeric(kind: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    let real = kind == "float"
+    let val = if real { single(args, at)? } else { with_option(args, "base", at)? }
+    let base: u64 = 10
+    if args.len() == 2 {
+        let .Some(b) = lookup(args, "base") else { fail Unsupported { at, reason: "missing base" } }
+        base = b.natural(36, at)?
+        if base < 2 { fail Unsupported { at, reason: "invalid integer base" } }
+        if kind == "str" { return .Text(radix_text(val.full_integer(at)?, base, at)?) }
+        if !(val is .Text(_)) { fail Unsupported { at, reason: "base requires text" } }
+    }
+    numeric_from(kind, val, base, at)?
+}
+
+// Row projections can convert a borrowed cell without cloning its string
+// or rebuilding a one-element argument vector.
+fn numeric_from(kind: str, val: Value, base: u64, at: u64) -> Value fails { Unsupported } {
+    if kind == "decimal" { return decimal_input(val, at)? }
+    let real = kind == "float"
+    if kind == "str" {
+        if val is .Label(key) { return .Text(key.clone()) }
+        if val is .Symbol { glyph, .. } { return .Text(glyph.clone()) }
+        if val is .Version(parts) { return .Text(version_text(parts, false, at)?) }
+        if val is .Text(_) | .Number { .. } | .Float(_) | .Decimal(_) | .Wide(_) | .Special(_) {
+            return .Text(display(val, at)?)
+        }
+        if val is .Bytes(data) {
+            let text = try { data.to_str()? } catch {
+                std.Malformed { .. } => fail Unsupported { at, reason: "bytes are not UTF-8" }
+            }
+            return .Text(text)
+        }
+        fail Unsupported { at, reason: "str expects a number, text or bytes" }
+    }
+    if val is .Text(s) { return parse_numeric(s, base, real, at)? }
+    if val is .Wide(n) && !real { return .Wide(n) }
+    if val is .Special(s) && real { return .Special(s) }
+    if val is .Decimal(d) && !real { return number((d.n / decimal_base(d.scale)).to_f64(), "", at)? }
+    if val is .Bool(b) { return numeric_value(if b { 1.0 } else { 0.0 }, real, at)? }
+    if val.scalar_value() is .Some(n) { return numeric_value(if real { n } else { n.trunc() }, real, at)? }
+    if real && val is .Measure(m) && m.kind == .Ratio { return .Float(m.ratio) }
+    fail Unsupported { at, reason: "unsupported numeric conversion" }
+}
+
+// Typst shifts the two's-complement bit pattern. Its right shift is
+// arithmetic unless logical was requested, and saturates for counts >= 64.
+@overflow(wrap)
+fn shifted(n: i64, count: i64, left: bool, logical: bool) -> i64 {
+    if left { return n << count }
+    if count == 0 { return n }
+    if count >= 64 { return if n < 0 && !logical { -1i64 } else { 0i64 } }
+    let result = n >> count
+    if n < 0 && logical { return result ^ (-1i64 << (64 - count)) }
+    result
+}
+
+fn numeric_method(value: Value, name: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    if value is .Number { n, unit } && unit == "rad" && args.is_empty() {
+        if name == "rad" { return .Float(n) }
+        if name == "deg" { return numeric_value(n / DEGREE, true, at)? }
+    }
+    if name == "to-bytes" { return to_bytes(value, args, at)? }
+    if value is .Special(s) && args.is_empty() { return s.classify(name, at)? }
+    if value is .Float(f) && args.is_empty() {
+        // Float signum preserves the sign of zero.
+        if name == "signum" { return .Float(1.0f64.copysign(f)) }
+        if name == "is-nan" || name == "is-infinite" { return .Bool(false) }
+    }
+    let n = value.full_integer(at)?
+    let result = match name {
+        "signum" if args.is_empty() => if n < 0 { -1i64 } else if n > 0 { 1i64 } else { 0i64 },
+        "bit-not" if args.is_empty() => ~n,
+        "bit-and" => n & single(args, at)?.full_integer(at)?,
+        "bit-or" => n | single(args, at)?.full_integer(at)?,
+        "bit-xor" => n ^ single(args, at)?.full_integer(at)?,
+        "bit-lshift" => shifted(n, single(args, at)?.natural(63, at)?.to_i64(), true, false),
+        "bit-rshift" => {
+            let shift = with_option(args, "logical", at)?.natural(4294967295, at)?
+            let logical = if lookup(args, "logical") is .Some(flag) { flag.boolean(at)? } else { false }
+            shifted(n, shift.to_i64(), false, logical)
+        },
+        _ => fail Unsupported { at, reason: "unsupported numerical method" },
+    }
+    exact_integer(result)
+}

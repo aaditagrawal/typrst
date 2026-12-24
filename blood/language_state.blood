@@ -1,0 +1,417 @@
+namespace typrst
+
+// An update is ordinary content. Recording it when emitted keeps unused
+// values inert and lets the same content add an update more than once.
+struct StateAction {
+    level: u8
+    op: Value
+}
+
+struct UpdateLog {
+    key: str
+    counter: bool
+    actions: Vec<StateAction>
+    readings: Vec<StateReading>
+    checkpoint: Option<u64> = .None
+    previous: Vec<StateReading>
+    steps: u64 = 0
+}
+
+struct StateReading {
+    initial: Value
+    current: Value
+}
+
+fn state_handle(name: str, args: Vec<Arg>, ctx: Context, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if args.is_empty() || args.len() > 2 || !args[0].key.is_empty() ||
+       (args.len() == 2 && (!args[1].key.is_empty() || name == "counter")) {
+        fail Unsupported { at, reason: "state or counter arguments" }
+    }
+    let .Text(key) = args[0].val else { fail Unsupported { at, reason: "named state or counter" } }
+    if key.len() > 4096 { fail Unsupported { at, reason: "long state key" } }
+    if name == "counter" { return .Counter(key.clone()) }
+    let initial = if args.len() == 2 { ctx.freeze(args[1].val, at)? } else { Value.None }
+    initial.check_depth(1, at)?
+    .State { key: key.clone(), initial: std.Box.new(move initial) }
+}
+
+fn counter_values(v: Value, at: u64) -> Vec<Arg> fails { Unsupported } {
+    if v is .Tuple(parts) {
+        if parts.len() > 32 { fail Unsupported { at, reason: "counter nesting" } }
+        for part in parts {
+            if !part.key.is_empty() { fail Unsupported { at, reason: "dictionary as a counter" } }
+            let _ = part.val.natural(1000000000, at)?
+        }
+        return parts.clone()
+    }
+    let n = v.natural(1000000000, at)?
+    [Arg { key: "", val: integer(n) }]
+}
+
+fn counter_step_level(args: Vec<Arg>, at: u64) -> u64 fails { Unsupported } {
+    if args.is_empty() { return 1 }
+    if args.len() != 1 || args[0].key != "level" {
+        fail Unsupported { at, reason: "counter step arguments" }
+    }
+    let level = args[0].val.natural(32, at)?
+    if level == 0 { fail Unsupported { at, reason: "counter levels start at one" } }
+    level
+}
+
+fn state_action(receiver: Value, name: str, args: Vec<Arg>, ctx: Context, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let counter = receiver is .Counter(_)
+    let key = match receiver {
+        .State { key, .. } | .Counter(key) => key.clone(),
+        _ => fail Unsupported { at, reason: "expected a state or counter" },
+    }
+    let level: u64 = 0
+    let op: Value = .None
+    if name == "step" && counter {
+        level = counter_step_level(args, at)?
+    } else if name == "update" {
+        let arg = single(args, at)?
+        if arg is .Name(_) | .ShapePreset { .. } | .TableConstructor { .. } {
+            fail Unsupported { at, reason: "built-in state update" }
+        }
+        op = if counter && !arg.user_function() { .Tuple(counter_values(arg, at)?) }
+             else { ctx.freeze(arg, at)? }
+        op.check_depth(1, at)?
+    } else { fail Unsupported { at, reason: "state or counter needs a context" } }
+    .Update { key, counter, level: level.to_u8(), op: std.Box.new(move op) }
+}
+
+fn Document.state_scope(doc: Document, snapshot: bool, at: u64) fails { Unsupported } {
+    if doc.in_cell || doc.page.in_margin || (doc.list != 0 && !snapshot) || doc.heading != 0 ||
+       doc.linking || doc.shape_depth != doc.flow_depth || doc.stack_depth != 0 {
+        fail Unsupported { at, reason: "state outside the main text flow" }
+    }
+}
+
+fn Document.state_log(mut doc: Document, key: str, counter: bool, snapshot: bool, at: u64) -> u64 fails { Unsupported } {
+    doc.state_scope(snapshot, at)?
+    let n = doc.updates.len()
+    for i in 0..n {
+        if doc.updates[i].counter == counter && doc.updates[i].key == key { return i }
+    }
+    if n >= 128 { fail Unsupported { at, reason: "too many named states" } }
+    doc.updates.push(UpdateLog { key: key.clone(), counter, actions: Vec.new(), readings: Vec.new(), previous: Vec.new() })
+    n
+}
+
+// Typst evaluates an entire history once a key is read, even when a
+// later update follows its last visible read. Check those updates too.
+// A key that is never read must not run a user function.
+fn UpdateLog.append(mut log: UpdateLog, move action: StateAction, ctx: Context, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if log.actions.len() >= 4096 { fail Unsupported { at, reason: "too many updates" } }
+    // A contextual markup body sees the state at its start. Save each
+    // history lazily, just before its first update in that body. Nested
+    // explicit contexts still observe the new reading immediately.
+    if ctx.query.state_markup && log.checkpoint is .None {
+        log.checkpoint = .Some(log.actions.len())
+        if log.counter && !log.readings.is_empty() {
+            // A counter has one fixed seed. Do not duplicate the array
+            // representing that seed for every displayed step.
+            log.previous.push(StateReading { initial: .None, current: log.readings[0].current.clone() })
+        } else {
+            for reading in log.readings { log.previous.push(reading.clone()) }
+        }
+    }
+    for reading in mut log.readings {
+        ctx.check(at)?
+        if log.steps >= 65536 { fail Unsupported { at, reason: "state history too large" } }
+        let old = std.mem.replace(mut reading.current, Value.None)
+        reading.current = action.apply(move old, log.counter, ctx, at)?
+        log.steps += 1
+    }
+    log.actions.push(move action)
+}
+
+fn StateAction.apply(action: StateAction, move prior: Value, counter: bool, ctx: Context, at: u64)
+    -> Value needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let level = action.level.to_u64()
+    if level != 0 {
+        let .Tuple(parts) = move prior else { fail Unsupported { at, reason: "counter values" } }
+        while parts.len() < level { parts.push(Arg { key: "", val: integer(0) }) }
+        let n = parts[level-1].val.natural(999999999, at)?
+        parts[level-1].val = integer(n + 1)
+        parts.truncate(level)
+        return .Tuple(move parts)
+    }
+    if !action.op.user_function() { return action.op.clone() }
+    let args: Vec<Arg> = if counter {
+        let .Tuple(parts) = move prior else { fail Unsupported { at, reason: "counter values" } }
+        move parts
+    } else { [Arg { key: "", val: move prior }] }
+    let result = invoke(action.op, mut args, ctx, 0, at, false)?
+    if counter { return .Tuple(counter_values(result, at)?) }
+    result.check_depth(0, at)?
+    move result
+}
+
+// Distinct states with the same key share their updates, but each starts
+// from its own initial value. Reuse evaluated prefixes only when the
+// initial value is known to be identical. A different seed replays them.
+fn same_initial(a: Value, b: Value, depth: u8) -> bool {
+    if a is .None && b is .None { return true }
+    if a is .Bool(x) && b is .Bool(y) { return x == y }
+    if a is .Text(x) && b is .Text(y) { return x == y }
+    if a is .Float(x) && b is .Float(y) { return x.to_bits() == y.to_bits() }
+    if a is .Number { n: x, unit: u } && b is .Number { n: y, unit: v } {
+        return x.to_bits() == y.to_bits() && u == v
+    }
+    if a is .Color(x) && b is .Color(y) {
+        return x.space == y.space && x.x.to_bits() == y.x.to_bits() && x.y.to_bits() == y.y.to_bits() &&
+               x.z.to_bits() == y.z.to_bits() && x.key.to_bits() == y.key.to_bits() &&
+               x.alpha.to_bits() == y.alpha.to_bits()
+    }
+    if a is .EmptyDict && b is .EmptyDict { return true }
+    if depth < 4 && a is .Tuple(x) && b is .Tuple(y) && x.len() == y.len() && x.len() <= 64 {
+        for i in 0..x.len() {
+            if x[i].key != y[i].key || !same_initial(x[i].val, y[i].val, depth + 1) { return false }
+        }
+        return true
+    }
+    false
+}
+
+fn UpdateLog.prefix(mut log: UpdateLog, initial: Value, end: u64, ctx: Context, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let current = initial.clone()
+    for i in 0..end {
+        let action = log.actions[i]
+        ctx.check(at)?
+        if log.steps >= 65536 { fail Unsupported { at, reason: "state history too large" } }
+        current = action.apply(move current, log.counter, ctx, at)?
+        log.steps += 1
+    }
+    move current
+}
+
+fn UpdateLog.read(mut log: UpdateLog, initial: Value, ctx: Context, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    for reading in log.readings {
+        if log.counter || same_initial(initial, reading.initial, 0) { return reading.current.clone() }
+    }
+    if log.readings.len() >= 32 { fail Unsupported { at, reason: "too many state initializers" } }
+    let end = log.actions.len()
+    let current = log.prefix(initial, end, ctx, at)?
+    log.readings.push(StateReading { initial: initial.clone(), current: current.clone() })
+    move current
+}
+
+fn UpdateLog.observed(mut log: UpdateLog, initial: Value, ctx: Context, snapshot: bool, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if snapshot && log.checkpoint is .Some(count) {
+        for entry in log.previous {
+            if log.counter || same_initial(initial, entry.initial, 0) { return entry.current.clone() }
+        }
+        // The first read of a new seed validates the whole history,
+        // even when only a prefix is displayed.
+        let _ = log.read(initial, ctx, at)?
+        let current = log.prefix(initial, count, ctx, at)?
+        log.previous.push(StateReading { initial: initial.clone(), current: current.clone() })
+        return move current
+    }
+    log.read(initial, ctx, at)?
+}
+
+fn Document.current_value(mut doc: Document, handle: Value, name: str, args: Vec<Arg>,
+                          ctx: Context, snapshot: bool, at: u64) -> Value needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if name == "at" || name == "final" {
+        return doc.history_value(handle, name, args, at)?
+    }
+    if name == "get" && !args.is_empty() { fail Unsupported { at, reason: "get arguments" } }
+    if handle is .State { key, initial } && name == "get" {
+        let i = doc.state_log(key, false, snapshot, at)?
+        return doc.updates[i].observed(initial.view(), ctx, snapshot, at)?
+    }
+    let .Counter(key) = handle else { fail Unsupported { at, reason: "counter display" } }
+    let i = doc.state_log(key, true, snapshot, at)?
+    // A counter always starts at zero. Reuse its reading directly for
+    // display without allocating or copying a transient levels array.
+    let readings: view Vec<StateReading> = if snapshot && doc.updates[i].checkpoint is .Some(_) {
+        doc.updates[i].previous
+    } else { doc.updates[i].readings }
+    if !readings.is_empty() {
+        let current: view Value = readings[0].current
+        if name == "get" { return current.to_owned() }
+        return display_counter(current, args, at)?
+    }
+    let zero = Value.Tuple([Arg { key: "", val: integer(0) }])
+    let value = doc.updates[i].observed(zero, ctx, snapshot, at)?
+    if name == "get" { return move value }
+    display_counter(value, args, at)?
+}
+
+fn display_counter(value: Value, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    let pattern = "1.1"
+    if !args.is_empty() {
+        let v = single(args, at)?
+        if v is .Text(custom) { check_numbering(custom, at)?; pattern = custom.clone() }
+        else if !(v is .Name(id) && id == "auto") { fail Unsupported { at, reason: "counter format" } }
+    }
+    let .Tuple(parts) = value else { fail Unsupported { at, reason: "counter values" } }
+    if parts.is_empty() { fail Unsupported { at, reason: "empty counter display" } }
+    if parts.len() == 1 && pattern == "1.1" {
+        let n = parts[0].val.natural(1000000000, at)?
+        return .Text("${n}")
+    }
+    let numbers = Vec.with_capacity<u64>(parts.len())
+    for part in parts { numbers.push(part.val.natural(1000000000, at)?) }
+    .Text(format_numbering(pattern, numbers, at)?)
+}
+
+fn Cursor.page_counter_call(c: Cursor) -> bool fails { Unsupported } {
+    let p = c
+    if !p.take('(') { return false }
+    p.trivia()?
+    p.keyword("page")?
+}
+
+// Parse a read at the current location. Page/heading counters and other
+// contextual fields have their own layout-specific implementations.
+fn Cursor.state_read(mut c: Cursor, mut doc: Document, ctx: Context, snapshot: bool, at: u64)
+    -> Option<Value> needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let p = c
+    if !letter(p.peek()) && p.peek() != '_' { return .None }
+    let id = p.id()?
+    if id == "_" || reserved(id) { return .None }
+    let local = lookup(ctx.bindings, id)
+    let handle: Value = .None
+    if (id == "state" || id == "counter") && p.peek() == '(' && local is .None {
+        if id == "counter" {
+            let target = p
+            target.pos += 1
+            target.trivia()?
+            if target.keyword("heading")? || target.keyword("page")? { return .None }
+        }
+        let args = p.args(ctx, 0)?
+        if !ctx.checking { handle = state_handle(id, args, ctx, at)? }
+    } else if !ctx.checking && !(local is .Some(v) && (v is .State { .. } | .Counter(_))) {
+        return .None
+    }
+    if !p.take('.') { return .None }
+    let method = p.id()?
+    if method != "get" && method != "display" && method != "at" && method != "final" { return .None }
+    let args = p.args(ctx, 0)?
+    let result: Value = .None
+    if !ctx.checking {
+        result = if local is .Some(v) { doc.current_value(v, method, args, ctx, snapshot, at)? }
+                 else { doc.current_value(handle, method, args, ctx, snapshot, at)? }
+    }
+    let chain: u64 = 0
+    while p.has_field() { result = p.access(result, ctx, 0, at, true, mut chain)? }
+    c.pos = p.pos
+    .Some(move result)
+}
+
+// Immediate fields observe the prefix at the enclosing context. Explicit
+// #context expressions below start their own read at the current point.
+fn Cursor.markup_atom(mut c: Cursor, mut doc: Document, ctx: Context, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if ctx.query.em > 0.0 && doc.reading_state && !ctx.checking &&
+       c.state_read(mut doc, ctx, ctx.query.state_markup, at)? is .Some(value) { return move value }
+    c.atom(ctx, 0, true)?
+}
+
+fn Cursor.context_locals(c: Cursor) -> bool fails { Unsupported } {
+    let p = c
+    p.inline_trivia()?
+    if !p.take('{') { return false }
+    p.trivia()?
+    p.keyword("let")?
+}
+
+fn Cursor.state_context(mut c: Cursor, mut doc: Document, mut ctx: Context, style: Style, at: u64)
+    -> bool needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let p = c
+    p.inline_trivia()?
+    // The common immediate read needs neither a captured frame nor a
+    // second syntax pass. Keep stored code lazy until it is displayed.
+    if !ctx.checking && !doc.validating_stack && p.peek() != '{' && doc.refs.labels.is_empty() {
+        if p.state_read(mut doc, ctx, false, at)? is .Some(value) {
+            if value is .Update { .. } { fail Unsupported { at, reason: "write inside state read" } }
+            c.pos = p.pos
+            let saved = doc.reading_state
+            doc.reading_state = true
+            ctx.emit_query(mut doc, move value, style, at)?
+            doc.reading_state = saved
+            return true
+        }
+    }
+    if p.deferred_expression(ctx)? {
+        let value = p.deferred_code(ctx, 0, true, at)?
+        let label = p.following_label(doc, ctx, at)?
+        c.pos = p.pos
+        if !ctx.checking {
+            if label == 0 { ctx.emit(mut doc, move value, style, at)? }
+            else { ctx.styled_label(mut doc, move value, label, style, at)? }
+        }
+        return true
+    }
+    let block = p.take('{')
+    if block { p.trivia()? }
+    let mark = ctx.bindings.len()
+    let locals = false
+    while block && p.keyword("let")? {
+        locals = true
+        p.inline_trivia()?
+        let name = p.binding()?
+        p.inline_trivia()?
+        p.require('=')?
+        p.inline_trivia()?
+        let .Some(value) = p.state_read(mut doc, ctx, false, at)? else {
+            fail Unsupported { at, reason: "contextual initializer" }
+        }
+        p.statement_gap()?
+        if !ctx.checking && name != "_" {
+            ctx.check(at)?
+            ctx.bindings.push(Arg { key: move name, val: move value })
+        }
+    }
+    let result = if p.state_read(mut doc, ctx, false, at)? is .Some(value) { move value }
+                 else if locals { p.value_expr(ctx, 0, false)? }
+                 else { return false }
+    if block { p.close_code()? }
+    c.pos = p.pos
+    if result is .Update { .. } ||
+       (!locals && (result is .Joined(_) | .Bound { .. } | .FigureBody { .. })) {
+        fail Unsupported { at, reason: "dynamic contextual content" }
+    }
+    let saved = doc.reading_state
+    doc.reading_state = true
+    if doc.has_text() { doc.row.separate = true }
+    ctx.emit(mut doc, move result, style, at)?
+    if doc.has_text() { doc.row.separate = true }
+    doc.reading_state = saved
+    ctx.bindings.truncate(mark)
+    true
+}
+
+// A leading state update followed by a style rule belongs to the
+// displayed document. Validate any preceding declarations in isolation.
+fn Cursor.update_target(c: Cursor, bindings: Vec<Arg>, name: str) -> bool fails { Unsupported } {
+    if c.peek() != '.' { return false }
+    let .Some(v) = lookup(bindings, name) else { return false }
+    if !(v is .State { .. } | .Counter(_)) { return false }
+    let p = c
+    p.pos += 1
+    (p.keyword("update")? || p.keyword("step")?) && p.peek() == '('
+}
+
+fn Cursor.leading_update(c: Cursor, ctx: Context, at: u64) -> bool
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if c.peek() != 'l' || std.bytes.find(c.src, c.pos, c.src.len(), b".update(") == c.src.len() {
+        return false
+    }
+    let p = c
+    if !p.local_start()? { return false }
+    let check = ctx.child(true, at)?
+    p.local_bindings(mut check, at)?
+    if !letter(p.peek()) && p.peek() != '_' { return false }
+    let name = p.id()?
+    p.update_target(ctx.bindings, name)?
+}

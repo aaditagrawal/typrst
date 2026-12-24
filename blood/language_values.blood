@@ -1,0 +1,266 @@
+namespace typrst
+
+fn number(n: f64, unit: str, at: u64) -> Value fails { Unsupported } {
+    if !(n >= -1.0e12 && n <= 1.0e12) {
+        fail Unsupported { at, reason: "arithmetic exceeds native range" }
+    }
+    // Integer zero has no sign. Preserve signed zero only on real values.
+    .Number { n: if n == 0.0 && unit == "" { 0.0 } else { n }, unit: unit.clone() }
+}
+
+fn integer(n: u64) -> Value {
+    .Number { n: n.to_f64(), unit: "" }
+}
+
+fn numeric_value(n: f64, real: bool, at: u64) -> Value fails { Unsupported } {
+    if !(n >= -1.0e12 && n <= 1.0e12) {
+        fail Unsupported { at, reason: "arithmetic exceeds native range" }
+    }
+    if real { .Float(n) } else { .Number { n: if n == 0.0 { 0.0 } else { n }, unit: "" } }
+}
+
+fn Value.scalar_value(v: Value) -> Option<f64> {
+    if v is .Float(f) { return .Some(f) }
+    if v is .Number { n, unit } && unit.is_empty() { return .Some(n) }
+    .None
+}
+
+fn signed_operand(v: Value, ch: u8, at: u64) -> Value fails { Unsupported } {
+    let sign: f64 = if ch == '-' { -1.0 } else { 1.0 }
+    if v is .Number { n, unit } { return number(n * sign, unit, at)? }
+    if v is .Float(n) { return .Float(n * sign) }
+    if v is .Wide(n) {
+        if ch == '+' { return .Wide(n) }
+        if n == std.i64.MIN { fail Unsupported { at, reason: "integer overflow" } }
+        return exact_integer(-n)
+    }
+    if v is .Special(s) { return if ch == '-' { s.negated() } else { .Special(s) } }
+    if v is .Duration(s) && ch == '-' { return .Duration(-s) }
+    if v is .Decimal(d) {
+        if ch == '-' && d.n == 0 { fail Unsupported { at, reason: "signed decimal zero" } }
+        return fixed_decimal(if ch == '-' { -d.n } else { d.n }, d.scale, at)?
+    }
+    if v is .Measure(m) { return m.scale(sign, false, at)? }
+    fail Unsupported { at, reason: "expected a numeric operand" }
+}
+
+fn compare(order: std.Ordering, op: str, at: u64) -> Value fails { Unsupported } {
+    let yes = match op {
+        "==" => order == .Equal, "!=" => order != .Equal,
+        "<" => order == .Less, ">" => order == .Greater,
+        "<=" => order != .Greater, ">=" => order != .Less,
+        _ => fail Unsupported { at, reason: "unsupported operator: ${op}" },
+    }
+    .Bool(yes)
+}
+
+fn numeric_compare(a: f64, op: str, b: f64, at: u64) -> Value fails { Unsupported } {
+    let order: std.Ordering = if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    compare(order, op, at)?
+}
+
+fn repeat_text(s: str, times: Value, at: u64) -> Value fails { Unsupported } {
+    let n = times.natural(1048576, at)?
+    if n > 0 && s.len() > 1048576 / n { fail Unsupported { at, reason: "string too long" } }
+    .Text(s.repeat(n))
+}
+
+fn apply_op(left: Value, op: str, right: Value, at: u64) -> Value fails { Unsupported } {
+    if op == "+" {
+        if left is .Name(a) && right is .Name(b) { return combine_alignment(a, b, at)? }
+        if left is .Measure(m) && m.kind == .Length && right is .Color(color) {
+            return .Stroke { width: m, color }
+        }
+        if right is .Measure(m) && m.kind == .Length && left is .Color(color) {
+            return .Stroke { width: m, color }
+        }
+        if left is .Measure(m) && m.kind == .Length && right is .Gradient(g) {
+            return .RampStroke { width: m, ink: g.clone() }
+        }
+        if right is .Measure(m) && m.kind == .Length && left is .Gradient(g) {
+            return .RampStroke { width: m, ink: g.clone() }
+        }
+    }
+    if op == "in" || op == "not in" {
+        let yes = member(right, left, at)?
+        return .Bool(yes == (op == "in"))
+    }
+    // auto has its own singleton type. Resolve it before dispatching
+    // to unit and collection operations, on either side of a comparison.
+    if op == "==" || op == "!=" {
+        let a = left is .Name(x) && x == "auto"
+        let b = right is .Name(y) && y == "auto"
+        if a || b { return .Bool((a && b) == (op == "==")) }
+    }
+    if (op == "==" || op == "!=") && left is .Color(a) && right is .Color(b) {
+        if a.space != .Rgb && a.space == b.space && (a.converted || b.converted) {
+            fail Unsupported { at, reason: "unrounded Oklab comparison" }
+        }
+        return .Bool(a.same_color(b) == (op == "=="))
+    }
+    if (op == "==" || op == "!=") && left is .Name(x) && right is .Name(y) &&
+       (type_name(x) || type_name(y) || (reference_element(x) && reference_element(y)) ||
+        (alignment_name(x) && alignment_name(y)) ||
+        (direction_name(x) && direction_name(y)) || (color_function(x) && color_function(y))) {
+        return .Bool((x == y) == (op == "=="))
+    }
+    if (op == "==" || op == "!=") && left is .Regex(x) && right is .Regex(y) {
+        return .Bool((x.source == y.source) == (op == "=="))
+    }
+    if (op == "==" || op == "!=") && left is .Label(x) && right is .Label(y) {
+        return .Bool((x == y) == (op == "=="))
+    }
+    if (op == "==" || op == "!=") && left is .TextLeaf { space, .. } &&
+       right is .Bound { body, code: false, .. } && body == " " {
+        return .Bool(space == (op == "=="))
+    }
+    // Even an empty content value is distinct from a string. Compare
+    // only evaluated spans so a discarded value cannot hide an error.
+    if (op == "==" || op == "!=") &&
+       ((left is .Text(_) && right is .Bound { code: false, .. }) ||
+        (right is .Text(_) && left is .Bound { code: false, .. })) {
+        return .Bool(op == "!=")
+    }
+    if (op == "==" || op == "!=") && left is .Bound { body: a, code: false, .. } &&
+       right is .Bound { body: b, code: false, .. } && (a.is_empty() || b.is_empty()) {
+        // A leading literal word or space is itself a content element.
+        // Keep expressions for Typst, since [#none] is also empty.
+        let bytes: [u8] = if a.is_empty() { b } else { a }
+        if bytes.is_empty() || letter(bytes[0]) || digit(bytes[0]) ||
+           horizontal(bytes[0]) || newline(bytes[0]) {
+            return .Bool(bytes.is_empty() == (op == "=="))
+        }
+    }
+    if (op == "==" || op == "!=") && left is .Tuple(a) && right is .Tuple(b) &&
+       (a.is_empty() || b.is_empty()) {
+        // No element comparison is required, even for arrays of content.
+        return .Bool((a.is_empty() && b.is_empty()) == (op == "=="))
+    }
+    if left.scalar_value() is .Some(a) && right.scalar_value() is .Some(b) {
+        let real = left is .Float(_) || right is .Float(_)
+        return match op {
+            "+" => numeric_value(a + b, real, at)?,
+            "-" => numeric_value(a - b, real, at)?,
+            "*" => numeric_value(a * b, real, at)?,
+            "/" if b != 0.0 => numeric_value(a / b, true, at)?,
+            _ => numeric_compare(a, op, b, at)?,
+        }
+    }
+    if left is .Wide(_) || right is .Wide(_) { return wide_op(left, op, right, at)? }
+    if left is .Version(a) && right is .Version(b) { return compare(version_order(a, b), op, at)? }
+    if (op == "==" || op == "!=") && left is .Special(a) && right is .Special(b) {
+        return .Bool((a == b && a != .Nan) == (op == "=="))
+    }
+    if left is .Decimal(_) || right is .Decimal(_) {
+        return decimal_op(as_decimal(left, at)?, op, as_decimal(right, at)?, at)?
+    }
+    if left is .Measure(a) {
+        if right is .Measure(b) { return measure_op(a, op, b, at)? }
+        if (op == "*" || op == "/") && right.scalar_value() is .Some(n) {
+            return a.scale(n, op == "/", at)?
+        }
+        if op == "*" && a.kind == .Ratio && right is .Number { n, unit } && (unit == "fr" || unit == "rad") {
+            return number(n * a.ratio, unit, at)?
+        }
+    }
+    if op == "*" && right is .Measure(b) {
+        if left.scalar_value() is .Some(n) { return b.scale(n, false, at)? }
+        if b.kind == .Ratio && left is .Number { n, unit } && (unit == "fr" || unit == "rad") {
+            return number(n * b.ratio, unit, at)?
+        }
+    }
+    if left is .Number { n: a, unit: u } && right.scalar_value() is .Some(b) {
+        if op == "*" { return number(a * b, u, at)? }
+        if op == "/" && b != 0.0 { return number(a / b, u, at)? }
+    }
+    if op == "*" && left.scalar_value() is .Some(a) && right is .Number { n: b, unit: v } {
+        return number(a * b, v, at)?
+    }
+    if left is .Number { n: a, unit: u } && right is .Number { n: b, unit: v } && u == v {
+        if op == "+" { return number(a + b, u, at)? }
+        if op == "-" { return number(a - b, u, at)? }
+        if op == "/" && b != 0.0 { return numeric_value(a / b, true, at)? }
+        return numeric_compare(a, op, b, at)?
+    }
+    if left is .Text(a) && right is .Text(b) {
+        if op == "+" {
+            if a.len() + b.len() > 1048576 { fail Unsupported { at, reason: "string too long" } }
+            return .Text("${a}${b}")
+        }
+        return compare(std.bytes.cmp(a, b), op, at)?
+    }
+    if (left is .Symbol { .. } || right is .Symbol { .. }) &&
+       string_part(left) && string_part(right) {
+        return symbol_op(left, op, right, at)?
+    }
+    if op == "*" {
+        if right is .Duration(s) { return scale_duration(s, op, left, at)? }
+        if left is .Text(s) { return repeat_text(s, right, at)? }
+        if right is .Text(s) { return repeat_text(s, left, at)? }
+        if left is .Tuple(_) | .Range(_) { return repeat_array(left, right, at)? }
+        if right is .Tuple(_) | .Range(_) { return repeat_array(right, left, at)? }
+    }
+    if left is .Bool(a) && right is .Bool(b) {
+        if op == "and" { return .Bool(a && b) }
+        if op == "or" { return .Bool(a || b) }
+        if op == "==" { return .Bool(a == b) }
+        if op == "!=" { return .Bool(a != b) }
+    }
+    if (left is .None || right is .None) && (op == "==" || op == "!=") {
+        return .Bool((left is .None && right is .None) == (op == "=="))
+    }
+    if left is .Datetime(_) | .Duration(_) { return calendar_op(left, op, right, at)? }
+    fail Unsupported { at, reason: "unsupported operands for ${op}" }
+}
+
+// Typst displays floats without an exponent. Expand the shortest decimal
+// emitted by Blood when it uses scientific notation for small values.
+fn numeric_text(value: f64, at: u64) -> str fails { Unsupported } {
+    let n = value.abs()
+    let sign = if value < 0.0 { "−" } else { "" }
+    if n.to_i64().to_f64() == n { return "${sign}${n.to_i64()}" }
+    let digits = "${n}"
+    let i = digits.find("e") ?? digits.len()
+    if i != digits.len() {
+        let exponent = std.num.parse_i64(digits[i+1..]) ?? 0
+        if exponent >= 0 || exponent < -324 { fail Unsupported { at, reason: "scientific notation" } }
+        let zeros = "0".repeat((-exponent - 1).to_u64())
+        let decimal = digits[0..i].clone().replace(".", "")
+        return "${sign}0.${zeros}${decimal}"
+    }
+    "${sign}${digits}"
+}
+
+fn display(v: Value, at: u64) -> str fails { Unsupported } {
+    match v {
+        .Text(text) | .Symbol { glyph: text, .. } => text.clone(),
+        .None => "",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Name(s) if s == "auto" => "auto",
+        .Number { n, unit } if unit == "" => numeric_text(n, at)?,
+        .Float(n) => numeric_text(n, at)?,
+        .Wide(n) => radix_text(n, 10, at)?,
+        .Version(parts) => version_text(parts, false, at)?,
+        .Special(s) => match s { .Nan => "NaN", .Positive => "∞", .Negative => "−∞" },
+        .Decimal(d) => d.text(false),
+        _ => fail Unsupported { at, reason: "value needs Typst formatting" },
+    }
+}
+
+fn rgb_hex(hex: str, at: u64) -> u32 fails { Unsupported } {
+    let rgb: u32 = 0
+    let start: u64 = if hex.starts_with("#") { 1 } else { 0 }
+    let n = hex.len() - start
+    if n != 3 && n != 6 { fail Unsupported { at, reason: "expected three or six RGB digits" } }
+    let bytes: [u8] = hex
+    for i in start..hex.len() {
+        let ch = bytes[i]
+        let lower = ch | 32
+        let v = if digit(ch) { ch - 48 }
+                else if lower >= 'a' && lower <= 'f' { lower - 87 }
+                else { fail Unsupported { at, reason: "invalid RGB digit" } }
+        if n == 3 { rgb = rgb * 256 + 17 * v.to_u32() }
+        else { rgb = rgb * 16 + v.to_u32() }
+    }
+    rgb
+}

@@ -1,0 +1,307 @@
+namespace typrst
+
+// A page rule starts a new run of pages. Store only the previous runs
+// so a document with one layout needs no extra allocations. The line,
+// run and glyph arrays remain contiguous across section boundaries.
+struct Section {
+    first: u64
+    end: u64
+    paper: Paper
+    style: PageSettings
+    extra: f64
+    trailing: bool = false
+    parity: u8 = 0
+    limit: u64 = 0
+    logical: u64 = 0
+    header_number: u64 = 0
+    reset: PageReset = .Inherit
+    header_reset: PageReset = .Inherit
+    gap_limit: u64 = 0
+    step: f64 = 0.0
+    columns: u64 = 1
+}
+
+// A hard break stages a possible blank page. Leaving a page constructor
+// preserves that blank's style until content or a new page rule arrives.
+enum BlankPage { Staged, Weak, Inherited }
+
+fn Document.section_first(doc: Document) -> u64 {
+    if doc.sections.is_empty() { 0 } else { doc.sections[doc.sections.len()-1].end }
+}
+
+// A strong spacer at a section boundary belongs to the new page.
+// A weak break or changed paper need not have emitted a break line.
+fn Document.page_start(doc: Document, i: u64) -> bool {
+    i == 0 || i == doc.section_first() || doc.lines[i-1].page_break
+}
+
+// A trailing fraction still occupies a page, even when that page has
+// no glyphs. Do not let a following set rule discard it as empty.
+fn Document.trailing_fraction(doc: Document) -> bool {
+    let n = doc.page_gaps.len()
+    if n == 0 || doc.page_gaps[n-1].line != doc.lines.len() { return false }
+    doc.sections.is_empty() || doc.sections[doc.sections.len()-1].gap_limit < n
+}
+
+fn Document.section_empty(doc: Document) -> bool {
+    !doc.has_text() && doc.lines.len() == doc.section_first() && doc.extra == 0.0 && !doc.trailing_fraction()
+}
+
+fn PageSettings.uses_em(s: PageSettings) -> bool {
+    s.width.em != 0.0 || s.height.em != 0.0 || s.gutter.em != 0.0 ||
+    s.margins.uses_em() || (s.bleed is .Some(b) && b.view().uses_em())
+}
+
+fn PageInsets.uses_em(s: PageInsets) -> bool {
+    (s.left is .Some(m) && m.em != 0.0) || (s.right is .Some(m) && m.em != 0.0) ||
+    (s.top is .Some(m) && m.em != 0.0) || (s.bottom is .Some(m) && m.em != 0.0)
+}
+
+// When the common text style changes at a manual break, a new page
+// can have different em-based dimensions, header and footer metrics.
+fn Document.manual_break(mut doc: Document, args: Vec<Arg>, style: Style, depth: u64, at: u64)
+    fails { Unsupported } {
+    if doc.in_cell || doc.heading != 0 || doc.list != 0 || doc.linking {
+        fail Unsupported { at, reason: "page break inside a container" }
+    }
+    let weak = false
+    let parity: u8 = 0
+    for arg in args {
+        if arg.key == "weak" { weak = arg.val.boolean(at)? }
+        else if arg.key == "to" && arg.val is .Text(name) && (name == "odd" || name == "even") {
+            parity = if name == "odd" { 1 } else { 2 }
+        } else if arg.key != "to" || !(arg.val is .None) {
+            fail Unsupported { at, reason: "page break options" }
+        }
+    }
+    if doc.next_number != 0 && (parity != 0 || !doc.after_page_block()) {
+        fail Unsupported { at, reason: "content after page-end counter" }
+    }
+    if weak { doc.page_boundary(at)? }
+    else { doc.pagebreak() }
+    if doc.next_number != 0 {
+        doc.page_boundary(at)?
+        doc.pending_number = .Set(doc.next_number.to_u64())
+        doc.pending_header = doc.pending_number
+        doc.next_number = 0
+    }
+    let s = doc.page.text
+    if parity == 0 && !(doc.page.has_margins() &&
+         (!same_style(s, style) || s.lang != style.lang || doc.page.margin_align != doc.cfg.align)) &&
+       !(s.size != style.size && doc.page.uses_em()) { return }
+    if depth != doc.page.scope {
+        fail Unsupported { at, reason: "scoped text across a page break" }
+    }
+    doc.close_section(false)
+    doc.page.text = style
+    doc.page.margin_align = doc.cfg.align
+    doc.page.changed = false
+    doc.paper = doc.page.resolve(at)?
+    if parity != 0 {
+        // The result depends on the physical page count, including all
+        // column groups and blank pages already placed. Delay the choice.
+        let n = doc.lines.len()
+        doc.sections.push(Section {
+            first: n, end: n, paper: doc.paper, style: doc.page.clone(), extra: 0.0,
+            trailing: true, parity, step: doc.page.step, columns: doc.page.columns,
+            gap_limit: doc.page_gaps.len(),
+        })
+    }
+}
+
+fn Document.after_break(doc: Document) -> bool {
+    let n = doc.lines.len()
+    n > doc.section_first() && doc.lines[n-1].page_break && !doc.has_text() && doc.extra == 0.0 && !doc.trailing_fraction() &&
+    (doc.column_tags.len() < n || doc.column_tags[n-1] == 0)
+}
+
+fn Document.keep_blank(mut doc: Document) {
+    if doc.blank is .Inherited { doc.sections[doc.sections.len()-1].trailing = true }
+    doc.blank = .Staged
+}
+
+fn Document.close_section(mut doc: Document, final_page: bool) {
+    doc.finish()
+    let first = doc.section_first()
+    let end = doc.lines.len()
+    let empty = first == end && doc.extra == 0.0 && !doc.trailing_fraction() && !doc.flush_page
+    if empty && (!final_page || !(doc.blank is .Staged)) {
+        if final_page { doc.keep_blank() }
+        return
+    }
+    // A staged blank with its own style is superseded by real content.
+    if doc.blank is .Inherited { doc.discard_blank() }
+    let hard = end > first && doc.lines[end-1].page_break && doc.extra == 0.0 && !doc.trailing_fraction()
+    doc.sections.push(Section {
+        first, end, extra: doc.extra, paper: doc.paper,
+        style: doc.page.clone(), step: doc.page.step, columns: doc.page.columns,
+        trailing: !hard || final_page, reset: doc.pending_number, gap_limit: doc.page_gaps.len(),
+        header_reset: doc.pending_header,
+    })
+    doc.pending_number = .Inherit
+    doc.pending_header = .Inherit
+    doc.blank = if hard { .Staged } else { .Weak }
+    doc.flush_page = false
+    doc.pending_list = PendingList {}
+    doc.after = -1.0
+    doc.before = -1.0
+    doc.previous_gap = 0.0
+    doc.extra = 0.0
+}
+
+fn Document.discard_blank(mut doc: Document) {
+    let k = doc.sections.len() - 1
+    if doc.sections[k].first == doc.sections[k].end && !doc.sections[k].trailing {
+        doc.sections.truncate(k)
+    }
+    doc.blank = .Staged
+}
+
+fn Document.page_boundary(mut doc: Document, at: u64) fails { Unsupported } {
+    if doc.list != 0 || doc.heading != 0 || doc.in_cell || doc.linking || doc.page.in_margin {
+        fail Unsupported { at, reason: "page boundary inside a container" }
+    }
+    doc.close_section(false)
+    if doc.blank is .Inherited { doc.discard_blank() }
+}
+
+fn Document.page_call(mut doc: Document, mut ctx: Context, mut args: Vec<Arg>, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    // An unnamed string can be a paper stock. Require an unambiguous
+    // positional body so a missing argument cannot silently become text.
+    let i = args.len()
+    while i > 0 && args[i-1].key != "" { i -= 1 }
+    if i == 0 || !(args[i-1].val is .Content(_) | .Bound { .. } | .Joined(_) | .None | .FigureBody { .. }) {
+        fail Unsupported { at, reason: "expected page body" }
+    }
+    let body = try { args.remove(i-1)? } catch {
+        std.NotFound { .. } => fail Unsupported { at, reason: "missing page body" }
+    }
+    doc.page_boundary(at)?
+    let saved = doc.page.clone()
+    let paper = doc.paper
+    doc.set_page(ctx, args, at)?
+    // Typst puts an invisible flush before the body to keep even an
+    // empty page and prevent child styles from affecting its margins.
+    doc.flush_page = true
+    doc.page.scope = ctx.depth + 1
+    doc.blank = .Staged
+    ctx.emit(mut doc, move body.val, style, at)?
+    if !doc.flush_page && doc.section_empty() && doc.blank is .Staged {
+        // A style change just after the final hard break can give the
+        // pending blank a different geometry from the preceding page.
+        doc.close_section(true)
+        doc.sections[doc.sections.len()-1].trailing = false
+        doc.blank = .Inherited
+    } else {
+        doc.close_section(false)
+        if doc.blank is .Staged { doc.blank = .Inherited }
+    }
+    doc.page = move saved
+    doc.paper = paper
+}
+
+fn Document.varying_paper(doc: Document) -> bool {
+    !doc.sections.is_empty() || doc.page.auto_width || doc.page.auto_height
+}
+
+// Position destinations relative to the target page, which can have
+// different margins and a different column grid from the link's page.
+// Typst computes introspection, bookmarks and link destinations relative
+// to the trim box. Annotation hit areas use physical sheet coordinates.
+fn Document.sheet_bleed(doc: Document, page: Page) -> Insets {
+    if doc.sections.is_empty() { doc.paper.bleed } else { doc.sections[page.section].paper.bleed }
+}
+
+fn Document.destination_left(doc: Document, page: Page, line: u64) -> f64 {
+    let x = if doc.lines[line].padded_heading { doc.runs[doc.lines[line].first].x } else { 0.0 }
+    if doc.sections.is_empty() { return x + doc.column_left(line) }
+    let s = doc.sections[page.section]
+    x + s.paper.left + (if line < doc.column_tags.len() { doc.column_tags[line].to_f64() * s.step } else { 0.0 })
+}
+
+fn Document.section_pages(mut doc: Document, path: str) -> Vec<Page>
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    doc.close_section(true)
+    let pages = Vec.new<Page>()
+    let numbered = false
+    let logical: u64 = 1
+    let work = MarginWork.new()
+    if !doc.natural_lists.is_empty() { doc.fit_lists() }
+    for k in 0..doc.sections.len() {
+        let start = pages.len()
+        let parity = doc.sections[k].parity
+        if parity != 0 && start % 2 != parity.to_u64() % 2 {
+            doc.sections[k].limit = start
+            continue
+        }
+        let first = doc.sections[k].first
+        let end = doc.sections[k].end
+        doc.paper = doc.sections[k].paper
+        doc.page = std.mem.replace(mut doc.sections[k].style, PageSettings {})
+        let gaps = if k == 0 { 0 } else { doc.sections[k-1].gap_limit }
+        let limit = doc.sections[k].gap_limit
+        if doc.vertical_flow { doc.trim_gaps(gaps, limit, end)? }
+        doc.paginate_range(mut pages, first, end, doc.sections[k].trailing)
+        if doc.vertical_flow { doc.space_pages(pages, start, end, doc.sections[k].extra, gaps, limit)? }
+        if start == pages.len() {
+            fail Unsupported { at: doc.page.at, reason: "unresolved page boundary" }
+        }
+        if doc.page.auto_width || doc.page.auto_height {
+            doc.fit_pages(mut pages, start, end, doc.sections[k].extra)?
+        } else {
+            if doc.page.columns > 1 || !doc.column_tags.is_empty() { doc.group_columns(mut pages, start, end)? }
+            doc.sections[k].paper = doc.paper
+            for j in start..pages.len() {
+                pages[j].width = doc.paper.width
+                pages[j].height = doc.paper.height
+            }
+        }
+        for j in start..pages.len() { pages[j].section = k }
+        doc.check_first_page(pages[start])?
+        if !doc.page.pattern.is_empty() { numbered = true }
+        let reset = doc.sections[k].reset
+        let before = doc.sections[k].header_reset
+        if reset is .Update(_) && work.ctx.path.file.is_empty() {
+            work.ctx.path.file = path.clone()
+            work.ctx.inputs = doc.inputs.clone()
+            work.ctx.outputs = doc.outputs
+        }
+        let n = reset.resolve(logical, doc.page_contents, work.ctx, doc.page.at)?
+        doc.sections[k].header_number = if before == reset { n }
+            else { before.resolve(logical, doc.page_contents, work.ctx, doc.page.at)? }
+        logical = n
+        doc.sections[k].logical = logical
+        logical += pages.len() - start
+        doc.sections[k].limit = pages.len()
+        doc.sections[k].style = std.mem.replace(mut doc.page, PageSettings {})
+    }
+    if !doc.marker_positions.is_empty() { doc.align_markers(pages)? }
+    if doc.refs.outline || !doc.refs.targets.is_empty() { doc.page_destinations(pages)? }
+    // The total displayed in a footer is the final value of the page
+    // counter. The PDF number tree is indexed by physical pages.
+    let total = logical - 1
+    let start: u64 = 0
+    let labels = std.bytes.Bytes.new()
+    if numbered { labels.push_str("/PageLabels << /Nums [") }
+    for k in 0..doc.sections.len() {
+        let end = doc.sections[k].limit
+        if start == end { continue }
+        doc.page = std.mem.replace(mut doc.sections[k].style, PageSettings {})
+        if doc.page.has_margins() {
+            doc.use_sheet(pages[start])
+            doc.add_margins(mut pages, mut work, path, start, end, doc.sections[k].logical,
+                            doc.sections[k].header_number, total)?
+        }
+        if numbered {
+            doc.page.label_range(mut labels, mut work.label, start, end, doc.sections[k].logical, doc.page.at)?
+        }
+        start = end
+    }
+    if numbered {
+        labels.push_str("] >> ")
+        doc.page.labels = .Some(move labels)
+    }
+    doc.use_sheet(pages[0])
+    move pages
+}

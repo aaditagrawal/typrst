@@ -1,0 +1,174 @@
+namespace typrst
+
+@derive(Copy, Eq)
+enum QueryBody { Markup, Field, Code }
+
+fn StyleQuery.paragraph(mut q: StyleQuery, s: Settings) {
+    q.leading = if s.leading < 0.0 { 0.0 } else { s.leading }
+    q.leading_em = if s.leading < 0.0 { 0.65 } else { s.leading_em }
+}
+
+// Direct page and heading counters have their own layout-dependent paths.
+// Select this evaluator for a named state, counter or a measurement.
+fn Cursor.deferred_expression(c: Cursor, ctx: Context) -> bool fails { Unsupported } {
+    let p = c
+    if p.take('{') {
+        p.trivia()?
+        if p.peek() == 'i' && p.keyword("import")? { return true }
+        if p.keyword("let")? {
+            p.inline_trivia()?
+            if p.peek() == '(' { return true }
+            let _ = p.binding()?
+            p.inline_trivia()?
+            if !p.take('=') { return true }
+            p.inline_trivia()?
+            // A newly constructed handle has its own immediate read
+            // grammar. Other initializers can be ordinary expressions.
+            let head = p
+            return !((head.keyword("state")? || head.keyword("counter")?) && head.peek() == '(')
+        }
+    }
+    if !letter(p.peek()) && p.peek() != '_' { return false }
+    let id = p.id()?
+    if id == "measure" && p.peek() == '(' { return ctx.checking || lookup(ctx.bindings, id) is .None }
+    if !p.take('.') || id == "_" || reserved(id) { return false }
+    if ctx.checking { return true }
+    lookup(ctx.bindings, id) is .Some(v) && (v is .State { .. } | .Counter(_))
+}
+
+// Parsing an unused contextual value still checks its syntax. Resolve its
+// captures at definition, its style and state only at the place of display.
+fn Cursor.deferred_code(mut c: Cursor, ctx: Context, depth: u64, markup: bool, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if depth > 40 { fail Unsupported { at, reason: "context nesting limit" } }
+    let start = c.pos
+    let check = ctx.child(true, at)?
+    let before = c.frame
+    if c.peek() == '{' { c.frame = .Check }
+    let _ = c.atom(check, depth + 1, markup)?
+    c.frame = before
+    if ctx.checking { return .None }
+    let body = c.string_from(start)?
+    let bindings = ctx.capture(body, at)?
+    .Contextual { body: move body, kind: .Code, bindings: move bindings, path: ctx.path.clone() }
+}
+
+// Functions called by a contextual expression have their own captures.
+// Apply the placement's snapshot to a directly called getter as well as
+// a direct read. The caller's closure and the stored query stay untouched.
+fn Document.bind_readings(mut doc: Document, mut bindings: Vec<Arg>, body: str, ctx: Context, nested: bool,
+                          at: u64) needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    for item in mut bindings {
+        if !nested && item.val is .Function { body: code, .. } &&
+           (code.contains(".get(") || code.contains(".display(")) && body.contains("${item.key}(") {
+            let value = std.mem.replace(mut item.val, Value.None)
+            let .Function { params, body: src, captures, origin } = move value else {
+                fail Unsupported { at, reason: "contextual getter" }
+            }
+            doc.bind_readings(mut captures, src, ctx, true, at)?
+            item.val = .Function { params: move params, body: move src, captures: move captures, origin: move origin }
+            continue
+        }
+        let counter = item.val is .Counter(_)
+        if !counter && !(item.val is .State { .. }) { continue }
+        if !body.contains("${item.key}.get(") && !(counter && body.contains("${item.key}.display(")) {
+            continue
+        }
+        let value = doc.current_value(item.val, "get", Vec.new<Arg>(), ctx, false, at)?
+        value.check_depth(1, at)?
+        item.val = .Reading { counter, value: std.Box.new(move value) }
+    }
+}
+
+// A read in a nested loop or callback observes the same history prefix as
+// its enclosing query. Bind those results once per placement, never to the
+// original variable. Writes in a read expression delegate.
+fn Context.evaluate_query(mut ctx: Context, mut doc: Document, body: str, move bindings: Vec<Arg>,
+                          move path: SourcePath, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    ctx.check(at)?
+    if doc.page.in_margin || doc.in_cell || doc.heading != 0 || doc.linking || doc.list != 0 {
+        fail Unsupported { at, reason: "contextual code outside text flow" }
+    }
+    // Declarations can index a heading query before the first heading.
+    // The contextual body was parsed when it was captured. Discover its
+    // target headings before evaluating the declarations on replay.
+    let heading_query = body.contains("query(")
+    if heading_query && !doc.refs.replay {
+        let _ = doc.body_heading_index(at)?
+        doc.refs.forward = true
+        return
+    }
+    doc.bind_readings(mut bindings, body, ctx, false, at)?
+    let saved = std.mem.replace(mut ctx.bindings, move bindings)
+    let source = std.mem.replace(mut ctx.path, move path)
+    let query = ctx.query
+    ctx.query = StyleQuery { lang: style.lang, em: style.size }
+    ctx.query.paragraph(doc.cfg)
+    ctx.query.allow_measure(doc.cfg, style)
+    ctx.depth += 1
+    let p = Cursor { src: body }
+    if p.peek() == '{' { p.frame = .Stored(0) }
+    let index = std.mem.replace(mut ctx.margin, .None)
+    if heading_query {
+        ctx.margin = .Some(std.Box.new(doc.body_heading_index(at)?))
+        ctx.query.heading_query = true
+    }
+    let value = p.atom(ctx, 0, false)?
+    ctx.margin = move index
+    ctx.query.heading_query = false
+    if p.pos != body.len() { fail Unsupported { at, reason: "contextual expression suffix" } }
+    let reading = doc.reading_state
+    let places = doc.refs.next_place
+    if !(value is .Update { .. }) { doc.reading_state = true }
+    // The evaluation frame adds a lexical level but no layout scope.
+    // Forward a whole-document show rule to its contextual result so a
+    // leading set text also supplies the page's marginal typography.
+    let depth = ctx.margin_style
+    if (ctx.whole_block() || depth.to_u64() == ctx.depth) && value is .Bound { .. } && doc.section_empty() {
+        ctx.margin_style = (ctx.depth + 1).to_u8()
+    }
+    ctx.emit_query(mut doc, move value, style, at)?
+    ctx.margin_style = depth
+    doc.reading_state = reading
+    if doc.refs.next_place != places { fail Unsupported { at, reason: "location in deferred code" } }
+    ctx.depth -= 1
+    ctx.query = query
+    ctx.path = move source
+    ctx.bindings = move saved
+}
+
+// A single displayed value can supply the document's shared text
+// settings as well. Check the suffix for trivia and declarations. A
+// sibling expression makes the styling local to the value instead.
+fn Cursor.terminal_page_style(c: Cursor, doc: Document, ctx: Context, at: u64)
+    -> bool needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if ctx.depth != 0 || ctx.checking || !(ctx.show_scope is .Off) || !doc.page.active ||
+       !(doc.page.has_margins() || doc.page.uses_em()) || !doc.section_empty() {
+        return false
+    }
+    let p = c
+    let _ = p.take(';')
+    p.trivia()?
+    if p.pos == p.src.len() { return true }
+    if p.peek() != '#' { return false }
+    let check = ctx.child(true, at)?
+    while p.take('#') {
+        if p.keyword("let")? { p.let_rule(mut check, 0, at)? }
+        else if p.keyword("none")? { let _ = p.take(';') }
+        else { return false }
+        p.trivia()?
+        if p.pos == p.src.len() { return true }
+    }
+    false
+}
+
+fn Cursor.emit_document_value(c: Cursor, mut doc: Document, mut ctx: Context, move value: Value,
+                              style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if value is .Contextual { .. } | .Bound { .. } | .Content(_) && c.terminal_page_style(doc, ctx, at)? {
+        ctx.margin_style = 1
+        ctx.emit(mut doc, move value, style, at)?
+        ctx.margin_style = 0
+    } else { ctx.emit(mut doc, move value, style, at)? }
+}

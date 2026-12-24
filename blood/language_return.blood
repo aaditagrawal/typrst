@@ -1,0 +1,184 @@
+namespace typrst
+
+// A conditional or loop can exit its enclosing function. Use the
+// cursor's transient frame to propagate that decision across branches.
+// Nested calls keep independent cursors and consume their own returns.
+fn Cursor.statement(mut c: Cursor, ctx: Context, depth: u64, returns: bool) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if returns && (c.peek() == 'i' || c.peek() == 'f') {
+        let probe = c
+        if probe.keyword("if")? || probe.keyword("for")? { c.frame = .Branch }
+    }
+    c.value_expr(ctx, depth, false)?
+}
+
+// Further operands after a return could observe a partially evaluated
+// expression. Only finish an entire standalone control statement.
+fn Cursor.returned(mut c: Cursor, at: u64) fails { Unsupported } {
+    let end = c
+    end.inline_trivia()?
+    if end.peek() != ';' && end.peek() != '}' && !newline(end.peek()) {
+        fail Unsupported { at, reason: "operator after a returning branch" }
+    }
+    c.frame = .Returned
+}
+
+fn Cursor.tail_return(mut c: Cursor, ctx: Context, depth: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    c.inline_trivia()?
+    let result = if newline(c.peek()) || c.peek() == ';' || c.peek() == '}' { Value.None }
+                 else { c.value_expr(ctx, depth + 1, false)? }
+    c.close_code()?
+    if !ctx.checking { c.frame = .Returned }
+    move result
+}
+
+// The whole function was syntax checked on declaration. A unique final
+// brace bounds a simple unchosen suffix. Otherwise use the same grammar
+// to find this block's end without executing any of the remaining code.
+fn Cursor.return_suffix(mut c: Cursor, ctx: Context, depth: u64, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let end = c.src.len()
+    if at == 0 && c.src[end - 1] == '}' && c.src.find_byte(c.pos, end, '}') == end - 1 {
+        c.pos = end
+        return
+    }
+    let check = ctx.child(true, at)?
+    let saved = c.frame
+    c.frame = .None
+    let _ = c.block_contents(check, depth + 1, c.pos, 0, true)?
+    c.frame = saved
+}
+
+// Direct expression returns and deferred page contexts can also use
+// a return guard. Page callbacks store an expression for later replay.
+fn Cursor.return_expression(mut c: Cursor, check: Context, depth: u64) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    c.inline_trivia()?
+    if c.peek() == '}' || c.peek() == ';' || c.peek() == ')' || c.peek() == ',' ||
+       newline(c.peek()) || c.pos == c.src.len() {
+        return "none"
+    }
+    let start = c.pos
+    let _ = c.value_expr(check, depth + 1, false)?
+    c.string_from(start)?
+}
+
+fn Cursor.close_code(mut c: Cursor) fails { Unsupported } {
+    c.trivia()?
+    if c.take(';') { c.trivia()? }
+    c.require('}')?
+}
+
+// A single returned expression can be stored directly in the closure.
+// The many calls of a map or filter need no statement parser in this case.
+fn Cursor.simple_return(mut c: Cursor, check: Context, depth: u64) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let p = c
+    let wrapped = p.take('{')
+    if wrapped { p.multiline_fields = true; p.trivia()? }
+    if p.peek() != 'r' || !p.keyword("return")? { return .None }
+    let result = p.return_expression(check, depth)?
+    if wrapped { p.close_code()? }
+    c.pos = p.pos
+    .Some(result)
+}
+
+fn Cursor.function_return(mut c: Cursor, mut check: Context, depth: u64, at: u64)
+    -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let p = c
+    // A failed probe can restart the ordinary parser. Bound speculative
+    // recursion even when many nested closures contain the word in a string.
+    if !p.take('{') || check.depth > 10 { return .None }
+    // A cheap rejection keeps ordinary function blocks on the main path.
+    // Quoted or commented words cannot trigger a transformation below.
+    let end = std.bytes.find(p.src, p.pos, std.num.min(p.src.len(), p.pos + 65536), b"}")
+    if std.bytes.find(p.src, p.pos, end, b"return") >= end { return .None }
+    p.multiline_fields = true
+    p.trivia()?
+    let prefix = p.return_prefix(mut check, depth, at)?
+    let result = ""
+    if p.keyword("return")? {
+        result = p.return_expression(check, depth)?
+    } else if p.keyword("if")? {
+        let .Some(guard) = p.return_guard(check, depth)? else { return .None }
+        result = move guard
+    } else { return .None }
+    p.close_code()?
+    c.pos = p.pos
+    if !prefix.is_empty() { result = "{ ${prefix} ${result} }" }
+    .Some(result)
+}
+
+// Do not consume a following conditional as an assignment block just
+// because it writes to a local before returning.
+fn Cursor.return_prefix(mut p: Cursor, mut check: Context, depth: u64, at: u64) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let start = p.pos
+    if p.local_start()? { p.local_bindings_from(mut check, 0, at)? }
+    while p.assignment(mut check, 0, depth + 1)? {
+        if p.local_start()? { p.local_bindings_from(mut check, 0, at)? }
+    }
+    p.string_from(start)?
+}
+
+// Copy branch-local declarations into the expression that replaces its
+// return. Parsing in a fresh check frame preserves lexical shadowing and
+// leaves the generated branch lazy.
+fn Cursor.guard_locals(mut p: Cursor, check: Context, depth: u64) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if !p.local_start()? && !p.assignment_head()? { return "" }
+    let start = p.pos
+    let local = check.child(true, start)?
+    p.return_prefix(mut local, depth, start)?
+}
+
+// Translate successive "if test { return value }" statements into
+// nested expressions. The condition and the chosen arm still run once.
+fn Cursor.return_guard(mut p: Cursor, check: Context, depth: u64) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if depth > 20 { fail Unsupported { at: p.pos, reason: "too many return guards" } }
+    check.check(p.pos)?
+    p.inline_trivia()?
+    let start = p.pos
+    let _ = p.expr(check, depth + 1)?
+    let condition = p.string_from(start)?
+    p.block_start()?
+    if !p.take('{') { return .None }
+    p.trivia()?
+    let locals = p.guard_locals(check, depth)?
+    if !p.keyword("return")? { return .None }
+    let yes = p.return_expression(check, depth)?
+    p.close_code()?
+    let after = p.pos
+    p.trivia()?
+    let nested = p.keyword("else")?
+    if nested { p.block_start()? }
+    else { p.pos = after; p.statement_gap()? }
+    let no = ""
+    let wrapped = nested && p.take('{')
+    if wrapped { p.trivia()? }
+    let probe = p
+    let prefix = if nested && !wrapped { "" } else { probe.guard_locals(check, depth)? }
+    let branch = probe
+    if branch.keyword("if")? && branch.return_guard(check, depth + 1)? is .Some(next) {
+        p.pos = branch.pos
+        no = if prefix.is_empty() { move next } else { "${prefix}${next}" }
+    } else if nested && !wrapped { return .None }
+    else if probe.keyword("return")? {
+        p.pos = probe.pos
+        let result = p.return_expression(check, depth)?
+        no = if prefix.is_empty() { move result } else { "${prefix}${result}" }
+    } else {
+        // The rest of this block is the false arm. Parse it as a
+        // whole so a guard can precede local declarations, rules
+        // and multiple expressions with their original separators.
+        let begin = p.pos
+        let _ = p.block_contents(check, depth + 1, begin, 0, false)?
+        p.pos -= 1
+        no = p.string_from(begin)?
+    }
+    if wrapped { p.close_code()? }
+    if p.pos - start > 65536 { fail Unsupported { at: start, reason: "large return guard" } }
+    .Some("if ${condition} { ${locals}${yes} } else { ${no} }")
+}

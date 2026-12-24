@@ -1,0 +1,410 @@
+namespace typrst
+
+// Adobe Technical Notes 5176 (CFF1) and 5177 (Type 2 charstrings).
+// Noto CJK collections share a large CID-keyed CFF. Keep just the glyphs
+// used by this document, with the corresponding private hint dictionaries.
+// Resolve direct subroutine calls while copying the original program. This
+// avoids embedding tens of thousands of local procedures in a short label.
+
+@derive(Copy)
+struct CidPen {
+    stack: u64 = 0
+    stems: u64 = 0
+    first: bool = true
+    budget: u64 = 65536
+    operand: i64 = 0
+    immediate: u64 = 0
+}
+
+@inline(always)
+fn cid_bias(count: u64) -> i64 {
+    if count < 1240 { 107 } else if count < 33900 { 1131 } else { 32768 }
+}
+
+@inline(always)
+fn cid_number(data: [u8], b: u8, mut pos: u64) -> i64 fails { BadFont } {
+    if b == 28 {
+        let n = signed16(data, pos)?
+        pos += 2
+        return n
+    }
+    if b == 255 {
+        let _ = be32(data, pos)?
+        pos += 4
+        return 0
+    }
+    if pos == data.len() { fail BadFont {} }
+    let tail = data[pos].to_i64() + 108
+    pos += 1
+    if b < 251 { (b.to_i64() - 247) * 256 + tail }
+    else { (251 - b.to_i64()) * 256 - tail }
+}
+
+fn CidPen.command(mut pen: CidPen, input: [u8], b: u8, mut pos: u64) fails { BadFont } {
+    let n = pen.stack
+    let valid = match b {
+        1 | 3 | 18 | 19 | 20 | 23 => {
+            pen.stems += n / 2
+            if b == 19 || b == 20 { pos += (pen.stems + 7) / 8 }
+            pen.stems <= 96 && pos <= input.len() && (pen.first || n % 2 == 0) &&
+                (n >= 2 || b == 19 || b == 20)
+        },
+        4 | 22 => n == 1 || (pen.first && n == 2),
+        5 => n >= 2 && n % 2 == 0,
+        6 | 7 => n > 0,
+        8 => n >= 6 && n % 6 == 0,
+        12 => {
+            // Flex operators have fixed arities. Decline arithmetic or
+            // stack operations, which could compute a subroutine index.
+            if pos == input.len() { fail BadFont {} }
+            let op = input[pos]
+            pos += 1
+            match op {
+                34 => n == 7, 35 => n == 13, 36 => n == 9, 37 => n == 11,
+                _ => false,
+            }
+        },
+        14 => n == 0 || (pen.first && n == 1),
+        21 => n == 2 || (pen.first && n == 3),
+        24 => n >= 8 && n % 6 == 2,
+        25 => n >= 8 && n % 2 == 0,
+        26 | 27 | 30 | 31 => n >= 4 && n % 4 <= 1,
+        _ => false,
+    }
+    if !valid { fail BadFont {} }
+    pen.stack = 0
+    pen.first = false
+    pen.immediate = 0
+}
+
+// A call can finish the glyph with endchar or return to its caller. Stem
+// count, operand stack and the optional width are shared across calls.
+fn cid_expand(mut pen: CidPen, mut out: std.bytes.Bytes, prefix: [u8], suffix: [u8], input: [u8],
+              globals: CffIndex, locals: CffIndex, depth: u64) -> bool fails { BadFont } {
+    if depth > 10 || input.len() == 0 || input.len() > pen.budget { fail BadFont {} }
+    pen.budget -= input.len()
+    let pos: u64 = 0
+    let first: u64 = 0
+    while pos < input.len() {
+        let at = pos
+        let b = input[pos]
+        pos += 1
+        if b >= 32 && b < 247 {
+            // Most Type 2 coordinates fit in one byte. A direct call or
+            // a return can only consume the final immediate, but every
+            // operand in this run still counts against the stack bound.
+            while pos < input.len() && input[pos] >= 32 && input[pos] < 247 { pos += 1 }
+            pen.stack += pos - at
+            if pen.stack > 48 { fail BadFont {} }
+            pen.operand = input[pos - 1].to_i64() - 139
+            pen.immediate = 1
+        } else if b == 28 || b >= 247 {
+            if pen.stack >= 48 { fail BadFont {} }
+            pen.stack += 1
+            pen.operand = cid_number(input, b, mut pos)?
+            pen.immediate = if b == 255 { 0 } else { pos - at }
+        } else if b == 10 || b == 29 {
+            if pen.immediate == 0 || pen.stack == 0 { fail BadFont {} }
+            let calls = if b == 10 { locals } else { globals }
+            let data = if b == 10 { suffix } else { prefix }
+            let target = pen.operand + cid_bias(calls.count)
+            if target < 0 || target >= calls.count.to_i64() { fail BadFont {} }
+            // Copy unchanged instructions as one span, omitting the
+            // procedure number and call. A procedure can also return its
+            // next caller's immediate operand on the shared stack.
+            if at == first {
+                if pen.immediate > out.len() { fail BadFont {} }
+                out.resize(out.len() - pen.immediate, 0)
+            } else {
+                if at - first < pen.immediate { fail BadFont {} }
+                let before = at - pen.immediate
+                if before > first { out.push_bytes(input[first..before]) }
+            }
+            first = pos
+            pen.immediate = 0
+            pen.stack -= 1
+            let start = calls.offset(data, target.to_u64())?
+            let end = calls.offset(data, target.to_u64() + 1)?
+            if cid_expand(mut pen, mut out, prefix, suffix, data[start..end], globals, locals, depth + 1)? {
+                if pos != input.len() { fail BadFont {} }
+                return true
+            }
+            continue
+        } else if b == 11 {
+            if depth == 0 || pos != input.len() { fail BadFont {} }
+            if at > first { out.push_bytes(input[first..at]) }
+            return false
+        } else { pen.command(input, b, mut pos)? }
+        if b == 14 {
+            if pos != input.len() { fail BadFont {} }
+            out.push_bytes(input[first..pos])
+            return true
+        }
+    }
+    fail BadFont {}
+}
+
+@derive(Copy)
+struct CidTop {
+    prefix: u64 = 0
+    charset: u64 = 0
+    select: u64 = 0
+    programs: u64 = 0
+    private_at: u64 = 0
+}
+
+// Accept the Noto CJK CFF1 top dictionary shape. Rebuild the trailing
+// offsets, keeping the original copyright, bounding box, ROS and version.
+fn cid_top(src: [u8]) -> CidTop fails { BadFont } {
+    let top = CidTop {}
+    let p: u64 = 0
+    let ros = false
+    let count = false
+    while p < src.len() {
+        let begin = p
+        let args = [0u64; 4]
+        let n: u64 = 0
+        while p < src.len() && src[p] >= 28 {
+            if n >= 4 { fail BadFont {} }
+            let b = src[p]
+            p += 1
+            args[n] = cff_operand(src, mut p, b.to_u64())?
+            n += 1
+        }
+        if p == src.len() { fail BadFont {} }
+        let op = src[p].to_u64()
+        p += 1
+        if op == 12 {
+            if p == src.len() { fail BadFont {} }
+            op = 1200 + src[p].to_u64()
+            p += 1
+        }
+        if op == 15 || op == 17 || op == 1236 || op == 1237 {
+            if n != 1 || args[0] == 0 || args[0] > 67108864 { fail BadFont {} }
+            if top.prefix == 0 { top.prefix = begin }
+            match op {
+                15 if top.charset == 0 => { top.charset = args[0] },
+                17 if top.programs == 0 => { top.programs = args[0] },
+                1236 if top.private_at == 0 => { top.private_at = args[0] },
+                1237 if top.select == 0 => { top.select = args[0] },
+                _ => fail BadFont {},
+            }
+        } else {
+            if top.prefix != 0 { fail BadFont {} }
+            match op {
+                1230 if begin == 0 && n == 3 && args[0] == 391 && args[1] == 392 && args[2] == 0 => { ros = true },
+                1234 if n == 1 && args[0] == 65535 && !count => { count = true },
+                0 | 1 | 2 | 3 | 4 | 1203 | 1231 if n == 1 => {},
+                5 if n == 4 => {},
+                _ => fail BadFont {},
+            }
+        }
+    }
+    if !ros || !count || top.prefix == 0 || top.prefix > 192 || top.charset == 0 ||
+       top.select != top.charset + 5 || top.programs <= top.select || top.private_at <= top.programs {
+        fail BadFont {}
+    }
+    top
+}
+
+@derive(Copy)
+struct CidLocal {
+    name: Region
+    private: Region
+    calls: CffIndex
+}
+
+fn cid_local(data: [u8], array: CffIndex, index: u64, strings: u64, base: u64) -> CidLocal fails { BadFont } {
+    let a = array.offset(data, index)?
+    let end = array.offset(data, index + 1)?
+    let src = data[a..end]
+    if src.len() < 7 { fail BadFont {} }
+    let pos: u64 = 1
+    let sid = cff_operand(src, mut pos, src[0].to_u64())?
+    if sid < 391 || sid >= 391 + strings || be16(src, pos)? != 0x0c26 { fail BadFont {} }
+    pos += 2
+    let name = Region { offset: a, length: pos }
+    if pos >= src.len() { fail BadFont {} }
+    pos += 1
+    let len = cff_operand(src, mut pos, src[pos - 1].to_u64())?
+    if pos >= src.len() { fail BadFont {} }
+    pos += 1
+    let offset = cff_operand(src, mut pos, src[pos - 1].to_u64())?
+    if offset < base { fail BadFont {} }
+    offset -= base
+    if pos + 1 != src.len() || src[pos] != 18 || len > 4096 || offset < array.end || offset + len > data.len() {
+        fail BadFont {}
+    }
+    let bytes = data[offset..offset + len]
+    let dict = cff_dict(bytes, data.len() - offset, true)?
+    let calls = if dict.subrs == 0 {
+        CffIndex { count: 0, width: 0, offsets: 0, base: 0, end: 0 }
+    } else {
+        // Local procedures have been inlined. Strip the final Subrs
+        // field without touching the private hints or advance defaults.
+        pos = 0
+        let last: u64 = 0
+        while pos < bytes.len() {
+            let b = bytes[pos]
+            pos += 1
+            if b >= 28 { let _ = cff_operand(bytes, mut pos, b.to_u64())? }
+            else if b == 19 {
+                if pos != bytes.len() { fail BadFont {} }
+                len = last
+                break
+            } else {
+                if b == 12 { pos += 1 }
+                if pos > bytes.len() { fail BadFont {} }
+                last = pos
+            }
+        }
+        if len == bytes.len() { fail BadFont {} }
+        cff_index(data, offset + dict.subrs)?
+    }
+    CidLocal { name, private: Region { offset, length: len }, calls }
+}
+
+// Validate every FDSelect range, advancing through the sorted subset
+// instead of expanding all 65,535 entries of the source collection.
+fn cid_select(data: [u8], glyphs: u64, count: u64, entries: Vec<u32>) -> Vec<u8> fails { BadFont } {
+    if data.len() < 8 || data[0] != 3 { fail BadFont {} }
+    let n = be16(data, 1)?
+    if 5 + 3 * n != data.len() || be16(data, 3)? != 0 || be16(data, data.len()-2)? != glyphs {
+        fail BadFont {}
+    }
+    let selected = Vec.with_capacity<u8>(entries.len())
+    let start: u64 = 0
+    for i in 0..n {
+        let index = data[5 + 3 * i]
+        let end = be16(data, 6 + 3 * i)?
+        if index.to_u64() >= count || end <= start || end > glyphs { fail BadFont {} }
+        while selected.len() < entries.len() {
+            let gid = (entries[selected.len()] >> 16).to_u64()
+            if gid >= end { break }
+            if gid < start { fail BadFont {} }
+            selected.push(index)
+        }
+        start = end
+    }
+    if selected.len() != entries.len() { fail BadFont {} }
+    selected
+}
+
+fn cid_index_header(mut out: std.bytes.Bytes, count: u64) -> u64 {
+    out.push_u16_be(count.to_u16())
+    out.push_byte(4)
+    let offset = out.len()
+    out.push_u32_be(1)
+    out.resize(out.len() + 4 * count, 0)
+    offset
+}
+
+fn cid_index_end(mut out: std.bytes.Bytes, offset: u64, count: u64, item: u64) {
+    let length = out.len() - offset - 4 * (count + 1)
+    out.put_u32_be(offset + 4 * (item + 1), (length + 1).to_u32())
+}
+
+fn cid_long(mut out: std.bytes.Bytes) -> u64 {
+    out.push_byte(29)
+    let at = out.len()
+    out.push_u32_be(0)
+    at
+}
+
+fn cid_program(fd: std.os.Fd, table_part: Region, ps: str, entries: Vec<u32>) -> Vec<u8>
+    needs { std.sys.Fs } fails { BadFont, std.sys.IoError } {
+    let prefix = read_font_region(fd, table_part.offset, std.num.min(table_part.length, 327680))?
+    let data = prefix.view_of()
+    if data.len() < 4 || data[0] != 1 || data[1] != 0 || data[2] != 4 || data[3] == 0 || data[3] > 4 ||
+       entries.is_empty() || entries.len() > 65535 || ps.len() > 126 { fail BadFont {} }
+    let names = cff_index(data, 4)?
+    let top = cff_index(data, names.end)?
+    let strings = cff_index(data, top.end)?
+    let globals = cff_index(data, strings.end)?
+    if names.count != 1 || top.count != 1 || strings.count < 2 || strings.count > 256 ||
+       std.bytes.cmp(data[strings.base..strings.offset(data, 1)?], "Adobe") != .Equal ||
+       std.bytes.cmp(data[strings.offset(data, 1)?..strings.offset(data, 2)?], "Identity") != .Equal {
+        fail BadFont {}
+    }
+    let dict = cid_top(data[top.base..top.end])?
+    if dict.charset != globals.end || dict.private_at > table_part.length || dict.select > data.len() ||
+       std.bytes.cmp(data[dict.charset..dict.select], b"\x02\x00\x01\xff\xfd") != .Equal { fail BadFont {} }
+    let programs = cff_offsets(data, dict.programs, table_part.length)?
+    let tail_size = table_part.length - dict.private_at
+    if tail_size > 2097152 { fail BadFont {} }
+    let suffix = read_font_region(fd, table_part.offset + dict.private_at, tail_size)?
+    let array = cff_index(suffix, 0)?
+    if programs.count != 65535 || programs.end != dict.private_at || array.count == 0 || array.count > 32 {
+        fail BadFont {}
+    }
+    let select = cid_select(data[dict.select..dict.programs], programs.count, array.count, entries)?
+    let locals = Vec.with_capacity<CidLocal>(array.count)
+    for i in 0..array.count { locals.push(cid_local(suffix, array, i, strings.count, dict.private_at)?) }
+
+    let out = std.bytes.Bytes.with_capacity(4096 + 260 * entries.len())
+    out.push_bytes(b"\x01\x00\x04\x04\x00\x01\x01\x01")
+    out.push_byte((ps.len() + 1).to_u8())
+    out.push_str(ps)
+    let head = cid_index_header(mut out, 1)
+    out.push_bytes(data[top.base..top.base + dict.prefix])
+    let charset = cid_long(mut out)
+    out.push_byte(15)
+    let chars = cid_long(mut out)
+    out.push_byte(17)
+    let fd_select = cid_long(mut out)
+    out.push_bytes(b"\x0c\x25")
+    let fd_array = cid_long(mut out)
+    out.push_bytes(b"\x0c\x24")
+    cid_index_end(mut out, head, 1, 0)
+    out.push_bytes(data[top.end..strings.end])
+    out.push_u16_be(0)
+    out.put_u32_be(charset, out.len().to_u32())
+    out.push_byte(0)
+    for i in 1..entries.len() { out.push_u16_be((entries[i] & 65535).to_u16()) }
+    out.put_u32_be(fd_select, out.len().to_u32())
+    out.push_byte(0)
+    out.push_bytes(select)
+    out.put_u32_be(chars, out.len().to_u32())
+    let offsets = cid_index_header(mut out, entries.len())
+    let window = std.bytes.Bytes.with_capacity(8192)
+    let base: u64 = 0
+    let budget: u64 = 67108864
+    for i in 0..entries.len() {
+        let id = (entries[i] >> 16).to_u64()
+        let start = programs.offset(data, id)?
+        let stop = programs.offset(data, id + 1)?
+        let pen = CidPen {}
+        let calls = locals[select[i].to_u64()].calls
+        if start >= stop || stop - start > 65536 { fail BadFont {} }
+        if start < base || stop > base + window.len() {
+            window.clear()
+            base = start
+            let size = std.num.min(programs.end - start, std.num.max(stop - start, 8192))
+            if std.sys.Fs.read_at(fd, table_part.offset + start, size, mut window)? != size { fail BadFont {} }
+        }
+        let bytes = window.view_range(start - base, stop - base)
+        if !cid_expand(mut pen, mut out, data, suffix, bytes, globals, calls, 0)? { fail BadFont {} }
+        let spent = 65536 - pen.budget
+        if budget < spent || out.len() > 33554432 { fail BadFont {} }
+        budget -= spent
+        cid_index_end(mut out, offsets, entries.len(), i)
+    }
+    out.put_u32_be(fd_array, out.len().to_u32())
+    let fonts = cid_index_header(mut out, array.count)
+    let patches = [0u64; 32]
+    for i in 0..array.count {
+        let fd = locals[i]
+        out.push_bytes(suffix.view_of()[fd.name.offset..fd.name.offset + fd.name.length])
+        out.push_byte(28)
+        out.push_u16_be(fd.private.length.to_u16())
+        patches[i] = cid_long(mut out)
+        out.push_byte(18)
+        cid_index_end(mut out, fonts, array.count, i)
+    }
+    for i in 0..array.count {
+        let section = locals[i].private
+        out.put_u32_be(patches[i], out.len().to_u32())
+        out.push_bytes(suffix.view_of()[section.offset..section.offset + section.length])
+    }
+    out.into_vec()
+}

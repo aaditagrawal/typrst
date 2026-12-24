@@ -1,0 +1,131 @@
+namespace typrst
+
+struct LoopGuard {
+    predicate: str
+    stop: bool
+}
+
+// Recognize one early control statement. The fallback expression parser
+// still handles ordinary if expressions, including block-valued arms.
+fn Cursor.loop_guard(mut c: Cursor, ctx: Context, depth: u64, at: u64) -> Option<LoopGuard>
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let p = c
+    let predicate = ""
+    let conditional = p.peek() == 'i' && p.keyword("if")?
+    if conditional {
+        if depth > 12 || ctx.depth > 10 { return .None }
+        let end = std.bytes.find(p.src, p.pos, std.num.min(p.src.len(), p.pos + 65536), b"}")
+        if std.bytes.find(p.src, p.pos, end, b"break") >= end &&
+           std.bytes.find(p.src, p.pos, end, b"continue") >= end { return .None }
+        p.multiline_fields = true
+        p.inline_trivia()?
+        let from = p.pos
+        let check = ctx.child(true, at)?
+        let _ = p.expr(check, depth + 1)?
+        predicate = p.string_from(from)?
+        p.block_start()?
+        if !p.take('{') { return .None }
+        p.trivia()?
+    }
+    let stop = p.peek() == 'b' && p.keyword("break")?
+    if !stop && !(p.peek() == 'c' && p.keyword("continue")?) { return .None }
+    if conditional { p.close_code()? }
+    p.statement_gap()?
+    c.pos = p.pos
+    .Some(LoopGuard { predicate, stop })
+}
+
+fn loop_value(source: str, ctx: Context, depth: u64, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let c = Cursor { src: source, multiline_fields: true }
+    let result = c.expr(ctx, depth + 1)?
+    if c.pos != source.len() { fail Unsupported { at, reason: "unparsed loop expression" } }
+    result
+}
+
+fn LoopGuard.matches(g: LoopGuard, ctx: Context, depth: u64, at: u64) -> bool
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if g.predicate.is_empty() { return true }
+    let value = loop_value(g.predicate, ctx, depth, at)?
+    value.boolean(at)?
+}
+
+// Only writes target the surrounding scope. Temporary declarations
+// remain visible through the yielded expression, then disappear before
+// re-evaluating the predicate. A break in a nested for belongs to it.
+fn Cursor.while_edits(mut c: Cursor, mut scope: Context, floor: u64, depth: u64, at: u64)
+    -> EditFlow needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    loop {
+        if c.assignment(mut scope, floor, depth)? { continue }
+        if c.local_start()? {
+            c.local_bindings_from(mut scope, floor, at)?
+        } else if c.peek() == 'i' && c.assignment_block("if")? {
+            let flow = c.assign_branches(mut scope, floor, depth, true, false)?
+            if !(flow is .Next) { return move flow }
+        } else if c.peek() == 'f' && c.assignment_block("for")? {
+            let _ = c.keyword("for")?
+            let _ = c.assignment_loop(mut scope, floor, depth, at)?.changed(at)?
+            c.statement_gap()?
+        } else { return .Next }
+    }
+}
+
+// A while body can update locals, optionally break or continue, and
+// yield one expression. Parse the body before entering it, so a zero-trip
+// loop still checks syntax without touching bindings or loading files.
+fn Cursor.while_loop(mut c: Cursor, mut ctx: Context, floor: u64, depth: u64, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let check = ctx.child(true, at)?
+    c.inline_trivia()?
+    let start = c.pos
+    let _ = c.expr(check, depth + 1)?
+    let condition = c.string_from(start)?
+    c.block_start()?
+    c.require('{')?
+    let before = c.multiline_fields
+    c.multiline_fields = true
+    c.trivia()?
+    let from = c.pos
+    let _ = c.while_edits(mut check, 0, depth + 1, at)?
+    let edits_end = c.pos
+    let guard = c.loop_guard(ctx, depth, at)?
+    let tail = c.pos
+    if c.peek() != '}' { let _ = c.expr(check, depth + 1)? }
+    let body = c.string_from(tail)?
+    c.close_code()?
+    c.multiline_fields = before
+    if ctx.checking { return .None }
+
+    let items = Vec.new<Arg>()
+    let content = false
+    let i: u64 = 0
+    let mark = ctx.bindings.len()
+    loop {
+        ctx.bindings.truncate(mark)
+        let predicate = loop_value(condition, ctx, depth, at)?
+        if !predicate.boolean(at)? { break }
+        if i == 10000 { fail Unsupported { at, reason: "while loop iteration limit" } }
+        i += 1
+        ctx.expand(c.pos - start, at)?
+        if from < edits_end {
+            let change = Cursor { src: c.src, pos: from, multiline_fields: true }
+            let flow = change.while_edits(mut ctx, floor, depth + 1, at)?
+            if flow is .Stop { break }
+            if flow is .Skip { continue }
+            if flow is .Returned(_) { fail Unsupported { at, reason: "return in while loop" } }
+            if change.pos != edits_end { fail Unsupported { at, reason: "loop assignment suffix" } }
+        }
+        if guard is .Some(g) && g.matches(ctx, depth, at)? {
+            if g.stop { break }
+            continue
+        }
+        if body.is_empty() { continue }
+        let value = loop_value(body, ctx, depth, at)?
+        if value is .None { continue }
+        let frozen = ctx.freeze_owned(move value, at)?
+        if frozen is .Bound { .. } | .Joined(_) { content = true }
+        items.push(Arg { key: "", val: move frozen })
+    }
+    ctx.bindings.truncate(mark)
+    loop_result(move items, content, ctx, at)?
+}

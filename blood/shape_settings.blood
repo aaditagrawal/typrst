@@ -1,0 +1,321 @@
+namespace typrst
+
+// Settings snapshots keep only an active prefix. Resolve lengths when a
+// shape is used, after any intervening font or page changes.
+struct ShapeRule {
+    generation: u32
+    kind: str
+    fields: Vec<Arg>
+}
+
+fn Document.set_shape(mut doc: Document, kind: str, args: Vec<Arg>, at: u64) fails { Unsupported } {
+    let n = doc.cfg.shape_rules.to_u64()
+    if doc.in_cell || n >= 64 || n > doc.shape_rules.len() || args.len() > 16 {
+        fail Unsupported { at, reason: "shape setting outside supported scope" }
+    }
+    if kind == "pad" {
+        doc.save_shape(kind, pad_fields(args, at)?, at)?
+        return
+    }
+    if kind == "move" { check_move(args, at)? }
+    let em = doc.cfg.text.size
+    if path_shape(kind) {
+        let _ = path_paint(args, em, true, at)?
+        doc.save_shape(kind, args.clone(), at)?
+        return
+    }
+    let table = kind == "table" || kind == "grid"
+    if kind == "stack" {
+        let _ = stack_style(args, doc.width(), doc.paper.height, em, true, at)?
+        doc.save_shape(kind, args.clone(), at)?
+        return
+    }
+    if kind == "place" {
+        let _ = placement_style(args, doc.width(), doc.paper.height, em, at)?
+    }
+    if kind == "line" {
+        let _ = line_geometry(args, doc.width(), doc.paper.height, em, at)?
+    }
+    let fields = Vec.with_capacity<Arg>(args.len() + 1)
+    for field in args {
+        let v = field.val
+        match field.key {
+            _ if kind == "line" || kind == "place" || kind == "move" => (),
+            "fit" if kind == "image" => { let _ = image_fit(v, at)? },
+            "alt" if kind == "image" && v is .None | .Text(_) => (),
+            _ if kind == "image" && field.key != "width" && field.key != "height" =>
+                fail Unsupported { at, reason: "unsupported image setting" },
+            "fill" => {
+                if table && v is .Tuple(colors) {
+                    if colors.is_empty() { fail Unsupported { at, reason: "empty color array" } }
+                    for color in colors {
+                        if color.key != "" { fail Unsupported { at, reason: "named fill color" } }
+                        let _ = cell_ink(color.val, at)?
+                    }
+                } else if !table && v is .Color(c) {
+                    if c.space != .Cmyk { let _ = c.shape_paint(at)? }
+                } else if !table && v is .Spot(ink) && ink.tint is .Some(_) {}
+                else if !table && v is .Gradient(_) | .Tiling(_) {}
+                else if !(table && v is .Function { .. }) { let _ = cell_ink(v, at)? }
+            },
+            "stroke" => {
+                if table {
+                    check_table_stroke(v, em, at)?
+                } else if sided_shape(kind) && side_dictionary(v) {
+                    let _ = side_paints(v, em, at)?
+                } else if !(closed_shape(kind) && v is .Name(name) && name == "auto") {
+                    let r = Rectangle {}
+                    if v is .Gradient(_) | .RampStroke { .. } { r.gradient_stroke(v, em, at)? }
+                    else { let _ = line_stroke(mut r, v, em, at)? }
+                }
+            },
+            "inset" => { let _ = insets(v, em, at, 0.0)? },
+            "outset" if !table => { let _ = insets(v, em, at, 0.0)? },
+            "width" | "height" if !table => {
+                if !(v is .Name(name) && name == "auto") { let _ = v.relative(1.0, em, at)? }
+            },
+            "size" | "radius" if side_shorthand(kind, field.key) => {
+                let _ = shape_side(kind, args, v, em, at)?
+            },
+            "radius" if !table && kind != "ellipse" => check_corners(v, at)?,
+            "baseline" if kind == "box" => { let _ = v.relative(1.0, em, at)? },
+            "clip" if kind == "box" && v is .Bool(b) && !b => (),
+            "columns" if table => { let _ = columns(v, doc.width(), em, at)? },
+            "rows" if table => { let _ = doc.row_tracks(v, false, em, at)? },
+            "align" if table => {
+                if !(v is .Function { .. }) {
+                    let empty = Vec.new<Column>()
+                    align_columns(mut empty, v, at)?
+                }
+            },
+            "row-gutter" if table => { let _ = doc.row_tracks(v, true, em, at)? },
+            "column-gutter" | "gutter" if table => {
+                let weight = 0.0
+                let _ = track_gutter(v, mut weight, em, at)?
+                if field.key == "gutter" {
+                    for axis in ["column-gutter", "row-gutter"] {
+                        if lookup(args, axis) is .None {
+                            fields.push(Arg { key: axis.clone(), val: v.clone() })
+                        }
+                    }
+                    continue
+                }
+            },
+            _ => fail Unsupported { at, reason: "unsupported shape setting" },
+        }
+        fields.push(field.clone())
+    }
+    doc.save_shape(kind, move fields, at)?
+}
+
+fn Document.save_shape(mut doc: Document, kind: str, move fields: Vec<Arg>, at: u64) fails { Unsupported } {
+    doc.inherit_shape(kind, mut fields, at)?
+    // A new rule can replace a previous scope at the same index.
+    doc.line_defaults = .None
+    doc.shape_rules.truncate(doc.cfg.shape_rules.to_u64())
+    doc.shape_generation += 1
+    doc.shape_rules.push(ShapeRule { generation: doc.shape_generation, kind: kind.clone(), fields: move fields })
+    doc.cfg.shape_rules += 1
+}
+
+// Insets fold by side. A local shorthand therefore overrides a more
+// specific outer setting, while preserving unrelated sides.
+fn side_value(value: Value, side: str) -> Option<Measure> {
+    if value is .Measure(m) { return .Some(m) }
+    let .Tuple(fields) = value else { return .None }
+    side_measure(fields, side)
+}
+
+fn side_measure(fields: Vec<Arg>, side: str) -> Option<Measure> {
+    let axis = if side == "left" || side == "right" { "x" } else { "y" }
+    if lookup(fields, side) is .Some(v) && v is .Measure(m) { return .Some(m) }
+    if lookup(fields, axis) is .Some(v) && v is .Measure(m) { return .Some(m) }
+    if lookup(fields, "rest") is .Some(v) && v is .Measure(m) { return .Some(m) }
+    .None
+}
+
+fn fold_shape_field(mut local: Arg, outer: Value) {
+    if local.key == "stroke" {
+        if local.val is .Measure(width) && width.kind == .Length {
+            if outer is .Color(color) { local.val = .Stroke { width, color } }
+            else if outer is .Stroke { color, .. } { local.val = .Stroke { width, color } }
+        } else if local.val is .Color(color) {
+            if outer is .Measure(width) { local.val = .Stroke { width, color } }
+            else if outer is .Stroke { width, .. } { local.val = .Stroke { width, color } }
+        }
+    } else if (local.key == "inset" || local.key == "outset") && local.val is .Tuple(parts) && !parts.is_empty() {
+        let combined = parts.clone()
+        for side in ["left", "right", "top", "bottom"] {
+            if side_value(local.val, side) is .Some(_) { continue }
+            if side_value(outer, side) is .Some(v) {
+                combined.push(Arg { key: side.clone(), val: .Measure(v) })
+            }
+        }
+        local.val = .Tuple(move combined)
+    }
+}
+
+fn Document.inherit_shape(doc: Document, kind: str, mut args: Vec<Arg>, at: u64) fails { Unsupported } {
+    let i = doc.cfg.shape_rules.to_u64()
+    if i > doc.shape_rules.len() { fail Unsupported { at, reason: "shape settings scope" } }
+    while i > 0 {
+        i -= 1
+        let rule = doc.shape_rules[i]
+        if rule.kind != kind { continue }
+        let n = args.len()
+        for field in rule.fields {
+            let j: u64 = 0
+            while j < n && args[j].key != field.key { j += 1 }
+            if j < n {
+                let table_stroke = (kind == "table" || kind == "grid") && field.key == "stroke"
+                if field.key == "stroke" &&
+                   (field.val is .Gradient(_) | .RampStroke { .. } || args[j].val is .Gradient(_) | .RampStroke { .. }) {
+                    fail Unsupported { at, reason: "overlapping gradient strokes" }
+                }
+                if field.key == "radius" && kind != "circle" && (args[j].val is .Tuple(_) | .EmptyDict) {
+                    args[j].val = inherit_corners(args[j].val, field.val, at)?
+                } else if table_stroke && (args[j].val is .Function { .. } || field.val is .Function { .. } ||
+                          stroke_array(args[j].val) || stroke_array(field.val)) {
+                    // Only two fixed values inherit individual stroke fields.
+                    continue
+                } else if table_stroke && (args[j].val is .Tuple(_) | .EmptyDict | .StrokeSpec(_) ||
+                          field.val is .Tuple(_) | .EmptyDict | .StrokeSpec(_)) {
+                    fail Unsupported { at, reason: "overlapping table stroke dictionaries" }
+                } else if field.key == "stroke" && sided_shape(kind) &&
+                          (side_dictionary(args[j].val) || side_dictionary(field.val)) &&
+                          !(args[j].val is .None | .Name(_)) && !(field.val is .None | .Name(_)) {
+                    args[j].val = inherit_sides(args[j].val, field.val, doc.cfg.text.size, at)?
+                } else if field.key == "stroke" && !(args[j].val is .None | .Name(_)) && !(field.val is .None | .Name(_)) &&
+                   (args[j].val is .Tuple(_) | .EmptyDict | .StrokeSpec(_) ||
+                          field.val is .Tuple(_) | .EmptyDict | .StrokeSpec(_)) {
+                    args[j].val = fold_line_stroke(args[j].val, field.val, at)?
+                } else { fold_shape_field(mut args[j], field.val) }
+            } else if !((field.key == "column-gutter" || field.key == "row-gutter") &&
+                        lookup(args, "gutter") is .Some(_)) {
+                args.push(field.clone())
+            }
+        }
+        return
+    }
+}
+
+// A transformed shape is still an atomic graphic inside an inline
+// box. Text transformations follow the label path below instead.
+fn bare_shape(v: Value) -> bool {
+    let .FigureBody { kind, args, .. } = v else { return false }
+    if !closed_shape(kind) { return false }
+    for field in args { if field.key.is_empty() { return false } }
+    true
+}
+
+fn transformed_graphic(args: Vec<Arg>) -> bool {
+    for field in args {
+        if field.key.is_empty() && bare_shape(field.val) { return true }
+    }
+    false
+}
+
+fn Document.styled_shape(mut doc: Document, mut ctx: Context, kind: str, move args: Vec<Arg>,
+                         style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if transform_name(kind) {
+        doc.text_transform(mut ctx, args, kind, style, at)?
+        return
+    }
+    if kind == "repeat" {
+        doc.repeat_block(args, style, at)?
+        return
+    }
+    if kind == "par" {
+        doc.paragraph(mut ctx, move args, style, at)?
+        return
+    }
+    if kind == "pad" || kind == "move" {
+        doc.shifted(mut ctx, move args, kind, style, at)?
+        return
+    }
+    if kind == "place" {
+        doc.place(mut ctx, move args, style, at)?
+        return
+    }
+    if doc.cfg.shape_rules != 0 {
+        // An empty closed shape has no content to evaluate. Its complete
+        // settings can be used directly, including a large gradient, while
+        // lengths are still resolved for the current page and text size.
+        let n = doc.cfg.shape_rules.to_u64()
+        if args.is_empty() && n <= doc.shape_rules.len() && doc.shape_rules[n-1].kind == kind &&
+           closed_shape(kind) {
+            ctx.check(at)?
+            let fields = std.mem.replace(mut doc.shape_rules[n-1].fields, Vec.new<Arg>())
+            doc.rectangle(mut ctx, fields, kind, style, at)?
+            doc.shape_rules[n-1].fields = move fields
+            return
+        }
+        if kind != "line" { doc.inherit_shape(kind, mut args, at)? }
+        ctx.check(at)?
+    }
+    if kind == "stack" {
+        doc.stack(mut ctx, move args, style, at)?
+    } else if path_shape(kind) {
+        doc.draw_path(args, kind == "polygon", style, at)?
+    } else if kind == "line" {
+        doc.segment(move args, style, at)?
+    } else if kind == "columns" {
+        // Standalone columns occupy a full-width block.
+        let body = Value.FigureBody { kind: "columns", args: move args, path: ctx.path.clone() }
+        let fields: Vec<Arg> = [
+            Arg { key: "width", val: .Measure(Measure { kind: .Ratio, ratio: 1.0 }) },
+            Arg { key: "", val: move body },
+        ]
+        doc.rectangle(mut ctx, fields, "block", style, at)?
+    } else if closed_shape(kind) || kind == "box" || kind == "block" {
+        // Preserve a bracketed, single image as a direct child.
+        if kind == "box" || kind == "block" || kind == "rect" {
+            for i in 0..args.len() {
+                if args[i].key == "" && args[i].val is .Content(text) &&
+                   (std.bytes.starts_with(std.bytes.trim_ascii_start(text), b"#image(") ||
+                    (kind == "box" && std.bytes.starts_with(std.bytes.trim_ascii_start(text), b"#repeat"))) {
+                    let body = std.mem.replace(mut args[i].val, Value.None)
+                    args[i].val = ctx.direct_element(move body, at)?
+                }
+                if kind == "box" && args[i].key == "" &&
+                   args[i].val is .FigureBody { kind: child, args: fields, .. } && child == "repeat" {
+                    doc.repeat_box(args, fields, style, at)?
+                    return
+                }
+                if kind == "box" && args.len() == 1 && args[i].key == "" &&
+                   args[i].val is .FigureBody { kind: item, args: params, .. } {
+                    if item == "place" {
+                        doc.inline_place(mut ctx, params.clone(), style, at)?
+                        return
+                    }
+                    let graphic = transform_name(item) && transformed_graphic(params)
+                    if transform_name(item) && !graphic {
+                        doc.label_transform(mut ctx, params, item, style, true, at)?
+                        return
+                    }
+                    if style.spaced() && style.face < 4 && (graphic || bare_shape(args[i].val)) {
+                        // Word spacing applies around the object, not to
+                        // an empty shape. The outer pending gap already
+                        // contains its full width in the original style.
+                        let metrics = doc.lettering(style)
+                        metrics.spacing = Measure { kind: .Ratio, ratio: 1.0 }
+                        if metrics.standard_metrics() && metrics.top.metric == 1 && metrics.bottom.metric == 3 {
+                            let graphic_style = style
+                            graphic_style.tune &= 192
+                            doc.rectangle(mut ctx, args, kind, graphic_style, at)?
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        if kind == "block" && !doc.text_paints.is_empty() {
+            fail Unsupported { at, reason: "block with gradient text" }
+        }
+        if kind == "block" && doc.flow_block(mut ctx, mut args, style, at)? { return }
+        doc.rectangle(mut ctx, args, kind, style, at)?
+    } else {
+        doc.table(mut ctx, args, kind == "grid", style, at)?
+    }
+}

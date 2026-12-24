@@ -1,0 +1,107 @@
+namespace typrst
+
+// Placement reserves no space. Inside an otherwise empty inline box it
+// draws relative to the current baseline and the end of any pending gap.
+// Keep the ordinary shape parser, including set rules and value checks.
+fn Document.inline_place(mut doc: Document, mut ctx: Context, move args: Vec<Arg>, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if !doc.has_text() || doc.in_cell || doc.linking || doc.list != 0 || doc.heading != 0 ||
+       doc.cfg.collect_lines || doc.cfg.align_y != 0 || doc.row.math || doc.row.balance ||
+       doc.row.flexible || doc.row.blank || doc.row.trailing_gap || doc.row.weak_gap ||
+       doc.fit_width || doc.page.in_margin || doc.page.fit_x() || doc.page.fit_y() ||
+       doc.notes.rendering || style.face >= 4 || style.spaced() || style.hyphenating() {
+        fail Unsupported { at, reason: "complex inline placement" }
+    }
+    let body = take_body(mut args, at)?
+    if !bare_shape(body) { fail Unsupported { at, reason: "unsupported inline placement body" } }
+    if doc.cfg.shape_rules != 0 { doc.inherit_shape("place", mut args, at)? }
+    for arg in args {
+        if (arg.key == "dx" || arg.key == "dy") && arg.val is .Measure(m) && m.ratio != 0.0 {
+            fail Unsupported { at, reason: "relative inline placement" }
+        }
+    }
+    let pos = placement_style(args, 0.0, 0.0, style.size, at)?
+    if pos.x != 0 || (pos.y != 0 && pos.y != 3) || pos.parent || pos.floating || pos.automatic {
+        fail Unsupported { at, reason: "aligned inline placement" }
+    }
+    let work = doc.shape_layout()
+    work[0].cfg = doc.cfg
+    work[0].cfg.align = 0
+    work[0].paper = doc.paper
+    if doc.cfg.shape_rules != 0 { std.mem.swap(mut work[0].shape_rules, mut doc.shape_rules) }
+    ctx.emit(mut work[0], move body, style, at)?
+    if doc.cfg.shape_rules != 0 { std.mem.swap(mut work[0].shape_rules, mut doc.shape_rules) }
+    if work[0].lines.len() != 1 || work[0].frames.len() != 1 || work[0].frames[0].rectangles.len() != 1 ||
+       !work[0].runs.is_empty() || !work[0].warnings.is_empty() || !work[0].shape_warnings.is_empty() {
+        fail Unsupported { at, reason: "complex inline shape" }
+    }
+    let mark = work[0].frames[0].rectangles[0]
+    doc.workspace = move work
+    if mark.line_paint != 0 || mark.gradient != 0 || mark.image != 0 || mark.contour is .Path { .. } {
+        fail Unsupported { at, reason: "inline placement resources" }
+    }
+    let x = doc.row.x + doc.row.pending
+    mark.x += x + pos.dx
+    mark.y += pos.dy
+    doc.add_box(mark, doc.runs.len(), style, x, 0.0, 0.0, at)?
+}
+
+// A word joiner following a zero-advance inline graphic keeps the next
+// word attached. A weak zero-width h() can suppress source whitespace.
+// Keep this marker until the first glyph of the next word is known.
+fn Document.inline_joiner(mut doc: Document, style: Style, at: u64) fails { Unsupported } {
+    let n = doc.runs.len() - doc.row.first
+    if doc.row.frame == 0 || !doc.row.box_end || !doc.row.trailing_gap || doc.row.pending != 0.0 ||
+       doc.row.paint_end == 0 || doc.in_cell || doc.linking || style.face >= 4 || style.spaced() ||
+       n < 2 || n > 65535 || doc.frames.len() > 256 || doc.runs.len() > 4096 ||
+       doc.glyphs.view_of().len() > 65535 {
+        fail Unsupported { at, reason: "word joiner outside an inline placement" }
+    }
+    let mark = doc.runs[doc.runs.len()-1]
+    let prior = doc.runs[doc.runs.len()-2]
+    if !mark.shape_placeholder(doc.row.frame, 0) || prior.lo == prior.hi ||
+       !same_style(mark.style, style) || !same_style(prior.style, style) ||
+       (doc.row.x - mark.x - doc.space_width(style)).abs() > 0.000001 {
+        fail Unsupported { at, reason: "unsupported word joiner spacing" }
+    }
+    for frame in doc.frames {
+        if frame.joined != 0 { fail Unsupported { at, reason: "multiple inline word joiners" } }
+    }
+    doc.frames[doc.row.frame-1].joined = n.to_u16()
+    doc.row.trailing_gap = false
+}
+
+// A valid joiner belongs to the next text cluster. With no such cluster,
+// or an alternate encoding, let Typst decide the text boundary.
+fn Document.complete_joiner(mut doc: Document, first: u64, end: u64, offset: u64) -> bool {
+    let j = first + offset
+    if j >= end || doc.row.math || doc.row.flexible || doc.row.balance { return false }
+    let run = doc.runs[j]
+    let mark = doc.runs[j-1]
+    let bytes = doc.glyphs.view_of()
+    if run.lo >= run.hi || run.hi > bytes.len() || run.first_glyph != 0 || run.last_glyph != 0 ||
+       run.link != 0 || run.math != 0 || run.leaders || run.hyphen || run.dy != 0.0 ||
+       !same_style(run.style, mark.style) || !mark.shape_placeholder(doc.row.frame, 0) ||
+       (run.x - mark.x - doc.space_width(mark.style)).abs() > 0.000001 { return false }
+    let code = bytes[run.lo]
+    if !letter(code) && !digit(code) { return false }
+    // A previously used glyph already has a Unicode map. Its joiner
+    // belongs to the marked-content span, not the glyph mapping.
+    for i in 0..j {
+        let previous = doc.runs[i]
+        if previous.style.face != run.style.face { continue }
+        if previous.lo > previous.hi || previous.hi > bytes.len() { return false }
+        for ch in bytes[previous.lo..previous.hi] {
+            if ch == code {
+                doc.frames[doc.row.frame-1].used_code = true
+                return true
+            }
+        }
+    }
+    if run.adjusted {
+        for pair in doc.pairs {
+            if pair.at > run.lo && pair.at < run.hi && bytes[pair.at] == code { return false }
+        }
+    }
+    true
+}

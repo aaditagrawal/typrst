@@ -1,0 +1,604 @@
+namespace typrst
+
+// Explicit regional Noto CJK faces from OpenType collections.
+// Preserve the member's own cmap. The shared CFF contains different
+// outlines for the same scalar in the other regional members.
+const HAN_LANG: u8 = 32
+const JAPANESE_LANG: u8 = 33
+const HAN_SC: u8 = 5
+const HAN_TC: u8 = 6
+const HAN_HK: u8 = 7
+const HAN_JP: u8 = 8
+
+struct HanProfile {
+    locale: u8
+    height: f64
+    revision: u64
+    mapping: u32
+    forms: u32
+    spacing: u32
+}
+
+fn han_name(name: str) -> bool {
+    match name {
+        "Noto Sans CJK SC" | "Noto Sans CJK TC" | "Noto Sans CJK HK" | "Noto Sans CJK JP" |
+        "Noto Serif CJK SC" | "Noto Serif CJK TC" | "Noto Serif CJK HK" | "Noto Serif CJK JP" => true,
+        _ => false,
+    }
+}
+
+fn han_table(fd: std.os.Fd, header: [u8], size: u64, tag: [u8]) -> Vec<u8>
+    needs { std.sys.Fs } fails { BadFont, std.sys.IoError } {
+    let part = table_region(header, tag, size)?
+    if part.length > 1048576 { fail BadFont {} }
+    read_font_region(fd, part.offset, part.length)?
+}
+
+// OpenType checksums of the regional cmap and shaping tables tested
+// against HarfBuzz. Unknown releases use Typst instead of assuming that
+// their default language and positioning features still match.
+fn han_sum(data: [u8]) -> u32 {
+    let sum = sfnt_sum(data)
+    let n = data.len() % 4
+    for i in 0..n {
+        sum = sum.wrapping_add(data[data.len() - n + i].to_u32() << ((3 - i) * 8).to_u32())
+    }
+    sum
+}
+
+fn han_profile(info: FaceInfo) -> HanProfile fails { BadFont } {
+    let (name, locale, mapping, forms, regular, bold) = match info.family {
+        "Noto Sans CJK JP" => ("NotoSansCJKjp", HAN_JP, 0xe5ff0aa8u32, 0x6f485d56u32, 0x0d16ad78u32, 0x95e7484au32),
+        "Noto Sans CJK SC" => ("NotoSansCJKsc", HAN_SC, 0x2e4f2e12u32, 0xa310a948u32, 0x0cc8ada2u32, 0x95994874u32),
+        "Noto Sans CJK TC" => ("NotoSansCJKtc", HAN_TC, 0xfb35ec02u32, 0xd6ece5a5u32, 0x0cb6ada8u32, 0x9587487au32),
+        "Noto Sans CJK HK" => ("NotoSansCJKhk", HAN_HK, 0x9e52f165u32, 0xfe858778u32, 0x0ce6ad90u32, 0x95b74862u32),
+        "Noto Serif CJK JP" => ("NotoSerifCJKjp", HAN_JP, 0x8a978120u32, 0x95720101u32, 0x87cd18e9u32, 0xcc625326u32),
+        "Noto Serif CJK SC" => ("NotoSerifCJKsc", HAN_SC, 0xbbfe438du32, 0x05962efbu32, 0x877f1913u32, 0xcc145350u32),
+        "Noto Serif CJK TC" => ("NotoSerifCJKtc", HAN_TC, 0x5c33d170u32, 0xd7ee1a96u32, 0x876d1919u32, 0xcc025356u32),
+        "Noto Serif CJK HK" => ("NotoSerifCJKhk", HAN_HK, 0x50bce294u32, 0xdd183997u32, 0x879d1901u32, 0xcc32533eu32),
+        _ => fail BadFont {},
+    }
+    let spacing = if info.ps == "${name}-Regular" { regular }
+                  else if info.ps == "${name}-Bold" { bold }
+                  else { fail BadFont {} }
+    let sans = info.ps.starts_with("NotoSans")
+    let height = if sans { 0.733 } else { 0.729 }
+    let revision: u64 = if sans { 0x20106 } else { 0x200c4 }
+    HanProfile { locale, height, revision, mapping, forms, spacing }
+}
+
+fn han_header(fd: std.os.Fd, size: u64, info: FaceInfo) -> Vec<u8>
+    needs { std.sys.Fs } fails { BadFont, std.sys.IoError } {
+    if size < 4108 || size > 67108864 { fail BadFont {} }
+    let ttc = read_font_region(fd, 0, 1036)?
+    if be32(ttc, 0)? != 0x74746366 || info.index >= be32(ttc, 8)? || info.index >= 256 { fail BadFont {} }
+    let base = be32(ttc, 12 + 4 * info.index)?
+    if base + 4108 > size { fail BadFont {} }
+    let header = read_font_region(fd, base, 4108)?
+    if be32(header, 0)? != 0x4f54544f { fail BadFont {} }
+    header
+}
+
+// Postpone reading glyph programs until layout determines the complete
+// character set. Validate all metrics against the open file before any
+// PDF or SVG can leave the renderer.
+fn han_placeholder(info: FaceInfo, index: u64) -> Embedded
+    needs { std.sys.Fs } fails { BadFont, std.sys.IoError } {
+    let profile = han_profile(info)?
+    let (widths, kern) = han_metrics(info, profile)?
+    Embedded {
+        data: Vec.new(), cff: true, cap_height: profile.height, desc: "", spec: "",
+        units: 1000.0, widths, simple: [32768u16; 256],
+        kern, space_pairs: false, legacy: false, source: index, han_region: profile.locale,
+    }
+}
+
+struct HanProgram {
+    data: Vec<u8>
+    ps: str
+    desc: str
+}
+
+fn han_program(info: FaceInfo, face: Embedded, chars: Vec<u16>) -> HanProgram
+    needs { std.sys.Fs } fails { BadFont, std.sys.IoError } {
+    let fd = std.sys.Fs.open(info.path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let file = std.sys.Fs.stat_fd(fd)?
+    let size = file.len
+    if file.kind != .File { fail BadFont {} }
+    let header = han_header(fd, size, info)?
+    let names = parse_names(han_table(fd, header, size, "name")?)?
+    if names.family != info.family || names.ps != info.ps || names.variant != info.variant ||
+        !pdf_name(names.ps) || (try table_region(header, "fvar", size)) is .Ok(_) { fail BadFont {} }
+    let head = han_table(fd, header, size, "head")?
+    let os2 = han_table(fd, header, size, "OS/2")?
+    let hhea = han_table(fd, header, size, "hhea")?
+    if be16(os2, 8)? & 0x302 != 0 || be16(head, 18)? != 1000 || be16(os2, 0)? < 2 ||
+       be16(han_table(fd, header, size, "maxp")?, 4)? != 65535 ||
+       signed16(han_table(fd, header, size, "post")?, 4)? != 0 { fail BadFont {} }
+    let height = signed16(os2, 88)?
+    if height.to_f64() / 1000.0 != face.cap_height { fail BadFont {} }
+    let ascent = signed16(hhea, 4)?
+    let descent = signed16(hhea, 6)?
+    let bbox = ""
+    for i in 0..4u64 {
+        bbox.push_i64(signed16(head, 36 + 2 * i)?)
+        bbox.push(" ")
+    }
+    let ps = subset_name(info.ps, be32(head, 8)?)
+    let desc = "<< /Type /FontDescriptor /FontName /${ps} /Flags 4 /FontBBox [${bbox}] /ItalicAngle 0 /Ascent ${ascent} /Descent ${descent} /CapHeight ${height} /StemV 80 /FontFile3 "
+    let cmap = han_table(fd, header, size, "cmap")?
+    let profile = han_profile(info)?
+    if be32(head, 4)? != profile.revision || han_sum(cmap) != profile.mapping ||
+       han_sum(han_table(fd, header, size, "GSUB")?) != profile.forms ||
+       han_sum(han_table(fd, header, size, "GPOS")?) != profile.spacing { fail BadFont {} }
+    let sub = cmap_subtable(cmap)?
+    let hmtx = han_table(fd, header, size, "hmtx")?
+    let n = be16(hhea, 34)?
+    if n == 0 || 2 * (n + 65535) > hmtx.len() { fail BadFont {} }
+    // Sort the required glyphs by source ID, enabling a small sequential
+    // read window instead of fetching the entire 15–24 MB CFF table.
+    // Sort just the referenced CIDs by source glyph, keeping aliases
+    // in reverse insertion order. The high half is the original glyph
+    // index. Once sorted, replace the low half by its Unicode scalar.
+    if chars.is_empty() || chars.len() > 65535 { fail BadFont {} }
+    let entries = Vec.with_capacity<u32>(chars.len())
+    entries.push(0)
+    for i in 1..chars.len() {
+        let id = cmap_glyph(sub, chars[i].to_u64())?
+        let width = han_advance(face, chars[i].to_u64())
+        if id == 0 || id >= 65535 || width == 0 || be16(hmtx, 4 * std.num.min(id, n - 1))? != width {
+            fail BadFont {}
+        }
+        // Noto Sans SC shares the outline of 墫 and 壿. Preserve
+        // different Unicode codes for selecting and copying each one.
+        entries.push(((id << 16) | (65535 - i)).to_u32())
+    }
+    entries.sort_unstable()
+    for i in 1..entries.len() {
+        let code = chars[65535 - (entries[i] & 65535).to_u64()]
+        entries[i] = (entries[i] & 0xffff0000) | code.to_u32()
+    }
+    let part = table_region(header, "CFF ", size)?
+    let data = cid_program(fd, part, ps, entries)?
+    let after = std.sys.Fs.stat_fd(fd)?
+    if file.len != after.len || file.modified.ns != after.modified.ns || file.changed.ns != after.changed.ns {
+        fail BadFont {}
+    }
+    HanProgram { data, ps, desc }
+}
+
+fn han_codes(doc: Document, group: u64, slot: u64) -> Vec<u16> fails { BadFont } {
+    let seen = Vec.filled(1024, 0u64)
+    let codes = Vec.new<u16>()
+    codes.push(0)
+    let slots = doc.families[group].slots
+    let start = 8 + group * 4
+    for run in doc.runs {
+        let id = run.style.face.to_u64()
+        if id < start || id >= start + 4 || slots[id - start] != slot { continue }
+        if run.hi > doc.glyphs.len() || run.lo > run.hi || (run.hi - run.lo) % 2 != 0 { fail BadFont {} }
+        let i = run.lo
+        while i < run.hi {
+            let cp = (doc.glyphs.byte(i).to_u64() << 8) | doc.glyphs.byte(i + 1).to_u64()
+            if cp != 32 && cp != HAN_BULLET &&
+               han_kind(cp, doc.families[group].faces[slot].han_region, 0) == 0 { fail BadFont {} }
+            let bit = 1u64 << (cp & 63)
+            if seen[cp >> 6] & bit == 0 {
+                seen[cp >> 6] |= bit
+                codes.push(cp.to_u16())
+            }
+            i += 2
+        }
+    }
+    codes
+}
+
+fn Document.subset_han(mut doc: Document) needs { std.sys.Fs } fails { Unsupported } {
+    // Math and inline boxes can append runs without calling word.
+    // Decline those combinations here too, before opening any output.
+    for line in doc.lines {
+        if line.first >= line.end { continue }
+        let first = han_face(doc.families, doc.runs[line.first].style.face)
+        if first && (line.math || line.frame != 0) {
+            fail Unsupported { at: 0, reason: "inline object in Han paragraph" }
+        }
+        for j in line.first + 1..line.end {
+            if first != han_face(doc.families, doc.runs[j].style.face) {
+                fail Unsupported { at: 0, reason: "mixed Han text" }
+            }
+        }
+    }
+    // Keep one logical style across script boundaries during layout.
+    // Resolve the Latin parts before collecting the physical glyph sets.
+    for run in mut doc.runs {
+        if run.paired_latin { run.style.face &= 3 }
+    }
+    for i in 0..doc.families.len() {
+        if !doc.families[i].han { continue }
+        for j in 0..doc.families[i].faces.len() {
+            let program = try {
+                let codes = han_codes(doc, i, j)?
+                let face = doc.families[i].faces[j]
+                if codes.len() == 1 { continue }
+                han_program(doc.index.faces[face.source], face, codes)?
+            } catch {
+                BadFont { .. } | std.sys.IoError { .. } =>
+                    fail Unsupported { at: 0, reason: "unsupported Han glyphs or font program" },
+            }
+            doc.families[i].faces[j].data = move program.data
+            doc.families[i].faces[j].spec = move program.ps
+            doc.families[i].faces[j].desc = move program.desc
+        }
+    }
+}
+
+@inline(always)
+fn han_face(families: Vec<Family>, face: u8) -> bool {
+    face >= 8 && face < 32 && families[(face.to_u64() - 8) / 4].han
+}
+
+// A line-ending ASCII hyphen can overhang the measure. Ignore other
+// low bytes in this two-byte encoding, even when one resembles a dash.
+fn Document.suppress_han_overhang(doc: Document, last: Run) -> bool {
+    if last.paired_latin || !han_face(doc.families, last.style.face) { return false }
+    last.hi < last.lo + 2 || last.hi > doc.glyphs.len() ||
+    doc.glyphs.byte(last.hi - 2) != 0 || doc.glyphs.byte(last.hi - 1) != '-'
+}
+
+// Han and kana occupy one em before kerning. At line boundaries the
+// opening and closing marks may compress to half their original advance.
+const HAN_OPEN: u8 = 2
+const HAN_CLOSE: u8 = 3
+const HAN_FIXED: u8 = 4
+const HAN_DOT: u8 = 5
+const HAN_ATTACHED: u8 = 6
+
+fn han_locale(style: Style, locale: u8) -> bool {
+    if style.lang == 0 { return style.quote_region == 0 }
+    if locale == HAN_JP {
+        return style.lang == JAPANESE_LANG && (style.quote_region == 0 || style.quote_region == HAN_JP)
+    }
+    style.lang == HAN_LANG && (style.quote_region == locale || (style.quote_region == 0 && locale == HAN_SC))
+}
+
+@inline
+fn han_kind(cp: u64, locale: u8, rules: u8) -> u8 {
+    if cp >= 0x4e00 && cp <= 0x9fff { return 1 }
+    if cp < 128 && han_latin_code(cp) != 0 { return HAN_LATIN }
+    match cp {
+        0xb5 | 0x3bc => HAN_LATIN,
+        45 => HAN_DASH,
+        0xd7 => HAN_TIMES,
+        0x2103 | 0x2109 | 0xff05 => HAN_UNIT,
+        0x3008 | 0x300a | 0x300c | 0x300e | 0x3010 | 0x3014 | 0x3016 |
+        0xff08 | 0xff3b | 0xff5b => HAN_OPEN,
+        0x3009 | 0x300b | 0x300d | 0x300f | 0x3011 | 0x3015 | 0x3017 |
+        0xff09 | 0xff3d | 0xff5d => HAN_CLOSE,
+        0x3001 | 0x3002 | 0xff0c | 0xff0e | 0xff1a | 0xff1b =>
+            if rules == HAN_TC || rules == HAN_HK { HAN_FIXED } else { HAN_CLOSE },
+        0xff01 | 0xff1f => if rules >= HAN_TC { HAN_FIXED } else { HAN_CLOSE },
+        0x3005 => HAN_ATTACHED,
+        0x3006 | 0x3007 => 1,
+        _ => if locale == HAN_JP { kana_kind(cp) } else { 0 },
+    }
+}
+
+struct HanState {
+    latin: u8 = 4
+    prev: u8 = 0
+    shifted: bool = false
+    script: u8 = 0
+    scalar: u64 = 0
+    reshaped: bool = false
+}
+
+@inline
+fn HanState.delta(mut state: HanState, cp: u64, kind: u8, rules: u8, face: Embedded, spacing: bool) -> i64 {
+    let prev = state.prev
+    state.shifted = false
+    let left = state.scalar
+    let previous_cut = state.reshaped
+    let compatible = true
+    if face.han_region == HAN_JP {
+        let script = if kind == HAN_LATIN && (cp >= 65 || cp < 32) { 4u8 } else { kana_script(cp) }
+        compatible = script == 0 || state.script == 0 || script == state.script
+        if !compatible { state.reshaped = false }
+        if script != 0 { state.script = script }
+    }
+    state.prev = kind
+    state.scalar = cp
+    if kind == HAN_LATIN {
+        if prev == HAN_LATIN {
+            if cp >= 128 || left >= 128 { return 0 }
+            if state.latin < 4 {
+                return kern(metric(state.latin, left.to_u8()), metric(state.latin, cp.to_u8())).to_i64()
+            }
+            return face.kern[han_latin_code(left) * 256 + han_latin_code(cp)].to_i64()
+        }
+        return if spacing && !previous_cut && han_letter(left) { 250 } else { 0 }
+    }
+    if face.han_region == HAN_JP && compatible && kind < HAN_LATIN && left >= 0x3041 && left <= 0x30ff &&
+       (cp < 0x4e00 || cp >= 0xff00) {
+        let amount = face.kern[(left & 255) * 256 + kana_code(cp)].to_i64()
+        if amount != 0 { return amount }
+    }
+    if spacing && prev == HAN_LATIN && !state.reshaped && han_letter(cp) { return 250 }
+    if prev >= HAN_OPEN && prev <= HAN_DOT && kind >= HAN_OPEN && kind <= HAN_DOT &&
+       rules != HAN_TC && rules != HAN_HK &&
+       (prev == HAN_CLOSE || kind == HAN_OPEN || prev == HAN_DOT && kind == HAN_DOT) {
+        state.shifted = prev != HAN_CLOSE
+        return -500
+    }
+    0
+}
+
+@inline(always)
+fn han_scalar(src: [u8], i: u64) -> u64 {
+    let a = src[i]
+    if a < 128 { return a.to_u64() }
+    if a < 0xe0 {
+        if a < 0xc2 || i + 2 > src.len() || src[i + 1] & 192 != 128 { return 0 }
+        return ((a.to_u64() & 31) << 6) | (src[i + 1].to_u64() & 63)
+    }
+    if i + 3 > src.len() { return 0 }
+    let b = src[i + 1]
+    let c = src[i + 2]
+    if a >= 0xf0 || b & 192 != 128 || c & 192 != 128 { return 0 }
+    ((a.to_u64() & 15) << 12) | ((b.to_u64() & 63) << 6) | (c.to_u64() & 63)
+}
+
+@inline(always)
+fn han_bytes(cp: u64) -> u64 {
+    if cp < 128 { 1 } else if cp < 2048 { 2 } else { 3 }
+}
+
+fn Document.han_line(mut doc: Document, src: [u8], style: Style, rules: u8, units: i64, gap: f64,
+                     initial: HanState, last_cut: u64) {
+    let lo = doc.glyphs.len()
+    let face = external_face(doc.families, style.face)
+    let lead = han_kind(han_scalar(src, 0), face.han_region, rules) == HAN_OPEN &&
+               (doc.heading == 0 || !doc.has_text())
+    let x = doc.row.x - (if lead { style.size * 0.5 } else { 0.0 })
+    if gap != 0.0 { doc.glyphs.push_u16_be(32) }
+    let state = HanState { script: initial.script, reshaped: initial.reshaped }
+    let adjusted = false
+    let i: u64 = 0
+    while i < src.len() {
+        let cp = han_scalar(src, i)
+        let kind = han_kind(cp, face.han_region, rules)
+        let delta = state.delta(cp, kind, rules, face, doc.cfg.cjk_spacing)
+        if delta != 0 && !(delta == 250 && i >= last_cut) {
+            doc.pairs.push(Adjustment { at: doc.glyphs.len(), by: (delta * 1000).to_i32() })
+            adjusted = true
+        }
+        doc.glyphs.push_u16_be(cp.to_u16())
+        i += han_bytes(cp)
+    }
+    doc.runs.push(Run { lo, hi: doc.glyphs.len(), x, style, spaces: 0, adjusted, escaped: true })
+    doc.row.x += gap + units.to_f64() * style.size / 1000.0
+    doc.row.ascent = doc.row.ascent.max(doc.ascent(style))
+    doc.row.separate = false
+    doc.row.trailing_gap = false
+}
+
+// A break cannot separate an opening mark from the next character, or a
+// closing mark or small kana from the character before it. Measure in
+// font units, excluding adjustments across a possible line break.
+fn Document.han_word(mut doc: Document, src: [u8], style: Style, at: u64) -> bool fails { Unsupported } {
+    let active = han_face(doc.families, style.face)
+    if doc.has_text() && active != han_face(doc.families, doc.runs[doc.runs.len() - 1].style.face) {
+        fail Unsupported { at, reason: "mixed Han text" }
+    }
+    if !active && doc.row.pending > 0.0 && han_face(doc.families, doc.row.pending_style.face) {
+        fail Unsupported { at, reason: "space in Han paragraph" }
+    }
+    if !active { return false }
+    let locale = external_face(doc.families, style.face).han_region
+    if doc.in_cell || doc.linking || doc.cfg.collect_lines ||
+       (doc.heading != 0 && doc.heading_layout is .Some(_)) ||
+       (doc.list != 0 && !han_face(doc.families, doc.list_style.text.face)) ||
+       doc.shape_depth != 0 || doc.vertical != 0 ||
+       doc.row.frame != 0 || doc.row.math || style.tune != 0 ||
+       style.face & 2 != 0 || !han_locale(style, locale) ||
+       doc.width() < style.size {
+        fail Unsupported { at, reason: "unsupported Han paragraph" }
+    }
+    let prefix = doc.heading != 0 && doc.cfg.heading.pattern != 0 && doc.headings.prefix == 0
+    let decimal_title = doc.heading != 0 && !doc.headings.body && src[src.len() - 1] == '.'
+    if prefix || decimal_title {
+        for ch in src {
+            if !digit(ch) && ch != '.' { fail Unsupported { at, reason: "nondecimal CJK heading prefix" } }
+        }
+    }
+    if doc.heading != 0 { doc.headings.word(src, at)? }
+    // The script of a neutral character such as a digit or prolonged
+    // sound mark comes from the item before line breaking.
+    let family = doc.families[(style.face.to_u64() - 8) / 4]
+    let latin = if family.paired { style.face & 3 } else { 4u8 }
+    let initial = HanState { latin }
+    let gap = doc.row.pending
+    if doc.han_label_only() {
+        if gap != 0.0 { fail Unsupported { at, reason: "extra CJK marker gap" } }
+    } else if doc.has_text() {
+        let n = doc.glyphs.len()
+        let previous_latin = doc.runs[doc.runs.len() - 1].paired_latin
+        if n == 0 || (n < 2 && !previous_latin) { fail Unsupported { at, reason: "empty Han run" } }
+        let left = doc.glyphs.byte(n - 1).to_u64()
+        if !previous_latin { left |= doc.glyphs.byte(n - 2).to_u64() << 8 }
+        else if left < 32 { left = 65 } // Ligature or contextual Latin glyph.
+        let right = han_scalar(src, 0)
+        if gap != 0.0 {
+            let previous = doc.runs[doc.runs.len()-1].style
+            if (style.lang == 0 && latin >= 4) || gap < 0.0 || !same_style(style, previous) ||
+               !same_style(style, doc.row.pending_style) || doc.row.separate || doc.row.separate_space ||
+               !han_space_boundary(left, locale, true) || !han_space_boundary(right, locale, false) ||
+               (locale == HAN_JP && !han_strong(left) && !han_strong(right) && !doc.han_heading_number()) {
+                fail Unsupported { at, reason: "complex space in Han paragraph" }
+            }
+            if locale == HAN_JP && han_strong(left) {
+                initial.script = if left < 128 { 4 } else { 1 }
+            }
+            if latin < 4 { gap = advance(latin, ' ') * style.size }
+            doc.row.consume_gap()
+        } else if left < 0x4e00 || left > 0x9fff || right < 0x4e00 || right > 0x9fff {
+            fail Unsupported { at, reason: "Han punctuation or kana across styles" }
+        }
+    } else if gap != 0.0 { fail Unsupported { at, reason: "leading space in Han paragraph" } }
+    let rules: u8 = if style.lang == 0 { 0 } else { locale }
+    let start: u64 = 0
+    let width = doc.width() + 0.000001
+    while start < src.len() {
+        let face = external_face(doc.families, style.face)
+        let best = start
+        let units: i64 = 0
+        let length: i64 = 0
+        let state = HanState { script: initial.script, reshaped: initial.reshaped, latin }
+        let item = start
+        let inserted: i64 = 0
+        let last_cut = std.u64.MAX
+        let next_cut = false
+        let next_script = initial.script
+        let i = start
+        let cp = han_scalar(src, i)
+        let kind = han_kind(cp, locale, rules)
+        // A heading prefix shares the line with its title. Unlike a
+        // list marker, it prevents compression of the first opener.
+        if kind == HAN_OPEN && (doc.heading == 0 || !doc.has_text()) { length -= 500 }
+        while i < src.len() {
+            // A second leftward compression depends on the already
+            // reduced advance. Delegate these nested punctuation runs.
+            if state.shifted && (kind == HAN_OPEN || (kind == HAN_DOT && state.prev == HAN_DOT)) {
+                fail Unsupported { at: at + i, reason: "nested CJK punctuation adjustments" }
+            }
+            if kind == 0 { fail Unsupported { at: at + i, reason: "unsupported character in Han paragraph" } }
+            if (cp == 46 || cp == 37) && !han_number_mark(src, i, state.scalar, prefix || decimal_title) {
+                fail Unsupported { at: at + i, reason: "unsupported Western punctuation in Han paragraph" }
+            }
+            // Default English can substitute alternate digits. The
+            // ff, fi and fl prefixes can form multi-character glyphs.
+            if kind == HAN_LATIN && latin >= 4 && (style.lang == 0 ||
+               (state.scalar == 102 && (cp == 102 || cp == 105 || cp == 108))) {
+                fail Unsupported { at: at + i, reason: "localized or ligated Latin text in Han paragraph" }
+            }
+            if kind >= HAN_DASH || (kind == HAN_LATIN && cp >= 128) {
+                let pos = i + han_bytes(cp)
+                let next = if pos == src.len() { 0u64 } else { han_scalar(src, pos) }
+                // A product can wrap before the multiplication sign
+                // following a three-byte Han or kana character.
+                let left = if kind == HAN_TIMES && i == start && i >= 3 { han_scalar(src, i - 3) }
+                           else { state.scalar }
+                // The bundled primary also covers the temperature signs,
+                // but they do not occur in its single-byte PDF encoding.
+                if (style.lang == 0 && latin >= 4) || (latin < 4 && (cp == 0x2103 || cp == 0x2109)) ||
+                   !han_unit(cp, left, next) {
+                    fail Unsupported { at: at + i, reason: "unsupported sign in Han paragraph" }
+                }
+            }
+            let pos = i + han_bytes(cp)
+            if latin < 4 && cp < 128 { cp = han_latin_glyph(src, cp, mut pos) }
+            length += han_pair_width(face, cp, latin).to_i64()
+            let script = state.script
+            let delta = state.delta(cp, kind, rules, face, doc.cfg.cjk_spacing)
+            if script != 0 && state.script != script {
+                item = i
+                inserted = 0
+            }
+            if delta == 250 { inserted += 250 }
+            length += delta
+            i = pos
+            if i < src.len() {
+                cp = han_scalar(src, i)
+                kind = han_kind(cp, locale, rules)
+                if state.prev == HAN_OPEN || (kind >= HAN_CLOSE && kind <= HAN_ATTACHED) ||
+                   (state.prev == HAN_LATIN && kind == HAN_LATIN) ||
+                   ((state.scalar == 37 || state.prev == HAN_UNIT) && kind == HAN_OPEN) ||
+                   kind == HAN_DASH || kind == HAN_UNIT ||
+                   ((state.prev == HAN_DASH || state.prev == HAN_TIMES) && kind == HAN_LATIN) ||
+                   (state.prev == HAN_LATIN && kind == HAN_TIMES) { continue }
+            }
+            // Before an opener a Japanese middle dot gives up a quarter
+            // em on the right, including when the marks straddle a break.
+            let trim: i64 = if state.prev == HAN_CLOSE { 500 }
+                            else if i < src.len() && state.prev == HAN_DOT && kind == HAN_OPEN { 250 }
+                            else { 0 }
+            // Breaking a kerned pair reshapes both pieces of that script
+            // run. Typst then drops the CJ/Latin gaps attached to its
+            // glyphs. Try this correction only for this candidate break.
+            let cut = locale == HAN_JP && i < src.len() && state.kana_break(cp, face)
+            if cut { trim += inserted }
+            if doc.row.x + gap + (length - trim).to_f64() * style.size / 1000.0 > width { break }
+            best = i
+            units = length - trim
+            next_cut = cut
+            next_script = state.script
+            last_cut = if cut && inserted > 0 { item - start } else { std.u64.MAX }
+        }
+        if best > start {
+            if latin < 4 { doc.han_pair_line(src[start..best], style, rules, units, gap, initial, last_cut) }
+            else { doc.han_line(src[start..best], style, rules, units, gap, initial, last_cut) }
+        } else if !doc.has_text() || doc.han_label_only() {
+            fail Unsupported { at: at + start, reason: "overfull Han line" }
+        }
+        gap = 0.0
+        initial.reshaped = next_cut
+        initial.script = next_script
+        start = best
+        if start < src.len() { doc.line(true) }
+    }
+    true
+}
+
+fn svg_han(mut out: std.bytes.Bytes, text: [u8]) {
+    let i: u64 = 0
+    while i < text.len() {
+        let _ = out.push_scalar((text[i].to_u32() << 8) | text[i + 1].to_u32())
+        i += 2
+    }
+}
+
+fn Pdf.han_map(mut p: Pdf, id: u64) {
+    let buf = std.bytes.Bytes.with_capacity(2400)
+    buf.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Typrst-Han def\n/CMapType 2 def\n1 begincodespacerange\n<0000><ffff>\nendcodespacerange\n88 beginbfrange\n")
+    let hex: [u8] = "0123456789abcdef"
+    for k in 0..88u64 {
+        let high = match k {
+            0 => 0u64, 1 => 0x03, 2 => 0x20, 3 => 0x21, 4 => 0x30, 87 => 0xff, _ => k + 0x49,
+        }
+        for j in 0..3u64 {
+            buf.push_byte('<')
+            buf.push_byte(hex[high >> 4])
+            buf.push_byte(hex[high & 15])
+            buf.push_str(if j == 1 { "ff>" } else { "00>" })
+        }
+        buf.push_byte('\n')
+    }
+    buf.push_str("endbfrange\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    p.object(id)
+    p.out.push_str("<< /Length ${buf.len()} >>\nstream\n")
+    p.out.push_bytes(buf)
+    p.out.push_str("\nendstream")
+    p.close()
+}
+
+fn Pdf.han_font(mut p: Pdf, id: u64, face: Embedded, map: u64) {
+    let ps = face.spec
+    p.out.push_str("<< /Type /Font /Subtype /Type0 /BaseFont /${ps} /Encoding /Identity-H /DescendantFonts [ << /Type /Font /Subtype /CIDFontType0 /BaseFont /${ps} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 1000 ")
+    han_widths(mut p.out, face.widths)
+    p.out.push_str("/FontDescriptor ")
+    ref_id(mut p.out, id + 1)
+    p.out.push_str(">> ] /ToUnicode ")
+    ref_id(mut p.out, map)
+    p.out.push_str(">>")
+    p.close()
+    p.object(id + 1)
+    p.out.push_str(face.desc)
+    ref_id(mut p.out, id + 2)
+    p.out.push_str(">>")
+    p.close()
+    p.object(id + 2)
+    p.out.push_str("<< /Length ${face.data.len()} /Subtype /CIDFontType0C >>\nstream\n")
+    p.out.push_bytes(face.data)
+    p.out.push_str("\nendstream")
+    p.close()
+}

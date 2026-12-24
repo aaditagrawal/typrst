@@ -1,0 +1,153 @@
+namespace typrst
+
+@derive(Copy)
+struct SvgAlpha {
+    fill: f32 = 1.0
+    stroke: f32 = 1.0
+}
+
+struct VectorImage {
+    width: f64
+    height: f64
+    // Scale and offset of the root viewBox inside the declared viewport.
+    scale: f32
+    x: f32
+    y: f32
+    profiles: u8 = 0
+    faces: u8 = 0
+    labels: Vec<SvgTextRun>
+    gradient: Option<std.Box<ColorRamp>> = .None
+    states: Vec<SvgAlpha>
+    layers: Vec<SvgLayer>
+    layer_bytes: u64 = 0
+}
+
+struct SvgLayer {
+    data: Vec<u8>
+    bounds: [f64; 4]
+}
+
+fn VectorImage.alpha(mut image: VectorImage, a: SvgAlpha, mut out: std.bytes.Bytes) fails { BadImage } {
+    let idx: u64 = 0
+    while idx < image.states.len() {
+        if image.states[idx].fill == a.fill && image.states[idx].stroke == a.stroke { break }
+        idx += 1
+    }
+    if idx == image.states.len() {
+        if idx >= 64 { fail BadImage {} }
+        image.states.push(a)
+    }
+    out.push_str("/A")
+    pdf_uint(mut out, idx)
+    out.push_str(" gs\n")
+}
+
+// Element opacity composites the finished element once, including any
+// overlapping strokes or children. Isolate it in an RGB transparency
+// group, then draw the group with the requested opacity.
+fn VectorImage.layer(mut image: VectorImage, mut out: std.bytes.Bytes, start: u64,
+                     opacity: f32, m: SvgTransform) fails { BadImage } {
+    if out.len() == start { return }
+    let index = image.layers.len()
+    if index >= 64 || out.len() + image.layer_bytes > 4194304 { fail BadImage {} }
+    // Expand the viewport in local coordinates by one unit to avoid
+    // fractional edge clipping. Rotated groups require tight ink bounds.
+    if m.b != 0.0 || m.c != 0.0 { fail BadImage {} }
+    let x = (image.width / 2.0 - m.x) / m.a
+    let y = (image.height / 2.0 - m.y) / m.d
+    let dx = image.width / (2.0*m.a.abs()) + 1.0
+    let dy = image.height / (2.0*m.d.abs()) + 1.0
+    if x.abs() + dx > 100000.0 || y.abs() + dy > 100000.0 { fail BadImage {} }
+    let data = std.bytes.Bytes.with_capacity(out.len() - start)
+    data.push_bytes(out.view_range(start, out.len()))
+    image.layer_bytes += data.len()
+    image.profiles |= 2
+    image.layers.push(SvgLayer { data: data.into_vec(), bounds: [x-dx, y-dy, x+dx, y+dy] })
+    out.truncate(start)
+    image.alpha(SvgAlpha { fill: opacity, stroke: opacity }, mut out)?
+    out.push_str("/L")
+    pdf_uint(mut out, index)
+    out.push_str(" Do\n")
+}
+
+fn Pdf.vector_object(mut p: Pdf, id: u64, size: VectorImage, data: [u8], profiles: u64, fonts: u64) {
+    p.object(id)
+    // Forms have their own resource dictionary. Reuse the page's profile
+    // objects for every vector image, including repeated placements.
+    p.out.push_str("<< /Type /XObject /Subtype /Form /Resources << ")
+    if size.faces != 0 {
+        let font = fonts
+        p.out.push_str("/Font << ")
+        for i in 0..8 {
+            if !p.uses(i) { continue }
+            if size.faces & (1u8 << i.to_u8()) != 0 {
+                p.out.push_str("/F")
+                p.out.push_u64(i)
+                p.out.push_byte(' ')
+                ref_id(mut p.out, font)
+            }
+            font += 3
+        }
+        p.out.push_str(">> ")
+    }
+    if size.profiles != 0 {
+        let _ = p.profile_resources(profiles)
+        p.out.push_str(">> ")
+    }
+    if size.gradient is .Some(data) {
+        p.out.push_str("/Pattern << /G ")
+        p.gradient_pattern(data.view(), profiles + (p.profiles & 1).to_u64(), .None, 0)
+        p.out.push_str(">> ")
+    }
+    if !size.states.is_empty() {
+        p.out.push_str("/ExtGState << ")
+        for i in 0..size.states.len() {
+            p.out.push_str("/A")
+            pdf_uint(mut p.out, i)
+            p.out.push_str(" << /Type /ExtGState /ca ")
+            image_number(mut p.out, size.states[i].fill.to_f64())
+            p.out.push_str(" /CA ")
+            image_number(mut p.out, size.states[i].stroke.to_f64())
+            p.out.push_str(" >> ")
+        }
+        p.out.push_str(">> ")
+    }
+    if !size.layers.is_empty() {
+        p.out.push_str("/XObject << ")
+        for i in 0..size.layers.len() {
+            p.out.push_str("/L")
+            pdf_uint(mut p.out, i)
+            p.out.push_byte(' ')
+            ref_id(mut p.out, id + 1 + i)
+        }
+        p.out.push_str(">> ")
+    }
+    // The placement already includes the root viewBox transform. Clip
+    // the form to the viewport expressed in its own local coordinates.
+    p.out.push_str(">> /BBox [")
+    for v in [-size.x, -size.y, size.width.to_f32() - size.x, size.height.to_f32() - size.y] {
+        svg_operand(mut p.out, (v / size.scale).to_f64())
+        p.out.push_byte(' ')
+    }
+    p.end_vector(data)
+    for i in 0..size.layers.len() {
+        p.object(id + 1 + i)
+        p.out.push_str("<< /Type /XObject /Subtype /Form /Resources << ")
+        let _ = p.profile_resources(profiles)
+        p.out.push_str(">> >> /Group << /S /Transparency /I true /CS [/ICCBased ")
+        ref_id(mut p.out, profiles + (p.profiles & 1).to_u64())
+        p.out.push_str("] >> /BBox [")
+        for n in size.layers[i].bounds {
+            image_number(mut p.out, n)
+            p.out.push_byte(' ')
+        }
+        p.end_vector(size.layers[i].data)
+    }
+}
+
+fn Pdf.end_vector(mut p: Pdf, data: [u8]) {
+    p.out.push_str("] /Length ${data.len()} >>\nstream\n")
+    p.out.push_bytes(data)
+    p.out.push_str("\nendstream")
+    p.close()
+}

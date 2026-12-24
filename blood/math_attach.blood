@@ -1,0 +1,179 @@
+namespace typrst
+
+fn Cursor.attachment_slot(c: Cursor, at: u64) -> (u64, u64) fails { Unsupported } {
+    let probe = c
+    let id = if letter(c.peek()) { probe.id()? } else { "" }
+    probe.math_skip()
+    let slot: u64 = 0
+    if probe.take(':') {
+        slot = match id {
+            "tl" => 1, "bl" => 2, "tr" => 3, "br" => 4,
+            "t" => 5, "b" => 6,
+            _ => fail Unsupported { at, reason: "unknown attachment position" },
+        }
+    }
+    (slot, probe.pos)
+}
+
+// Store slices in paint order. The base stays in the parent style,
+// upper and lower scripts independently select their optical size.
+fn Cursor.attachment_args(mut c: Cursor, at: u64) -> [MathPart; 7] fails { Unsupported } {
+    c.require('(')?
+    let parts = [MathPart { lo: 0, hi: 0 }; 7]
+    loop {
+        c.math_skip()
+        if c.take(')') { break }
+        let (slot, next) = c.attachment_slot(at)?
+        if slot != 0 {
+            c.pos = next
+            c.math_skip()
+        }
+        let (part, sep) = c.math_cell(at)?
+        if parts[slot].hi != 0 || part.lo == part.hi {
+            fail Unsupported { at, reason: "duplicate or empty attachment" }
+        }
+        parts[slot] = part
+        if sep == ')' { break }
+        if sep != ',' { fail Unsupported { at, reason: "attachment separator" } }
+    }
+    if parts[0].hi == 0 || c.postscript() { fail Unsupported { at, reason: "attachment base" } }
+    parts
+}
+
+// Glyph fragments can have negative descent. A row containing several
+// fragments already has the correct aggregate bounds in its equation.
+fn Equation.single_metrics(mut eq: Equation) -> u64 {
+    if eq.glyphs.len() != 1 || !eq.rules.is_empty() { return 0 }
+    let g = eq.glyphs[0]
+    let idx = g.code.to_u64() + 256 * g.optical().to_u64()
+    let size = math_scale(g.script)
+    eq.top = MATH_TOP[eq.metrics + idx].to_f64() * size - g.y
+    eq.bottom = MATH_BOTTOM[eq.metrics + idx].to_f64() * size + g.y
+    if g.has(MG_UPRIGHT) { 0 } else { idx }
+}
+
+fn MathPart.attachment(part: MathPart, src: [u8], ctx: Context, mode: MathStyle, below: bool)
+    -> Equation fails { Unsupported } {
+    if part.hi == 0 { return Equation.empty() }
+    let inner = MathStyle { alphabet: mode.alphabet, dotless: mode.dotless, inner: true, script: mode.smaller(),
+                            cramped: below || mode.cramped, depth: mode.depth + 1 }
+    let result = part.measure(src, ctx, inner)?
+    let _ = result.single_metrics()
+    result
+}
+
+fn Shifts.clear_pair(mut shifts: Shifts, sup: Equation, sub: Equation, scale: f64) {
+    if sup.glyphs.is_empty() || sub.glyphs.is_empty() { return }
+    let low = sup.bottom / scale
+    let gap = (160.0 - (shifts.up - low + shifts.down - sub.top / scale)).max(0.0)
+    let raise = (344.0 - shifts.up + low).max(0.0).min(gap)
+    let rest = (gap - raise) * 0.5
+    shifts.up += raise + rest
+    shifts.down += rest
+}
+
+// Left corners on New Computer Modern have no kerning table, so a
+// pre-script contributes just the opposite right corner of its glyph.
+fn Equation.pre_kern(eq: Equation, below: bool) -> f64 {
+    if eq.glyphs.len() != 1 || !eq.rules.is_empty() { return 0.0 }
+    let g = eq.glyphs[0]
+    if g.has(MG_UPRIGHT) { return 0.0 }
+    let idx = g.code.to_u64() + 256 * g.optical().to_u64()
+    let value = if below { MATH_SUP[eq.metrics + idx] } else { MATH_SUB[eq.metrics + idx] }
+    value.to_f64() * math_scale(g.script)
+}
+
+fn Equation.attach_parts(mut eq: Equation, base: Equation, idx: u64, parts: [MathPart; 7],
+                         src: [u8], ctx: Context, mode: MathStyle, cramped: bool) fails { Unsupported } {
+    let tl = parts[1].attachment(src, ctx, mode, false)?
+    let bl = parts[2].attachment(src, ctx, mode, true)?
+    let tr = parts[3].attachment(src, ctx, mode, false)?
+    let br = parts[4].attachment(src, ctx, mode, true)?
+    let t = parts[5].attachment(src, ctx, mode, false)?
+    let b = parts[6].attachment(src, ctx, mode, true)?
+    let size = if base.glyphs.len() == 1 { math_scale(base.glyphs[0].script) }
+               else { math_scale(mode.script) }
+    let ascent = if base.extended { base.top / size } else { 0.0 }
+    let depth = if base.extended { base.bottom / size } else { 0.0 }
+    let shifts = script_shifts(tl.bottom.max(tr.bottom) / size, bl.top.max(br.top) / size,
+                               false, cramped, ascent, depth)
+    // Both sides share baselines. Satisfy their minimum gaps in order.
+    shifts.clear_pair(tl, bl, size)
+    shifts.clear_pair(tr, br, size)
+    let space = 56.0 * size
+    let pre: f64 = 0.0
+    let post: f64 = 0.0
+    // A bar or a cancellation keeps the underlying italic correction,
+    // although its frame has no glyph-specific corner kerning.
+    let correction = MATH_ITALIC[eq.metrics + idx].to_f64() * size
+    if idx == 0 && base.glyphs.len() == 1 && !base.glyphs[0].has(MG_UPRIGHT) {
+        let g = base.glyphs[0]
+        correction = MATH_ITALIC[eq.metrics + g.code.to_u64() + 256 * g.optical().to_u64()].to_f64() * size
+    }
+    let sup = MATH_SUP[eq.metrics + idx].to_f64() * size
+    let sub = MATH_SUB[eq.metrics + idx].to_f64() * size - correction
+    let tl_left = tl.width + tl.pre_kern(false)
+    let bl_left = bl.width + bl.pre_kern(true)
+    if parts[1].hi != 0 { pre = pre.max(tl_left + space) }
+    if parts[2].hi != 0 { pre = pre.max(bl_left + space) }
+    if parts[3].hi != 0 { post = post.max(tr.width + space + sup) }
+    if parts[4].hi != 0 { post = post.max(br.width + space + sub) }
+    let ta = (t.width - base.width - correction) * 0.5
+    let ba = (b.width - base.width + correction) * 0.5
+    if parts[5].hi != 0 { pre = pre.max(ta); post = post.max(ta + correction) }
+    if parts[6].hi != 0 { pre = pre.max(ba); post = post.max(ba - correction) }
+    let x = eq.width + pre
+    let next = x + base.width
+    eq.place(base, x, 0.0)
+    if parts[1].hi != 0 { eq.place(tl, x - tl_left, -shifts.up * size) }
+    if parts[2].hi != 0 { eq.place(bl, x - bl_left, shifts.down * size) }
+    if parts[3].hi != 0 { eq.place(tr, next + sup, -shifts.up * size) }
+    if parts[4].hi != 0 { eq.place(br, next + sub, shifts.down * size) }
+    if parts[5].hi != 0 {
+        let up = base.top + (200.0 * size + t.bottom).max(111.0 * size)
+        eq.place(t, x - ta, -up)
+    }
+    if parts[6].hi != 0 {
+        let down = base.bottom + (167.0 * size + b.top).max(600.0 * size)
+        eq.place(b, x - ba, down)
+    }
+    eq.width = next + post
+    eq.extended = true
+}
+
+fn Cursor.attach_math(mut c: Cursor, mut eq: Equation, ctx: Context, mode: MathStyle,
+                      previous: Role, before: u8, start: u64, column: u64, row_level: u8) -> Role fails { Unsupported } {
+    let parts = c.attachment_args(start)?
+    let atom = parts[0]
+    let probe = Cursor { src: c.src[..atom.hi], pos: atom.lo }
+    let head = probe.math_symbol(ctx)?
+    if head.role == .Modifier { head = probe.modified_op(head, ctx, mode, start)? }
+    probe.math_skip()
+    let simple = probe.pos == atom.hi
+    if head.role == .Sized && (head.code <= 1 || probe.peek() != '(') {
+        fail Unsupported { at: start, reason: "attachment size and limits" }
+    }
+    let cramped = if head.role == .Sized { probe.math_arguments("cramped", true, start)?.flag }
+                  else { mode.cramped }
+    if previous == .Function && (head.role == .Matrix || head.role == .Fence || head.role == .Open) {
+        fail Unsupported { at: start, reason: "attachment to delimiter after operator" }
+    }
+    if !simple && (head.role == .Attach || head.role == .Large || head.role == .Modifier || probe.postscript()) {
+        fail Unsupported { at: start, reason: "nested attachments" }
+    }
+    let inner = mode
+    inner.inner = true
+    inner.depth += 1
+    let body = atom.measure(c.src, ctx, inner)?
+    let idx = body.single_metrics()
+    if !(simple && (head.force_limits || head.limits && mode.display)) {
+        if parts[3].hi == 0 { parts[3] = parts[5]; parts[5].hi = 0 }
+        if parts[4].hi == 0 { parts[4] = parts[6]; parts[6].hi = 0 }
+    }
+    let role = if simple && (head.role == .Function || head.role == .Large) { Role.Function } else { Role.Atom }
+    if head.role == .Quoted && simple && parts[1].hi == 0 && parts[2].hi == 0 &&
+       parts[3].hi == 0 && parts[4].hi == 0 { role = .Quoted }
+    eq.gap(previous, role, before, mode.script, c.src, start, column, row_level)
+    eq.attach_parts(body, idx, parts, c.src, ctx, mode, cramped)?
+    role
+}

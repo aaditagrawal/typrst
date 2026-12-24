@@ -1,0 +1,224 @@
+namespace typrst
+
+// Script and small-cap rows in generate_text.py. Zero denotes ordinary shaping.
+// The source bytes for the alternate codes are also the PDF and SVG text.
+const SUB_FORM: u8 = 1
+const SUPER_FORM: u8 = 2
+const SMALL_CAPS: u8 = 3
+const ALL_CAPS: u8 = 4
+const ZERO_FORM: u8 = 5
+
+// Contextual alternates assigned by caps_font in generate_text.py.
+const LOWER_Q: u8 = 14
+const UPPER_Q: u8 = 15
+
+@inline(always)
+fn caps_face(face: u8) -> bool { face >= 96 && face < 100 }
+
+@inline(always)
+fn form_face(face: u8) -> bool { face == 65 || (face >= 101 && face < 104) }
+
+// A single interpolated author or reference number can be preflighted
+// like a literal. Evaluate it only once, before deciding whether every
+// character in this shaping item has a typographic script glyph.
+fn Context.script_value(ctx: Context, move body: Value, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if body is .Content(text) && text.starts_with("#") {
+        let c = Cursor { src: text, pos: 1, bracketed: true }
+        let value = c.atom(ctx, 0, true)?
+        if c.pos != text.len() || !(value is .Text(_) | .Number { .. }) {
+            fail Unsupported { at, reason: "complex script body" }
+        }
+        let printed = display(value, at)?
+        if printed.is_empty() { fail Unsupported { at, reason: "empty script interpolation" } }
+        let bytes: [u8] = printed
+        for i in 0..printed.len() {
+            if !digit(bytes[i]) && bytes[i] != ',' {
+                fail Unsupported { at, reason: "non-numeric script interpolation" }
+            }
+        }
+        return .Text(move printed)
+    }
+    move body
+}
+
+fn Document.text_feature(mut doc: Document, style: Style, arg: Arg, at: u64) -> u8 fails { Unsupported } {
+    if doc.in_cell && (!doc.edge_scope || (arg.key != "top-edge" && arg.key != "bottom-edge")) {
+        fail Unsupported { at, reason: "text features in a cell" }
+    }
+    let entry = doc.lettering(style)
+    match arg.key {
+        "baseline" => {
+            let .Measure(m) = arg.val else { fail Unsupported { at, reason: "expected a baseline length" } }
+            if m.kind != .Length { fail Unsupported { at, reason: "expected a baseline length" } }
+            entry.baseline = m
+        },
+        "kerning" => { entry.no_kern = !arg.val.boolean(at)? },
+        "ligatures" => { entry.no_liga = !arg.val.boolean(at)? },
+        "overhang" => { entry.no_overhang = !arg.val.boolean(at)? },
+        "stroke" => { entry.stroke = glyph_stroke(arg.val, at)? },
+        "top-edge" => { entry.top = text_edge(arg.val, true, at)? },
+        "bottom-edge" => { entry.bottom = text_edge(arg.val, false, at)? },
+        _ => {
+            if entry.form != 0 && entry.form != ZERO_FORM {
+                fail Unsupported { at, reason: "combined font substitutions" }
+            }
+            entry.form = if arg.val.boolean(at)? { ZERO_FORM } else { 0 }
+        },
+    }
+    doc.register_lettering(style, entry, at)?
+}
+
+fn Document.baseline_shift(doc: Document, style: Style) -> f64 {
+    let entry = doc.lettering(style)
+    let shift = entry.baseline
+    (shift.raw + shift.em * ((style.size / entry.scale) * 127.0)) / 127.0
+}
+
+// The italic font's OS/2 horizontal offset moves only the ink of a
+// synthesized script. The next run still starts at the normal advance.
+fn Document.script_offset(doc: Document, style: Style) -> f64 {
+    if !style.spaced() || (style.face != 2 && style.face != 3) { return 0.0 }
+    let script = doc.active_lettering(style).synthetic
+    if script == SUPER_FORM { 0.074 * style.size }
+    else if script == SUB_FORM { -0.016 * style.size } else { 0.0 }
+}
+
+@inline(always)
+fn form_code(form: u8, ch: u8) -> u8 {
+    if form == SMALL_CAPS || form == ALL_CAPS {
+        return CAPS_CODES[(form.to_u64() - SMALL_CAPS.to_u64()) * 256 + ch.to_u64()]
+    }
+    if form < SUB_FORM || form > SUPER_FORM || ch < 32 || ch > 126 { return 0 }
+    FORM_CODES[(form.to_u64() - 1) * 95 + ch.to_u64() - 32]
+}
+
+// Typographic subscripts and superscripts are selected for a whole
+// shaping item. Limit this preflight to one unstyled text item so we can
+// choose once, before the first word is measured or a line can wrap.
+fn script_item(text: [u8], form: u8, at: u64) -> bool fails { Unsupported } {
+    if text.len() > 0 && (text[0] == ' ' || text[text.len() - 1] == ' ') {
+        fail Unsupported { at, reason: "script boundary whitespace" }
+    }
+    let dedicated = true
+    for i in 0..text.len() {
+        let ch = text[i]
+        if i != 0 && ch == text[i - 1] && (ch == '/' || ch == '-' || ch == '.') {
+            fail Unsupported { at, reason: "shorthand inside script" }
+        }
+        if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || digit(ch) ||
+             ch == ' ' || ch == '(' || ch == ')' || ch == '=' || ch == '+' || ch == '-' ||
+             ch == '.' || ch == ',' || ch == '/') {
+            fail Unsupported { at, reason: "complex subscript or superscript" }
+        }
+        if form_code(form, ch) == 0 { dedicated = false }
+    }
+    dedicated
+}
+
+fn Document.variant_style(mut doc: Document, name: str, args: Vec<Arg>, body: Value, base: Style, at: u64)
+    -> Style fails { Unsupported } {
+    let entry = doc.lettering(base)
+    if entry.form != 0 || entry.scale != 1.0 ||
+       (doc.in_cell && (name != "smallcaps" || !(((doc.table_math || doc.page.in_margin) && base.face < 4) ||
+           ((doc.table_math || doc.edge_scope) && doc.external_text(base))))) {
+        fail Unsupported { at, reason: "nested font substitutions" }
+    }
+    if name == "smallcaps" {
+        entry.form = SMALL_CAPS
+        for arg in args {
+            if arg.key != "all" { fail Unsupported { at, reason: "smallcaps option" } }
+            if arg.val.boolean(at)? { entry.form = ALL_CAPS }
+        }
+        if base.face >= 8 { return doc.modern_caps(base, entry.form, at)? }
+    } else {
+        let sub = name == "sub"
+        let form = if sub { SUB_FORM } else { SUPER_FORM }
+        let typographic = true
+        // The pinned Libertinus OS/2 metrics are checked at generation time.
+        let shift = base.size * (if sub { 0.075 } else { -0.35 })
+        let size = base.size * 0.6
+        for arg in args {
+            if arg.key == "typographic" { typographic = arg.val.boolean(at)? }
+            else if arg.key == "size" || arg.key == "baseline" {
+                if arg.val is .Name(s) && s == "auto" { continue }
+                let length = arg.val.length(base.size, at)?
+                if arg.key == "size" { size = length } else { shift = length }
+            } else { fail Unsupported { at, reason: "subscript or superscript option" } }
+        }
+        let dedicated = match body {
+            .Content(s) => script_item(s, form, at)?,
+            .Text(s) => script_item(s, form, at)?,
+            _ => fail Unsupported { at, reason: "dynamic subscript or superscript" },
+        }
+        if typographic && dedicated { entry.form = form }
+        else {
+            entry.synthetic = form
+            entry.scale = size / base.size
+            entry.tracking.raw *= entry.scale
+            entry.spacing.raw *= entry.scale
+            entry.baseline.raw += shift * 127.0
+        }
+    }
+    let style = base
+    style.tune = doc.register_lettering(style, entry, at)?
+    doc.check_lettering(style, at)?
+    style
+}
+
+fn shape_forms(mut glyphs: std.bytes.Bytes, mut pairs: Vec<Adjustment>, text: [u8], style: Style,
+               at: u64, previous: u32, entry: TextSpacing) -> Word fails { Unsupported } {
+    let form = entry.form
+    let prev = previous
+    let units: i64 = 0
+    let adjusted = false
+    let escaped = false
+    let i: u64 = 0
+    let caps = form == SMALL_CAPS || form == ALL_CAPS
+    while i < text.len() {
+        let begin = i
+        let ch = text[i]
+        if caps && ch >= 128 { ch = latin(text, mut i)? } else { i += 1 }
+        let code = form_code(form, ch)
+        // Slot zero preserves a nonbreaking space inside a small-cap
+        // word. It remains the missing-glyph sentinel for other input.
+        if code == 0 && !(caps && ch == 160) {
+            fail Unsupported { at: at + begin, reason: "unavailable alternate glyph" }
+        }
+        if caps && (ch == 'Q' || ch == 'q') && i < text.len() {
+            let next = text[i]
+            if next == 'u' || next == 'v' || (form == ALL_CAPS && (next == 'U' || next == 'V')) {
+                code = if ch == 'q' { LOWER_Q } else if form == SMALL_CAPS { 13 } else { UPPER_Q }
+            }
+        }
+        let m = text_metric(style.face, code)
+        let delta = if entry.no_kern { 0 } else { text_kern(style.face, prev, m) }
+        if delta != 0 {
+            pairs.push(Adjustment { at: glyphs.len(), by: delta })
+            adjusted = true
+        }
+        units += (m & 4095).to_i64() + delta.to_i64()
+        escaped = escaped || code == '(' || code == ')' || code == '\\' || code == 13
+        glyphs.push_byte(code)
+        prev = m
+    }
+    Word { width: (units.to_f64() / 1000.0) * style.size, adjusted, escaped, cyrillic: false }
+}
+
+fn svg_features(mut out: std.bytes.Bytes, entry: TextSpacing, size: f64) {
+    if entry.stroke.active { entry.stroke.svg(mut out, size) }
+    if entry.no_kern { out.push_str(" font-kerning=\"none\"") }
+    if !entry.no_liga && entry.form == 0 { return }
+    out.push_str(" style=\"")
+    if entry.no_liga { out.push_str("font-variant-ligatures:none;") }
+    match entry.form {
+        1 => out.push_str("font-variant-position:sub"),
+        2 => out.push_str("font-variant-position:super"),
+        3 => out.push_str("font-variant-caps:small-caps"),
+        4 => out.push_str("font-variant-caps:all-small-caps"),
+        5 => out.push_str("font-variant-numeric:slashed-zero"),
+        6 => svg_figure_features(mut out, entry.choices),
+        _ => {},
+    }
+    out.push_byte('"')
+}

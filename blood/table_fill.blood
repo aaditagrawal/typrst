@@ -1,0 +1,226 @@
+namespace typrst
+
+fn cell_color(value: Value, at: u64) -> Option<u32> fails { Unsupported } {
+    if value is .None { return .None }
+    if value is .Color(rgb) { return .Some(rgb.paint(at)?) }
+    fail Unsupported { at, reason: "expected cell color or none" }
+}
+
+// Row and column are the only changing bindings in a positional callback.
+// Evaluate its expression in a reusable frame. These results never escape
+// as content, since callers accept only an alignment or fill color.
+struct CellCallback {
+    cols: u64
+    inner: Context
+    source: str
+    x: Option<u64> = .None
+    y: Option<u64> = .None
+    slots: u8 = 0
+}
+
+fn CellCallback.new(cols: u64, f: Value, ctx: Context, at: u64) -> CellCallback fails { Unsupported } {
+    let c = CellCallback { cols, inner: ctx.child(false, at)?, source: "" }
+    if f is .Function { params, body, captures, origin } && !origin.view().recursive && params.len() == 2 &&
+       !params[0].sink && !params[1].sink && params[0].fallback is .None &&
+       params[1].fallback is .None && params[0].pattern is .None && params[1].pattern is .None {
+        let definition = origin.get()
+        c.inner.path = move definition.path
+        c.inner.bindings = captures.clone()
+        c.inner.bindings.reserve(2)
+        c.source = body.clone()
+        for i in 0..2 {
+            if params[i].key == "_" { continue }
+            let slot = c.inner.bindings.len()
+            if i == 0 { c.x = .Some(slot) } else { c.y = .Some(slot) }
+            c.inner.bindings.push(Arg { key: params[i].key.clone(), val: .None })
+            c.slots += 1
+        }
+    } else {
+        // Destructuring, named defaults and sinks require the normal binder.
+        c.inner.bindings = [Arg { key: "", val: .None }, Arg { key: "", val: .None }]
+    }
+    move c
+}
+
+fn CellCallback.resolve(mut c: CellCallback, f: Value, i: u64, ctx: Context, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if c.source.is_empty() {
+        c.inner.bindings[0].val = integer(i % c.cols)
+        c.inner.bindings[1].val = integer(i / c.cols)
+        return invoke(f, mut c.inner.bindings, ctx, 0, at, false)?
+    }
+    c.inner.check(at)?
+    if c.x is .Some(x) { c.inner.bindings[x].val = integer(i % c.cols) }
+    if c.y is .Some(y) { c.inner.bindings[y].val = integer(i / c.cols) }
+    let p = Cursor { src: c.source, multiline_fields: true, frame: .Stored(c.slots) }
+    let value = p.binary(c.inner, 1, 1, true)?
+    p.trivia()?
+    if p.pos != c.source.len() { fail Unsupported { at, reason: "cell callback body" } }
+    move value
+}
+
+// Resolve before export so PDF and SVG agree.
+@derive(Copy)
+struct CellInk {
+    color: Option<u32> = .None
+    span: u16 = 1
+    rows: u16 = 1
+    continuation: bool = false
+    alpha: u8 = 255
+    tile: u16 = 0
+}
+
+fn cell_ink(value: Value, at: u64) -> CellInk fails { Unsupported } {
+    if value is .None { return CellInk {} }
+    if value is .Color(c) {
+        let (color, alpha) = c.shape_paint(at)?
+        return CellInk { color: .Some(color), alpha }
+    }
+    fail Unsupported { at, reason: "expected cell color or none" }
+}
+
+fn Frame.cell_paints(mut frame: Frame, mut d: Document, plan: CellSlots, count: u64,
+                     header: u64, bound: f64, at: u64) fails { Unsupported } {
+    if frame.colors.is_empty() {
+        let cols = frame.edges.len() - 1
+        frame.colors = Vec.filled(((count + cols - 1) / cols) * cols, CellInk {})
+    }
+    for i in 0..plan.cells.len() {
+        let spec = plan.cells[i]
+        if spec.rows == 0 { continue }
+        frame.colors[i].span = spec.span.to_u16()
+        if spec.fill || spec.span == 0 {
+            frame.colors[i].color = spec.color
+            frame.colors[i].alpha = spec.alpha
+            if spec.tile != 0 {
+                if i < header || spec.rows != 1 || d.table_depth != 1 {
+                    fail Unsupported { at, reason: "nested, repeated or multi-row tiled cell" }
+                }
+                let col = i % (frame.edges.len() - 1)
+                let width = frame.edges[col + spec.span] - frame.edges[col]
+                let area = RampArea { width, height: bound }
+                frame.colors[i].tile = d.add_tile(plan.tiles[spec.tile.to_u64()-1].view(), area, at)?
+            }
+        }
+        if spec.rows > 1 {
+            let cols = frame.edges.len() - 1
+            for j in 0..spec.rows.to_u64() {
+                frame.colors[i + j*cols] = CellInk {
+                    color: frame.colors[i].color, alpha: frame.colors[i].alpha,
+                    rows: spec.rows - j.to_u16(), continuation: j != 0,
+                }
+            }
+        }
+    }
+}
+
+fn Frame.paint(mut frame: Frame, value: Value, count: u64, plan: CellSlots, ctx: Context, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if value is .None { return }
+    let cols = frame.edges.len() - 1
+    let slots = ((count + cols - 1) / cols) * cols
+    frame.colors = Vec.with_capacity(slots)
+    if value is .Tuple(specs) {
+        if specs.is_empty() { fail Unsupported { at, reason: "empty color array" } }
+        let palette = Vec.with_capacity<CellInk>(specs.len())
+        for spec in specs {
+            if spec.key != "" { fail Unsupported { at, reason: "named fill color" } }
+            palette.push(cell_ink(spec.val, at)?)
+        }
+        for i in 0..slots { frame.colors.push(palette[(i % cols) % palette.len()]) }
+    } else if value is .Function { .. } {
+        let callback = CellCallback.new(cols, value, ctx, at)?
+        for i in 0..slots {
+            if plan.span(i) == 0 { frame.colors.push(CellInk {}); continue }
+            let result = callback.resolve(value, i, ctx, at)?
+            frame.colors.push(cell_ink(result, at)?)
+        }
+    } else {
+        let ink = cell_ink(value, at)?
+        for _ in 0..slots { frame.colors.push(ink) }
+    }
+}
+
+@derive(Copy)
+struct CellFill {
+    x: f64
+    width: f64
+    color: u32
+    alpha: u8
+    rows: u16
+    tile: u16
+}
+
+fn Frame.cell_fill(frame: Frame, row: u64, col: u64, first: u64) -> Option<CellFill> {
+    let index = (row - frame.first) * (frame.edges.len() - 1) + col
+    let .Some(color) = frame.colors[index].color else { return .None }
+    if frame.colors[index].continuation && row != first { return .None }
+    let x = frame.edges[col] + (if col == 0 { 0.0 } else { frame.gutter })
+    let width = frame.edges[col + frame.colors[index].span.to_u64()] - x
+    if width <= 0.0 { return .None }
+    let ink = frame.colors[index]
+    .Some(CellFill { x, width, color, alpha: ink.alpha, rows: ink.rows, tile: ink.tile })
+}
+
+fn CellFill.tiled_area(fill: CellFill, height: f64) -> Rectangle {
+    Rectangle { x: fill.x, width: fill.width, height, fill: .Some(0), stroke: 0.0, gradient: fill.tile }
+}
+
+fn Pdf.table_fills(mut p: Pdf, doc: Document, frame: Frame, head: TableHeader, first: u64, end: u64) {
+    p.out.push_str("q\n")
+    let prev: u32 = 0xffffffff
+    // Typst paints each column from top to bottom. Intersections of
+    // adjacent, differently colored fills depend on that order.
+    for col in 0..(frame.edges.len() - 1) {
+        for i in (first-head.rows)..head.limit(end) {
+            let row = head.source(first, i)
+            if frame.cell_fill(row, col, first) is .Some(fill) {
+                let line = head.row(doc, first, i)
+                let depth = line.depth
+                for j in (i+1)..std.num.min(end, i+fill.rows.to_u64()) { depth += doc.lines[j].depth }
+                if depth <= 0.0 { continue }
+                if fill.tile != 0 {
+                    let rect = [fill.tiled_area(depth)]
+                    p.paint_shapes(doc, rect[..], i)
+                    continue
+                }
+                let bottom = doc.paper.height - line.y - depth
+                if prev != fill.color { pdf_color(mut p.out, fill.color); prev = fill.color }
+                if fill.alpha != 255 {
+                    let a = fill.alpha.to_u64()
+                    p.shape_alpha[a >> 6] |= 1u64 << (a & 63)
+                    p.out.push_str("q ")
+                    emit_opacity(fill.alpha, mut p.out, false)
+                }
+                pdf_endpoint(mut p.out, doc.paper.left + fill.x, bottom, " ")
+                pdf_endpoint(mut p.out, fill.width, depth, " re f\n")
+                if fill.alpha != 255 { p.out.push_str("Q ") }
+            }
+        }
+    }
+    p.out.push_str("Q\n")
+}
+
+fn svg_table_fills(mut out: std.bytes.Bytes, doc: Document, frame: Frame, head: TableHeader, first: u64, end: u64, offset: f64) {
+    for col in 0..(frame.edges.len() - 1) {
+        for i in (first-head.rows)..head.limit(end) {
+            let row = head.source(first, i)
+            if frame.cell_fill(row, col, first) is .Some(fill) {
+                let line = head.row(doc, first, i)
+                let depth = line.depth
+                for j in (i+1)..std.num.min(end, i+fill.rows.to_u64()) { depth += doc.lines[j].depth }
+                if depth <= 0.0 { continue }
+                if fill.tile != 0 {
+                    let rect = fill.tiled_area(depth)
+                    rect.positioned_svg(mut out, doc, offset, line.y + offset)
+                    continue
+                }
+                let x = svg_number(doc.paper.left + fill.x)
+                let y = svg_number(line.y + offset)
+                out.push_str("<rect x=\"${x}\" y=\"${y}\" width=\"${svg_number(fill.width)}\" height=\"${svg_number(depth)}\" fill=\"${svg_color(fill.color)}\"")
+                emit_opacity(fill.alpha, mut out, true)
+                out.push_str("/>\n")
+            }
+        }
+    }
+}

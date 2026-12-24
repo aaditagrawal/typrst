@@ -1,0 +1,375 @@
+namespace typrst
+
+@derive(Copy, Eq)
+enum RawLanguage { Inherit, Plain, Cpp, Rust, Html, Typc }
+
+fn code_language(name: str, at: u64) -> RawLanguage fails { Unsupported } {
+    match name {
+        "cpp" => .Cpp,
+        "rust" | "Rust" | "rs" => .Rust,
+        "html" | "HTML" => .Html,
+        "typc" => .Typc,
+        "text" | "txt" => .Plain,
+        _ => fail Unsupported { at, reason: "raw language tag" },
+    }
+}
+
+fn Value.raw_language(value: Value, at: u64) -> RawLanguage fails { Unsupported } {
+    if value is .None { return .Plain }
+    if value is .Text(tag) { return code_language(tag, at)? }
+    fail Unsupported { at, reason: "expected raw language name" }
+}
+
+// Keep slices of the source intact. Only tabbed lines need an expanded
+// buffer. A line beginning on the opening fence is exempt from dedenting.
+struct Raw {
+    start: u64
+    end: u64
+    block: bool = false
+    first: bool = false
+    language: RawLanguage = .Inherit
+    indent: u64 = 0
+}
+
+fn next_raw_line(src: [u8], pos: u64, end: u64) -> u64 {
+    if src[pos] == '\r' && pos + 1 < end && src[pos+1] == '\n' { pos + 2 }
+    else { pos + 1 }
+}
+
+fn Cursor.raw(mut c: Cursor) -> Raw fails { Unsupported } {
+    let at = c.pos
+    while c.take('`') {}
+    let n = c.pos - at
+    if n == 2 { return Raw { start: at, end: at } }
+    let start = c.pos
+    let end = c.src.find(start, c.src.len(), c.src[at..start])
+    if end == c.src.len() { fail Unsupported { at, reason: "unclosed raw text" } }
+    c.pos = end + n
+    if n == 1 { return Raw { start, end } }
+    let language: RawLanguage = .Inherit
+    if !newline(c.src[start]) && !horizontal(c.src[start]) {
+        let mark = start
+        while start < end && !horizontal(c.src[start]) && !newline(c.src[start]) { start += 1 }
+        if start == end || !newline(c.src[start]) {
+            fail Unsupported { at, reason: "raw language tag" }
+        }
+        language = code_language(Cursor { src: c.src, pos: start }.string_from(mark)?, at)?
+    }
+
+    let raw = Raw { start, end, language, indent: end - start }
+    let line = start
+    let previous = start
+    loop {
+        let body = line
+        while body < end && horizontal(c.src[body]) { body += 1 }
+        let stop = body
+        while stop < end && !newline(c.src[stop]) { stop += 1 }
+        if line == start {
+            raw.block = stop < end
+            if body == stop {
+                raw.start = if raw.block { next_raw_line(c.src, stop, end) } else { end }
+            } else {
+                raw.first = true
+                if c.src[line] == ' ' { raw.start += 1 }
+            }
+        } else if body < stop || stop == end {
+            // The closing fence sets an upper bound on dedent, even
+            // when the last line consists entirely of whitespace.
+            raw.indent = std.num.min(raw.indent, body - line)
+        }
+        if stop == end {
+            if body == end { raw.end = std.num.max(previous, raw.start) }
+            else if c.src[end - 1] == ' ' {
+                let last = end - 1
+                while last > body && horizontal(c.src[last - 1]) { last -= 1 }
+                if last > body && c.src[last - 1] == '`' { raw.end -= 1 }
+            }
+            break
+        }
+        previous = stop
+        line = next_raw_line(c.src, stop, end)
+    }
+    raw
+}
+
+fn Document.raw_call(mut doc: Document, mut ctx: Context, args: Vec<Arg>, style: Style, at: u64)
+    fails { Unsupported } {
+    let raw = Raw { start: 0, end: 0 }
+    let pos = args.len()
+    for i in 0..args.len() {
+        let arg = args[i]
+        match arg.key {
+            "" if pos == args.len() => pos = i,
+            "block" => raw.block = arg.val.boolean(at)?,
+            // Typst 0.15 preprocesses tabs with the surrounding style
+            // before applying the element's own fields.
+            "tab-size" => { let _ = arg.val.natural(32, at)? },
+            "lang" => raw.language = arg.val.raw_language(at)?,
+            _ => fail Unsupported { at, reason: "unsupported raw argument" },
+        }
+    }
+    if pos < args.len() && args[pos].val is .Text(text) {
+        raw.end = text.len()
+        ctx.expand(raw.end, at)?
+        doc.raw(text, raw, style)?
+        return
+    }
+    fail Unsupported { at, reason: "expected a raw string" }
+}
+
+fn Document.raw_line(mut doc: Document, text: [u8], tabs: u64, style: Style, at: u64)
+    fails { Unsupported } {
+    if text.len() == 0 { return }
+    if text.find_byte(0, text.len(), '\t') < text.len() {
+        let expanded = std.bytes.Bytes.with_capacity(text.len())
+        let column: u64 = 0
+        for ch in text {
+            if ch == '\t' {
+                let spaces = if tabs == 0 { 0u64 } else { tabs - column % tabs }
+                if expanded.len() + spaces > 16777216 {
+                    fail Unsupported { at, reason: "raw expansion limit" }
+                }
+                for i in 0..spaces { expanded.push_byte(' ') }
+                column += spaces
+            } else {
+                expanded.push_byte(ch)
+                // Each supported grapheme consists of one code point.
+                if ch & 192 != 128 { column += 1 }
+            }
+        }
+        doc.raw_line(expanded.view_of(), tabs, style, at)?
+    } else if doc.cfg.collect_lines {
+        doc.word(text, style, at)?
+    } else {
+        doc.literal_spaces(text, style, at)?
+    }
+}
+
+// Raw strings and syntax-highlighted value representations use the
+// same reduced mono style, retaining compatible text edge and paint rules.
+fn Document.raw_style(doc: Document, base: Style, at: u64) -> Style fails { Unsupported } {
+    let style = Style { face: 4 | (base.face & 3), size: base.size * 0.8, fill: base.fill, tune: base.tune & 63 }
+    if style.spaced() { doc.check_lettering(style, at)? }
+    style
+}
+
+fn Document.raw(mut doc: Document, src: [u8], raw: Raw, base: Style) fails { Unsupported } {
+    doc.figures.raw_elements += 1
+    let language = if raw.language == .Inherit { doc.cfg.raw_language } else { raw.language }
+    if language != .Plain && (base.face & 3 != 0 || base.fill != 0 || base.spaced() ||
+                              !raw.block && doc.cfg.justify) {
+        fail Unsupported { at: raw.start, reason: "styled or justified inline code" }
+    }
+    let style = doc.raw_style(base, raw.start)?
+    let saved = doc.cfg
+    let whole = !doc.has_text() && doc.start == doc.lines.len() && doc.list == 0 && doc.heading == 0
+    if raw.block {
+        if doc.list != 0 || doc.heading != 0 || doc.linking || doc.cfg.align != 0 {
+            fail Unsupported { at: raw.start, reason: "nested or aligned raw block" }
+        }
+        doc.finish()
+        doc.cfg.text = style
+        doc.cfg.paragraph_em = style.size
+        doc.before = doc.gap_before_block(doc.cfg.above())
+        doc.cfg.indent_pt = 0.0
+        doc.cfg.indent_em = 0.0
+        doc.cfg.hanging = BlockGap { pt: 0.0 }
+        doc.cfg.collect_lines = false
+        doc.cfg.justify = false
+    }
+    let first_line = doc.lines.len()
+    let i = raw.start
+    let before = doc.glyphs.len()
+    while i < raw.end {
+        if !raw.first || i != raw.start {
+            let skip: u64 = 0
+            while skip < raw.indent && i < raw.end && horizontal(src[i]) { i += 1; skip += 1 }
+        }
+        let begin = i
+        while i < raw.end && !newline(src[i]) { i += 1 }
+        if language != .Plain { doc.code_line(src[begin..i], style, language, doc.lines.len() == first_line, begin)? }
+        else { doc.raw_line(src[begin..i], saved.raw_tabs.to_u64(), style, begin)? }
+        if i < raw.end {
+            let empty = !doc.has_text()
+            doc.line(false)
+            if empty { doc.lines[doc.lines.len() - 1].ascent = doc.ascent(style) }
+            i = next_raw_line(src, i, raw.end)
+        }
+    }
+    if raw.block {
+        // Even a zero-height block separates its neighboring paragraphs.
+        if !doc.has_text() && doc.start == doc.lines.len() {
+            doc.line(false)
+            doc.lines[doc.start].ascent = 0.0
+        }
+        doc.finish()
+        // Keep precise origins for separate lexer tokens. Value displays
+        // have their own spacing, including indentation for nested data.
+        if language != .Plain {
+            for j in first_line..doc.lines.len() { doc.lines[j].tokenized = true }
+        }
+        doc.last_paragraph = 0
+        doc.after = doc.cfg.below()
+        doc.cfg = saved
+    } else if whole && (before < doc.glyphs.len() || doc.start < doc.lines.len()) {
+        doc.scope_end = doc.glyphs.len()
+        doc.scope_em = style.size
+    }
+}
+
+// Match Typst's default theme on simple, single-line C++ tokens.
+// Context-dependent constructs (macros, templates and multiline strings)
+// require the reference highlighter. No token survives a line boundary.
+fn cpp_word(name: str, call: bool, at: u64) -> u32 fails { Unsupported } {
+    match name {
+        "int" | "long" | "double" | "float" | "short" | "void" | "bool" | "char" |
+        "unsigned" | "signed" | "auto" | "const" | "return" | "if" | "else" | "for" |
+        "while" | "break" | "continue" | "true" | "false" | "using" | "namespace" |
+        "static" | "inline" | "switch" | "case" | "default" | "nullptr" | "new" | "delete" => 0xd73948,
+        "enum" | "struct" | "class" | "template" | "typename" | "typedef" | "union" |
+        "operator" | "constexpr" | "virtual" | "extern" | "explicit" | "private" |
+        "public" | "protected" | "this" | "sizeof" | "throw" | "catch" | "try" |
+        "do" | "volatile" | "cast" | "register" | "friend" | "goto" | "and" | "or" |
+        "restrict" | "noexcept" | "thread_local" | "not" | "static_cast" | "dynamic_cast" |
+        "reinterpret_cast" | "const_cast" => fail Unsupported { at, reason: "contextual C++ keyword" },
+        _ => if call { 0x4b69c6 } else { 0 },
+    }
+}
+
+fn Cursor.cpp_token(mut c: Cursor, at: u64) -> u32 fails { Unsupported } {
+    let start = c.pos
+    let ch = c.peek()
+    c.pos += 1
+    if letter(ch) || ch == '_' {
+        while letter(c.peek()) || digit(c.peek()) || c.peek() == '_' { c.pos += 1 }
+        if c.peek() == '<' || c.peek() == '"' {
+            fail Unsupported { at, reason: "template or string prefix" }
+        }
+        return cpp_word(c.string_from(start)?, c.peek() == '(', at)?
+    }
+    if digit(ch) {
+        while digit(c.peek()) { c.pos += 1 }
+        if c.take('.') {
+            if !digit(c.peek()) { fail Unsupported { at, reason: "trailing decimal point" } }
+            while digit(c.peek()) { c.pos += 1 }
+        }
+        if letter(c.peek()) || c.peek() == '_' || c.peek() == 39 {
+            fail Unsupported { at, reason: "C++ number suffix" }
+        }
+        return 0xb60157
+    }
+    if ch == '"' || ch == 39 {
+        while c.pos < c.src.len() {
+            if c.take(ch) { return 0x198810 }
+            if c.peek() == '\\' { break }
+            c.pos += 1
+        }
+        fail Unsupported { at, reason: "escaped or multiline C++ string" }
+    }
+    if ch == '/' {
+        if c.take('/') {
+            c.pos = c.src.len()
+            return 0x74747c
+        }
+        if c.peek() == '*' { fail Unsupported { at, reason: "C++ block comment" } }
+    }
+    if ch == ':' && c.take(':') { return 0 }
+    match ch {
+        ' ' | '(' | ')' | '{' | '}' | ';' | ',' | '[' | ']' => 0,
+        '=' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '!' | '<' | '>' | '^' => 0xd73948,
+        _ => fail Unsupported { at, reason: "C++ token" },
+    }
+}
+
+fn Document.code_line(mut doc: Document, line: [u8], base: Style, language: RawLanguage, first: bool, at: u64)
+    fails { Unsupported } {
+    if line.len() == 0 { return }
+    for ch in line {
+        if ch < 32 || ch >= 127 { fail Unsupported { at, reason: "non-ASCII or tabbed code line" } }
+    }
+    let c = Cursor { src: line }
+    let style = base
+    let rows = doc.lines.len()
+    if language == .Cpp && std.bytes.starts_with(line, b"#include") {
+        doc.cpp_include(line, base, at)?
+        c.pos = line.len()
+    }
+    let state = CodeState {}
+    let begin = c.pos
+    let plain = false
+    while c.pos < line.len() {
+        let start = c.pos
+        let fill = match language {
+            .Cpp => c.cpp_token(at + start)?,
+            .Rust => c.rust_token(mut state, at + start)?,
+            .Html => c.html_token(mut state, at + start)?,
+            .Typc => c.typc_token(at + start)?,
+            _ => fail Unsupported { at, reason: "highlight language" },
+        }
+        // Typst coalesces identical colors on the first Typst line.
+        // Later lines keep each syntax node separate. In HTML and
+        // Rust, quotes and punctuation also introduce new text runs.
+        // The PDF font widths are rounded independently in each run.
+        let word = language == .Rust && fill == 0 &&
+                   !(line[start] == ' ' && start > 0 && line[start-1] == '|') &&
+                   (line[start] == ' ' || letter(line[start]) || line[start] == '_')
+        let group = (language == .Typc && first) || (plain && word)
+        if start > begin && (style.fill != fill || !group) {
+            if begin > 0 { doc.row.separate = true }
+            doc.word(line[begin..start], style, at + begin)?
+            begin = start
+        }
+        plain = word
+        style.fill = fill
+        if language == .Rust || language == .Html {
+            let (left, right) = code_edges(line[start..c.pos], language, fill)
+            if left > 0 && start + left < c.pos {
+                if start > 0 { doc.row.separate = true }
+                doc.word(line[start..start+left], style, at + start)?
+                begin += left
+            }
+            if right > 0 && c.pos > begin + right {
+                doc.row.separate = true
+                doc.word(line[begin..c.pos-right], style, at + begin)?
+                begin = c.pos - right
+            }
+        }
+    }
+    if begin < line.len() {
+        if begin > 0 { doc.row.separate = true }
+        doc.word(line[begin..], style, at + begin)?
+    }
+    if state.name || state.tag || state.string || state.generic != 0 || state.format || state.signature {
+        fail Unsupported { at, reason: "multiline code token" }
+    }
+    if doc.lines.len() != rows || doc.row.x > doc.width() + 0.000001 {
+        fail Unsupported { at, reason: "long code line" }
+    }
+}
+
+// Single-header preprocessing directives use the theme's directive
+// and string colors. Other preprocessing requires a full grammar.
+fn Document.cpp_include(mut doc: Document, text: [u8], base: Style, at: u64)
+    fails { Unsupported } {
+    let c = Cursor { src: text, pos: 8 }
+    while c.take(' ') {}
+    let path = c.pos
+    let end: u8 = if c.take('<') { '>' } else if c.take('"') { '"' }
+        else { fail Unsupported { at, reason: "expected a C++ header" } }
+    while c.pos < text.len() && c.peek() != end {
+        let ch = c.peek()
+        if !letter(ch) && !digit(ch) && ch != '.' && ch != '/' && ch != '-' && ch != '_' {
+            fail Unsupported { at, reason: "C++ header name" }
+        }
+        c.pos += 1
+    }
+    if c.pos == path + 1 || !c.take(end) || c.pos != text.len() {
+        fail Unsupported { at, reason: "C++ include suffix" }
+    }
+    let style = base
+    style.fill = 0xd73948
+    doc.word(text[..8], style, at)?
+    if path > 8 { doc.word(text[8..path], base, at + 8)? }
+    style.fill = 0x198810
+    doc.word(text[path..], style, at + path)?
+}

@@ -1,0 +1,235 @@
+namespace typrst
+
+// An explicit equation with a single formula body supplies the layout
+// mode of that formula. The native writer only emits its visible content.
+fn math_element(name: str, args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    if name == "class" && args.len() == 2 && args[0].key.is_empty() && args[1].key.is_empty() &&
+       args[0].val is .Text(kind) && args[1].val is .Symbol { key, .. } {
+        let sym = named_symbol(key, at)?
+        let role = match kind {
+            "relation" => Role.Relation,
+            "binary" => Role.Binary,
+            "normal" => Role.Atom,
+            "punctuation" => Role.Comma,
+            _ => fail Unsupported { at, reason: "math spacing class" },
+        }
+        return .MathClass { role, code: sym.code }
+    }
+    if name == "mat" { return .Matrix(matrix_rows(args, at)?) }
+    if name != "equation" { fail Unsupported { at, reason: "unsupported math constructor" } }
+    let block = false
+    let body = ""
+    for arg in args {
+        match arg.key {
+            "" if body.is_empty() => {
+                let .Content(text) = arg.val else { fail Unsupported { at, reason: "expected an equation" } }
+                if text.len() <= 2 || !text.starts_with("$$") || !text.ends_with("$$") {
+                    fail Unsupported { at, reason: "expected an equation" }
+                }
+                body = text[1..text.len()-1].trim().clone()
+                if body.is_empty() || body.contains("$$") {
+                    fail Unsupported { at, reason: "expected a single formula" }
+                }
+            },
+            "block" => { block = arg.val.boolean(at)? },
+            "alt" if arg.val is .Text(_) | .None => (),
+            _ => fail Unsupported { at, reason: "unsupported equation argument" },
+        }
+    }
+    if body.is_empty() { fail Unsupported { at, reason: "missing equation body" } }
+    let mark = if block { "$$ " } else { "$$" }
+    let end = if block { " $$" } else { "$$" }
+    .Content("${mark}${body}${end}")
+}
+
+// Serialize only bounded, rectangular integer rows. Signed digits and
+// separators cannot introduce markup, code, or another expansion.
+fn matrix_rows(rows: Vec<Arg>, at: u64) -> str fails { Unsupported } {
+    if rows.is_empty() || rows.len() > 32 {
+        fail Unsupported { at, reason: "matrix row count" }
+    }
+    let out = std.bytes.Bytes.new()
+    let width: u64 = 0
+    for row in rows {
+        let count = array_size(row.val, at)?
+        if !row.key.is_empty() || count == 0 || count > 32 || (width != 0 && count != width) {
+            fail Unsupported { at, reason: "matrix dimensions" }
+        }
+        if width != 0 { out.push_byte(';') }
+        width = count
+        for i in 0..width {
+            if i != 0 { out.push_byte(',') }
+            let .Number { n, unit } = sequence_item(row.val, i, at)? else {
+                fail Unsupported { at, reason: "expected integer matrix entries" }
+            }
+            if !unit.is_empty() || n.abs() > 999999999.0 {
+                fail Unsupported { at, reason: "matrix entry out of range" }
+            }
+            // Displaying an integer from code makes the minus and
+            // digits one upright text run, even in a script.
+            if n < 0.0 { out.push_str("\"−") }
+            out.push_u64(n.abs().to_u64())
+            if n < 0.0 { out.push_byte('"') }
+        }
+    }
+    if out.len() > 4096 { fail Unsupported { at, reason: "large matrix data" } }
+    try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => fail Unsupported { at, reason: "invalid matrix data" }
+    }
+}
+
+fn Cursor.matrix_spread(mut c: Cursor, ctx: Context, start: u64, at: u64) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let i = start - 2
+    while i != 0 && (horizontal(c.src[i-1]) || newline(c.src[i-1])) { i -= 1 }
+    if i < 4 || !std.bytes.eq(c.src[i-4..i], b"mat(") ||
+       (i > 4 && (letter(c.src[i-5]) || digit(c.src[i-5]) || c.src[i-5] == '.')) {
+        fail Unsupported { at, reason: "expected a matrix spread" }
+    }
+    let .Tuple(rows) = c.atom(ctx, 0, true)? else {
+        fail Unsupported { at, reason: "expected an array of rows" }
+    }
+    c.math_skip()
+    if c.peek() != ')' { fail Unsupported { at, reason: "trailing matrix arguments" } }
+    matrix_rows(rows, at)?
+}
+
+// A single code expression passed as a function argument retains its
+// original type. An integer can be displayed in a row, but isn't content
+// for e.g. frac(#n, 2). Leave typed arguments to the reference engine.
+fn Cursor.typed_math_argument(c: Cursor, start: u64) -> bool {
+    let i = start
+    while i > 0 && (horizontal(c.src[i-1]) || newline(c.src[i-1])) { i -= 1 }
+    if i == 0 { return false }
+    if c.src[i-1] == '(' {
+        if i < 2 || !(letter(c.src[i-2]) || c.src[i-2] >= 128) { return false }
+    } else if c.src[i-1] != ',' && c.src[i-1] != ';' && c.src[i-1] != ':' { return false }
+    let j = c.pos
+    while j < c.src.len() && (horizontal(c.src[j]) || newline(c.src[j])) { j += 1 }
+    j < c.src.len() && (c.src[j] == ',' || c.src[j] == ')' || c.src[j] == ';')
+}
+
+fn math_value(mut out: std.bytes.Bytes, value: Value, at: u64) fails { Unsupported } {
+    if value is .Number { n, unit } && unit.is_empty() {
+        if n < 0.0 { out.push_str("−") }
+        out.push_u64(n.abs().to_u64())
+    } else if value is .Text(text) {
+        // Quoting in the internal row buffer must not turn user strings
+        // into expressions. Remaining unsupported characters are handled
+        // by quoted_math before any output is produced.
+        if text.is_empty() || text.len() > 512 || text.contains("\"") ||
+           text.contains("\\") || text.contains("&") {
+            fail Unsupported { at, reason: "unsupported math string" }
+        }
+        out.push_str(text)
+    } else if value is .Float(_) || value is .Decimal(_) {
+        out.push_str(display(value, at)?)
+    } else { fail Unsupported { at, reason: "non-scalar math value" } }
+}
+
+// A lone variable can borrow a scalar directly from the environment.
+fn Cursor.math_interpolation(mut c: Cursor, ctx: Context, mut out: std.bytes.Bytes, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if !ctx.checking && (letter(c.peek()) || c.peek() == '_') {
+        let probe = c
+        let id = probe.id()?
+        if id != "_" && !probe.has_field() && probe.peek() != '(' && probe.peek() != '[' &&
+           lookup(ctx.bindings, id) is .Some(v) {
+            c.pos = probe.pos
+            math_value(mut out, v, at)?
+            return
+        }
+    }
+    let val = c.atom(ctx, 0, true)?
+    math_value(mut out, val, at)?
+}
+
+// Materialize one bounded row only for interpolated equations. Keeping
+// the values as distinct quoted atoms prevents adjacent numbers from
+// coalescing, preserves scripts, and keys reuse on the evaluated values.
+fn Context.expand_math(mut ctx: Context, src: [u8], mut out: std.bytes.Bytes, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let c = Cursor { src }
+    let begin: u64 = 0
+    while c.pos < src.len() {
+        if c.take('"') { let _ = c.quoted_math()?; continue }
+        let start = c.pos
+        if !c.take('#') { c.pos += 1; continue }
+        ctx.check(at)?
+        if start >= begin + 2 && src[start-1] == '.' && src[start-2] == '.' {
+            let rows = c.matrix_spread(ctx, start, at)?
+            out.push_bytes(src[begin..start-2])
+            out.push_str(rows)
+            if out.len() > 8192 { fail Unsupported { at, reason: "large math expansion" } }
+            begin = c.pos
+            continue
+        }
+        if c.peek() == 'h' && c.pos + 1 < src.len() && src[c.pos+1] == '(' &&
+           lookup(ctx.bindings, "h") is .None {
+            // The row parser resolves em units at the active script size.
+            continue
+        }
+        // Leave literal booleans to the named-option parser. Other
+        // positions still reject the hash as an invalid math atom.
+        let colon = start
+        while colon > 0 && horizontal(src[colon-1]) { colon -= 1 }
+        if colon > 0 && src[colon-1] == ':' {
+            if c.keyword("true")? || c.keyword("false")? { continue }
+            // Named lengths and angles are parsed with the surrounding
+            // math style. Preserve the hash so a bare scalar still fails.
+            let stop = colon - 1
+            while stop > 0 && horizontal(src[stop-1]) { stop -= 1 }
+            let lo = stop
+            while lo != 0 && letter(src[lo-1]) { lo -= 1 }
+            let key = src[lo..stop]
+            if std.bytes.eq(key, b"fill") {
+                // A resolved color is part of the formula cache key. Retain
+                // the hash to distinguish typed fills from bare math digits.
+                let .Color(color) = c.atom(ctx, 0, true)? else {
+                    fail Unsupported { at, reason: "expected a math color" }
+                }
+                out.push_bytes(src[begin..start+1])
+                out.push_u64(color.paint(at)?.to_u64())
+                begin = c.pos
+                continue
+            }
+            if std.bytes.eq(key, b"length") || std.bytes.eq(key, b"angle") || std.bytes.eq(key, b"size") ||
+               std.bytes.eq(key, b"stroke") { continue }
+        }
+        if c.peek() == '-' || c.peek() == '+' || c.peek() == 0 {
+            fail Unsupported { at, reason: "invalid math interpolation" }
+        }
+        out.push_bytes(src[begin..start])
+        out.push_byte('"')
+        c.math_interpolation(ctx, mut out, at)?
+        if c.typed_math_argument(start) {
+            fail Unsupported { at, reason: "typed argument to a math function" }
+        }
+        out.push_byte('"')
+        let _ = c.take(';')
+        begin = c.pos
+        if out.len() > 8192 { fail Unsupported { at, reason: "large math expansion" } }
+    }
+    out.push_bytes(src[begin..])
+    if out.len() > 8192 { fail Unsupported { at, reason: "large math expansion" } }
+    ctx.expand(out.len(), at)?
+}
+
+fn Cursor.math_spacing(mut c: Cursor, ctx: Context, mode: MathStyle, at: u64) -> f64
+    fails { Unsupported } {
+    c.require('h')?
+    c.require('(')?
+    c.math_skip()
+    let .Measure(length) = c.number()? else { fail Unsupported { at, reason: "expected a math length" } }
+    c.math_skip()
+    c.require(')')?
+    if c.peek() == '[' || c.peek() == '(' || c.has_field() {
+        fail Unsupported { at, reason: "chained call after a math length" }
+    }
+    let _ = c.take(';')
+    let width = 1000.0 * (length.em * math_scale(mode.script) + length.raw / ctx.math_em)
+    if length.ratio != 0.0 || width < 0.0 || width > 1000000.0 || c.postscript() {
+        fail Unsupported { at, reason: "unsupported math spacing" }
+    }
+    width
+}

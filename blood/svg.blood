@@ -1,0 +1,402 @@
+namespace typrst
+
+fn svg_number(value: f64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(24)
+    decimal(mut buf, milli(value))
+    std.bytes.Bytes.into_str(move buf) ?? "0"
+}
+
+fn svg_header(w: f64, h: f64) -> str {
+    let width = svg_number(w)
+    let height = svg_number(h)
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${width}\" height=\"${height}\" viewBox=\"0 0 ${width} ${height}\">\n"
+}
+
+fn svg_literal(mut out: std.bytes.Bytes, glyphs: [u8], modern: bool, face: u8, accents: u64) {
+    let start: u64 = 0
+    for i in 0..glyphs.len() {
+        let ch = glyphs[i]
+        if ch >= 32 && ch < 127 && ch != '<' && ch != '>' && ch != '&' { continue }
+        out.push_bytes(glyphs[start..i])
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            _ if accents != 0 && face < 4 && accent_bit(ch) & accents != 0 => {
+                let i = accent_slot(ch)
+                out.push_byte(ACCENT_BASE[i])
+                out.push_byte(0xcc)
+                out.push_byte(128 + ACCENT_MARK[i])
+            },
+            _ if form_face(face) && ch >= 16 => out.push_byte(FORM_TEXT[ch.to_u64()]),
+            _ if (face == 67 && ch >= 16) || caps_face(face) => {
+                let source = if face == 67 { FIGURE_TEXT[ch.to_u64()] } else { CAPS_TEXT[ch.to_u64()] }
+                if source == '&' { out.push_str("&amp;") }
+                else if source >= 32 && source < 127 { out.push_byte(source) }
+                else { out.push_str(glyph_string(source)) }
+            },
+            _ => out.push_str(if modern { modern_glyph(ch) } else { text_glyph(face, ch) }),
+        }
+        start = i + 1
+    }
+    out.push_bytes(glyphs[start..])
+}
+
+// Keep the single, vertically stacked preview used by the original CLI.
+// PDF is self-contained. The native SVG uses the viewer's installed fonts.
+fn write_svg(mut doc: Document, pages: Vec<Page>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let paper = doc.paper
+    let height = (paper.trim_height() + 10.0) * pages.len().to_f64() - 10.0
+    let width = paper.trim_width()
+    let fit = doc.varying_paper()
+    let offsets = Vec.new<f64>()
+    if fit {
+        height = -10.0
+        for page in pages {
+            let b = doc.sheet_bleed(page)
+            width = width.max(page.width - b.left - b.right)
+            offsets.push(height + 10.0)
+            height += page.height - b.top - b.bottom + 10.0
+        }
+    }
+    out.push_str(svg_header(width, height))
+    if !doc.ramps.is_empty() { svg_gradients(mut out, doc.ramps) }
+    for i in 0..doc.refs.targets.len() {
+        let dest = doc.refs.targets[i]
+        let y = (if fit { offsets[dest.page] } else { dest.page.to_f64() * (paper.trim_height() + 10.0) }) + dest.top
+        if fit {
+            paper.width = pages[dest.page].width
+            paper.height = pages[dest.page].height
+            paper.bleed = doc.sheet_bleed(pages[dest.page])
+        }
+        let x = if dest.coordinate { dest.left } else { 0.0 }
+        out.push_str("<view id=\"target-${i+1}\" viewBox=\"${svg_number(x)} ${svg_number(y)} ${svg_number(paper.trim_width())} ${svg_number(paper.trim_height())}\"/>\n")
+    }
+    let background = if paper.fill is .Some(rgb) { svg_color(rgb) } else { "white" }
+    let top: f64 = 0.0
+    let decoration: u64 = 0
+    let encoded = Vec.filled(doc.images.len(), (0u64, 0u64))
+    for page in pages {
+        if fit {
+            doc.use_sheet(page)
+            paper = doc.paper
+            background = if paper.fill is .Some(rgb) { svg_color(rgb) } else { "white" }
+        }
+        out.push_str("<rect fill=\"${background}\" stroke=\"#bbb\" x=\"0\" y=\"${svg_number(top)}\" width=\"${svg_number(paper.trim_width())}\" height=\"${svg_number(paper.trim_height())}\"/>\n")
+        // The preview shows the trimmed page. A nested viewport keeps
+        // backgrounds and foregrounds from leaking into adjacent pages.
+        if paper.has_bleed() {
+            let w = svg_number(paper.trim_width())
+            let h = svg_number(paper.trim_height())
+            let x = svg_number(paper.bleed.left)
+            let y = svg_number(top + paper.bleed.top)
+            out.push_str("<svg y=\"${svg_number(top)}\" width=\"${w}\" height=\"${h}\" viewBox=\"${x} ${y} ${w} ${h}\" overflow=\"hidden\">\n")
+        }
+        if page.notes != 0 { doc.notes.pages[page.notes-1].rule.svg(mut out, doc, top) }
+        let bands = page.bands(doc)
+        for slot in bands.first..bands.end {
+            let part = bands.part(page, slot)
+            let (first, end) = page.band(doc, part)
+            let head = if part == 1 { doc.table_header(first, end) } else { TableHeader {} }
+            for i in (first-head.rows)..head.limit(end) {
+                let line = head.row(doc, first, i)
+                if line.image != 0 { svg_image(mut out, doc, doc.image_rect(line, i), top, mut encoded); continue }
+                if line.frame != 0 && (i == first-head.rows || (i > first && doc.lines[i-1].frame != line.frame)) {
+                    svg_rules(mut out, doc, if i < first { first } else { i }, end, top, mut encoded)
+                }
+                let cell_paint = line.paint_first.to_u64()
+                let paint = MathPaint {}
+                // Emit Arabic words in logical order at their visual origins.
+                let rtl = line.end > line.first && doc.runs[line.end - 1].style.face == ARABIC_FACE
+                let reverse = if rtl { line.end }
+                    else if line.end > line.first && doc.runs[line.first].style.face == ARABIC_FACE { line.end - 1 }
+                    else { line.first }
+                for slot in line.first..line.end {
+                    let j = if slot < reverse { line.first + reverse - 1 - slot } else { slot }
+                    let run = doc.runs[j]
+                    let layer = doc.decoration_layer(j, decoration)
+                    if run.shape_placeholder(line.frame, layer) {
+                        let frame = doc.frames[line.frame - 1]
+                        if cell_paint < line.paint_end.to_u64() {
+                            let limit = frame.cell_layers(line, j, cell_paint)
+                            svg_shapes(mut out, doc, frame.rectangles[cell_paint..limit], i, top, mut encoded)
+                            cell_paint = limit
+                        }
+                        if frame.joined.to_u64() == j+1-line.first {
+                            let x = svg_number(doc.paper.left + run.x)
+                            let y = svg_number(top + line.y)
+                            out.push_str("<text xml:space=\"preserve\" x=\"${x}\" y=\"${y}\" font-family=\"Libertinus Serif, serif\" font-size=\"${svg_number(run.style.size)}\"> \u{2060}</text>\n")
+                        }
+                        continue
+                    }
+                    if layer == 1 { doc.paint_decorations(mut out, j, mut decoration, true, top) }
+                    let linked = (part == 1 || part == 2 && page.notes != 0) && run.link != 0
+                    if linked {
+                        let link = run.link.to_u64() - 1
+                        let target = doc.links[link].target
+                        let url = if target != 0 { "#target-${target}" }
+                                  else { doc.links[link].uri.replace("&", "&amp;") }
+                        out.push_str("<a href=\"${url}\">")
+                    }
+                    let style = run.style
+                    if is_math_face(style.face) {
+                        svg_equation(mut out, doc, run, top + line.y)
+                        if paint.advance(doc, run) { svg_math_rules(mut out, doc, line, top, paint) }
+                        if linked { out.push_str("</a>") }
+                        continue
+                    }
+                    let family = if style.face == EMOJI_FACE { "Noto Color Emoji" }
+                                 else if style.face == MONO_MARKER || style.face == ARABIC_FACE { "DejaVu Sans Mono, monospace" }
+                                 else if style.face == MATH_MARKER { "New Computer Modern Math, math" }
+                                 else if style.face < 4 || style.face >= 56 { "Libertinus Serif, serif" }
+                                 else if style.face < 8 { "DejaVu Sans Mono, monospace" }
+                                 else { doc.families[(style.face.to_u64() - 8) / 4].name.clone() }
+                    out.push_str("<text xml:space=\"preserve\"")
+                    if line.frame != 0 && doc.frames[line.frame - 1].matrix(j) is .Some(matrix) {
+                        out.push_str(" transform=\"")
+                        matrix.emit(mut out, true)
+                        out.push_str("${svg_number(paper.left + run.x)} ${svg_number(top + line.y + run.dy)})\"")
+                    } else {
+                        out.push_str(" x=\"${svg_number(paper.left + run.x)}\" y=\"${svg_number(top + line.y + run.dy)}\"")
+                    }
+                    out.push_str(" font-family=\"${family}\" font-size=\"${svg_number(style.size)}\"")
+                    if (style.fill & 0xff000000) == TEXT_RAMP {
+                        let id = style.fill & 0xffff
+                        out.push_str(" fill=\"url(#gradient-${id})\"")
+                    } else if style.fill != 0 { out.push_str(" fill=\"${svg_color(style.fill)}\"") }
+                    let caps = if style.face >= 8 && style.face < 32 {
+                        doc.families[(style.face.to_u64() - 8) / 4].caps
+                    } else { 0 }
+                    if style.spaced() || caps != 0 {
+                        let entry = doc.lettering(style)
+                        if caps != 0 { entry.form = caps }
+                        svg_features(mut out, entry, style.size)
+                    }
+                    if style.face == ARABIC_FACE { out.push_str(" direction=\"rtl\" text-anchor=\"end\"") }
+                    if style.face == 64 || style.face == 66 { out.push_str(" font-weight=\"600\"") }
+                    else if (style.face < 64 || style.face >= 92) && style.face < MONO_MARKER && style.face & 1 != 0 { out.push_str(" font-weight=\"bold\"") }
+                    if style.face != 67 && style.face < MONO_MARKER && style.face & 2 != 0 { out.push_str(" font-style=\"italic\"") }
+                    if run.leaders {
+                        out.push_str(" letter-spacing=\"")
+                        svg_operand(mut out, run.word_spacing)
+                        out.push_byte('"')
+                    } else if style.spaced() && doc.tracking(style) != 0.0 {
+                        out.push_str(" letter-spacing=\"${svg_number(doc.tracking(style))}\"")
+                    }
+                    if !run.leaders && run.word_spacing != 0.0 { out.push_str(" word-spacing=\"${svg_number(run.word_spacing)}\"") }
+                    out.push_byte('>')
+                    let modern = style.face >= 8 && style.face < 32 && doc.families[(style.face.to_u64() - 8) / 4].modern
+                    if marker_face(style.face) {
+                        for i in run.lo..run.hi {
+                            let _ = out.push_scalar(FALLBACK_SCALARS[doc.glyphs.byte(i).to_u64() - 192])
+                        }
+                    } else if style.face == ARABIC_FACE {
+                        svg_arabic(mut out, doc.glyphs.view_range(run.lo, run.hi))
+                    } else if style.face == EMOJI_FACE {
+                        for i in run.lo..run.hi {
+                            let index = doc.glyphs.byte(i).to_u64() - 192
+                            out.push_str(doc.emojis[index].spelling)
+                        }
+                    } else if doc.has_han && han_face(doc.families, style.face) {
+                        svg_han(mut out, doc.glyphs.view_range(run.lo, run.hi))
+                    } else if run.first_glyph != 0 || run.last_glyph != 0 {
+                        let text = run.repaired(doc.glyphs)
+                        svg_literal(mut out, text, modern, style.face, doc.accent_codes)
+                    } else { svg_literal(mut out, doc.glyphs.view_range(run.lo, run.hi), modern, style.face, doc.accent_codes) }
+                    if run.hyphen { out.push_byte('-') }
+                    if linked { out.push_str("</text></a>\n") } else { out.push_str("</text>\n") }
+                    if layer != 0 && doc.decoration_layer(j, decoration) == 2 { doc.paint_decorations(mut out, j, mut decoration, true, top) }
+                }
+            }
+        }
+        if paper.has_bleed() { out.push_str("</svg>\n") }
+        top += paper.trim_height() + 10.0
+    }
+    if fit { doc.use_sheet(pages[0]) }
+    out.push_str("</svg>\n")
+    out
+}
+
+// Typst writes one SVG per page. Isolate their IDs by using embedded
+// vector images so that clips, patterns and glyph references can't collide.
+fn dimension(svg: str, name: str) -> f64 fails { std.sys.IoError } {
+    let marker = " ${name}=\""
+    let at = svg.find(marker) ?? svg.len()
+    if at < svg.len() {
+        let start = at + marker.len()
+        let end = svg.find_from("pt\"", start) ?? start
+        if end > start {
+            let n = std.num.parse_f64(svg[start..end]) ?? 0.0
+            if n > 0.0 && n < 1.0e8 { return n }
+        }
+    }
+    fail std.sys.IoError { kind: .Invalid, path: "Typst SVG ${name}" }
+}
+
+// Fs.list returns names in order. Typst's {0p} format preserves numeric
+// page order even when --pages selected a sparse or multi-digit range.
+fn stack_svgs(dir: str, path: str, entries: Vec<std.sys.DirEntry>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if entries.len() == 0 { fail std.sys.IoError { kind: .NotFound, path: path.clone() } }
+    let width: f64 = 0.0
+    let top: f64 = 0.0
+    let body = std.bytes.Bytes.new()
+    for entry in entries {
+        let page = std.path.join(dir, entry.name)
+        if std.sys.Fs.stat(page)?.kind != .File {
+            fail std.sys.IoError { kind: .Invalid, path: page.clone() }
+        }
+        let src = std.sys.Fs.read(page)?
+        let svg = try { std.bytes.to_str(src)? } catch {
+            std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: page.clone() }
+        }
+        // A transparent blank page has a self-closing SVG root. A child
+        // ending in "/>" on a truncated page must not count as the root.
+        let xml = svg.trim()
+        let blank = xml.ends_with("/>") && (xml.find(">") ?? xml.len()) + 1 == xml.len()
+        if !xml.starts_with("<svg ") || (!blank && !xml.ends_with("</svg>")) {
+            fail std.sys.IoError { kind: .Invalid, path: "incomplete Typst SVG" }
+        }
+        if entries.len() == 1 { std.sys.Fs.write_atomic(path, src)?; return }
+        let w = dimension(svg, "width")?
+        let h = dimension(svg, "height")?
+        width = width.max(w)
+        body.push_str("<image x=\"0\" y=\"${svg_number(top)}\" width=\"${svg_number(w)}\" height=\"${svg_number(h)}\" href=\"data:image/svg+xml;base64,")
+        body.push_str(std.enc.base64_str(src, .Standard))
+        body.push_str("\"/>\n")
+        top += h + 10.0
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+    out.push_str(svg_header(width, top - 10.0))
+    out.push_bytes(body)
+    out.push_str("</svg>\n")
+    std.sys.Fs.write_atomic(path, out)?
+}
+
+fn svg_rules(mut out: std.bytes.Bytes, doc: Document, first: u64, limit: u64, offset: f64,
+             mut encoded: Vec<(u64, u64)>) {
+    let id = doc.lines[first].frame
+    let frame = doc.frames[id - 1]
+    let end = first + 1
+    while end < limit && doc.lines[end].frame == id { end += 1 }
+    if !frame.edges.is_empty() { svg_table_borders(mut out, doc, frame, first, end, offset) }
+    else {
+        let count = frame.early_marks(doc.lines[first])
+        svg_shapes(mut out, doc, frame.rectangles[..count], first, offset, mut encoded)
+    }
+}
+
+fn svg_shapes(mut out: std.bytes.Bytes, doc: Document, shapes: [Rectangle], first: u64, offset: f64,
+              mut encoded: Vec<(u64, u64)>) {
+    for r in shapes {
+        if r.image != 0 { svg_image(mut out, doc, r.on_line(doc, first), offset, mut encoded) }
+        else { r.positioned_svg(mut out, doc, offset, offset + doc.lines[first].y) }
+    }
+}
+
+fn Rectangle.positioned_svg(r: Rectangle, mut out: std.bytes.Bytes, doc: Document, offset: f64, top: f64) {
+    if r.gradient != 0 && doc.ramps[r.gradient.to_u64()-1].tile is .Some(t) {
+        let tile = t.view()
+        let x = if tile.parent { 0.0 } else { doc.paper.left + r.x }
+        let y = if tile.parent { offset } else { top + r.y }
+        tile.svg_pattern(mut out, r.gradient, x, y)
+    }
+    r.svg(mut out, doc, top)
+}
+
+fn svg_table_borders(mut out: std.bytes.Bytes, doc: Document, frame: Frame, first: u64,
+                     end: u64, offset: f64) {
+    let head = doc.table_header(first, end)
+    if !frame.colors.is_empty() { svg_table_fills(mut out, doc, frame, head, first, end, offset) }
+    if !frame.borders.is_empty() {
+        frame.draw_lines(mut out, doc, head, first, end, true, offset)
+        return
+    }
+    if frame.stroke == 0.0 { return }
+    let y = svg_number(doc.lines[first].y + offset - head.height)
+    let bottom = svg_number(doc.lines[end-1].y + offset + doc.lines[end-1].depth + head.footer_height)
+    let left = svg_number(doc.paper.left + frame.edges[0])
+    let right = svg_number(doc.paper.left + frame.edges[frame.edges.len() - 1])
+    let color = if frame.color == 0 { "black" } else { svg_color(frame.color) }
+    out.push_str("<path stroke=\"${color}\" stroke-linecap=\"square\" stroke-width=\"${svg_number(frame.stroke)}\" d=\"M${left} ${bottom}H${right}")
+    for j in (first-head.rows)..head.limit(end) {
+        out.push_str("M${left} ${svg_number(head.row(doc, first, j).y + offset)}H${right}")
+    }
+    for edge in frame.edges {
+        out.push_str("M${svg_number(doc.paper.left + edge)} ${y}V${bottom}")
+    }
+    out.push_str("\"/>\n")
+}
+
+// All math positions are explicit, even when the PDF can paint a
+// same-baseline group with a single TJ operator.
+fn svg_equation(mut out: std.bytes.Bytes, doc: Document, run: Run, y: f64) {
+    let style = run.style
+    let start: u64 = 0
+    if run.adjusted {
+        let limit = doc.pairs.len()
+        while start < limit {
+            let mid = (start + limit) / 2
+            if doc.pairs[mid].at <= run.lo { start = mid + 1 } else { limit = mid }
+        }
+    }
+    let x = doc.paper.left + run.x
+    if style.face >= MARK_FACE && style.face < MARK_FACE + 6 {
+        svg_marks(mut out, doc, run, start, x, y + run.dy)
+        return
+    }
+    out.push_str("<text xml:space=\"preserve\" x=\"")
+    for i in run.lo..run.hi {
+        if i > run.lo {
+            let step = math_advance(doc.glyphs.byte(i-1), math_index(style.face), if style.face >= 104 { REGULAR_METRICS } else { 0 })
+            if run.adjusted && start < doc.pairs.len() && doc.pairs[start].at == i {
+                step += doc.pairs[start].by.to_f64() * 0.001
+                start += 1
+            }
+            x += step * style.size * 0.001
+            out.push_byte(' ')
+        }
+        out.push_str(svg_number(x))
+    }
+    out.push_str("\" y=\"${svg_number(y + run.dy)}\" font-family=\"New Computer Modern Math, math, serif\" font-size=\"${svg_number(style.size)}\"")
+    if style.fill != 0 { out.push_str(" fill=\"${svg_color(style.fill)}\"") }
+    out.push_byte('>')
+    for i in run.lo..run.hi {
+        let bank = (math_index(style.face) / 3).to_u16()
+        let text = math_text(768 * bank + doc.glyphs.byte(i).to_u16())
+        if text == "&" { out.push_str("&amp;") }
+        else if text == "<" { out.push_str("&lt;") }
+        else if text == ">" { out.push_str("&gt;") }
+        else { out.push_str(text) }
+    }
+    out.push_str("</text>\n")
+}
+
+// A stretched mark can contain many copies of a connector glyph. The
+// Unicode character for those pieces describes the complete mark, so
+// emitting it per glyph would draw a row of independent accents.
+fn svg_marks(mut out: std.bytes.Bytes, doc: Document, run: Run, start: u64, x: f64, y: f64) {
+    let face = run.style.face
+    let pair = start
+    let slot = (face - MARK_FACE).to_u16() * 256
+    let size = svg_number(run.style.size)
+    out.push_str("<g transform=\"translate(${svg_number(x)} ${svg_number(y)}) scale(${size}) scale(.001 -.001)\"")
+    if run.style.fill != 0 { out.push_str(" fill=\"${svg_color(run.style.fill)}\"") }
+    let first = doc.glyphs.byte(run.lo).to_u16()
+    let code = MARK_BASE + first + (if slot >= 768 { 768 } else { 0 })
+    out.push_str(" aria-label=\"${math_text(code)}\">")
+    let dx: f64 = 0.0
+    for i in run.lo..run.hi {
+        if i > run.lo {
+            dx += math_advance(doc.glyphs.byte(i-1), math_index(face), if face >= 104 { REGULAR_METRICS } else { 0 })
+            if run.adjusted && pair < doc.pairs.len() && doc.pairs[pair].at == i {
+                dx += doc.pairs[pair].by.to_f64() * 0.000001
+                pair += 1
+            }
+        }
+        let path = math_mark_path(slot + doc.glyphs.byte(i).to_u16())
+        out.push_str("<path transform=\"translate(${svg_number(dx)} 0)\" d=\"${path}\"/>")
+    }
+    out.push_str("</g>\n")
+}

@@ -1,0 +1,676 @@
+namespace typrst
+
+// A previous layout supplies the plain heading text and the target
+// sheet. The synthetic destinations have empty keys. Source labels
+// are never empty, so they cannot collide with these internal links.
+struct OutlineEntry {
+    standard: bool = false
+    level: u64
+    target: u64
+    prefix: str
+    body: str
+    label: str = ""
+    kind: OutlineKind = .Heading
+}
+
+@derive(Copy, Eq)
+enum OutlineKind { Heading, Figure, Image, Table }
+
+fn OutlineKind.includes(kind: OutlineKind, other: OutlineKind) -> bool {
+    kind == other || (kind == .Figure && other != .Heading)
+}
+
+// Read the built-in selectors in this position only. Respect lexical
+// bindings, including a shadowed kind inside a where clause.
+fn Cursor.outline_selector(mut c: Cursor, ctx: Context, at: u64) -> Value fails { Unsupported } {
+    let name = c.id()?
+    if lookup(ctx.bindings, name) is .Some(_) { fail Unsupported { at, reason: "bound outline target" } }
+    if name == "heading" || (name == "figure" && !c.take('.')) { return .Name(name) }
+    if name != "figure" || !c.keyword("where")? { fail Unsupported { at, reason: "outline selector" } }
+    c.require('(')?
+    c.trivia()?
+    if !c.keyword("kind")? { fail Unsupported { at, reason: "outline filter" } }
+    c.trivia()?
+    c.require(':')?
+    c.trivia()?
+    let value = c.id()?
+    if (value != "table" && value != "image") || lookup(ctx.bindings, value) is .Some(_) {
+        fail Unsupported { at, reason: "outline figure kind" }
+    }
+    c.trivia()?
+    if c.take(',') { c.trivia()? }
+    c.require(')')?
+    .Name(value)
+}
+
+fn Document.outline_figure(mut doc: Document, table: bool, opts: FigureStyle, title: Value,
+                           prefix: str, number: str, line: u64, at: u64) fails { Unsupported } {
+    if doc.figures.skipped { return }
+    if opts.kind != 0 || doc.figures.entries.len() >= 1024 {
+        fail Unsupported { at, reason: "complex figure list" }
+    }
+    let text = match title {
+        .None => "",
+        .Content(t) | .Text(t) => t.clone(),
+        .Bound { body, code: false, .. } => body.clone(),
+        _ => fail Unsupported { at, reason: "computed figure listing" },
+    }
+    let bytes: [u8] = text
+    let space = true
+    for ch in bytes {
+        if !(letter(ch) || digit(ch) || ch == '!' || ch == '.' || ch == ',' ||
+             ch == ':' || ch == '?' || (ch == ' ' && !space)) {
+            fail Unsupported { at, reason: "styled figure listing" }
+        }
+        space = ch == ' '
+    }
+    if space && !bytes.is_empty() { fail Unsupported { at, reason: "trailing figure space" } }
+    let tag = if number.is_empty() || prefix.is_empty() { number.clone() } else { "${prefix} ${number}" }
+    let kind = if table { OutlineKind.Table } else { OutlineKind.Image }
+    // Store the line until pagination assigns a destination index.
+    doc.figures.entries.push(OutlineEntry { kind, level: 1, target: line, prefix: move tag, body: move text })
+}
+
+fn Document.outline_destinations(mut doc: Document) fails { Unsupported } {
+    let at = doc.refs.outline_at
+    let n = if doc.refs.heading_list { doc.headings.marks.len() } else { 0 }
+    if (doc.refs.heading_list && (doc.headings.complex_outline || doc.has_han)) || n > 1025 {
+        fail Unsupported { at, reason: "styled or complex outline" }
+    }
+    let count = if n > 0 { n - 1 } else { 0 }
+    if (doc.refs.replay && count != doc.refs.headings) ||
+       count + doc.figures.entries.len() < doc.refs.contents.len() {
+        fail Unsupported { at, reason: "unstable outline" }
+    }
+    doc.refs.headings = count
+    let text = doc.headings.titles.view_of()
+    for i in 0..count {
+        let mark = doc.headings.marks[i + 1]
+        let split = mark.lo + mark.prefix
+        let start = if mark.prefix == 0 { split } else { split + 1 }
+        if mark.level == 0 || mark.level > 32 || start >= mark.hi || mark.hi > text.len() {
+            fail Unsupported { at, reason: "empty or unsupported outline entry" }
+        }
+        if i < doc.refs.contents.len() {
+            let entry = doc.refs.contents[i]
+            let check = Cursor { src: text, pos: mark.hi }
+            if mark.standard != entry.standard || mark.level != entry.level || entry.body != check.string_from(start)? {
+                fail Unsupported { at, reason: "changed heading in outline" }
+            }
+            check.pos = split
+            if entry.prefix != check.string_from(mark.lo)? {
+                fail Unsupported { at, reason: "changed outline numbering" }
+            }
+            doc.refs.targets[entry.target].line = mark.line
+        } else {
+            let c = Cursor { src: text, pos: split }
+            let prefix = c.string_from(mark.lo)?
+            c.pos = mark.hi
+            let body = c.string_from(start)?
+            let target = doc.refs.targets.len()
+            doc.refs.targets.push(Destination { key: "", defined: true, at: i, line: mark.line })
+            doc.refs.contents.push(OutlineEntry { level: mark.level, target, prefix: move prefix,
+                                                 body: move body, standard: mark.standard })
+        }
+    }
+    for i in 0..doc.figures.entries.len() {
+        let next = doc.figures.entries[i]
+        let index = count + i
+        if index < doc.refs.contents.len() {
+            let prior = doc.refs.contents[index]
+            if prior.kind != next.kind || prior.prefix != next.prefix || prior.body != next.body {
+                fail Unsupported { at, reason: "changed figure in outline" }
+            }
+            doc.refs.targets[prior.target].line = next.target
+        } else {
+            let target = doc.refs.targets.len()
+            doc.refs.targets.push(Destination { key: "", defined: true, at: index, line: next.target })
+            doc.refs.contents.push(OutlineEntry { kind: next.kind, level: 1, target,
+               prefix: next.prefix.clone(), body: next.body.clone() })
+        }
+    }
+}
+
+fn PageSettings.outline_number(s: PageSettings, logical: u64, at: u64) -> str fails { Unsupported } {
+    if s.pattern.is_empty() { return "${logical}" }
+    format_numbering(s.pattern, Vec.filled(1, logical), at)?
+}
+
+fn Document.outline_number(doc: Document, sheet: Page, physical: u64) -> str fails { Unsupported } {
+    if doc.sections.is_empty() { return doc.page.outline_number(physical + 1, doc.refs.outline_at)? }
+    let s = doc.sections[sheet.section]
+    let begin = if sheet.section == 0 { 0u64 } else { doc.sections[sheet.section-1].limit }
+    s.style.outline_number(s.logical + (physical - begin), doc.refs.outline_at)?
+}
+
+// Page and heading numbers use a small alphabet. Keep measurement
+// separate from shaping so no speculative glyphs enter the document.
+fn Document.outline_width(doc: Document, label: [u8], style: Style, right: bool, at: u64) -> f64
+    fails { Unsupported } {
+    if style.face >= 8 {
+        // Installed faces can use different units and contextual kerning.
+        // Shape labels in isolation, preserving the document's glyph cursor.
+        let bytes = std.bytes.Bytes.new()
+        let pairs = Vec.new<Adjustment>()
+        let result = shape_external(mut bytes, mut pairs, label, style, at, 0,
+                                    external_face(doc.families, style.face), style.spaced() && doc.active_lettering(style).no_liga)?
+        if !right { return result.width }
+        let end = bytes.byte(bytes.len() - 1)
+        return result.width - hang(end) * doc.outline_advance(style, end)?
+    }
+    let last: u8 = 0
+    let units: i64 = 0
+    let prev: u32 = 0
+    let i: u64 = 0
+    while i < label.len() {
+        let ch = label[i]
+        i += 1
+        if ch >= 128 { i -= 1; ch = latin(label, mut i)? }
+        else if ch < 32 || ch == 127 || ch == 'f' || ch == 'Q' {
+            fail Unsupported { at, reason: "complex outline numbering" }
+        }
+        last = ch
+        let m = metric(style.face, ch)
+        units += (m & 4095).to_i64() + kern(prev, m).to_i64()
+        prev = m
+    }
+    let overhang = if right { hang(last) * advance(style.face, last) } else { 0.0 }
+    (units.to_f64() / 1000.0 - overhang) * style.size
+}
+
+fn Document.outline_advance(doc: Document, style: Style, ch: u8) -> f64 fails { Unsupported } {
+    if style.face < 8 { return advance(style.face, ch) * style.size }
+    let face = external_face(doc.families, style.face)
+    let units = face.widths[ch.to_u64()]
+    if units == 0 { fail Unsupported { at: doc.refs.outline_at, reason: "missing outline glyph" } }
+    units.to_f64() * style.size / face.units
+}
+
+fn Document.outline_entry(mut doc: Document, entry: OutlineEntry, indent: f64, hanging: f64,
+                          style: Style, fill: OutlineFill, at: u64) fails { Unsupported } {
+    let start = doc.glyphs.len()
+    doc.row.x = indent
+    if !entry.prefix.is_empty() {
+        doc.word(entry.prefix, style, at)?
+        doc.hspace(indent + hanging - doc.row.x)
+    }
+    if !entry.body.is_empty() { doc.word(entry.body, style, at)? }
+    else if entry.prefix.is_empty() { fail Unsupported { at, reason: "empty figure listing" } }
+    if fill is .Body {
+        if doc.lines.len() != doc.start || doc.row.x > doc.width() || start == doc.glyphs.len() {
+            fail Unsupported { at, reason: "wrapped outline body" }
+        }
+        doc.finish_entry(entry, start, doc.row.x, .Omitted)
+        return
+    }
+    let space = doc.space_width(style)
+    // The fixed space before the leader belongs to the body text.
+    // Some external families kern it against the final glyph.
+    let before = space
+    if style.face >= 8 && doc.glyphs.len() > start {
+        let face = external_face(doc.families, style.face)
+        let code = doc.glyphs.byte(doc.glyphs.len() - 1).to_u64()
+        before += face.kern[code * 256 + 32].to_f64() * style.size / face.units
+    }
+    let label: [u8] = entry.label
+    if label.len() == 0 { fail Unsupported { at, reason: "empty outline number" } }
+    let number = doc.width() - doc.outline_width(label, style, true, at)?
+    let first = doc.row.x + before
+    let available = number - space - first
+    if available < doc.outline_advance(style, '.')? || doc.lines.len() != doc.start {
+        fail Unsupported { at, reason: "wrapped outline entry" }
+    }
+    if !(fill is .Line | .Blank) {
+        let spec = if fill is .Repeated(pattern) { pattern.resolve(style.size, at)? }
+                   else { Leader { mark: '.', gap: 0.15 * style.size } }
+        if style.face >= 8 && spec.mark != '.' {
+            fail Unsupported { at, reason: "external outline leader glyph" }
+        }
+        let unit = doc.outline_advance(style, spec.mark)?
+        let .Some(span) = spec.fit(unit, available, 0) else {
+            fail Unsupported { at, reason: "ambiguous outline leader count" }
+        }
+        let lo = doc.glyphs.len()
+        if span.count < 2 || lo + span.count > 16777216 {
+            fail Unsupported { at, reason: "outline leader width" }
+        }
+        doc.glyphs.resize(lo + span.count, spec.mark)
+        doc.runs.push(Run {
+            lo, hi: lo + span.count, x: first, style, spaces: 0, adjusted: false, escaped: false,
+            leaders: true, word_spacing: span.track,
+        })
+    }
+    doc.row.x = number
+    doc.row.separate = true
+    doc.word(entry.label, style, at)?
+    let form = PageLabel.Spaced
+    if fill is .Blank {
+        let run = doc.runs[doc.runs.len()-1]
+        if style.face >= 4 || !digit(label[0]) || run.adjusted || run.hi - run.lo != label.len() {
+            fail Unsupported { at, reason: "shaped outline number without filler" }
+        }
+        form = .Bare(false)
+    }
+    doc.finish_entry(entry, start, doc.width(), form)
+    if fill is .Line {
+        let rule = Rectangle { x: first, width: available, contour: .Segment, stroke: 1.0, color: 0 }
+        doc.frames.push(rectangle_frame(rule))
+        doc.lines[doc.lines.len()-1].frame = doc.frames.len()
+    }
+}
+
+fn Document.finish_entry(mut doc: Document, entry: OutlineEntry, start: u64, width: f64, form: PageLabel) {
+    doc.mark_destination(start, entry.target)
+    let i = doc.links.len() - 1
+    doc.links[i].width = width
+    doc.links[i].page_label = form
+    doc.links[i].leading = 0.0
+    doc.links[i].leading_em = 0.0
+    doc.links[i].whole_line = true
+    doc.finish()
+    doc.lines[doc.lines.len()-1].outline_entry = true
+    doc.after = doc.cfg.below()
+    doc.last_paragraph = 0
+}
+
+@derive(Copy)
+enum OutlineFill { Dots, Line, Body, Blank, Repeated(LeaderPattern) }
+
+@derive(Copy)
+struct EntryBlock {
+    level: u64
+    block: ShowBlock = ShowBlock {}
+    fill: Option<OutlineFill> = .None
+    strong: Option<Measure> = .None
+}
+
+struct OutlineStyle {
+    blocks: Vec<EntryBlock>
+    body_only: u32 = 0
+    kind: OutlineKind = .Heading
+    depth: u64 = 32
+    title: str = ""
+    automatic: bool = true
+    indent: Option<Measure> = .None
+    fill: OutlineFill = .Dots
+}
+
+fn OutlineStyle.entry_style(options: OutlineStyle, level: u64, style: Style) -> Style {
+    let changed = style
+    for rule in options.blocks {
+        if rule.strong is .Some(_) && (rule.level == 0 || rule.level == level) { changed.face |= 1 }
+    }
+    changed
+}
+
+fn Document.outline_style(doc: Document, args: Vec<Arg>, entry: bool, at: u64) -> OutlineStyle
+    fails { Unsupported } {
+    let index = doc.cfg.outline_style.to_u64()
+    if index > doc.refs.styles.len() { fail Unsupported { at, reason: "outline style scope" } }
+    let options = if index == 0 { OutlineStyle { blocks: Vec.new() } } else { doc.refs.styles[index-1].clone() }
+    for arg in args {
+        if entry {
+            if arg.key != "fill" { fail Unsupported { at, reason: "outline entry option" } }
+            options.fill = match arg.val {
+                .None => .Blank,
+                .FigureBody { kind: "line", args: fields, .. } if fields.len() == 1 &&
+                    fields[0].key == "length" && fields[0].val is .Measure(m) &&
+                    m.kind == .Ratio && m.ratio == 1.0 => .Line,
+                .FigureBody { kind: "repeat", args: fields, .. } => .Repeated(repeat_options(fields, at)?),
+                _ => fail Unsupported { at, reason: "custom outline filler" },
+            }
+            continue
+        }
+        match arg.key {
+            "target" => {
+                let .Name(name) = arg.val else { fail Unsupported { at, reason: "outline target" } }
+                options.kind = match name {
+                    "heading" => .Heading,
+                    "figure" => .Figure,
+                    "image" => .Image,
+                    "table" => .Table,
+                    _ => fail Unsupported { at, reason: "unknown outline selector" },
+                }
+            },
+            "title" => {
+                options.automatic = arg.val is .Name(n) && n == "auto"
+                options.title = match arg.val {
+                    .None => "",
+                    .Name(_) if options.automatic => "",
+                    .Text(t) | .Content(t) | .Bound { body: t, code: false, .. } => {
+                        let bytes: [u8] = t
+                        let space = true
+                        for ch in bytes {
+                            if !letter(ch) && !digit(ch) && ch < 128 && !(ch == ' ' && !space) &&
+                               ch != ':' && ch != ',' && ch != '?' && ch != '!' {
+                                fail Unsupported { at, reason: "styled outline title" }
+                            }
+                            space = ch == ' '
+                        }
+                        if space { fail Unsupported { at, reason: "empty or padded outline title" } }
+                        t.clone()
+                    },
+                    _ => fail Unsupported { at, reason: "outline title" },
+                }
+            },
+            "depth" => {
+                options.depth = if arg.val is .None { 32u64 } else { heading_depth(arg.val, at)?.to_u64() }
+            },
+            "indent" => {
+                if arg.val is .Name(n) && n == "auto" { options.indent = .None }
+                else if arg.val is .Measure(m) && m.kind == .Length { options.indent = .Some(m) }
+                else { fail Unsupported { at, reason: "outline indent function" } }
+            },
+            _ => fail Unsupported { at, reason: "outline option" },
+        }
+    }
+    move options
+}
+
+fn Document.set_outline(mut doc: Document, args: Vec<Arg>, entry: bool, at: u64) fails { Unsupported } {
+    if doc.in_cell || doc.page.in_margin || doc.refs.styles.len() >= 128 {
+        fail Unsupported { at, reason: "outline style limit" }
+    }
+    let value = doc.outline_style(args, entry, at)?
+    doc.refs.styles.push(move value)
+    doc.cfg.outline_style = doc.refs.styles.len().to_u8()
+}
+
+// Recognize the field reads in a linked, indented entry without
+// resolving the target or its numbering during the discovery pass.
+fn Cursor.entry_field(mut c: Cursor, name: str, field: str, at: u64) fails { Unsupported } {
+    c.trivia()?
+    if c.id()? != name || !c.take('.') || c.id()? != field {
+        fail Unsupported { at, reason: "outline entry field" }
+    }
+}
+
+fn Cursor.entry_call_end(mut c: Cursor) fails { Unsupported } {
+    c.trivia()?
+    if c.take(',') { c.trivia()? }
+    c.require(')')?
+}
+
+fn Cursor.entry_transform(mut c: Cursor, ctx: Context, at: u64) -> Option<Measure>
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let name = c.id()?
+    if name == "link" || name == "_" || reserved(name) || lookup(ctx.bindings, "link") is .Some(_) {
+        fail Unsupported { at, reason: "shadowed outline link" }
+    }
+    c.inline_trivia()?
+    c.require('=')?
+    c.require('>')?
+    c.trivia()?
+    if c.take('{') {
+        if name == "v" || name == "strong" || lookup(ctx.bindings, "v") is .Some(_) ||
+           lookup(ctx.bindings, "strong") is .Some(_) {
+            fail Unsupported { at, reason: "shadowed outline spacing or weight" }
+        }
+        c.trivia()?
+        if !c.keyword("v")? { fail Unsupported { at, reason: "outline spacing" } }
+        let args = c.args(ctx, 0)?
+        let suppress = c.suppress_space
+        c.end_statement()?
+        c.trivia()?
+        if !c.keyword("strong")? { fail Unsupported { at, reason: "outline weight" } }
+        c.require('(')?
+        c.trivia()?
+        if c.id()? != name { fail Unsupported { at, reason: "outline entry parameter" } }
+        c.entry_call_end()?
+        c.trivia()?
+        if c.take(';') { c.trivia()? }
+        c.require('}')?
+        c.suppress_space = suppress
+        c.end_statement()?
+        if ctx.checking { return .None }
+        let weak = false
+        let .Measure(m) = spacing_argument(args, mut weak, at)? else {
+            fail Unsupported { at, reason: "outline vertical space" }
+        }
+        if !weak { fail Unsupported { at, reason: "expected weak outline spacing" } }
+        return .Some(m)
+    }
+    if !c.keyword("link")? { fail Unsupported { at, reason: "outline entry transform" } }
+    c.require('(')?
+    c.entry_field(name, "element", at)?
+    c.require('.')?
+    if !c.keyword("location")? { fail Unsupported { at, reason: "outline destination" } }
+    c.require('(')?
+    c.trivia()?
+    c.require(')')?
+    c.trivia()?
+    c.require(',')?
+    c.entry_field(name, "indented", at)?
+    c.require('(')?
+    for i in 0..2 {
+        if i == 1 { c.trivia()?; c.require(',')? }
+        c.entry_field(name, if i == 0 { "prefix" } else { "body" }, at)?
+        c.require('(')?
+        c.trivia()?
+        c.require(')')?
+    }
+    c.entry_call_end()?
+    c.entry_call_end()?
+    c.end_statement()?
+    .None
+}
+
+// Keep entry formatting scoped to this outline style. A rule can
+// target all entries or a single depth. Resolve lengths at the actual
+// outline so changes to the text size after the rule take effect.
+fn Cursor.outline_rule(mut c: Cursor, mut doc: Document, ctx: Context, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    c.require('.')?
+    if !c.keyword("entry")? { fail Unsupported { at, reason: "outline show selector" } }
+    let level: u64 = 0
+    if c.take('.') {
+        if !c.keyword("where")? { fail Unsupported { at, reason: "outline entry selector" } }
+        let filters = c.args(ctx, 0)?
+        if !ctx.checking {
+            if filters.len() != 1 || filters[0].key != "level" {
+                fail Unsupported { at, reason: "outline entry level" }
+            }
+            level = filters[0].val.natural(32, at)?
+            if level == 0 { fail Unsupported { at, reason: "positive outline entry level" } }
+        }
+    }
+    c.inline_trivia()?
+    c.require(':')?
+    c.inline_trivia()?
+    if !c.keyword("set")? {
+        let strong = c.entry_transform(ctx, at)?
+        if ctx.checking { return }
+        doc.set_outline(Vec.new(), true, at)?
+        let index = doc.refs.styles.len() - 1
+        if strong is .Some(_) {
+            doc.refs.styles[index].blocks.push(EntryBlock { level, strong })
+            return
+        }
+        let mask = if level == 0 { 0xffffffffu32 } else { 1u32 << (level-1).to_u32() }
+        doc.refs.styles[index].body_only |= mask
+        return
+    }
+    c.inline_trivia()?
+    if c.keyword("outline")? {
+        c.require('.')?
+        if !c.keyword("entry")? { fail Unsupported { at, reason: "outline rule target" } }
+        let args = c.args(ctx, 0)?
+        c.end_statement()?
+        if ctx.checking { return }
+        if args.len() != 1 { fail Unsupported { at, reason: "outline entry fill" } }
+        let opts = doc.outline_style(args, true, at)?
+        doc.set_outline(Vec.new(), true, at)?
+        let index = doc.refs.styles.len() - 1
+        doc.refs.styles[index].blocks.push(EntryBlock { level, fill: .Some(opts.fill) })
+        return
+    }
+    if !c.keyword("block")? || lookup(ctx.bindings, "block") is .Some(_) {
+        fail Unsupported { at, reason: "expected outline block style" }
+    }
+    let args = c.args(ctx, 0)?
+    c.end_statement()?
+    if ctx.checking { return }
+    let block = block_rule(args, 0, false, at)?
+    if block.sticky is .Some(_) { fail Unsupported { at, reason: "sticky outline entry" } }
+    doc.set_outline(Vec.new(), true, at)?
+    let index = doc.refs.styles.len() - 1
+    doc.refs.styles[index].blocks.push(EntryBlock { level, block })
+}
+
+fn outline_title(style: Style, at: u64) -> str fails { Unsupported } {
+    match LANG_CODES[style.lang.to_u64()] {
+        "en" => "Contents", "fr" => "Table des matières", "de" => "Inhaltsverzeichnis",
+        "es" | "gl" => "Índice", "it" => "Indice", "da" => "Indhold", "cs" | "sk" => "Obsah",
+        "pt" if style.quote_region == 0 => "Sumário",
+        "sl" => "Kazalo", "et" => "Sisukord", "is" => "Efnisyfirlit", "lt" => "Turinys",
+        "lv" => "Saturs", "la" => "Index capitum", "hu" => "Tartalomjegyzék", "pl" => "Spis treści",
+        "ro" => "Cuprins", "ru" => "Содержание", "uk" => "Зміст", "el" => "Περιεχόμενα",
+        "hr" | "bs" => "Sadržaj", "bg" => "Съдържание", "ca" => "Índex", "eu" => "Aurkibidea",
+        "ga" => "Clár Ábhair", "cy" => "Cynnwys", "eo" => "Enhavo", "be" => "Зьмест", "mt" => "Contents",
+        _ => fail Unsupported { at, reason: "localized outline title" },
+    }
+}
+
+fn Document.outline(mut doc: Document, args: Vec<Arg>, at: u64) needs { std.sys.Fs } fails { Unsupported } {
+    let style = doc.cfg.text
+    if doc.in_cell || doc.heading != 0 || doc.list != 0 || doc.linking || doc.page.in_margin ||
+       style.lang >= HAN_LANG || (style.face >= 4 && style.face < 8) || style.face >= 32 ||
+       style.tune != 0 || doc.cfg.text_fill is .Some(_) || doc.has_han ||
+       doc.cfg.heading.level != 0 || doc.cfg.heading.offset != 0 || !doc.only_omitted_headings() ||
+       doc.cfg.align != 0 || doc.page.auto_width || doc.cfg.indent_all ||
+       doc.cfg.hanging.pt != 0.0 || doc.cfg.hanging.em != 0.0 {
+        fail Unsupported { at, reason: "complex outline style" }
+    }
+    let options = doc.outline_style(args, false, at)?
+    let depth = options.depth
+    let title = if options.automatic { outline_title(style, at)? } else { options.title.clone() }
+    let indent = if options.indent is .Some(length) { length.resolve(0.0, style.size, at)? }
+                 else { -1.0 }
+    if indent < 0.0 && options.indent is .Some(_) {
+        fail Unsupported { at, reason: "negative outline indent" }
+    }
+    if options.fill is .Line && doc.cfg.shape_rules != 0 {
+        fail Unsupported { at, reason: "styled outline line" }
+    }
+    doc.finish()
+    doc.refs.outline = true
+    if options.kind == .Heading { doc.refs.heading_list = true }
+    else {
+        doc.refs.figure_list = true
+        // A list after the first figure needs a discovery pass.
+        // Documents without a figure list never copy captions.
+        if doc.figures.skipped { doc.refs.forward = true }
+    }
+    doc.refs.needs_pages = true
+    doc.refs.outline_at = at
+    let saved = doc.cfg
+    doc.cfg.indent_pt = 0.0
+    doc.cfg.indent_em = 0.0
+    doc.cfg.collect_lines = false
+    doc.cfg.justify = false
+    doc.prepare_face(style, at)?
+    if !title.is_empty() && !doc.omits_level(1) {
+        doc.cfg.heading = HeadingOptions { outlined: false }
+        let top = doc.title(1)?
+        doc.prepare_face(top, at)?
+        doc.begin_heading(at)?
+        doc.word(title, top, at)?
+        if doc.row.x > doc.width() { fail Unsupported { at, reason: "long outline title" } }
+        doc.finish()
+    }
+    let items = std.mem.replace(mut doc.refs.contents, Vec.new<OutlineEntry>())
+    let widths: [f64; 32] = [0.0; 32]
+    if indent < 0.0 {
+        for item in items {
+            if options.kind.includes(item.kind) && item.level <= depth && !item.prefix.is_empty() {
+                let face = options.entry_style(item.level, style)
+                let width = doc.outline_width(item.prefix, face, false, at)? + 0.5 * face.size
+                widths[item.level-1] = widths[item.level-1].max(width)
+            }
+        }
+    }
+    for item in items {
+        if item.level > depth || !options.kind.includes(item.kind) { continue }
+        let changed = options.entry_style(item.level, style)
+        let begin = 0.0
+        let hanging = 0.0
+        if indent < 0.0 {
+            for i in 0..(item.level-1) {
+                begin += if widths[i] == 0.0 { 1.2 * style.size } else { widths[i] }
+            }
+            hanging = widths[item.level-1]
+        } else {
+            begin = (item.level-1).to_f64() * indent
+            hanging = doc.outline_width(item.prefix, changed, false, at)? + 0.5 * changed.size
+        }
+        let block = ShowBlock {}
+        let fill = options.fill
+        let gap: Option<Measure> = .None
+        for rule in options.blocks {
+            if rule.level != 0 && rule.level != item.level { continue }
+            block.overlay(rule.block)
+            if rule.fill is .Some(f) { fill = f }
+            if rule.strong is .Some(_) {
+                if gap is .Some(_) || style.face >= 4 || !doc.cfg.standard_strong() {
+                    fail Unsupported { at, reason: "complex outline weight" }
+                }
+                gap = rule.strong
+            }
+        }
+        doc.before = doc.block_gap(block.above, saved.line_gap(), style.size, at)?
+        if gap is .Some(_) {
+            doc.weak_space(doc.block_gap(gap, 0.0, style.size, at)?, at)?
+        }
+        if options.body_only & (1u32 << (item.level - 1).to_u32()) != 0 { fill = .Body }
+        doc.outline_entry(item, begin, hanging, changed, fill, at)?
+        doc.after = doc.block_gap(block.below, doc.after, style.size, at)?
+    }
+    doc.refs.contents = move items
+    doc.cfg = saved
+}
+
+// A label without a filler binds its first digit to a word joiner.
+// The reference font's first use of a glyph decides its Unicode map.
+// A later joined spelling of an ordinary digit uses an ActualText span.
+fn Document.check_joiners(mut doc: Document) fails { Unsupported } {
+    let any = false
+    for link in doc.links {
+        if link.page_label is .Bare(_) { any = true; break }
+    }
+    if !any { return }
+    if !doc.sections.is_empty() || !doc.page.pattern.is_empty() || doc.page.header is .Some(_) ||
+       doc.page.footer is .Some(_) || doc.page.background is .Some(_) || doc.page.foreground is .Some(_) ||
+       !doc.notes.items.is_empty() {
+        fail Unsupported { at: doc.refs.outline_at, reason: "unfilled outline across page layers" }
+    }
+    let ordinary: [u16; 4] = [0u16; 4]
+    let combined: [u16; 4] = [0u16; 4]
+    for line in doc.lines {
+        for j in line.first..line.end {
+            let run = doc.runs[j]
+            let face = run.style.face.to_u64()
+            if face >= 4 { continue }
+            let first = run.lo
+            if line.outline_entry && j + 1 == line.end && run.link != 0 &&
+               doc.links[run.link.to_u64()-1].page_label is .Bare(_) {
+                let number = doc.glyphs.byte(run.lo)
+                let bit = 1u16 << (number - '0').to_u16()
+                if ordinary[face] & bit != 0 {
+                    doc.links[run.link.to_u64()-1].page_label = .Bare(true)
+                } else {
+                    combined[face] |= bit
+                }
+                first += 1
+            }
+            for k in first..run.hi {
+                let code = doc.glyphs.byte(k)
+                if !digit(code) { continue }
+                let bit = 1u16 << (code - '0').to_u16()
+                if combined[face] & bit != 0 {
+                    fail Unsupported { at: doc.refs.outline_at, reason: "reused joined outline digit" }
+                }
+                ordinary[face] |= bit
+            }
+        }
+    }
+}

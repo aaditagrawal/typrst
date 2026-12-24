@@ -1,0 +1,180 @@
+namespace typrst
+
+fn column_count(v: Value, at: u64) -> u64 fails { Unsupported } {
+    let n = v.natural(64, at)?
+    if n == 0 { fail Unsupported { at, reason: "expected positive column count" } }
+    n
+}
+
+fn column_step(count: u64, width: f64, gutter: Measure, em: f64, at: u64) -> f64 fails { Unsupported } {
+    let gap = gutter.resolve(width, em, at)?
+    let step = (width + gap) / count.to_f64()
+    if gap < 0.0 || step - gap < 0.01 { fail Unsupported { at, reason: "invalid column width" } }
+    step
+}
+
+// Only documents with columns need the per-line tag buffer. It records
+// column breaks during composition and column numbers after pagination.
+fn Cursor.colbreak(c: Cursor, mut doc: Document, at: u64) fails { Unsupported } {
+    if doc.heading != 0 { fail Unsupported { at, reason: "column break in a heading" } }
+    if doc.list != 0 {
+        // A break before or after the body also changes the marker or
+        // adds a blank list row. Only continue an existing nonempty item.
+        let tail = c
+        tail.skip()
+        if newline(tail.peek()) {
+            if tail.take('\r') { let _ = tail.take('\n') } else { tail.pos += 1 }
+            let start = tail.pos
+            tail.skip()
+            if tail.pos - start <= doc.list_column {
+                fail Unsupported { at, reason: "column break at end of list item" }
+            }
+        }
+        if doc.in_cell || !doc.parents.is_empty() || doc.list_style.vertical != 0 ||
+           doc.row.x <= doc.indent || tail.pos >= tail.src.len() || newline(tail.peek()) ||
+           tail.list_marker(tail.pos).kind != 0 || tail.is_comment() {
+            fail Unsupported { at, reason: "column break outside simple list body" }
+        }
+    }
+    // A column break is a flow item. Even a leading one creates an
+    // empty first column after a weak page boundary.
+    if doc.blank is .Inherited { doc.discard_blank() }
+    doc.blank = .Staged
+    let kind = doc.list
+    let indent = doc.indent
+    let counter = doc.counter
+    doc.pagebreak()
+    // A column break inside an item continues its body without adding
+    // another marker. Keep the hanging indent and enum counter.
+    if kind != 0 {
+        doc.list = kind
+        doc.indent = indent
+        doc.counter = counter
+        doc.row.x = indent
+    }
+    while doc.column_tags.len() < doc.lines.len() { doc.column_tags.push(0) }
+    doc.column_tags[doc.lines.len()-1] = 1
+}
+
+fn Document.column_left(doc: Document, line: u64) -> f64 {
+    if line >= doc.column_tags.len() { return doc.paper.left }
+    doc.paper.left + doc.column_tags[line].to_f64() * doc.page.step
+}
+
+// Paginate once at column width. Move the finished content into its
+// column, compacting the regions in place into physical pages. An
+// explicit page break skips any remaining columns.
+fn Document.group_columns(mut doc: Document, mut pages: Vec<Page>, start: u64, n: u64) fails { Unsupported } {
+    let count = doc.page.columns
+    let step = doc.page.step
+    doc.paper.right -= step * (count - 1).to_f64()
+    let track = !doc.images.is_empty() || !doc.refs.targets.is_empty() || !doc.headings.marks.is_empty()
+    if track {
+        if doc.column_tags.is_empty() { doc.column_tags = Vec.filled(n, 0u8) }
+        else { while doc.column_tags.len() < n { doc.column_tags.push(0) } }
+    }
+    let kept = start
+    let col: u64 = 0
+    for k in start..pages.len() {
+        let column = pages[k]
+        let end = column.end
+        let hard = end < n && doc.lines[end].page_break &&
+            (end >= doc.column_tags.len() || doc.column_tags[end] == 0)
+        // A trailing column break does not force a blank physical page.
+        if kept != start && col == 0 && column.first == end && (hard || end == n) &&
+           end > 0 && end <= doc.column_tags.len() && doc.column_tags[end-1] != 0 && doc.lines[end-1].page_break {
+            continue
+        }
+        let dx = step * col.to_f64()
+        for i in column.first..end {
+            let line = doc.lines[i]
+            // Orphan control may relax when a parent float shortens
+            // every column. An unbreakable figure or block cannot.
+            if line.unbroken && i + line.keep.to_u64() >= end {
+                fail Unsupported { at: doc.page.at, reason: "unbreakable content spans columns" }
+            }
+            if line.frame != 0 && (i == 0 || doc.lines[i-1].frame != line.frame) {
+                let id = line.frame - 1
+                for x in mut doc.frames[id].edges { x += dx }
+                for r in mut doc.frames[id].rectangles { r.x += dx }
+            } else if line.frame != 0 && i == column.first && count > 1 {
+                fail Unsupported { at: doc.page.at, reason: "table spans columns" }
+            }
+            if col == 0 { continue }
+            if track { doc.column_tags[i] = col.to_u8() }
+            for j in line.first..line.end { doc.runs[j].x += dx }
+        }
+        if col == 0 {
+            pages[kept] = column
+            kept += 1
+        } else { pages[kept-1].end = end }
+        col += 1
+        if hard || col == count { col = 0 }
+    }
+    pages.truncate(kept)
+}
+
+// Lay out a fixed-width columns element with ordinary pagination. A
+// single group fits a block. Position the lines relative to its top,
+// including the upward jump when a fresh column begins.
+fn Document.column_cell(mut d: Document, mut ctx: Context, args: Vec<Arg>, cfg: Settings,
+                        width: f64, height: f64, default_gap: Measure, at: u64) -> Cell
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let count: u64 = 2
+    let index = args.len()
+    let gap = default_gap
+    let explicit = false
+    for i in 0..args.len() {
+        let arg = args[i]
+        match arg.key {
+            "gutter" => { gap = page_measure(arg.val, false, at)? },
+            "" if index == args.len() && !explicit && arg.val is .Number { .. } => {
+                count = column_count(arg.val, at)?
+                explicit = true
+            },
+            "" if index == args.len() && arg.val is .Content(_) | .Bound { .. } | .Text(_) => { index = i },
+            _ => fail Unsupported { at, reason: "expected column count, gutter or text" },
+        }
+    }
+    if height <= 0.0 || index == args.len() { fail Unsupported { at, reason: "empty columns" } }
+    d.page.at = at
+    d.page.columns = count
+    d.page.step = column_step(count, width, gap, cfg.text.size, at)?
+    let right = d.page.step * (count - 1).to_f64()
+    d.paper = Paper { width, height, left: 0.0, right, top: 0.0, bottom: 0.0 }
+    d.cfg = cfg
+    d.in_cell = true
+    if args[index].val is .Content(text) { ctx.content(mut d, text, cfg.text, at)? }
+    else { ctx.emit(mut d, args[index].val.clone(), cfg.text, at)? }
+    let pages = paginate(mut d)
+    d.check_lines(at)?
+    if !d.frames.is_empty() || d.lines.is_empty() || d.extra != 0.0 {
+        fail Unsupported { at, reason: "complex column body" }
+    }
+    if d.lines.len() > 1 {
+        for run in d.runs {
+            if !is_math_face(run.style.face) && run.style.size != cfg.text.size {
+                fail Unsupported { at, reason: "mixed sizes in columns" }
+            }
+        }
+    }
+    for i in 0..d.lines.len() {
+        if d.lines[i].page_break && (i >= d.column_tags.len() || d.column_tags[i] == 0) {
+            fail Unsupported { at, reason: "page break in columns" }
+        }
+    }
+    d.group_columns(mut pages, 0, d.lines.len())?
+    if pages.len() != 1 { fail Unsupported { at, reason: "column group spans pages" } }
+    let bottom: f64 = 0.0
+    let extent: f64 = 0.0
+    for line in mut d.lines {
+        if line.page_break { continue }
+        line.gap = line.y - line.ascent - bottom
+        bottom = line.y + line.depth
+        extent = extent.max(bottom)
+    }
+    Cell {
+        lo: 0, hi: d.glyphs.len(), first: 0, end: d.lines.len(),
+        pair: 0, pairs: d.pairs.len(), natural: width, trailing: extent - bottom,
+    }
+}

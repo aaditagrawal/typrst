@@ -1,0 +1,211 @@
+namespace typrst
+
+// Only lines with a custom pattern, cap or join need extra storage.
+struct LinePaint {
+    cap: u8 = 0
+    join: u8 = 0
+    miter: f64 = 4.0
+    phase: f64 = 0.0
+    dash: Vec<f64>
+}
+
+fn Document.add_line_paint(mut doc: Document, move paint: LinePaint, at: u64) -> u32
+    fails { Unsupported } {
+    if doc.line_paints.len() >= 8192 { fail Unsupported { at, reason: "too many custom strokes" } }
+    doc.line_paints.push(move paint)
+    doc.line_paints.len().to_u32()
+}
+
+fn stroke_fields(value: Value, at: u64) -> Vec<Arg> fails { Unsupported } {
+    if value is .Tuple(fields) && !fields.is_empty() && fields.len() <= 6 { return fields.clone() }
+    if value is .EmptyDict { return Vec.new() }
+    if value is .StrokeSpec(fields) { return fields.clone() }
+    if value is .Color(rgb) { return [Arg { key: "paint", val: .Color(rgb) }] }
+    if value is .Measure(m) { return [Arg { key: "thickness", val: .Measure(m) }] }
+    if value is .Stroke { width, color } {
+        return [Arg { key: "paint", val: .Color(color) }, Arg { key: "thickness", val: .Measure(width) }]
+    }
+    fail Unsupported { at, reason: "expected a stroke" }
+}
+
+// Keep measurements unresolved until the line's font size is known.
+// An explicit none clears a dash, while auto inherits the outer value.
+fn fold_line_stroke(local: Value, parent: Value, at: u64) -> Value fails { Unsupported } {
+    let fields = stroke_fields(local, at)?
+    let outer = stroke_fields(parent, at)?
+    for item in move outer {
+        let i: u64 = 0
+        while i < fields.len() && fields[i].key != item.key { i += 1 }
+        if i == fields.len() { fields.push(move item) }
+        else if fields[i].val is .Name(name) && name == "auto" { fields[i] = move item }
+    }
+    if fields.is_empty() { .EmptyDict } else { .Tuple(move fields) }
+}
+
+fn dash_name(name: str, dot: f64, at: u64) -> Vec<f64> fails { Unsupported } {
+    match name {
+        "solid" => Vec.new(),
+        "dotted" => [dot, 2.0],
+        "densely-dotted" => [dot, 1.0],
+        "loosely-dotted" => [dot, 4.0],
+        "dashed" => [3.0, 3.0],
+        "densely-dashed" => [3.0, 2.0],
+        "loosely-dashed" => [3.0, 6.0],
+        "dash-dotted" => [3.0, 2.0, dot, 2.0],
+        "densely-dash-dotted" => [3.0, 1.0, dot, 1.0],
+        "loosely-dash-dotted" => [3.0, 4.0, dot, 4.0],
+        _ => fail Unsupported { at, reason: "unknown dash pattern" },
+    }
+}
+
+fn dash_lengths(parts: Vec<Arg>, dot: f64, em: f64, at: u64) -> Vec<f64> fails { Unsupported } {
+    if parts.len() > 32 { fail Unsupported { at, reason: "too many dash lengths" } }
+    let lengths = Vec.with_capacity<f64>(parts.len())
+    let total = 0.0
+    for arg in parts {
+        if arg.key != "" { fail Unsupported { at, reason: "expected a dash array" } }
+        let length = if arg.val is .Text(name) && name == "dot" { dot }
+                     else { arg.val.length(em, at)? }
+        if length < 0.0 { fail Unsupported { at, reason: "negative dash length" } }
+        total += length
+        lengths.push(length)
+    }
+    if !parts.is_empty() && total < 0.01 {
+        fail Unsupported { at, reason: "dash pattern too short" }
+    }
+    move lengths
+}
+
+fn LinePaint.pattern(mut paint: LinePaint, value: Value, dot: f64, em: f64, at: u64)
+    fails { Unsupported } {
+    if value is .None { return }
+    if value is .Text(name) {
+        paint.dash = dash_name(name, dot, at)?
+        return
+    }
+    let .Tuple(parts) = value else { fail Unsupported { at, reason: "expected a dash pattern" } }
+    if parts.is_empty() || parts[0].key == "" {
+        paint.dash = dash_lengths(parts, dot, em, at)?
+        return
+    }
+    let array = false
+    for item in parts {
+        if item.key == "array" && item.val is .Tuple(lengths) {
+            paint.dash = dash_lengths(lengths, dot, em, at)?
+            array = true
+        } else if item.key == "phase" { paint.phase = item.val.length(em, at)? }
+        else { fail Unsupported { at, reason: "unknown dash setting" } }
+    }
+    if !array { fail Unsupported { at, reason: "missing dash array" } }
+}
+
+fn line_stroke(mut r: Rectangle, value: Value, em: f64, at: u64)
+    -> Option<LinePaint> fails { Unsupported } {
+    if !(value is .Tuple(_) | .EmptyDict | .StrokeSpec(_)) {
+        if value is .Color(c) && c.space == .Cmyk {
+            r.stroke = 1.0
+            r.process_stroke = true
+            r.color = c.process_ink()
+            return .None
+        }
+        if value is .Stroke { width, color: c } && c.space == .Cmyk {
+            r.stroke = width.resolve(0.0, em, at)?
+            if r.stroke < 0.0 { fail Unsupported { at, reason: "negative stroke" } }
+            r.process_stroke = true
+            r.color = c.process_ink()
+            return .None
+        }
+        let (thickness, color) = stroke_style(value, em, at)?
+        r.stroke = thickness
+        r.color = color
+        return .None
+    }
+    r.stroke = 1.0
+    if value is .EmptyDict { return .None }
+    if value is .StrokeSpec(fields) {
+        return line_stroke_fields(mut r, fields, em, at)?
+    }
+    let .Tuple(fields) = value else { fail Unsupported { at, reason: "expected a stroke dictionary" } }
+    if fields.is_empty() { fail Unsupported { at, reason: "invalid stroke dictionary" } }
+    line_stroke_fields(mut r, fields, em, at)?
+}
+
+fn line_stroke_fields(mut r: Rectangle, fields: Vec<Arg>, em: f64, at: u64)
+    -> Option<LinePaint> fails { Unsupported } {
+    if fields.len() > 6 { fail Unsupported { at, reason: "invalid stroke dictionary" } }
+    let paint = LinePaint { dash: Vec.new() }
+    for field in fields {
+        let inherit = field.val is .Name(name) && name == "auto"
+        match field.key {
+            "paint" | "thickness" | "cap" | "join" | "dash" | "miter-limit" if inherit => (),
+            "paint" => {
+                let .Color(rgb) = field.val else { fail Unsupported { at, reason: "expected a line color" } }
+                r.process_stroke = rgb.space == .Cmyk
+                r.color = if r.process_stroke { rgb.process_ink() } else { rgb.paint(at)? }
+            },
+            "thickness" => {
+                r.stroke = field.val.length(em, at)?
+                if r.stroke < 0.0 { fail Unsupported { at, reason: "negative stroke thickness" } }
+            },
+            "cap" => {
+                let .Text(cap) = field.val else { fail Unsupported { at, reason: "expected a line cap" } }
+                paint.cap = match cap {
+                    "butt" => 0, "round" => 1, "square" => 2,
+                    _ => fail Unsupported { at, reason: "unknown line cap" },
+                }
+            },
+            "join" => {
+                let .Text(join) = field.val else { fail Unsupported { at, reason: "expected a line join" } }
+                paint.join = match join {
+                    "miter" => 0, "round" => 1, "bevel" => 2,
+                    _ => fail Unsupported { at, reason: "unknown line join" },
+                }
+            },
+            "miter-limit" => {
+                let limit = field.val.scalar_value() ?? 0.0
+                if limit < 1.0 || limit > 1000.0 { fail Unsupported { at, reason: "invalid miter limit" } }
+                paint.miter = limit
+            },
+            "dash" => (),
+            _ => fail Unsupported { at, reason: "invalid line stroke option" },
+        }
+    }
+    // A "dot" in the pattern refers to the final stroke thickness.
+    if lookup(fields, "dash") is .Some(v) && !(v is .Name(name) && name == "auto") {
+        paint.pattern(v, r.stroke, em, at)?
+    }
+    if paint.cap == 0 && paint.join == 0 && paint.miter == 4.0 && paint.dash.is_empty() { return .None }
+    .Some(move paint)
+}
+
+fn LinePaint.pdf(paint: LinePaint, mut out: std.bytes.Bytes) {
+    if paint.cap != 0 { out.push_str(if paint.cap == 1 { "1 J " } else { "2 J " }) }
+    if paint.join != 0 { out.push_str(if paint.join == 1 { "1 j " } else { "2 j " }) }
+    // The PDF default is 10, while Typst and SVG use 4.
+    if paint.miter != 10.0 { pdf_precise(mut out, paint.miter); out.push_str(" M ") }
+    if !paint.dash.is_empty() {
+        out.push_byte('[')
+        for length in paint.dash { pdf_precise(mut out, length); out.push_byte(' ') }
+        out.push_str("] ")
+        pdf_precise(mut out, paint.phase)
+        out.push_str(" d ")
+    }
+}
+
+fn LinePaint.svg(paint: LinePaint, mut out: std.bytes.Bytes) {
+    if paint.cap != 0 {
+        out.push_str(if paint.cap == 1 { " stroke-linecap=\"round\"" } else { " stroke-linecap=\"square\"" })
+    }
+    if paint.join != 0 {
+        out.push_str(if paint.join == 1 { " stroke-linejoin=\"round\"" } else { " stroke-linejoin=\"bevel\"" })
+    }
+    if paint.miter != 4.0 { out.push_str(" stroke-miterlimit=\"${svg_number(paint.miter)}\"") }
+    if !paint.dash.is_empty() {
+        out.push_str(" stroke-dasharray=\"")
+        for i in 0..paint.dash.len() {
+            if i != 0 { out.push_byte(' ') }
+            out.push_str(svg_number(paint.dash[i]))
+        }
+        out.push_str("\" stroke-dashoffset=\"${svg_number(paint.phase)}\"")
+    }
+}

@@ -1,0 +1,365 @@
+namespace typrst
+
+// Keep the common Style within two machine words. The low six bits of
+// tune index distinct lettering rules in this document. The upper bits
+// represent explicit text.hyphenate, with zero leaving the default.
+const NO_HYPHENS: u8 = 64
+const WITH_HYPHENS: u8 = 128
+
+@derive(Copy)
+struct TextSpacing {
+    weight: u16 = 0
+    no_kern: bool = false
+    no_liga: bool = false
+    no_overhang: bool = false
+    form: u8 = 0
+    synthetic: u8 = 0
+    choices: u16 = 0
+    top: TextEdge = TextEdge { metric: 1 }
+    bottom: TextEdge = TextEdge { metric: 3 }
+    stroke: GlyphStroke = GlyphStroke {}
+    baseline: Measure = Measure {}
+    scale: f64 = 1.0
+    tracking: Measure = Measure {}
+    spacing: Measure = Measure { kind: .Ratio, ratio: 1.0 }
+}
+
+@inline(always)
+fn Style.spaced(s: Style) -> bool { s.tune & 63 != 0 }
+
+@inline(always)
+fn Style.hyphenating(s: Style) -> bool { s.tune & WITH_HYPHENS != 0 }
+
+// In the per-run paths, borrow the active rule and read only the
+// requested fields. Caller has already checked style.spaced().
+@inline(always)
+fn Document.active_lettering(doc: Document, style: Style) -> view TextSpacing {
+    doc.lettering_rules[(style.tune & 63).to_u64() - 1]
+}
+
+fn Document.lettering(doc: Document, style: Style) -> TextSpacing {
+    if !style.spaced() { return TextSpacing {} }
+    doc.lettering_rules[(style.tune & 63).to_u64() - 1]
+}
+
+fn Document.set_spacing(mut doc: Document, style: Style, tracking: bool, v: Value, at: u64)
+    -> u8 fails { Unsupported } {
+    if doc.in_cell { fail Unsupported { at, reason: "text spacing in a cell" } }
+    let .Measure(m) = v else { fail Unsupported { at, reason: "expected text spacing" } }
+    let entry = doc.lettering(style)
+    if tracking {
+        if m.kind != .Length { fail Unsupported { at, reason: "tracking must be a length" } }
+        entry.tracking = m
+    } else { entry.spacing = m }
+    doc.register_lettering(style, entry, at)?
+}
+
+fn TextSpacing.is_script(entry: TextSpacing) -> bool {
+    entry.form == SUB_FORM || entry.form == SUPER_FORM || entry.synthetic != 0
+}
+
+// Stroke and overhang change painting or the final line adjustment.
+// They leave the shaper's advances, pairs and baseline unchanged.
+fn TextSpacing.standard_metrics(entry: TextSpacing) -> bool {
+    !entry.no_kern && !entry.no_liga && entry.form == 0 && entry.synthetic == 0 && entry.choices == 0 &&
+    entry.scale == 1.0 && entry.weight == 0 && entry.baseline.em == 0.0 && entry.baseline.raw == 0.0 &&
+    entry.tracking.em == 0.0 && entry.tracking.raw == 0.0 && entry.spacing.em == 0.0 &&
+    entry.spacing.raw == 0.0 && entry.spacing.ratio == 1.0
+}
+
+fn Document.register_lettering(mut doc: Document, style: Style, entry: TextSpacing, at: u64)
+    -> u8 fails { Unsupported } {
+    let flags = style.tune & 192
+    let a = entry.tracking
+    let b = entry.spacing
+    let shift = entry.baseline
+    if entry.has_edges() { doc.text_edges = true }
+    else if !entry.no_overhang && !entry.stroke.active && entry.standard_metrics() { return flags }
+    for i in 0..doc.lettering_rules.len() {
+        let other = doc.lettering_rules[i]
+        if entry.form == other.form && entry.synthetic == other.synthetic && entry.choices == other.choices &&
+           entry.no_kern == other.no_kern && entry.no_liga == other.no_liga &&
+           entry.no_overhang == other.no_overhang && entry.scale == other.scale &&
+           entry.top.matches(other.top) && entry.bottom.matches(other.bottom) &&
+           entry.stroke.same_as(other.stroke) &&
+           shift.raw == other.baseline.raw && shift.em == other.baseline.em &&
+           entry.weight == other.weight && a.raw == other.tracking.raw && a.em == other.tracking.em &&
+           b.raw == other.spacing.raw && b.em == other.spacing.em && b.ratio == other.spacing.ratio {
+            return flags | (i + 1).to_u8()
+        }
+    }
+    if doc.lettering_rules.len() == 63 { fail Unsupported { at, reason: "many text styles" } }
+    doc.lettering_rules.push(entry)
+    flags | doc.lettering_rules.len().to_u8()
+}
+
+fn Document.tracking(doc: Document, style: Style) -> f64 {
+    if !style.spaced() { return 0.0 }
+    let m = doc.active_lettering(style).tracking
+    (m.raw + m.em * (style.size * 127.0)) / 127.0
+}
+
+fn Document.spaced_width(doc: Document, style: Style) -> f64 {
+    let width = style.size * 0.25
+    if !style.spaced() { return width }
+    let m = doc.active_lettering(style).spacing
+    (m.raw + m.em * (style.size * 127.0) + m.ratio * (width * 127.0)) / 127.0
+}
+
+// NewCM10 has 1000 units per em and no pairs involving an ordinary
+// space. Tracked words can use the existing TJ and space accounting.
+// Other external faces may need fractional advances or kerned spaces.
+fn Document.modern_spacing(doc: Document, style: Style) -> bool {
+    if style.face < 8 || style.face >= 32 || (doc.in_cell && !doc.table_math) || doc.cfg.collect_lines ||
+       doc.list != 0 || doc.linking || doc.heading != 0 || style.hyphenating() { return false }
+    let group = (style.face.to_u64() - 8) / 4
+    if group >= doc.families.len() || !doc.families[group].modern || doc.families[group].caps != 0 { return false }
+    let entry = doc.lettering(style)
+    if entry.weight != 0 && (entry.weight != 600 || style.face & 1 == 0) { return false }
+    let step = doc.tracking(style)
+    if doc.in_cell && step != 0.0 { return false }
+    if !(step >= 0.0 && step <= 10000.0) { return false }
+    entry.weight = 0
+    entry.tracking = Measure {}
+    entry.no_liga = false
+    !entry.has_edges() && !entry.no_overhang && !entry.stroke.active && entry.standard_metrics()
+}
+
+// A pure Medium request resolves to the same bundled faces as
+// regular, including in bold and italic spans. Keep the request in
+// settings for later font selection and explicit strong deltas.
+fn Document.medium_regular(doc: Document, style: Style) -> bool {
+    if style.face >= 4 || !style.spaced() || (style.tune & 63).to_u64() > doc.lettering_rules.len() { return false }
+    let entry = doc.lettering(style)
+    if entry.weight != 500 || entry.has_edges() || entry.no_overhang || entry.stroke.active { return false }
+    entry.weight = 0
+    entry.standard_metrics()
+}
+
+fn Document.table_weight(doc: Document, style: Style) -> bool {
+    if style.face >= 4 || !style.spaced() || doc.cfg.collect_lines ||
+       (style.tune & 63).to_u64() > doc.lettering_rules.len() { return false }
+    let entry = doc.lettering(style)
+    if entry.weight == 0 || entry.has_edges() || entry.no_overhang || entry.stroke.active { return false }
+    entry.weight = 0
+    entry.standard_metrics()
+}
+
+// Table cells borrow the surrounding lettering table. The small-cap
+// encodings need no additional baseline or spacing.
+fn Document.table_caps(doc: Document, style: Style) -> bool {
+    if style.face >= 4 || style.lang != 0 || !style.spaced() || doc.cfg.collect_lines ||
+       (style.tune & 63).to_u64() > doc.lettering_rules.len() { return false }
+    let entry = doc.lettering(style)
+    if entry.form != SMALL_CAPS && entry.form != ALL_CAPS { return false }
+    entry.form = 0
+    entry.standard_metrics() && !entry.has_edges() && !entry.no_overhang && !entry.stroke.active
+}
+
+fn Document.check_lettering(doc: Document, style: Style, at: u64) fails { Unsupported } {
+    if style.face >= 8 && (doc.external_text(style) || doc.modern_spacing(style)) { return }
+    if !doc.notes.rendering && doc.list == 0 && (!doc.linking || doc.table_links) &&
+       (!doc.in_cell || doc.table_links || doc.edge_scope) && doc.medium_regular(style) { return }
+    if !doc.linking && doc.list == 0 &&
+       (((doc.table_math || doc.edge_scope) && doc.table_weight(style)) ||
+        ((doc.table_math || doc.page.in_margin) && doc.table_caps(style))) { return }
+    if doc.linking || (doc.list != 0 && !doc.formatting_marker) || style.face >= 8 ||
+       (doc.in_cell && !doc.cell_edges(style)) {
+        fail Unsupported { at, reason: "unsupported weight or spacing context" }
+    }
+    let entry = doc.lettering(style)
+    if style.face >= 4 && (!entry.standard_metrics() || entry.top.metric == GLYPH_BOUNDS ||
+       entry.bottom.metric == GLYPH_BOUNDS || doc.cfg.collect_lines) {
+        fail Unsupported { at, reason: "unsupported monospaced text settings" }
+    }
+    if entry.has_edges() && (doc.cfg.collect_lines || entry.weight != 0 ||
+       entry.scale != 1.0 || entry.form != 0 || entry.choices != 0 ||
+       !entry.top.valid(style.size) || !entry.bottom.valid(style.size)) {
+        fail Unsupported { at, reason: "text edges with alternate metrics" }
+    }
+    let script = entry.is_script()
+    // Fixed headings skip paragraph balancing. Their final width and
+    // line count are checked separately in finish_heading.
+    if doc.cfg.collect_lines && !entry.standard_metrics() && !script &&
+       (!doc.fixed_heading() || entry.form != SMALL_CAPS) {
+        fail Unsupported { at, reason: "justified text spacing" }
+    }
+    if entry.stroke.active {
+        let width = entry.stroke.width(style.size * entry.scale)
+        if !(width >= 0.0 && width <= 10000.0) || (entry.stroke.em != 0.0 && entry.scale != 1.0) {
+            fail Unsupported { at, reason: "unsupported text stroke width" }
+        }
+    }
+    let shift = entry.baseline
+    if !(style.size * entry.scale >= 0.01 && style.size * entry.scale <= 10000.0 &&
+         (shift.raw / 127.0 + shift.em * style.size).abs() <= 10000.0) {
+        fail Unsupported { at, reason: "unsupported text baseline or scale" }
+    }
+    let alternate = entry.form != 0 || entry.scale != 1.0 || entry.synthetic != 0
+    let caps = entry.form == SMALL_CAPS || entry.form == ALL_CAPS
+    if (alternate && style.face != 0 && !((caps || script || entry.form == ZERO_FORM) && style.face < 4)) ||
+       ((alternate || entry.no_kern || entry.no_liga) && (entry.weight != 0 || style.lang != 0)) {
+        fail Unsupported { at, reason: "alternate text face" }
+    }
+    let tracking = doc.tracking(style)
+    let gap = doc.spaced_width(style)
+    if !(tracking.abs() <= 10000.0 && gap <= 10000.0 && gap > 0.0 && gap + tracking * 2.0 > 0.0) {
+        fail Unsupported { at, reason: "unsupported text spacing dimension" }
+    }
+}
+
+// The space is shaped in the style active at its source position.
+// Tracking applies separately at either end, and only when the glyphs
+// belong to the same shaping item. A wrap discards both contributions.
+fn Document.track_space(mut doc: Document, style: Style) {
+    let prev = doc.runs[doc.runs.len() - 1].style
+    doc.row.separate_space = doc.row.separate || !same_style(prev, style)
+    if !doc.row.separate_space { doc.row.pending += doc.tracking(style) }
+    doc.row.separate = false
+}
+
+fn Document.track_word(doc: Document, style: Style, lo: u64, joined: bool, at: u64)
+    -> f64 fails { Unsupported } {
+    let count = doc.glyphs.len() - lo
+    if count == 0 { return 0.0 }
+    let extra = doc.tracking(style) * (if joined { count } else { count - 1 }).to_f64()
+    let gap = doc.spaced_width(style) - style.size * 0.25
+    if gap != 0.0 {
+        for i in lo..doc.glyphs.len() {
+            let ch = doc.glyphs.byte(i)
+            if (ch == 160 && style.face != 65 && style.face != 67 && style.face < 96) ||
+               (caps_face(style.face) && ch == 0) { fail Unsupported { at, reason: "spacing on a non-breaking space" } }
+            if ch == ' ' { extra += gap }
+        }
+    }
+    extra
+}
+
+// When a following space is discarded at a break, the preceding glyph
+// retains its tracking. The final glyph of a paragraph does not. Wait
+// until another word confirms that a space really follows the old word.
+fn Document.tracking_before_gap(mut doc: Document, at: u64) -> f64 fails { Unsupported } {
+    if doc.row.balance || doc.row.separate_space { return 0.0 }
+    let extra = doc.tracking(doc.row.pending_style)
+    if doc.row.x + extra > doc.width() + 0.000001 && doc.row.spaces != 0 {
+        let pending = doc.row
+        doc.wrap_word(at)?
+        doc.row.pending = pending.pending
+        doc.row.pending_style = pending.pending_style
+        doc.row.pending_ascent = pending.pending_ascent
+        doc.row.separate = pending.separate
+        doc.row.guillemet = pending.guillemet
+    }
+    extra
+}
+
+// Keep the requested weight until any strong modifier has applied its
+// 300-unit delta. The two semibold styles share the primary Unicode map.
+fn text_weight(v: Value, at: u64) -> u16 fails { Unsupported } {
+    if v is .Number { n, unit } && unit == "" && n >= 100.0 && n <= 900.0 {
+        return n.to_u64().to_u16()
+    }
+    if v is .Text(name) {
+        return match name {
+            "thin" => 100, "extralight" => 200, "light" => 300,
+            "regular" => 400, "medium" => 500, "semibold" => 600,
+            "bold" => 700, "extrabold" => 800, "black" => 900,
+            _ => fail Unsupported { at, reason: "unknown weight name" },
+        }
+    }
+    fail Unsupported { at, reason: "unsupported font weight" }
+}
+
+fn Document.with_weight(mut doc: Document, style: Style, weight: u16, at: u64) -> u8 fails { Unsupported } {
+    // Regular and bold in a shape use the external face selector. A
+    // no-ligatures rule is unchanged and does not need a new entry.
+    if doc.in_cell && doc.edge_scope && weight == 0 && doc.external_text(style) { return style.tune }
+    // Libertinus Medium resolves to Regular. Keep its requested weight
+    // until the choice of family and any strong styles have been resolved.
+    if doc.in_cell && !(doc.edge_scope && weight == 500 && style.face < 4) &&
+       (!doc.table_math || (style.face >= 4 && !doc.external_text(style))) {
+        fail Unsupported { at, reason: "custom weight in cell" }
+    }
+    let entry = doc.lettering(style)
+    entry.weight = weight
+    doc.register_lettering(style, entry, at)?
+}
+
+fn Document.physical_style(doc: Document, base: Style) -> Style {
+    let entry = doc.lettering(base)
+    if entry.form != 0 || entry.scale != 1.0 {
+        let resolved = base
+        if entry.form == FIGURE_FORM { resolved.face = 67 }
+        else if entry.form == SMALL_CAPS || entry.form == ALL_CAPS { resolved.face = 96 | base.face }
+        else if entry.form != 0 { resolved.face = if base.face == 0 { 65 } else { 100 | base.face } }
+        resolved.size *= entry.scale
+        return resolved
+    }
+    let requested = entry.weight
+    if requested == 500 && doc.medium_regular(base) {
+        let plain = base
+        plain.tune &= 192
+        return plain
+    }
+    if requested == 0 || base.face >= 8 { return base }
+    let weight = if base.face & 1 == 0 { requested } else { requested + 300 }
+    let style = base
+    // Libertinus lists regular, bold and semibold in that order.
+    // At 500 and 650 the first equally close face wins.
+    style.face = (base.face & 2) | (if weight <= 500 { 0u8 } else if weight < 650 { 64u8 } else { 1u8 })
+    style
+}
+
+// The semibold fonts have horizontal pairs beginning with a space.
+// Apply them to the pending gap so wrapping can still discard the pair.
+fn Document.semibold_gap(mut doc: Document, text: [u8], style: Style, at: u64) -> i32
+    fails { Unsupported } {
+    let i: u64 = 0
+    let code = if text[0] >= 128 { latin(text, mut i)? } else { text[0] }
+    let k = text_kern(style.face, text_metric(style.face, ' '), text_metric(style.face, code))
+    if k == 0 { return 0 }
+    let ratio = doc.lettering(style).spacing.ratio
+    if ratio == 0.0 { return 0 }
+    if ratio != 1.0 { fail Unsupported { at, reason: "scaled semibold space adjustment" } }
+    doc.row.pending += k.to_f64() * style.size / 1000.0
+    if doc.row.pending <= 0.0 { fail Unsupported { at, reason: "non-positive semibold spacing" } }
+    k
+}
+
+// Combine tracking and kerning in one TJ delta. A separate Tc would
+// add the tracking before the kerning and can round a glyph across a
+// pixel boundary. Use this form for integral thousandths of an em
+// that are not exact eighths of a point. Other steps use compact Tc.
+fn Pdf.lettered(mut p: Pdf, glyphs: [u8], run: Run, pairs: Vec<Adjustment>, letters: i64) {
+    p.out.push_str("[(")
+    for i in run.lo..run.hi {
+        if i > run.lo {
+            let delta = letters
+            if run.adjusted {
+                while p.pair < pairs.len() && pairs[p.pair].at <= i {
+                    let pair = pairs[p.pair]
+                    p.pair += 1
+                    if pair.at == i {
+                        // Embedded faces store thousandths of a TJ unit.
+                        // NewCM10 has exactly 1000 units per em.
+                        let kern = pair.by.to_i64()
+                        delta += if run.style.face >= 8 && run.style.face < 32 { kern / 1000 } else { kern }
+                    }
+                }
+            }
+            if delta != 0 {
+                p.out.push_byte(')')
+                if delta > 0 { p.out.push_byte('-') }
+                pdf_uint(mut p.out, delta.unsigned_abs())
+                p.out.push_byte('(')
+            }
+        }
+        let code = glyphs[i]
+        if code == '(' || code == ')' || code == '\\' || code == 13 {
+            p.out.push_byte('\\')
+            if code == 13 { code = 'r' }
+        }
+        p.out.push_byte(code)
+    }
+    p.out.push_str(")] TJ\n")
+}

@@ -1,0 +1,252 @@
+namespace typrst
+
+// Each nested list inherits the left edge of its parent item body.
+// Numbering and bullet depth count only ancestors of the same kind.
+@derive(Copy)
+struct ListParent {
+    kind: u8
+    number: u64
+    left: f64
+    line: u64
+    attached: bool
+}
+
+fn Document.list_left(doc: Document) -> f64 {
+    let n = doc.parents.len()
+    if n == 0 { 0.0 } else { doc.parents[n - 1].left }
+}
+
+fn Document.list_depth(doc: Document, kind: u8) -> u64 {
+    let depth: u64 = 0
+    for level in doc.parents {
+        if level.kind == kind { depth += 1 }
+    }
+    depth
+}
+
+fn ListFormat.bullet(fmt: ListFormat, depth: u64) -> str {
+    let k = if fmt.markers == 0 { match depth % 3 { 0 => 0u8, 1 => 5u8, _ => 1u8 } }
+            else { ((fmt.bullets >> (4 * (depth % fmt.markers.to_u64()))) & 15).to_u8() }
+    match k {
+        1 => "–", 2 => "—", 3 => "→", 4 => "+", 5 => "‣", 6 => "-", _ => "•",
+    }
+}
+
+fn Document.item_number(doc: Document, mut label: std.bytes.Bytes, fmt: ListFormat, number: u64,
+                        at: u64) fails { Unsupported } {
+    label.clear()
+    let pattern: [u8] = if fmt.pattern == 0 { "1." } else { doc.headings.patterns[fmt.pattern.to_u64()-1] }
+    let depth = doc.list_depth('+')
+    if fmt.full {
+        let numbers = [0u64; 9]
+        let i: u64 = 0
+        for parent in doc.parents {
+            if parent.kind == '+' { numbers[i] = parent.number; i += 1 }
+        }
+        numbers[i] = number
+        write_numbering(mut label, pattern, numbers[..i+1], at)?
+        return
+    }
+    // A non-full pattern applies only its kth counting symbol at depth
+    // k. Keep the *outer* prefix and suffix, never an internal separator.
+    let first = pattern.len()
+    let end: u64 = 0
+    let k: u64 = 0
+    let symbol: u8 = '1'
+    for i in 0..pattern.len() {
+        let ch = pattern[i]
+        if ch != '1' && ch != 'a' && ch != 'A' && ch != 'i' && ch != 'I' { continue }
+        if first == pattern.len() { first = i }
+        if k <= depth { symbol = ch }
+        k += 1
+        end = i+1
+    }
+    label.push_bytes(pattern[..first])
+    append_ordinal(mut label, symbol, number, at)?
+    label.push_bytes(pattern[end..])
+}
+
+// The parser's indentation boundary is the marker's starting column.
+// Render exactly the indented range in a fresh content scope. Restoring
+// the parent at the boundary lets the next sibling resume its counter.
+fn Cursor.sublist(mut c: Cursor, mut doc: Document, mut ctx: Context, indent: u64, attached: bool)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let at = c.pos
+    if doc.parents.len() >= 8 || doc.list == '/' || !doc.has_text() || doc.list_style.vertical != 0 ||
+       ctx.list_depth != ctx.depth || doc.list_offset > 0.0 {
+        fail Unsupported { at, reason: "nested list context" }
+    }
+    let column = doc.list_column
+    let start = at - indent
+    let i = at
+    loop {
+        while i < c.src.len() && !newline(c.src[i]) { i += 1 }
+        c.pos = i
+        let col: u64 = 0
+        while i < c.src.len() {
+            if newline(c.src[i]) { col = 0 }
+            else if horizontal(c.src[i]) { col += 1 }
+            else { break }
+            i += 1
+        }
+        if i == c.src.len() || col <= column { break }
+        if col < indent { fail Unsupported { at: i, reason: "irregular list indentation" } }
+        if col == indent && c.list_marker(i).kind == 0 { break }
+    }
+    let text = c.string_from(start)?
+    let kind = doc.list
+    let number = doc.counter
+    let left = doc.indent
+    let loose = doc.loose
+    let style = doc.list_style
+    let begin = doc.list_begin
+    let previous = doc.list_previous
+    let prior = doc.list_attached
+    let depth = ctx.list_depth
+    doc.finish()
+    // The parent item has not ended. Its block spacing only applies
+    // outside the list, never between its text and a nested list.
+    doc.after = -1.0
+    doc.parents.push(ListParent { kind, number, left, attached, line: doc.lines.len() })
+    let base = doc.cfg.text
+    ctx.content(mut doc, text, base, at)?
+    if !doc.can_resume() { fail Unsupported { at, reason: "non-list content in nested list" } }
+    doc.parents.truncate(doc.parents.len() - 1)
+    doc.pending_list.kind = 0
+    doc.list = kind
+    doc.counter = number
+    doc.list_column = column
+    doc.indent = left
+    doc.row.x = left
+    doc.loose = loose
+    doc.list_style = style
+    doc.list_begin = begin
+    doc.list_previous = previous
+    doc.list_attached = prior
+    doc.list_offset = 0.0
+    ctx.list_depth = depth
+}
+
+@derive(Copy)
+struct PreparedNumber {
+    end: u64
+    limit: u64
+    number: u64
+    word: Word
+}
+
+// One arena per active level. Marker order is fixed during lookahead,
+// but the PDF consumes glyphs and adjustments in the reading order of
+// the complete document. Rebase each adjustment onto its final run.
+struct NumberPlan {
+    glyphs: std.bytes.Bytes
+    pairs: Vec<Adjustment>
+    entries: Vec<PreparedNumber>
+    index: u64 = 0
+}
+
+fn NumberPlan.new(count: u64) -> NumberPlan {
+    NumberPlan { glyphs: std.bytes.Bytes.with_capacity(8*count), pairs: Vec.with_capacity(count), entries: Vec.with_capacity(count) }
+}
+
+// An enum marker is a separate single-line cell. A single text run can
+// share the body's baseline, including a typographic sub/superscript.
+fn Document.formatted_number(mut doc: Document, ctx: Context, fmt: ListFormat, number: u64,
+                             style: Style, at: u64) needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let key = (fmt.pattern - HEADING_CALLBACK).to_u64()
+    if doc.in_cell || doc.flow_depth != 0 || style.face >= 8 || style.spaced() ||
+       doc.cfg.show_rules != 0 || fmt.vertical != 0 || key >= doc.headings.formatters.len() {
+        fail Unsupported { at, reason: "complex list numbering callback" }
+    }
+    let args = Vec.new<Arg>()
+    if fmt.full {
+        for parent in doc.parents {
+            if parent.kind == '+' { args.push(Arg { key: "", val: integer(parent.number) }) }
+        }
+    }
+    args.push(Arg { key: "", val: integer(number) })
+    let value = invoke(doc.headings.formatters[key], mut args, ctx, 0, at, false)?
+    match value {
+        .Bound { body, code: true, show_bit: 0, .. } if body.starts_with("super[") ||
+            body.starts_with("sub[") || body.starts_with("strong[") || body.starts_with("emph[") => (),
+        .Text(_) | .Number { .. } => (),
+        _ => fail Unsupported { at, reason: "structured list number" },
+    }
+    let lines = doc.lines.len()
+    let start = doc.runs.len()
+    let pos = doc.row.x
+    doc.formatting_marker = true
+    let inner = ctx.child(false, at)?
+    inner.emit(mut doc, move value, style, at)?
+    doc.formatting_marker = false
+    if doc.lines.len() != lines || doc.runs.len() != start + 1 || doc.runs[start].x != pos ||
+       doc.row.pending != 0.0 || doc.runs[start].spaces != 0 || doc.row.x <= pos || doc.list != '+' {
+        fail Unsupported { at, reason: "multiline or compound list number" }
+    }
+}
+
+fn Document.write_label(mut doc: Document, number: u64, style: Style, at: u64) fails { Unsupported } {
+    let depth = doc.parents.len()
+    let i = doc.list_plans[depth].index
+    doc.list_plans[depth].index += 1
+    let plan = doc.list_plans[depth]
+    if i >= plan.entries.len() || plan.entries[i].number != number {
+        fail Unsupported { at, reason: "numbered list changed during evaluation" }
+    }
+    let entry = plan.entries[i]
+    let begin = if i == 0 { 0u64 } else { plan.entries[i-1].end }
+    let lo = doc.glyphs.len()
+    doc.glyphs.push_bytes(plan.glyphs.view_of()[begin..entry.end])
+    if entry.word.adjusted {
+        let first = if i == 0 { 0u64 } else { plan.entries[i-1].limit }
+        for j in first..entry.limit {
+            let pair = plan.pairs[j]
+            doc.pairs.push(Adjustment { at: lo + (pair.at - begin), by: pair.by })
+        }
+    }
+    doc.runs.push(Run {
+        lo, hi: doc.glyphs.len(), x: doc.row.x, style: doc.cfg.text_style_for(style), spaces: 0,
+        adjusted: entry.word.adjusted, escaped: entry.word.escaped,
+    })
+    doc.row.x += entry.word.width
+}
+
+// Premeasure non-decimal patterns, including proportional Roman and
+// alphabetic labels, before committing any wraps in the body column.
+fn Cursor.number_width(c: Cursor, mut doc: Document, first: ListMarker, col: u64, at: u64)
+    -> f64 fails { Unsupported } {
+    let style = doc.cfg.text
+    if style.face >= 8 || style.spaced() || style.hyphenating() || style.lang != 0 ||
+       doc.in_cell || first.count > 65536 { return 0.0 }
+    let fmt = doc.list_format('+')
+    // A custom formatter can depend on captured variables. Evaluate it
+    // exactly once per item and let the existing marker column grow.
+    if fmt.pattern >= HEADING_CALLBACK { return 0.0 }
+    let number = fmt.initial(first.count)
+    let mark = first
+    let widest: f64 = 0.0
+    let label = std.mem.replace(mut doc.list_label, std.bytes.Bytes.new())
+    let depth = doc.parents.len()
+    while doc.list_plans.len() <= depth { doc.list_plans.push(NumberPlan.new(first.count)) }
+    let plan = std.mem.replace(mut doc.list_plans[depth], NumberPlan.new(0))
+    plan.index = 0
+    plan.glyphs.clear()
+    plan.pairs.truncate(0)
+    plan.entries.truncate(0)
+    plan.entries.reserve(first.count)
+    for i in 0..first.count {
+        if mark.explicit { number = mark.number }
+        doc.item_number(mut label, fmt, number, at)?
+        let word = shape(mut plan.glyphs, mut plan.pairs, label, style, at, 0, false, false)?
+        widest = widest.max(word.width)
+        plan.entries.push(PreparedNumber { end: plan.glyphs.len(), limit: plan.pairs.len(), number, word })
+        number = fmt.next(number)
+        if c.src.len() > 0 && i+1 < first.count {
+            let (next, _) = c.next_marker(mark.end, col)
+            mark = next
+        }
+    }
+    doc.list_label = move label
+    doc.list_plans[depth] = move plan
+    widest + fmt.indent.resolve(0.0, style.size, at)? + fmt.body.resolve(0.0, style.size, at)?
+}

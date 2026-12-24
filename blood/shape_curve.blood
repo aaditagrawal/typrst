@@ -1,0 +1,213 @@
+namespace typrst
+
+@derive(Copy)
+struct Vertex {
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+// The output formats both accept cubic curves. Normalize once during
+// layout, when the actual region and font size are known.
+@derive(Copy)
+enum PathOp {
+    Move(Vertex),
+    Line(Vertex),
+    Cubic(Vertex, Vertex, Vertex),
+    Close,
+}
+
+struct PathBuilder {
+    room: Vertex
+    em: f64
+    size: Vertex = Vertex {}
+    origin: Vertex = Vertex {}
+    previous: Vertex = Vertex {}
+    incoming: Vertex = Vertex {}
+    outgoing: Vertex = Vertex {}
+    active: bool = false
+    visible: bool = false
+}
+
+fn Vertex.same(v: Vertex, other: Vertex) -> bool { v.x == other.x && v.y == other.y }
+
+fn Vertex.beyond(v: Vertex, control: Vertex, scale: f64) -> Vertex {
+    Vertex { x: v.x + (v.x - control.x) * scale, y: v.y + (v.y - control.y) * scale }
+}
+
+fn PathBuilder.point(p: PathBuilder, control: PathControl, relative: bool, at: u64)
+    -> Vertex fails { Unsupported } {
+    let .Pair(x, y) = control else { fail Unsupported { at, reason: "expected curve point" } }
+    let offset = if relative { p.previous } else { Vertex {} }
+    let v = Vertex {
+        x: offset.x + x.resolve(p.room.x, p.em, at)?,
+        y: offset.y + y.resolve(p.room.y, p.em, at)?,
+    }
+    if v.x.abs() > 1000000.0 || v.y.abs() > 1000000.0 {
+        fail Unsupported { at, reason: "curve coordinate exceeds native range" }
+    }
+    v
+}
+
+fn PathBuilder.locate(mut p: PathBuilder, v: Vertex, start: bool) {
+    p.size.x = p.size.x.max(v.x)
+    p.size.y = p.size.y.max(v.y)
+    p.previous = v
+    p.outgoing = v
+    if start {
+        p.active = false
+        p.origin = v
+    }
+}
+
+// A path's layout frame reaches from the origin to its greatest positive
+// coordinates, ignoring stroke width. Interior extrema of a cubic occur
+// where the derivative vanishes. Avoid subtracting nearly equal roots.
+fn cubic_at(a: f64, b: f64, c: f64, d: f64, t: f64, bound: f64) -> f64 {
+    if !(t > 0.0 && t < 1.0) { return bound }
+    let u = 1.0 - t
+    bound.max(u*u*(u*a + 3.0*t*b) + t*t*(3.0*u*c + t*d))
+}
+
+fn cubic_bound(a: f64, b: f64, c: f64, d: f64, limit: f64) -> f64 {
+    let bound = limit.max(d)
+    if b <= bound && c <= bound { return bound }
+    let u = (d - a) + 3.0 * (b - c)
+    let v = (c - b) - (b - a)
+    let w = b - a
+    if u == 0.0 {
+        if v != 0.0 { bound = cubic_at(a, b, c, d, -w / (2.0 * v), bound) }
+        return bound
+    }
+    let disc = v*v - u*w
+    if disc <= 0.0 { return bound }
+    let root = disc.sqrt()
+    let q = if v < 0.0 { root - v } else { -root - v }
+    bound = cubic_at(a, b, c, d, q / u, bound)
+    if q != 0.0 { bound = cubic_at(a, b, c, d, w / q, bound) }
+    bound
+}
+
+fn PathBuilder.segment(mut p: PathBuilder, mut ops: Vec<PathOp>, a: Vertex) {
+    if !p.active {
+        ops.push(.Move(p.origin))
+        p.incoming = p.origin.beyond(a, 1.0)
+        p.active = true
+    }
+}
+
+fn PathBuilder.bezier(mut p: PathBuilder, mut ops: Vec<PathOp>, a: Vertex, b: Vertex, end: Vertex) {
+    p.segment(mut ops, a)
+    if !p.previous.same(a) || !a.same(b) || !b.same(end) { p.visible = true }
+    ops.push(.Cubic(a, b, end))
+    p.size.x = cubic_bound(p.previous.x, a.x, b.x, end.x, p.size.x)
+    p.size.y = cubic_bound(p.previous.y, a.y, b.y, end.y, p.size.y)
+    p.outgoing = end.beyond(b, 1.0)
+    p.previous = end
+}
+
+fn PathBuilder.close(mut p: PathBuilder, mut ops: Vec<PathOp>, smooth: bool) {
+    if !p.active { return }
+    let origin = p.origin
+    if smooth {
+        let a = p.outgoing
+        let b = p.incoming
+        p.bezier(mut ops, a, b, origin)
+    }
+    ops.push(.Close)
+    p.locate(origin, true)
+}
+
+fn PathBuilder.add(mut p: PathBuilder, mut ops: Vec<PathOp>, step: CurvePart, at: u64)
+    fails { Unsupported } {
+    if step.op is .Close { p.close(mut ops, step.smooth); return }
+    let end = p.point(step.points[step.points.len() - 1], step.relative, at)?
+    if step.op is .Move { p.locate(end, true); return }
+    if step.op is .Line {
+        let start = p.previous
+        if !start.same(end) { p.visible = true }
+        p.segment(mut ops, start)
+        ops.push(.Line(end))
+        p.locate(end, false)
+        return
+    }
+    if step.op is .Quad {
+        // Convert the matching tangent to a quadratic handle, then
+        // elevate both handles to the equivalent cubic.
+        let handle = match step.points[0] {
+            .Auto => p.outgoing.beyond(p.previous, 0.5),
+            .None => end,
+            control => p.point(control, step.relative, at)?,
+        }
+        let a = p.previous.beyond(handle, -2.0/3.0)
+        let b = end.beyond(handle, -2.0/3.0)
+        p.bezier(mut ops, a, b, end)
+        return
+    }
+    let a = match step.points[0] {
+        .Auto => p.outgoing,
+        .None => p.previous,
+        control => p.point(control, step.relative, at)?,
+    }
+    let b = if step.points[1] is .None { end } else { p.point(step.points[1], step.relative, at)? }
+    p.bezier(mut ops, a, b, end)
+}
+
+fn Document.draw_path(mut doc: Document, args: Vec<Arg>, polygon: bool, style: Style, at: u64)
+    fails { Unsupported } {
+    if (doc.in_cell && !doc.cell_graphics()) || doc.page.in_margin || doc.list != 0 || doc.heading != 0 || doc.linking {
+        fail Unsupported { at, reason: "nested curve or polygon" }
+    }
+    let first = doc.path_ops.len()
+    if args.len() > 4096 || first + 2 * args.len() + 1 > 65536 {
+        fail Unsupported { at, reason: "too many curve components" }
+    }
+    let room = doc.paper.height - doc.paper.top - doc.paper.bottom
+    let (r, paint, even_odd) = path_paint(args, style.size, false, at)?
+    let p = PathBuilder { room: Vertex { x: doc.width(), y: room }, em: style.size }
+    let n: u64 = 0
+    for arg in args {
+        if arg.key != "" { continue }
+        if polygon {
+            let end = p.point(path_pair(arg.val, at)?, false, at)?
+            if n == 0 { doc.path_ops.push(.Move(end)) }
+            else {
+                if !end.same(p.previous) { p.visible = true }
+                doc.path_ops.push(.Line(end))
+            }
+            p.locate(end, n == 0)
+        } else if arg.val is .CurvePart(step) {
+            p.add(mut doc.path_ops, step, at)?
+        } else { fail Unsupported { at, reason: "expected a curve component" } }
+        n += 1
+    }
+    if polygon && n >= 3 { doc.path_ops.push(.Close) }
+    let end = doc.path_ops.len()
+    if !p.visible || (polygon && n < 3) || p.size.x > doc.paper.width * 2.0 || p.size.y > room + 0.000001 {
+        fail Unsupported { at, reason: "empty or oversized curve" }
+    }
+    // A lone line has no area to fill, but may still carry a stroke.
+    if end == first + 2 && doc.path_ops[first + 1] is .Line(_) { r.fill = .None }
+    r.contour = .Path { first: first.to_u32(), end: end.to_u32(), even_odd }
+    r.width = p.size.x
+    r.height = p.size.y
+    if r.gradient != 0 { r.gradient = doc.shape_pattern(args, r, at)? }
+    if move paint is .Some(data) { r.line_paint = doc.add_line_paint(move data, at)? }
+    doc.finish()
+    let align = doc.cfg.align
+    r.x = (doc.width() - r.width) * align.to_f64() / 2.0
+    let gap = doc.gap_before_block(doc.cfg.above())
+    doc.add_frame(r, doc.runs.len(), r.height, gap + doc.extra, doc.extra, r.width, align)
+    doc.end_shape(doc.cfg.below())
+}
+
+fn Document.emit_path(doc: Document, mut out: std.bytes.Bytes, first: u32, end: u32,
+                      x: f64, y: f64, svg: bool) {
+    for i in first.to_u64()..end.to_u64() {
+        match doc.path_ops[i] {
+            .Move(a) => curve_edge(mut out, x + a.x, y + a.y, true, svg),
+            .Line(a) => curve_edge(mut out, x + a.x, y + a.y, false, svg),
+            .Cubic(a, b, c) => curve_corner(mut out, x + a.x, y + a.y, x + b.x, y + b.y, x + c.x, y + c.y, svg),
+            .Close => out.push_str(if svg { "Z" } else { "h " }),
+        }
+    }
+}

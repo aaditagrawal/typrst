@@ -1,0 +1,387 @@
+namespace typrst
+
+// Preserve the same coefficients as a PDF reader without widening Run.
+// Translation uses the original baseline and page position of each run.
+@derive(Copy)
+struct TextMatrix {
+    run: u64
+    a: f32
+    b: f32
+    c: f32
+    d: f32
+}
+
+// Matrix owners are adjacent in source order even when a stack
+// collapses several labels onto a single row of mixed text.
+fn Frame.matrix(frame: Frame, run: u64) -> Option<TextMatrix> {
+    let lo: u64 = 0
+    if frame.shared_matrix { return .Some(frame.matrices[0]) }
+    let hi = frame.matrices.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let m = frame.matrices[mid]
+        if m.run == run { return .Some(m) }
+        if m.run < run { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+fn transform_name(name: str) -> bool {
+    name == "rotate" || name == "scale" || name == "skew"
+}
+
+fn transform_ratio(val: Value, at: u64) -> f64 fails { Unsupported } {
+    if val is .Measure(m) && m.kind == .Ratio && m.ratio.abs() >= 0.01 && m.ratio.abs() <= 8.0 {
+        return m.ratio
+    }
+    fail Unsupported { at, reason: "text scale outside the native range" }
+}
+
+fn transform_shear(val: Value, at: u64) -> f64 fails { Unsupported } {
+    if val is .Number { n, unit } && unit == "rad" && n.abs() <= 80.0 * DEGREE {
+        return calc_trig("tan", n)
+    }
+    fail Unsupported { at, reason: "text skew outside the native range" }
+}
+
+// One line and one physical text run. A separate matrix is attached
+// to that run even when its frame contains other untransformed content.
+fn Document.text_transform(mut doc: Document, mut ctx: Context, args: Vec<Arg>, name: str, style: Style, at: u64)
+    needs { std.sys.Env, std.sys.Fs } fails { Unsupported } {
+    doc.label_transform(mut ctx, args, name, style, false, at)?
+}
+
+fn Document.label_transform(mut doc: Document, mut ctx: Context, args: Vec<Arg>, name: str, style: Style,
+                            inline: bool, at: u64) needs { std.sys.Env, std.sys.Fs } fails { Unsupported } {
+    let cell = doc.cell_graphics() && !inline && name != "hide"
+    if (doc.in_cell && !cell) || doc.list != 0 || doc.heading != 0 || doc.linking || doc.headings.transforming ||
+       doc.row.math || doc.row.balance || doc.row.flexible || doc.cfg.collect_lines || doc.cfg.indented() ||
+       (doc.page.in_margin && !doc.validating_stack) || doc.notes.rendering || (doc.cfg.inline_rules & (if cell || (name == "rotate" && !inline) { 231u8 } else { 255u8 })) != 0 ||
+       doc.cfg.line_style != 0 || (!cell && doc.cfg.emphasis != 0) || doc.cfg.text_fill is .Some(_) || style.face >= 4 ||
+       style.lang != 0 || style.tune != 0 || (style.fill & 0xff000000) == PENDING_RAMP {
+        fail Unsupported { at, reason: "nested text transform" }
+    }
+    let body = args.len()
+    let m = SvgTransform {}
+    let reflow = false
+    let ox = 0.5
+    let oy = 0.5
+    let parameter = false
+    let axes = false
+    for i in 0..args.len() {
+        let arg = args[i]
+        match arg.key {
+            "" if name == "rotate" && body == args.len() && !parameter &&
+                  arg.val is .Number { .. } => {
+                let .Number { n, unit } = arg.val else { fail Unsupported { at, reason: "expected an angle" } }
+                if unit != "rad" || n.abs() > 3600.0 * DEGREE {
+                    fail Unsupported { at, reason: "text rotation outside the native range" }
+                }
+                parameter = true
+                m.a = calc_trig("cos", n)
+                m.b = calc_trig("sin", n)
+                m.c = -m.b
+                m.d = m.a
+            },
+            "" if name == "scale" && body == args.len() && !parameter && !axes && arg.val is .Measure(_) => {
+                parameter = true
+                m.a = transform_ratio(arg.val, at)?
+                m.d = m.a
+            },
+            "" if body == args.len() => { body = i },
+            "x" if name == "scale" && !parameter => { axes = true; m.a = transform_ratio(arg.val, at)? },
+            "y" if name == "scale" && !parameter => { axes = true; m.d = transform_ratio(arg.val, at)? },
+            "ax" if name == "skew" => { m.c = transform_shear(arg.val, at)? },
+            "ay" if name == "skew" => { m.b = transform_shear(arg.val, at)? },
+            "reflow" if name != "hide" => { reflow = arg.val.boolean(at)? },
+            "origin" if name != "hide" => {
+                let (x, y) = alignment_axes(arg.val, at)?
+                if x != 3 { ox = x.to_f64() / 2.0 }
+                if y != 3 { oy = y.to_f64() / 2.0 }
+            },
+            _ => fail Unsupported { at, reason: "transform argument" },
+        }
+    }
+    if body == args.len() || (m.a*m.d - m.b*m.c).abs() < 0.00001 {
+        fail Unsupported { at, reason: "missing text or singular transform" }
+    }
+    if !inline && !cell && name == "rotate" && reflow &&
+       args[body].val is .FigureBody { kind, .. } && (kind == "table" || kind == "grid") {
+        doc.turn_table(mut ctx, args[body].val, style, m, at)?
+        return
+    }
+    if !cell && doc.cfg.inline_rules != 0 { fail Unsupported { at, reason: "selectors in a text transform" } }
+    if !inline && !cell && name != "hide" {
+        if args[body].val is .FigureBody { kind, args: fields, .. } && closed_shape(kind) {
+            doc.transformed_shape(mut ctx, kind, fields, style, m, reflow, ox, oy, at)?
+            return
+        }
+        if args[body].val is .Content(content) && content.contains("#") {
+            let child = ctx.direct_element(args[body].val.clone(), at)?
+            if child is .FigureBody { kind, args: fields, .. } && closed_shape(kind) {
+                doc.transformed_shape(mut ctx, kind, fields, style, m, reflow, ox, oy, at)?
+                return
+            }
+            fail Unsupported { at, reason: "nested transform body" }
+        }
+    }
+    let keep_baseline = reflow && name == "skew"
+    match args[body].val {
+        .Content(text) | .Text(text) | .Bound { body: text, code: false, show_bit: 0, .. } => {
+            let bytes: [u8] = text
+            if name != "hide" && !(args[body].val is .Text(_)) { bytes = std.bytes.trim_ascii(bytes) }
+            if bytes.len() == 0 || text.len() > 4096 || bytes[0] == ' ' || bytes[bytes.len()-1] == ' ' ||
+               text.contains("...") {
+                fail Unsupported { at, reason: "complex transformed text" }
+            }
+            let simple = true
+            for ch in bytes {
+                if !letter(ch) && !digit(ch) && ch != ' ' && ch != '.' && ch != ',' &&
+                   ch != '!' && ch != '?' && ch != ':' && ch != ';' {
+                    simple = false
+                }
+            }
+            if name == "hide" {
+                if !simple { fail Unsupported { at, reason: "markup in hidden text" } }
+                doc.hide_label(bytes, style, at)?
+            } else {
+                if !simple && text.contains("#") { fail Unsupported { at, reason: "code in a text transform" } }
+                doc.transformed_label(mut ctx, if simple { bytes } else { bytes[0..0] }, args[body].val, style,
+                                      m, reflow, keep_baseline, ox, oy, inline, at)?
+            }
+        },
+        .Bound { body: text, code: true, show_bit: 0, .. } if name != "hide" &&
+            text.len() <= 4096 && (text.starts_with("text(") || text.starts_with("text[")) => {
+            doc.transformed_label(mut ctx, b"", args[body].val, style, m, reflow, keep_baseline,
+                                  ox, oy, inline, at)?
+        },
+        _ => fail Unsupported { at, reason: "complex transform body" },
+    }
+}
+
+// Measure without copying hidden content into the output document.
+// A nonprinting space makes this item count towards the paragraph's
+// style scope, even when no visible text precedes or follows it.
+fn Document.hide_label(mut doc: Document, text: [u8], style: Style, at: u64) fails { Unsupported } {
+    let temp = doc.shape_layout()
+    temp[0].paper = doc.paper
+    temp[0].plain(text, style, at)?
+    if !temp[0].lines.is_empty() || temp[0].runs.len() != 1 {
+        fail Unsupported { at, reason: "wrapped hidden text" }
+    }
+    let height = temp[0].row.ascent
+    let x = doc.row.x + doc.row.pending + temp[0].row.x
+    doc.workspace = move temp
+    doc.glyphs.push_byte(' ')
+    doc.add_box(Rectangle { stroke: 0.0 }, doc.runs.len(), style, x, height, height, at)?
+    doc.row.hidden_last = text[text.len() - 1]
+}
+
+// These labels use one of the four primary text faces. Their last
+// punctuation mark participates in alignment before any transformation.
+fn label_hang(style: Style, code: u8) -> f64 {
+    hang(code) * advance(style.face, code) * style.size
+}
+
+// The baseline starts at (0, h). With reflow the axis-aligned bounds
+// are centered about the transformed midpoint regardless of the origin.
+fn Document.transformed_label(mut doc: Document, mut ctx: Context, text: [u8], body: Value,
+                              style: Style, m: SvgTransform, reflow: bool, keep_baseline: bool,
+                              ox: f64, oy: f64, inline: bool, at: u64)
+    needs { std.sys.Env, std.sys.Fs } fails { Unsupported } {
+    if !inline { doc.finish() }
+    let before = doc.lines.len()
+    let first = doc.runs.len()
+    let gap = doc.gap_before_block(doc.cfg.above()) + doc.extra
+    // The transformed item is a separate text fragment. A boxed
+    // transform resumes its surrounding line at the original baseline.
+    let outer = doc.row
+    if inline { doc.row = Row { first } }
+    let measured = doc.paper.width
+    // A narrow cell can fit a vertical label whose original advance
+    // exceeds the column width. Measure along the eventual vertical axis.
+    if reflow && m.a.abs() < 0.0000001 && m.d.abs() < 0.0000001 &&
+       m.b.abs() > 0.9999999 && m.c.abs() > 0.9999999 {
+        doc.paper.width = measured.max(doc.paper.height + doc.paper.left + doc.paper.right)
+    }
+    if !text.is_empty() { doc.plain(text, style, at)? }
+    else {
+        let temp = doc.shape_layout()
+        let cfg = doc.cfg
+        cfg.text = style
+        cfg.inline_rules = 0
+        let cell = temp[0].layout_cell(mut ctx, body, cfg, doc.width(), 0, at)?
+        if cell.end != 1 || temp[0].runs.len() != 1 || cell.trailing != 0.0 ||
+           temp[0].lines[0].explicit != 0.0 || temp[0].lines[0].depth != 0.0 ||
+           temp[0].lines[0].align != 0 || temp[0].lines[0].heading || temp[0].lines[0].math ||
+           !temp[0].frames.is_empty() || !temp[0].images.is_empty() {
+            fail Unsupported { at, reason: "expected one transformed label" }
+        }
+        let run = temp[0].runs[0]
+        if run.style.face >= 4 || run.style.lang != 0 || run.style.tune != 0 ||
+           run.link != 0 || run.dy != 0.0 || run.lo >= run.hi || run.leaders ||
+           (run.style.fill & 0xff000000) == PENDING_RAMP {
+            fail Unsupported { at, reason: "complex transformed style" }
+        }
+        let pad = Insets { top: 0.0, bottom: 0.0, left: 0.0, right: 0.0 }
+        let h = doc.place_cell(temp[0], cell, 0.0, pad)
+        doc.row.x = cell.natural
+        doc.row.ascent = h
+        doc.workspace = move temp
+    }
+    let natural = doc.width()
+    doc.paper.width = measured
+    if doc.lines.len() != before || doc.runs.len() != first + 1 || doc.runs[first].x != 0.0 ||
+       doc.row.x <= 0.0 || doc.row.x > natural + 0.000001 {
+        fail Unsupported { at, reason: "complex transformed text" }
+    }
+    let w = doc.row.x
+    let h = doc.row.ascent
+    let width = if reflow { (m.a*w).abs() + (m.c*h).abs() } else { w }
+    let height = if reflow { (m.b*w).abs() + (m.d*h).abs() } else { h }
+    if width > doc.width() + 0.000001 || height > doc.paper.height - doc.paper.top - doc.paper.bottom {
+        fail Unsupported { at, reason: "oversized transformed text" }
+    }
+    let shift = if inline { outer.x + outer.pending } else {
+        (doc.width() - width) * doc.cfg.align.to_f64() / 2.0
+    }
+    let dx = if reflow { (width - m.a*w + m.c*h) / 2.0 } else { (1.0 - m.a)*ox*w + m.c*(1.0 - oy)*h }
+    let dy = if reflow { (height - m.b*w + m.d*h) / 2.0 } else { oy*h - m.b*ox*w + m.d*(1.0 - oy)*h }
+    let run = doc.runs[first]
+    let optical = if doc.cfg.align != 0 && run.hi > run.lo + 1 {
+        label_hang(run.style, doc.glyphs.byte(run.hi - 1)) * doc.cfg.align.to_f64() / 2.0
+    } else { 0.0 }
+    doc.runs[first].x = shift + dx + m.a*optical
+    doc.runs[first].dy = dy + m.b*optical
+    let transform = TextMatrix { run: first, a: m.a.to_f32(), b: m.b.to_f32(), c: m.c.to_f32(), d: m.d.to_f32() }
+    if inline {
+        doc.row = outer
+        // Typst preserves the midpoint of a skewed baseline, while
+        // a rotated label with reflow rests on its bounding box.
+        let baseline = if keep_baseline { dy + m.b*w/2.0 } else { height }
+        doc.add_box(Rectangle { stroke: 0.0 }, first, style, shift + width, baseline, height, at)?
+        doc.frames[doc.row.frame-1].matrices.push(transform)
+        return
+    }
+    doc.frames.push(Frame {
+        edges: Vec.new(), colors: Vec.new(), borders: Vec.new(), stroke: 0.0,
+        rectangles: Vec.new(), matrices: [transform],
+    })
+    doc.lines.push(Line {
+        first, end: first + 1, ascent: 0.0, depth: height, gap, explicit: doc.extra,
+        frame: doc.frames.len(), width, align: doc.cfg.align, align_y: doc.cfg.align_y,
+    })
+    doc.end_shape(doc.cfg.below())
+}
+
+// Emit a short decimal that round-trips to the same f32. Extra digits
+// can change word grouping in readers using double precision. Rounding
+// a tiny cosine to zero can also change glyph hinting at right angles.
+// PDF numbers cannot use exponent notation.
+fn matrix_coefficient(mut out: std.bytes.Bytes, value: f32) {
+    let d = value.to_f64()
+    if d < 0.0 { out.push_byte('-') }
+    let whole = d.abs().to_u64()
+    out.push_u64(whole)
+    let fraction = d.abs() - whole.to_f64()
+    if fraction == 0.0 { return }
+    out.push_byte('.')
+    let scale = 10.0
+    let digits: u64 = 0
+    // Nine significant digits suffice for every finite f32, including
+    // the subnormal range after at most 44 leading zeroes.
+    for _ in 0..54 {
+        let scaled = fraction * scale
+        digits = scaled.to_u64()
+        let remainder = scaled - digits.to_f64()
+        if remainder > 0.5 || (remainder == 0.5 && digits % 2 != 0) { digits += 1 }
+        if (whole.to_f64() + digits.to_f64()/scale).to_f32() == d.abs().to_f32() { break }
+        scale *= 10.0
+    }
+    let width = 10.0
+    while width <= digits.to_f64() { width *= 10.0 }
+    while width < scale {
+        out.push_byte('0')
+        width *= 10.0
+    }
+    out.push_u64(digits)
+}
+
+fn TextMatrix.emit(m: TextMatrix, mut out: std.bytes.Bytes, svg: bool) {
+    // PDF's vertical axis points up. Typst and SVG point down.
+    if svg { out.push_str("matrix(") } else { out.push_str("ET q ") }
+    matrix_coefficient(mut out, m.a)
+    out.push_byte(' ')
+    matrix_coefficient(mut out, if svg { m.b } else { -m.b })
+    out.push_byte(' ')
+    matrix_coefficient(mut out, if svg { m.c } else { -m.c })
+    out.push_byte(' ')
+    matrix_coefficient(mut out, m.d)
+    out.push_byte(' ')
+}
+
+// Store local axes inside the existing contour payload. Ordinary
+// rectangles, table separators and text runs keep their compact layout.
+@derive(Copy)
+struct ShapeAxes {
+    a: f32
+    b: f32
+    c: f32
+    d: f32
+    oval: bool
+    segment: bool = false
+}
+
+fn Document.transformed_shape(mut doc: Document, mut ctx: Context, kind: str, fields: Vec<Arg>,
+                              style: Style, m: SvgTransform, reflow: bool, ox: f64, oy: f64, at: u64)
+    needs { std.sys.Env, std.sys.Fs } fails { Unsupported } {
+    for field in fields {
+        if field.key == "" { fail Unsupported { at, reason: "content inside a transformed shape" } }
+    }
+    let i = doc.frames.len()
+    doc.styled_shape(mut ctx, kind, fields.clone(), style, at)?
+    if doc.frames.len() != i + 1 || doc.frames[i].rectangles.len() != 1 || doc.lines.is_empty() {
+        fail Unsupported { at, reason: "empty or split transformed shape" }
+    }
+    let j = doc.lines.len() - 1
+    let r = doc.frames[i].rectangles[0]
+    let line = doc.lines[j]
+    if line.first != line.end || line.frame != i + 1 || r.gradient != 0 || r.side != 0 ||
+       !(r.contour is .Rect | .Oval) || line.width != r.width || line.depth != r.height {
+        fail Unsupported { at, reason: "complex transformed shape" }
+    }
+    let w = r.width
+    let h = r.height
+    if reflow {
+        let width = m.a.abs() * w + m.c.abs() * h
+        let height = m.b.abs() * w + m.d.abs() * h
+        if width > doc.width() + 0.000001 || height > doc.paper.height - doc.paper.top - doc.paper.bottom + 0.000001 {
+            fail Unsupported { at, reason: "transformed shape outside its region" }
+        }
+        doc.lines[j].width = width
+        doc.lines[j].depth = height
+        r.x += ((w - width) * line.align.to_f64() + width - m.a * w - m.c * h) * 0.5
+        r.y += (height - m.b * w - m.d * h) * 0.5
+    } else {
+        r.x += (1.0 - m.a) * w * ox - m.c * h * oy
+        r.y += (1.0 - m.d) * h * oy - m.b * w * ox
+    }
+    r.contour = .Transformed(ShapeAxes {
+        a: m.a.to_f32(), b: m.b.to_f32(), c: m.c.to_f32(), d: m.d.to_f32(), oval: r.contour is .Oval,
+    })
+    doc.frames[i].rectangles[0] = r
+}
+
+// The pattern cell and SVG viewport already point downwards. Only a
+// page-level PDF path needs its vertical output coordinate negated.
+fn ShapeAxes.emit(m: ShapeAxes, mut out: std.bytes.Bytes, x: f64, y: f64, flip: bool) {
+    matrix_coefficient(mut out, m.a)
+    out.push_byte(' ')
+    matrix_coefficient(mut out, if flip { -m.b } else { m.b })
+    out.push_byte(' ')
+    matrix_coefficient(mut out, m.c)
+    out.push_byte(' ')
+    matrix_coefficient(mut out, if flip { -m.d } else { m.d })
+    out.push_byte(' ')
+    shape_point(mut out, x, y, "")
+}

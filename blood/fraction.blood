@@ -1,0 +1,341 @@
+namespace typrst
+
+// Fractions and roots have horizontal rules, separate from the glyphs
+// so the PDF can draw them with path operators outside its text object.
+@derive(Copy)
+struct MathRule {
+    first: u64
+    // A cancellation must be painted between its operand and the next
+    // glyph, because its line can extend into the surrounding expression.
+    after: u64 = 0
+    x: f64
+    width: f64
+    // Thickness zero is an unpainted frame. In that case y stores its depth.
+    dy: f64 = 0.0
+    ink: Option<u32> = .None
+    dash: u8 = 0
+    thickness: f64 = 48.0
+    y: f64 = -250.0
+    // Distance from the start of this atom to the bar (left padding,
+    // or the width of the radical). Used at inline break points.
+    inset: f64 = 100.0
+    ascent: f64 = 0.0
+}
+
+struct MathBox {
+    ascent: f64
+    depth: f64
+    scale: f64
+    offset: f64
+    first: u64
+    end: u64
+    // Natural paragraph coordinates before line breaking. A numerator
+    // or indexed radical may start to the right of its frame's origin.
+    left: f64 = 0.0
+    right: f64 = 0.0
+    continuation: bool = false
+}
+
+@derive(Copy)
+struct MathStyle {
+    alphabet: u8 = 0
+    display: bool = false
+    aligned: bool = false
+    script: u8 = 0
+    cramped: bool = false
+    dotless: bool = false
+    measured: bool = false
+    inner: bool = false
+    depth: u8 = 0
+}
+
+@derive(Copy)
+struct MathPart {
+    lo: u64
+    hi: u64
+}
+
+@derive(Copy)
+struct Fraction {
+    num: MathPart
+    denom: MathPart
+}
+
+// Find an argument boundary without consuming nested parentheses.
+// The actual row parser still has to accept every byte in the range.
+fn Cursor.math_end(mut c: Cursor, term: u8, at: u64) -> u64 fails { Unsupported } {
+    let level: u64 = 0
+    while c.pos < c.src.len() {
+        let ch = c.peek()
+        c.pos += 1
+        if ch == '"' { let _ = c.quoted_math()?; continue }
+        if ch == '\\' && escaped_fence(c.peek()) { c.pos += 1; continue }
+        if level == 0 && (ch == term || ((term == 0 || term == ']') && ch == ')')) { return c.pos - 1 }
+        // An argument such as sqrt(a; b) is an array. A semicolon inside
+        // a nested interval, or ordinary grouping, remains punctuation.
+        if level == 0 && ch == ';' && (term == ',' || term == ')') {
+            fail Unsupported { at, reason: "array math argument" }
+        }
+        if level == 0 && term != 0 && term != ']' && ch == ',' { fail Unsupported { at, reason: "extra fraction argument" } }
+        if ch == '(' || ch == '[' || ch == '{' { level += 1 }
+        else if ch == ')' || ch == ']' || ch == '}' {
+            if level == 0 { break }
+            level -= 1
+        }
+    }
+    fail Unsupported { at, reason: "unclosed math argument" }
+}
+
+// For a/b, parentheses group one operand and are not themselves printed.
+// A named frac(a,b) call instead retains parentheses in each argument.
+fn Cursor.math_operand(mut c: Cursor, start: u64, sym: Symbol, ctx: Context)
+    -> MathPart fails { Unsupported } {
+    if sym.role == .Open && sym.code == '(' {
+        // Parentheses in an ordinary expression can contain a tuple.
+        // Only a function's positional argument ends at a comma.
+        let end = c.math_end(']', start)?
+        // A half-open interval retains both of its fences. Unlike
+        // parentheses, it never merely groups a fraction operand.
+        if c.src[end] == ']' { return MathPart { lo: start, hi: end + 1 } }
+        return MathPart { lo: start + 1, hi: end }
+    }
+    if sym.role == .Fence && sym.code == SCALED_PAIR {
+        // An explicit lr can start with a closing bracket. Read it
+        // with the same delimiters as normal layout during lookahead.
+        let _ = c.math_arguments("size", false, start)?
+    } else if (sym.role == .Atom || sym.role == .Function || sym.role == .Modifier || sym.role == .Cancel || sym.role == .Attach || sym.role == .Accent || sym.role == .Bar || sym.role == .Root || sym.role == .Matrix || sym.role == .Fence || sym.role == .Styled || sym.role == .Sized || sym.role == .Colored) && c.take('(') {
+        let _ = c.math_end(0, start)?
+    } else if sym.role != .Atom && sym.role != .Number && sym.role != .Quoted && sym.role != .Function {
+        fail Unsupported { at: start, reason: "compound fraction operand" }
+    }
+    if c.take(39) { let _ = c.primes(start)? }
+    for _ in 0..2 {
+        if !c.take('^') && !c.take('_') { break }
+        let _ = script_atom(mut c, ctx)?
+    }
+    MathPart { lo: start, hi: c.pos }
+}
+
+fn Cursor.fraction(mut c: Cursor, start: u64, sym: Symbol, ctx: Context)
+    -> Option<Fraction> fails { Unsupported } {
+    if sym.role == .Fraction {
+        c.require('(')?
+        let lo = c.pos
+        let comma = c.math_end(',', start)?
+        let hi = c.math_end(')', start)?
+        return .Some(Fraction {
+            num: MathPart { lo, hi: comma },
+            denom: MathPart { lo: comma + 1, hi },
+        })
+    }
+    let look = c
+    let num = look.math_operand(start, sym, ctx)?
+    look.math_skip()
+    if !look.take('/') { return .None }
+    look.math_skip()
+    let begin = look.pos
+    let atom = look.math_symbol(ctx)?
+    let denom = look.math_operand(begin, atom, ctx)?
+    if look.peek() == '!' && (look.pos + 1 == look.src.len() || look.src[look.pos+1] != '=') {
+        fail Unsupported { at: begin, reason: "fraction postfix" }
+    }
+    c.pos = look.pos
+    .Some(Fraction { num, denom })
+}
+
+fn MathPart.measure(part: MathPart, src: [u8], ctx: Context, mode: MathStyle)
+    -> Equation fails { Unsupported } {
+    let inner = Cursor { src: src[..part.hi], pos: part.lo }
+    inner.math_row(ctx, part.lo, mode)?
+}
+
+fn Equation.place(mut eq: Equation, part: Equation, x: f64, y: f64) {
+    let begin = eq.glyphs.len()
+    for bar in part.rules {
+        let rule = bar
+        rule.first += begin
+        if rule.after != 0 { rule.after += begin }
+        rule.x += x
+        rule.y += y
+        rule.ascent -= y
+        eq.rules.push(rule)
+    }
+    for glyph in part.glyphs {
+        eq.glyphs.push(MathGlyph {
+            code: glyph.code, x: x + glyph.x, y: y + glyph.y, script: glyph.script,
+            flags: glyph.flags & (MG_UPRIGHT | MG_SEPARATE | MG_OVERLAY), tint: glyph.tint,
+        })
+    }
+    eq.top = eq.top.max(part.top - y)
+    eq.bottom = eq.bottom.max(part.bottom + y)
+}
+
+// New Computer Modern's fraction constants are in thousandths of an em.
+// The axis is 250, the rule thickness is 48 and the side padding is 100.
+fn Equation.rule_thickness(eq: Equation) -> f64 { if eq.metrics == 0 { 48.0 } else { 40.0 } }
+
+// Numerators and denominators use the next smaller math style.
+fn Equation.fraction(mut eq: Equation, f: Fraction, src: [u8], ctx: Context, outer: MathStyle)
+    fails { Unsupported } {
+    let display = outer.display
+    let size = math_scale(outer.script)
+    let mode = MathStyle { alphabet: outer.alphabet, dotless: outer.dotless, measured: outer.measured,
+                           inner: true, script: if display { 0 } else { outer.smaller() },
+                           cramped: outer.cramped, depth: outer.depth + 1 }
+    let num = f.num.measure(src, ctx, mode)?
+    mode.cramped = true
+    let denom = f.denom.measure(src, ctx, mode)?
+    let rule = eq.rule_thickness()
+    let gap = if display { 120.0 } else { rule }
+    let up: f64 = if display { 677.0 } else { 394.0 }
+    let down: f64 = if display { 686.0 } else { 345.0 }
+    up = (up * size).max((250.0 + rule * 0.5 + gap) * size + num.bottom)
+    down = (down * size).max(denom.top + (gap + rule * 0.5 - 250.0) * size)
+    let width = num.width.max(denom.width)
+    let x = eq.width + 100.0 * size
+    let first = eq.glyphs.len()
+    if outer.measured && first == 0 {
+        let a = num.mark_width(ctx.math_em, mode.script)
+        let b = denom.mark_width(ctx.math_em, mode.script)
+        eq.raw_width = a.max(b) + 2.0 * (0.1 * (size * ctx.math_em))
+    }
+    eq.place(num, x + 0.5 * (width - num.width), -up)
+    eq.place(denom, x + 0.5 * (width - denom.width), down)
+    // Paint the separator after all rules inside the two operands.
+    eq.rules.push(MathRule {
+        first, x, width, y: -250.0 * size, thickness: rule * size, inset: 100.0 * size,
+    })
+    eq.width += width + 200.0 * size
+}
+
+fn Document.math_depth(doc: Document, first: u64, end: u64) -> f64 {
+    let depth: f64 = 0.0
+    for i in first..end {
+        let m = doc.runs[i].math
+        if m != 0 { depth = depth.max(doc.formulas[m.to_u64()-1].depth) }
+    }
+    depth
+}
+
+// A table row already records the height and depth of all its cells.
+// Copy only rules needed for painting, in row-local coordinates. The
+// measurement pass may contain discarded versions of this same cell.
+fn Document.cell_formula(mut doc: Document, src: Document, id: u32, y: f64) -> u32 {
+    let f = src.formulas[id.to_u64()-1]
+    if f.first == f.end { return 0 }
+    let first = doc.rules.len()
+    for i in f.first..f.end {
+        let bar = src.rules[i]
+        if bar.after != 0 { doc.overlaid_math = true }
+        bar.y += y / f.scale
+        doc.rules.push(bar)
+    }
+    doc.formulas.push(MathBox {
+        ascent: f.ascent, depth: f.depth, offset: f.offset, scale: f.scale, first, end: doc.rules.len(),
+    })
+    doc.formulas.len().to_u32()
+}
+
+fn Pdf.math_rules(mut p: Pdf, doc: Document, page: Page) {
+    let head = doc.table_header(page.first, page.end)
+    for i in (page.first-head.rows)..page.end {
+        let line = head.row(doc, page.first, i)
+        if line.math { p.line_rules(doc, line) }
+    }
+}
+
+// Ordinary pages can batch all rules in one pass. When cancellation
+// strokes overlap their neighbours, split only at the affected glyphs
+// and flush each batch in paint order. Runs in tables use the same glyph
+// offsets relative to the start of the formula.
+@derive(Copy)
+struct MathPaint {
+    first: u64 = 0
+    end: u64 = 0
+    limit: u64 = 0
+    origin: u64 = 0
+    x: f64 = 0.0
+    offset: f64 = 0.0
+    scale: f64 = 0.0
+    fill: u32 = 0
+}
+
+fn MathPaint.begin(mut paint: MathPaint, doc: Document, run: Run) {
+    let formula = doc.formulas[run.math.to_u64()-1]
+    paint.first = formula.first
+    paint.end = formula.first
+    paint.limit = formula.end
+    paint.origin = run.lo
+    paint.x = doc.paper.left + run.x
+    paint.offset = formula.offset
+    paint.scale = formula.scale
+    paint.fill = run.style.fill
+}
+
+fn MathPaint.advance(mut paint: MathPaint, doc: Document, run: Run) -> bool {
+    if run.math != 0 { paint.begin(doc, run) }
+    paint.first = paint.end
+    while paint.end < paint.limit && doc.rules[paint.end].after <= run.hi - paint.origin {
+        paint.end += 1
+    }
+    paint.end > paint.first
+}
+
+fn Pdf.line_rules(mut p: Pdf, doc: Document, line: Line) {
+    let paint = MathPaint {}
+    for j in line.first..line.end {
+        let run = doc.runs[j]
+        if run.math == 0 { continue }
+        paint.begin(doc, run)
+        paint.end = paint.limit
+        p.draw_rules(doc, line, paint)
+    }
+}
+
+fn Pdf.draw_rules(mut p: Pdf, doc: Document, line: Line, paint: MathPaint) {
+    for k in paint.first..paint.end {
+        let rule = doc.rules[k]
+        if rule.thickness == 0.0 { continue }
+        let x = paint.x + (rule.x - paint.offset) * paint.scale
+        let y = pdf_y(doc.paper.height, line.y + rule.y * paint.scale)
+        p.out.push_str("q ")
+        let fill = rule.ink ?? paint.fill
+        if fill != 0 {
+            p.record_color(fill)
+            pdf_stroke_color(mut p.out, fill)
+        }
+        if rule.dy != 0.0 {
+            p.cancel_line(rule, paint.scale, x, y)
+            continue
+        }
+        // A local origin preserves the fractional offset through
+        // rasterization at the upper and lower edges of thin rules.
+        p.out.push_str("1 0 0 -1 ")
+        pdf_precise(mut p.out, x)
+        p.out.push_byte(' ')
+        pdf_precise(mut p.out, y)
+        p.out.push_str(" cm ")
+        pdf_precise(mut p.out, rule.thickness * paint.scale)
+        p.out.push_str(" w 0 0 m ")
+        pdf_precise(mut p.out, rule.width * paint.scale)
+        p.out.push_str(" 0 l S Q\n")
+    }
+}
+
+fn svg_math_rules(mut out: std.bytes.Bytes, doc: Document, line: Line, top: f64, paint: MathPaint) {
+    for k in paint.first..paint.end {
+        let rule = doc.rules[k]
+        if rule.thickness == 0.0 { continue }
+        let x = paint.x + (rule.x - paint.offset) * paint.scale
+        let y = top + line.y + rule.y * paint.scale
+        let width = rule.width * paint.scale
+        let dy = rule.dy * paint.scale
+        out.push_str("<path d=\"M${svg_number(x)} ${svg_number(y)}l${svg_number(width)} ${svg_number(dy)}\" stroke=\"${svg_color(rule.ink ?? paint.fill)}\" stroke-width=\"${svg_number(rule.thickness * paint.scale)}\"")
+        if rule.dash != 0 {
+            out.push_str(" stroke-dasharray=\"")
+            rule.dash_pattern(mut out, paint.scale)
+            out.push_byte('"')
+        }
+        out.push_str("/>\n")
+    }
+}

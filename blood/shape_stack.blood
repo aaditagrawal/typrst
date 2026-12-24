@@ -1,0 +1,359 @@
+namespace typrst
+
+fn direction_name(name: str) -> bool {
+    name == "ltr" || name == "rtl" || name == "ttb" || name == "btt"
+}
+
+// An explicit gap can consist of several adjacent lengths and fractions.
+// Fractions share the space left after measuring the actual children.
+@derive(Copy)
+struct StackGap {
+    fixed: f64 = 0.0
+    fraction: f64 = 0.0
+}
+
+fn stack_gap(value: Value, span: f64, em: f64, at: u64) -> StackGap fails { Unsupported } {
+    if value is .Number { n, unit } && unit == "fr" && n >= 0.0 && n <= 1000000.0 {
+        return StackGap { fraction: n }
+    }
+    let gap = value.relative(span, em, at)?
+    if gap < 0.0 { fail Unsupported { at, reason: "overlapping stack children" } }
+    StackGap { fixed: gap }
+}
+
+@derive(Copy)
+struct StackStyle {
+    sideways: bool = false
+    reverse: bool = false
+    between: StackGap = StackGap {}
+}
+
+fn stack_style(args: Vec<Arg>, width: f64, height: f64, em: f64, setting: bool, at: u64)
+    -> StackStyle fails { Unsupported } {
+    let fmt = StackStyle {}
+    for arg in args {
+        match arg.key {
+            "dir" => {
+                let .Name(name) = arg.val else { fail Unsupported { at, reason: "expected stack direction" } }
+                if !direction_name(name) { fail Unsupported { at, reason: "unknown stack direction" } }
+                fmt.sideways = name == "ltr" || name == "rtl"
+                fmt.reverse = name == "rtl" || name == "btt"
+            },
+            "spacing" => (),
+            "" if !setting => (),
+            _ => fail Unsupported { at, reason: "unsupported stack option" },
+        }
+    }
+    if lookup(args, "spacing") is .Some(gap) && !(gap is .None) {
+        fmt.between = stack_gap(gap, if fmt.sideways { width } else { height }, em, at)?
+    }
+    fmt
+}
+
+// Measure short text in the same workspace as a table cell. Bypassing
+// the synthetic block also preserves a direct align() on the child.
+fn Document.stack_text(mut doc: Document, mut ctx: Context, body: Value, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if !(body is .Content(_) | .Bound { .. } | .Text(_) | .None | .Joined(_)) ||
+       style.face >= 8 || style.spaced() {
+        fail Unsupported { at, reason: "unsupported stack content" }
+    }
+    if doc.short_label(mut ctx, body, false, style, at)? { return }
+    let cfg = doc.cfg
+    cfg.text = style
+    let temp = doc.shape_layout()
+    temp[0].fit_width = true
+    temp[0].vertical = cfg.align_y
+    temp[0].stack_depth = doc.stack_depth
+    temp[0].shape_depth = (ctx.depth + 1).to_u8()
+    if cfg.inline_rules != 0 { std.mem.swap(mut doc.show_rules, mut temp[0].show_rules) }
+    let c = temp[0].layout_cell(mut ctx, body, cfg, doc.width(), cfg.align, at)?
+    if cfg.inline_rules != 0 { std.mem.swap(mut doc.show_rules, mut temp[0].show_rules) }
+    if c.natural > doc.width() + 0.000001 {
+        fail Unsupported { at, reason: "stack text wider than the region" }
+    }
+    let align_y = temp[0].vertical
+    if align_y != cfg.align_y && c.end > c.first + 1 {
+        fail Unsupported { at, reason: "vertical alignment in a multiline stack child" }
+    }
+    let align = if c.first == c.end { cfg.align } else { temp[0].lines[c.first].align }
+    for i in c.first..c.end {
+        if temp[0].lines[i].align != align { fail Unsupported { at, reason: "mixed alignment in stack child" } }
+    }
+    let first = doc.runs.len()
+    let pad = Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 }
+    let depth = doc.place_cell(temp[0], c, 0.0, pad)
+    doc.workspace = move temp
+    doc.lines.push(Line {
+        first, end: doc.runs.len(), ascent: 0.0, depth, gap: 0.0, width: c.natural, align, align_y,
+    })
+    doc.end_shape(doc.cfg.below())
+}
+
+// A stack alone between hard page boundaries can use the full height.
+// Its siblings are not known yet, so record only the children that
+// would move relative to the stack's own page alignment.
+@derive(Copy)
+struct StackShift {
+    line: u64
+    columns: bool = false
+    first: u64 = 0
+    end: u64 = 0
+    from: u64 = 0
+    to: u64 = 0
+    dy: f64 = 0.0
+}
+
+// A vertical spacer is a sibling even when its final length is zero.
+// Record it for a following stack and cancel a preceding expansion.
+fn Document.stack_spacing(mut doc: Document) {
+    let next = doc.lines.len()
+    doc.stack_spacer = next + doc.sections.len() + 1
+    if doc.stack_shifts.is_empty() || next == doc.section_first() { return }
+    let count = doc.stack_shifts.len()
+    while count > 0 && doc.stack_shifts[count-1].line + 1 == next { count -= 1 }
+    doc.stack_shifts.truncate(count)
+}
+
+fn Document.expand_stacks(mut doc: Document) fails { Unsupported } {
+    let section: u64 = 0
+    for change in doc.stack_shifts {
+        while section < doc.sections.len() && doc.sections[section].end <= change.line { section += 1 }
+        let end = if section < doc.sections.len() { doc.sections[section].end } else { doc.lines.len() }
+        let next = change.line + 1
+        if next < end && (!doc.lines[next].page_break ||
+           (next < doc.column_tags.len() && doc.column_tags[next] != 0)) { continue }
+        if change.columns {
+            fail Unsupported { at: 0, reason: "horizontal stack expands across columns" }
+        }
+        for i in change.first..change.end { doc.runs[i].dy += change.dy }
+        if change.to > change.from {
+            let frame = doc.lines[change.line].frame
+            for i in change.from..change.to { doc.frames[frame-1].rectangles[i].y += change.dy }
+        }
+    }
+}
+
+// Use the regular block layout to measure each child exactly once. Its
+// runs already belong to this document, so only the offsets and the
+// rectangle list need to change when collapsing the children into a row.
+fn Document.stack(mut doc: Document, mut ctx: Context, move args: Vec<Arg>, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if doc.in_cell || doc.list != 0 || doc.heading != 0 || doc.linking ||
+       doc.page.auto_width || doc.page.auto_height || doc.vertical != 0 ||
+       doc.stack_depth >= 12 || args.len() > 1024 ||
+       (doc.cfg.indent_all && (doc.cfg.indent_pt != 0.0 || doc.cfg.indent_em != 0.0)) {
+        fail Unsupported { at, reason: "unsupported stack scope" }
+    }
+    ctx.check(at)?
+    doc.stack_depth += 1
+    doc.finish()
+    let width = doc.width()
+    let height = doc.paper.height - doc.paper.top - doc.paper.bottom
+    let fmt = stack_style(args, width, height, style.size, false, at)?
+    let span = if fmt.sideways { width } else { height }
+    let first = doc.lines.len()
+    let start = doc.runs.len()
+    let frame = doc.frames.len()
+    let align = doc.cfg.align
+    let paragraph = doc.last_paragraph
+    let gap = doc.gap_before_block(doc.cfg.above())
+    let extra = doc.extra
+    doc.extra = 0.0
+    let steps = Vec.with_capacity<StackGap>(args.len())
+    let pending = StackGap {}
+    let deferred = false
+    let total = StackGap {}
+    let cross: f64 = 0.0
+    let row = fmt.sideways
+    for arg in move args {
+        if arg.key != "" { continue }
+        let space: Option<StackGap> = if arg.val is .Measure(_) | .Number { .. } {
+            .Some(stack_gap(arg.val, span, style.size, at)?)
+        } else if arg.val is .FigureBody { kind, args: fields, .. } &&
+                  kind == (if fmt.sideways { "h" } else { "v" }) {
+            .Some(stack_gap(single(fields, at)?, span, style.size, at)?)
+        } else { .None }
+        if space is .Some(amount) {
+            pending.fixed += amount.fixed
+            pending.fraction += amount.fraction
+            deferred = false
+            continue
+        }
+        let body = ctx.direct_element(move arg.val, at)?
+        let align_y = doc.cfg.align_y
+        let aligned = body is .FigureBody { kind, .. } && kind == "align"
+        if aligned {
+            let item = std.mem.replace(mut body, Value.None)
+            let .FigureBody { args: fields, .. } = move item else {
+                fail Unsupported { at, reason: "expected an aligned child" }
+            }
+            body = take_body(mut fields, at)?
+            let (x, y) = alignment_axes(single(fields, at)?, at)?
+            if x != 3 { doc.cfg.align = x }
+            if y != 3 { doc.cfg.align_y = y }
+        }
+        let index = doc.lines.len()
+        if body is .FigureBody { kind, .. } && (kind == "block" || kind == "stack") { row = false }
+        if !(body is .FigureBody { .. }) {
+            doc.stack_text(mut ctx, body, style, at)?
+        } else if body is .FigureBody { kind, .. } && (kind == "image" || kind == "move") {
+            doc.stack_image(mut ctx, move body, fmt.sideways, style, at)?
+        } else if body is .FigureBody { kind, .. } && (kind == "stack" || kind == "box" || transform_name(kind)) {
+            ctx.emit(mut doc, move body, style, at)?
+            doc.finish()
+            if doc.lines.len() == index + 1 && doc.lines[index].ascent != 0.0 {
+                let line = doc.lines[index]
+                doc.shift_frame(line, 0.0, line.ascent)
+                doc.lines[index].depth += line.ascent
+                doc.lines[index].ascent = 0.0
+            }
+        } else { doc.frame_body(mut ctx, move body, false, style, at)? }
+        if doc.lines.len() != index + 1 || doc.lines[index].ascent != 0.0 ||
+           doc.lines[index].image != 0 || doc.lines[index].depth > height + 0.000001 ||
+           ((doc.fit_width || doc.stack_depth > 1) && doc.lines[index].align != align) ||
+           (aligned && (doc.lines[index].align != doc.cfg.align || doc.lines[index].align_y != doc.cfg.align_y)) {
+            fail Unsupported { at, reason: "complex stack child" }
+        }
+        doc.cfg.align = align
+        doc.cfg.align_y = align_y
+        let line = doc.lines[index]
+        // Equal-height, single-line children always move together at
+        // a page boundary. Avoid rescanning every preceding stack.
+        if (index != first && line.depth != cross) ||
+           (line.end > line.first + 1 && doc.runs[line.first].dy != doc.runs[line.end-1].dy) {
+            row = false
+        }
+        let step = if deferred { fmt.between } else { pending }
+        steps.push(step)
+        pending = StackGap {}
+        deferred = true
+        total.fixed += step.fixed + (if fmt.sideways { line.width } else { line.depth })
+        total.fraction += step.fraction
+        cross = cross.max(if fmt.sideways { line.depth } else { line.width })
+    }
+    total.fixed += pending.fixed
+    total.fraction += pending.fraction
+    if total.fixed > span + 0.000001 {
+        fail Unsupported { at, reason: "stack crosses region" }
+    }
+    let main = if total.fraction > 0.0 { span } else { total.fixed }
+    let unit = if total.fraction > 0.0 { (span - total.fixed) / total.fraction } else { 0.0 }
+    let w = if fmt.sideways { main } else { cross }
+    let h = if fmt.sideways { cross } else { main }
+    let paint = Vec.with_capacity<Rectangle>(doc.frames.len() - frame)
+    let matrices = Vec.new<TextMatrix>()
+    let boundary = first == doc.section_first()
+    let top = boundary || doc.lines[first-1].page_break
+    let expand = top && doc.stack_depth == 1 && !doc.fit_width && extra == 0.0 &&
+                 doc.stack_spacer != first + doc.sections.len() + 1 &&
+                 !(boundary && (doc.flush_page || doc.pending_number != .Inherit)) &&
+                 (boundary || first > doc.column_tags.len() || doc.column_tags[first-1] == 0)
+    if expand && fmt.sideways && doc.page.columns > 1 && steps.len() > 1 {
+        doc.stack_shifts.push(StackShift { line: first, columns: true })
+    }
+    let cursor: f64 = 0.0
+    let ruler: u8 = if fmt.reverse { 2 } else { 0 }
+    for i in 0..steps.len() {
+        cursor += steps[i].fixed + steps[i].fraction * unit
+        let line = doc.lines[first + i]
+        let size = if fmt.sideways { line.width } else { line.depth }
+        let pos = if fmt.reverse { main - size - cursor } else { cursor }
+        // The alignment ruler moves only in the direction of the stack.
+        // Remove each child's existing alignment across the whole area.
+        let along = if fmt.sideways { line.align } else { line.align_y }
+        if (fmt.reverse && along < ruler) || (!fmt.reverse && along > ruler) {
+            ruler = along
+        }
+        let dx = if fmt.sideways {
+            pos + ((width - w) * ruler.to_f64() - (width - line.width) * line.align.to_f64()) / 2.0
+        } else { 0.0 }
+        let dy = if fmt.sideways { (h - line.depth) * line.align_y.to_f64() / 2.0 } else { pos }
+        let before = paint.len()
+        doc.shift_frame(line, dx, dy)
+        if line.frame != 0 {
+            for r in doc.frames[line.frame-1].rectangles { paint.push(r) }
+            for m in doc.frames[line.frame-1].matrices { matrices.push(m) }
+        }
+        let vertical = if fmt.sideways { line.align_y } else { ruler }
+        if expand && vertical != doc.cfg.align_y && h < height {
+            doc.stack_shifts.push(StackShift {
+                line: first, first: line.first, end: line.end, from: before, to: paint.len(),
+                dy: (height - h) * (vertical.to_f64() - doc.cfg.align_y.to_f64()) / 2.0,
+            })
+        }
+        cursor += size
+    }
+    doc.lines.truncate(first)
+    doc.frames.truncate(frame)
+    doc.last_paragraph = paragraph
+    let id: u64 = 0
+    if !paint.is_empty() || !matrices.is_empty() {
+        doc.frames.push(Frame {
+            edges: Vec.new(), colors: Vec.new(), borders: Vec.new(), stroke: 0.0, rectangles: move paint, matrices: move matrices,
+        })
+        id = doc.frames.len()
+    }
+    doc.lines.push(Line {
+        first: start, end: doc.runs.len(), ascent: 0.0, depth: h, gap: gap + extra,
+        explicit: if top { extra } else { 0.0 }, width: w, align, align_y: doc.cfg.align_y, frame: id,
+    })
+    doc.stack_depth -= 1
+    if doc.stack_depth == 0 && ((!top && !row) || extra > 0.0) {
+        doc.check_unsplit_prefix(first + 1, at, "stack could span pages")?
+    }
+    doc.end_shape(doc.cfg.below())
+}
+
+// An image in a stack paints from the same frame as its sibling
+// labels. Movement affects its ink but leaves the logical size intact.
+fn Document.stack_image(mut doc: Document, mut ctx: Context, move body: Value,
+                        sideways: bool, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let w = doc.width()
+    let h = doc.paper.height - doc.paper.top - doc.paper.bottom
+    let dx = 0.0
+    let dy = 0.0
+    if body is .FigureBody { kind, .. } && kind == "move" {
+        let item = std.mem.replace(mut body, Value.None)
+        let .FigureBody { args, .. } = move item else {
+            fail Unsupported { at, reason: "expected a moved child" }
+        }
+        body = take_body(mut args, at)?
+        if doc.cfg.shape_rules != 0 { doc.inherit_shape("move", mut args, at)? }
+        check_move(args, at)?
+        dx = pad_length(args, "dx").resolve(w, style.size, at)?
+        dy = pad_length(args, "dy").resolve(h, style.size, at)?
+        // A frame paints its images before the runs of all children.
+        // Overlap along the stacking axis would change the paint order.
+        if (sideways && dx != 0.0) || (!sideways && dy != 0.0) {
+            fail Unsupported { at, reason: "moving an image across stack children" }
+        }
+    }
+    let .FigureBody { kind, args, path } = move body else {
+        fail Unsupported { at, reason: "expected an image in a stack" }
+    }
+    if kind != "image" { fail Unsupported { at, reason: "moved stack child" } }
+    let saved = std.mem.replace(mut ctx.path, move path)
+    let image = Rectangle {}
+    let frame: u64 = 0
+    if doc.validating_stack {
+        // A stored stack may never be displayed. Validate the source
+        // and dimensions now. Only the real layout needs the decoded
+        // format, image size and paint resources.
+        doc.check_image_file(mut ctx, args, at)?
+    } else {
+        image = doc.prepare_image(mut ctx, args, style.size, w, h, false, at)?
+        image.x += dx + (w - image.width) * doc.cfg.align.to_f64() / 2.0
+        image.y += dy
+        doc.frames.push(rectangle_frame(image))
+        frame = doc.frames.len()
+    }
+    ctx.path = move saved
+    let i = doc.runs.len()
+    doc.lines.push(Line {
+        first: i, end: i, ascent: 0.0, depth: image.height, gap: 0.0, width: image.width,
+        frame, align: doc.cfg.align, align_y: doc.cfg.align_y,
+    })
+    doc.end_shape(doc.cfg.below())
+}

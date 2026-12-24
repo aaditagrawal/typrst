@@ -1,0 +1,394 @@
+namespace typrst
+
+// For a callback consisting of one binary expression, resolve both operands
+// once. Captured names and literals stay in the lexical frame, alongside the
+// varying input slot. apply_op still owns type checks and overflow semantics.
+struct BinaryCallback {
+    left: u64
+    right: u64
+    op: str
+}
+
+fn Cursor.callback_operand(mut c: Cursor, mut frame: Context) -> Option<u64> fails { Unsupported } {
+    if letter(c.peek()) || c.peek() == '_' {
+        let name = c.id()?
+        let i = frame.bindings.len()
+        while i != 0 {
+            i -= 1
+            if frame.bindings[i].key == name { return .Some(i) }
+        }
+    } else if digit(c.peek()) {
+        let v = c.number()?
+        let i = frame.bindings.len()
+        frame.bindings.push(Arg { key: "", val: move v })
+        return .Some(i)
+    }
+    .None
+}
+
+fn binary_callback(src: str, mut frame: Context) -> Option<BinaryCallback> fails { Unsupported } {
+    let c = Cursor { src }
+    let .Some(left) = c.callback_operand(mut frame)? else { return .None }
+    c.callback_tail(mut frame, left, false)?
+}
+
+fn Cursor.callback_tail(mut c: Cursor, mut frame: Context, left: u64, in_call: bool) -> Option<BinaryCallback>
+    fails { Unsupported } {
+    c.inline_trivia()?
+    let start = c.pos
+    let ch = c.peek()
+    match ch {
+        '+' | '-' | '*' | '/' => { c.pos += 1 },
+        '<' | '>' | '=' | '!' => {
+            c.pos += 1
+            if ch == '<' && (letter(c.peek()) || digit(c.peek()) || c.peek() == '_' || c.peek() == '-') {
+                return .None
+            }
+            if !c.take('=') && (ch == '=' || ch == '!') { return .None }
+        },
+        _ => return .None,
+    }
+    let op = c.string_from(start)?
+    c.inline_trivia()?
+    let .Some(right) = c.callback_operand(mut frame)? else { return .None }
+    if !in_call && c.pos != c.src.len() { return .None }
+    .Some(BinaryCallback { left, right, op })
+}
+
+
+// Reuse the same argument vector for x => calc.sin(x * 1deg), str(x),
+// calc.round(x / 3, digits: 2), etc. Name resolution runs against the
+// closure's own frame. Other calls stay with the expression evaluator.
+struct BuiltinCallback {
+    name: str
+    input: Option<BinaryCallback>
+}
+
+fn builtin_callback(src: str, mut frame: Context, slot: u64, mut args: Vec<Arg>)
+    -> Option<BuiltinCallback> fails { Unsupported } {
+    if !src.ends_with(")") { return .None }
+    let c = Cursor { src }
+    if !letter(c.peek()) { return .None }
+    let name = c.id()?
+    if lookup(frame.bindings, name) is .Some(_) { return .None }
+    if name == "calc" && c.take('.') {
+        let field = c.id()?
+        name = "calc.${field}"
+    } else if !callback_name(name) || name == "assert" || name == "type" { return .None }
+    if !c.take('(') { return .None }
+    c.trivia()?
+    if !c.keyword(frame.bindings[slot].key)? { return .None }
+    c.trivia()?
+    let input: Option<BinaryCallback> = .None
+    if c.peek() != ')' && c.peek() != ',' {
+        input = c.callback_tail(mut frame, slot, true)?
+        if input is .None { return .None }
+    }
+    c.trivia()?
+    let extra: Option<Arg> = .None
+    if c.take(',') {
+        c.trivia()?
+        let key = ""
+        if letter(c.peek()) {
+            key = c.binding()?
+            c.trivia()?
+            if !c.take(':') { return .None }
+            c.trivia()?
+        }
+        if !digit(c.peek()) { return .None }
+        let number = c.number()?
+        c.trivia()?
+        extra = .Some(Arg { key, val: move number })
+    }
+    if !c.take(')') || c.pos != src.len() { return .None }
+    if extra is .Some(arg) { args.push(arg.clone()) }
+    .Some(BuiltinCallback { name, input: move input })
+}
+
+// A projection such as row => decimal(row.cost) * quantity needs one cell
+// and an optional constant operand. Shadowed constructors, mixed rows,
+// additional fields and longer expressions use the normal evaluator.
+struct FieldCallback {
+    page: bool
+    key: str
+    conversion: str
+    tail: Option<BinaryCallback>
+}
+
+fn field_callback(src: str, mut frame: Context, slot: u64) -> Option<FieldCallback> fails { Unsupported } {
+    if !src.contains(".") { return .None }
+    let c = Cursor { src }
+    if !letter(c.peek()) && c.peek() != '_' { return .None }
+    let id = c.id()?
+    let conversion = ""
+    if c.take('(') {
+        if (id != "int" && id != "float" && id != "str" && id != "decimal") ||
+           lookup(frame.bindings, id) is .Some(_) { return .None }
+        conversion = id
+        c.trivia()?
+        if !letter(c.peek()) && c.peek() != '_' { return .None }
+        id = c.id()?
+    }
+    if id != frame.bindings[slot].key || !c.has_field() { return .None }
+    c.pos += 1
+    let key = c.id()?
+    let page = false
+    if key == "location" && c.take('(') {
+        if !c.take(')') || !c.take('.') || !c.keyword("page")? || !c.take('(') || !c.take(')') {
+            return .None
+        }
+        page = true
+    }
+    if !conversion.is_empty() {
+        c.trivia()?
+        if !c.take(')') { return .None }
+    }
+    let tail: Option<BinaryCallback> = .None
+    if c.pos != src.len() {
+        let .Some(op) = c.callback_tail(mut frame, slot, false)? else { return .None }
+        if op.right == slot { return .None }
+        tail = .Some(move op)
+    }
+    .Some(FieldCallback { page, key, conversion, tail })
+}
+
+fn check_callback(f: Value, at: u64) fails { Unsupported } {
+    if f.user_function() || f is .ShapePreset { .. } { return }
+    if f is .Name(id) && callback_name(id) { return }
+    fail Unsupported { at, reason: "expected a function" }
+}
+
+// An ordinary function with named defaults or a partial application can
+// leave exactly one positional slot open. Prepare its frame once like a
+// unary closure. The input goes last so existing expression plans can
+// discard temporary operands without dropping any fixed arguments.
+fn Context.unary_defaults(mut frame: Context, f: Value, defaults: Vec<Arg>, mut arity: u8, at: u64)
+    -> str fails { Unsupported } {
+    let .Function { params, body, captures, origin } = f else { return "" }
+    if origin.view().recursive || defaults.len() >= params.len() ||
+       params.len() > 128 || captures.len() + params.len() > 4093 { return "" }
+    let open: u64 = 0
+    for param in params {
+        if param.sink || param.pattern is .Some(_) || param.key == "_" { return "" }
+        if param.fallback is .None { open += 1 }
+    }
+    for arg in defaults {
+        if arg.key.is_empty() {
+            if open == 0 { return "" }
+            open -= 1
+        } else if !named_parameter(params, arg.key) { return "" }
+    }
+    if open != 1 { return "" }
+    let definition = origin.get()
+    frame.path = move definition.path
+    frame.bindings = captures.clone()
+    frame.bindings.reserve(params.len())
+    let pos: u64 = 0
+    let input = ""
+    for param in params {
+        if param.fallback is .Some(fallback) {
+            let value = if lookup(defaults, param.key) is .Some(v) { v.to_owned() } else { fallback.clone() }
+            frame.bindings.push(Arg { key: param.key.clone(), val: move value })
+        } else {
+            while pos < defaults.len() && !defaults[pos].key.is_empty() { pos += 1 }
+            if pos == defaults.len() { input = param.key.clone(); continue }
+            frame.bindings.push(Arg { key: param.key.clone(), val: defaults[pos].val.clone() })
+            pos += 1
+        }
+    }
+    frame.bindings.push(Arg { key: move input, val: .None })
+    frame.check(at)?
+    arity = params.len().to_u8()
+    body.clone()
+}
+
+// A unary positional callback has the same closure on every iteration.
+// Reuse its lexical frame, updating only the input value. Escaping content
+// still captures a snapshot before the frame is reused.
+fn transform(value: Value, name: str, args: Vec<Arg>, ctx: Context, depth: u64, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let dict = value is .EmptyDict || (value is .Tuple(items) && !items.is_empty() && !items[0].key.is_empty())
+    let named = dict || (value is .Arguments(_))
+    let n = if named && (name == "map" || name == "filter") {
+        match value { .Tuple(fields) | .Arguments(fields) => fields.len(), _ => 0u64 }
+    } else { array_size(value, at)? }
+    let callback = single(args, at)?
+    check_callback(callback, at)?
+    if depth > 23 { fail Unsupported { at, reason: "callback nesting limit" } }
+    if name == "filter" && value is .Range(r) && callback is .Name(op) &&
+       (op == "calc.even" || op == "calc.odd") {
+        // On a progression, same-parity steps preserve every element
+        // or none. Opposite-parity steps retain every second element.
+        let keep = (r.first % 2 == 0) == (op == "calc.even")
+        if r.step % 2 == 0 || n <= 1 {
+            if keep { return .Range(r) }
+            return .Tuple(Vec.new())
+        }
+        let first = if keep { r.first } else { r.first + r.step }
+        let count = if keep { (n + 1) / 2 } else { n / 2 }
+        return .Range(Sequence { first, step: r.step * 2, count })
+    }
+    let inner = ctx.child(false, at)?
+    let source = ""
+    let slot: u64 = 0
+    let arity: u8 = 1
+    if callback is .Function { params, body, captures, origin } && !origin.view().recursive &&
+       params.len() == 1 && !params[0].sink && params[0].fallback is .None &&
+       params[0].pattern is .None && params[0].key != "_" {
+        source = body.clone()
+        let definition = origin.get()
+        inner.path = move definition.path
+        inner.bindings = captures.clone()
+        slot = inner.bindings.len()
+        inner.bindings.push(Arg { key: params[0].key.clone(), val: .None })
+    } else if n >= 8 {
+        if callback is .FunctionPreset { base, args: defaults } {
+            source = inner.unary_defaults(base.view(), defaults, mut arity, at)?
+        } else if callback is .Function { .. } {
+            source = inner.unary_defaults(callback, Vec.new(), mut arity, at)?
+        }
+        if !source.is_empty() { slot = inner.bindings.len() - 1 }
+    }
+    let one = Vec.with_capacity<Arg>(1)
+    one.push(Arg { key: "", val: .None })
+    let builtin: Option<BuiltinCallback> = .None
+    let plan: Option<BinaryCallback> = .None
+    let field: Option<FieldCallback> = .None
+    if n >= 8 && !source.is_empty() && inner.bindings.len() < 4094 {
+        inner.check(at)?
+        plan = binary_callback(source, mut inner)?
+        if plan is .None {
+            inner.bindings.truncate(slot+1)
+            if depth < 20 { builtin = builtin_callback(source, mut inner, slot, mut one)? }
+            if builtin is .Some(_) { source = "" }
+            else if value is .Tuple(_) {
+                inner.bindings.truncate(slot+1)
+                field = field_callback(source, mut inner, slot)?
+            }
+        }
+    }
+    let returns_closure = source.contains("=>")
+    let size = if name == "map" || name == "filter" { n } else { 0u64 }
+    let result = Vec.with_capacity<Arg>(size)
+    for i in 0..n {
+        ctx.check(at)?
+        let mapped: Value = .None
+        if field is .Some(p) && p.page && value is .Tuple(rows) && rows[i].val is .PageMatch { page, .. } {
+            // The location belongs to the final paginated body and
+            // cannot change during this callback.
+            let v = integer(page)
+            mapped = if p.conversion.is_empty() { move v }
+                     else { numeric_from(p.conversion, v, 10, at)? }
+            if p.tail is .Some(op) {
+                mapped = apply_op(mapped, op.op, inner.bindings[op.right].val, at)?
+            }
+        } else if field is .Some(p) && !p.page && value is .Tuple(rows) && rows[i].val is .Tuple(cells) &&
+           lookup(cells, p.key) is .Some(v) && !(v is .Content(_)) {
+            mapped = if p.conversion.is_empty() { v.to_owned() }
+                     else { numeric_from(p.conversion, v, 10, at)? }
+            if p.tail is .Some(op) {
+                mapped = apply_op(mapped, op.op, inner.bindings[op.right].val, at)?
+            }
+        } else if !source.is_empty() {
+            inner.bindings[slot].val = sequence_item(value, i, at)?
+            if plan is .Some(p) {
+                mapped = apply_op(inner.bindings[p.left].val, p.op, inner.bindings[p.right].val, at)?
+            } else {
+                let c = Cursor { src: source, multiline_fields: true, frame: .Stored(arity) }
+                let item = if returns_closure { c.value_expr(inner, depth + 2, true)? }
+                           else { c.binary(inner, depth + 2, 1, true)? }
+                c.trivia()?
+                if c.pos != source.len() { fail Unsupported { at, reason: "unsupported callback body" } }
+                mapped = if item is .Content(_) { inner.freeze(item, at)? } else { move item }
+            }
+        } else {
+            one[0].val = sequence_item(value, i, at)?
+            mapped = if callback is .Name(id) { builtin_value(id, one, at)? }
+                     else if builtin is .Some(call) {
+                         if call.input is .Some(p) {
+                             let next = if p.right == slot { apply_op(one[0].val, p.op, one[0].val, at)? }
+                                        else { apply_op(one[0].val, p.op, inner.bindings[p.right].val, at)? }
+                             one[0].val = move next
+                         }
+                         builtin_value(call.name, one, at)?
+                     } else { invoke(callback, mut one, ctx, depth + 1, at, false)? }
+        }
+        if name == "map" {
+            mapped.check_depth(1, at)?
+            let key = match value {
+                .Tuple(items) | .Arguments(items) if named => items[i].key.clone(),
+                _ => "",
+            }
+            result.push(Arg { key, val: move mapped })
+            continue
+        }
+        let yes = mapped.boolean(at)?
+        if name == "all" && !yes { return .Bool(false) }
+        if !yes { continue }
+        if name == "any" { return .Bool(true) }
+        if name == "position" { return integer(i) }
+        if name == "find" { return sequence_item(value, i, at)? }
+        if name == "filter" {
+            match value {
+                .Tuple(items) | .Arguments(items) if named => result.push(items[i].clone()),
+                _ => result.push(Arg { key: "", val: sequence_item(value, i, at)? }),
+            }
+        }
+    }
+    match name {
+        "all" => .Bool(true),
+        "any" => .Bool(false),
+        "find" | "position" => .None,
+        _ if value is .Arguments(_) => .Arguments(result),
+        _ if dict && result.is_empty() => .EmptyDict,
+        _ => .Tuple(result),
+    }
+}
+
+fn fold_array(v: Value, name: str, args: Vec<Arg>, ctx: Context, depth: u64, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let n = array_size(v, at)?
+    let fold = name == "fold"
+    let count: u64 = if fold { 2 } else { 1 }
+    if args.len() != count || !args[0].key.is_empty() || !args[count-1].key.is_empty() {
+        fail Unsupported { at, reason: "unexpected accumulator arguments" }
+    }
+    let f = args[count-1].val
+    check_callback(f, at)?
+    if !fold && n == 0 { return .None }
+    let first: u64 = if fold { 0 } else { 1 }
+    let initial = if fold { ctx.freeze(args[0].val, at)? } else { sequence_item(v, 0, at)? }
+    if n >= 8 && depth < 24 && f is .Function { params, captures, body, .. } &&
+       params.len() == 2 && !params[0].sink && !params[1].sink && captures.len() < 4093 &&
+       params[0].fallback is .None && params[1].fallback is .None &&
+       params[0].pattern is .None && params[1].pattern is .None &&
+       params[0].key != "_" && params[1].key != "_" {
+        let frame = ctx.child(false, at)?
+        frame.bindings = captures.clone()
+        let slot = frame.bindings.len()
+        for param in params { frame.bindings.push(Arg { key: param.key.clone(), val: .None }) }
+        frame.check(at)?
+        if binary_callback(body, mut frame)? is .Some(p) {
+            frame.bindings[slot].val = initial.clone()
+            for i in first..n {
+                ctx.check(at)?
+                frame.bindings[slot + 1].val = sequence_item(v, i, at)?
+                let next = apply_op(frame.bindings[p.left].val, p.op, frame.bindings[p.right].val, at)?
+                frame.bindings[slot].val = move next
+            }
+            return frame.bindings[slot].val.clone()
+        }
+    }
+    let args2 = Vec.with_capacity<Arg>(2)
+    args2.push(Arg { key: "", val: move initial })
+    args2.push(Arg { key: "", val: .None })
+    for i in first..n {
+        ctx.check(at)?
+        args2[1].val = sequence_item(v, i, at)?
+        let next = invoke(f, mut args2, ctx, depth + 1, at, false)?
+        next.check_depth(0, at)?
+        args2[0].val = move next
+    }
+    args2[0].val.clone()
+}
+

@@ -1,0 +1,130 @@
+namespace typrst
+
+@inline
+fn alphabetic(code: u8) -> bool {
+    if code < 127 { return letter(code) || (code > 0 && code <= 15) || (code >= 19 && code < 32) }
+    if code >= 192 { return code != 215 && code != 247 }
+    match code {
+        127 | 129 | 131 | 138 | 140 | 141 | 142 | 154 | 156 | 158 | 159 | 170 | 181 | 186 => true,
+        _ => false,
+    }
+}
+
+// US English Liang patterns. One entry per transition, addressed by the
+// current state's base plus the next letter. An entry packs its label,
+// the next base and the start of a terminated list of (offset, level)
+// pairs. At every legal boundary the highest matching level wins.
+fn hyphen_mask(glyphs: [u8]) -> u64 {
+    if glyphs.len() < 2 || glyphs.len() > 60 { return 0 }
+    let dotted: [u8; 64] = [0; 64]
+    let levels: [u8; 64] = [0; 64]
+    let n: u64 = 1
+    dotted[0] = 27
+    for i in 0..glyphs.len() {
+        let ch = glyphs[i]
+        if ch >= 16 {
+            // An accented letter counts toward both edge minima, but
+            // English's ASCII patterns cannot cross that letter.
+            dotted[n] = if ch < 32 || ch >= 127 { 0 } else { (ch | 32) - 96 }
+            n += 1
+        } else {
+            // A line can break inside the ligature. Return a mask
+            // indexed by source letters, independent of glyph count.
+            let word: [u8] = glyph_string(ch)
+            if n + word.len() + glyphs.len() - i > 63 { return 0 }
+            for j in 0..word.len() {
+                dotted[n] = (word[j] | 32) - 96
+                n += 1
+            }
+        }
+    }
+    if n < 6 { return 0 }
+    dotted[n] = 27
+    for start in 0..n {
+        let state = HYPHEN_FIRST[dotted[start].to_u64()].to_u64()
+        if state == 0 { continue }
+        for i in start + 1..=n {
+            let label = dotted[i].to_u32()
+            if label == 0 { break }
+            let edge = HYPHEN_LINK[state + label.to_u64()]
+            if (edge & 31) != label { break }
+            let off = (edge >> 19).to_u64()
+            if off != 0 {
+                while HYPHEN_LEVEL[off] != 0 {
+                    let pair = HYPHEN_LEVEL[off]
+                    let pos = start + (pair >> 4).to_u64()
+                    if (pair & 15) > levels[pos] { levels[pos] = pair & 15 }
+                    off += 1
+                }
+            }
+            state = ((edge >> 5) & 16383).to_u64()
+            if state == 0 { break }
+        }
+    }
+    let mask: u64 = 0
+    // Two letters before, three after, excluding the leading dot.
+    for i in 3..=n - 3 {
+        if levels[i] & 1 != 0 { mask |= 1u64 << (i - 1) }
+    }
+    mask
+}
+
+// The glyph buffer is append-only for the lifetime of a document.
+// Cache exact word ranges, including the absence of any legal breaks.
+// Verify all bytes on hits so collisions only affect throughput.
+@derive(Copy)
+struct Hyphenation {
+    at: u64 = 0
+    len: u64 = 0
+    mask: u64 = 0
+}
+
+@inline
+fn word_hyphens(glyphs: [u8], start: u64, end: u64, mut cache: Vec<Hyphenation>) -> u64 {
+    let len = end - start
+    if len < 4 { return hyphen_mask(glyphs[start..end]) }
+    if len > 60 { return 0 }
+    if cache.is_empty() { cache = Vec.filled(1024, Hyphenation {}) }
+    let key = std.bytes.load_u32_le(glyphs, start) ^ (std.bytes.load_u32_le(glyphs, end - 4) << 1)
+    let index = (key.wrapping_mul(2654435761u32) >> 22).to_u64()
+    let slot = cache[index]
+    let word = glyphs[start..end]
+    if slot.len == len && std.bytes.cmp(glyphs[slot.at..slot.at + len], word) == .Equal { return slot.mask }
+    let mask = hyphen_mask(word)
+    cache[index] = Hyphenation { at: start, len, mask }
+    mask
+}
+
+// The longest pattern in either generated trie spans 14 letters.
+// Windows overlap by at least that much on both sides of each break.
+// Emit up to 24 letters, plus the rest of a split ligature, before
+// advancing. Interior window edges cannot affect those positions.
+// The common short word still uses one cached machine word.
+fn hyphen_window(glyphs: [u8], start: u64, i: u64, end: u64, french: bool, modern: bool) -> u64 {
+    let left = i
+    let prefix: u64 = 0
+    while left > start && prefix < 15 {
+        left -= 1
+        let code = glyphs[left]
+        prefix += if modern { external_letters(code, true) } else { letters_in(code) }
+    }
+    let letters: [u8; 60] = [0; 60]
+    let len: u64 = 0
+    for j in left..end {
+        let code = glyphs[j]
+        if code < 16 || (modern && code < 32) {
+            let part: [u8] = if modern { modern_glyph(code) } else { glyph_string(code) }
+            if len + part.len() > 60 { break }
+            for ch in part {
+                letters[len] = ch
+                len += 1
+            }
+        } else {
+            letters[len] = code
+            len += 1
+        }
+        if len == 60 { break }
+    }
+    let mask = if french { french_mask(letters[..len], false) } else { hyphen_mask(letters[..len]) }
+    mask >> prefix
+}

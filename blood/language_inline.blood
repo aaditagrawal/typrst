@@ -1,0 +1,178 @@
+namespace typrst
+
+@inline(always)
+fn Settings.text_style_for(cfg: Settings, base: Style) -> Style {
+    let style = base
+    if cfg.text_fill is .Some(fill) { style.fill = fill }
+    style
+}
+
+// Strong applies a weight delta, emph toggles italics. These modifiers
+// survive an inner #text call, even if it explicitly sets weight or style.
+fn Settings.under_emphasis(cfg: Settings, inner: Style, args: Vec<Arg>) -> Style {
+    let style = inner
+    style.face |= cfg.emphasis & 1
+    if cfg.emphasis & 2 != 0 {
+        for arg in args {
+            if arg.key == "style" { style.face ^= 2 }
+        }
+    }
+    style
+}
+
+// Bits 0 and 1 retain the usual bold and italic modifiers. A nondefault
+// delta is resolved once from the requested Libertinus weight. Keep its
+// presence distinct so overlapping weight changes cannot silently win.
+const CUSTOM_STRONG: u8 = 4
+
+@inline(always)
+fn Settings.standard_strong(s: Settings) -> bool {
+    s.strong_delta == 300 && s.emphasis & CUSTOM_STRONG == 0
+}
+
+fn strong_delta(args: Vec<Arg>, inherited: i16, at: u64) -> i16 fails { Unsupported } {
+    if args.is_empty() { return inherited }
+    if args.len() == 1 && args[0].key == "delta" && args[0].val is .Number { n, unit } &&
+       unit.is_empty() && n.abs() <= 1000.0 {
+        return n.to_i64().to_i16()
+    }
+    fail Unsupported { at, reason: "expected a strong weight delta" }
+}
+
+fn Document.custom_strong(mut doc: Document, base: Style, open: u8, inherited: u8, at: u64)
+    -> Style fails { Unsupported } {
+    if inherited & 1 != 0 || base.face >= 4 || doc.cfg.inline_rules != 0 || doc.in_cell ||
+       doc.linking || doc.list != 0 || doc.heading != 0 || doc.page.in_margin {
+        fail Unsupported { at, reason: "unsupported strong weight scope" }
+    }
+    let entry = doc.lettering(base)
+    if entry.form != 0 || entry.scale != 1.0 || entry.choices != 0 || entry.is_script() {
+        fail Unsupported { at, reason: "strong weight with font variant" }
+    }
+    let requested: i64 = if entry.weight != 0 { entry.weight.to_i64() }
+                         else if base.face & 1 != 0 { 700 } else { 400 }
+    let weight = requested + doc.cfg.strong_delta.to_i64()
+    let style = base
+    style.face = (base.face & 2) ^ (open & 2)
+    if weight >= 650 { style.face |= 1 }
+    let extra: u16 = if weight > 500 && weight < 650 { 600 } else { 0 }
+    if extra != entry.weight {
+        style.tune = doc.with_weight(style, extra, at)?
+        if style.spaced() { doc.check_lettering(style, at)? }
+    }
+    doc.cfg.emphasis = (inherited | CUSTOM_STRONG) ^ (open & 2)
+    style
+}
+
+@inline
+fn Document.emphasized(mut doc: Document, base: Style, open: u8, first: u8, inherited: u8, at: u64) -> Style
+    fails { Unsupported } {
+    let enabled = if doc.cfg.strong_delta == 0 { open & 2 } else { open }
+    if enabled & 1 != 0 && inherited & CUSTOM_STRONG != 0 {
+        fail Unsupported { at, reason: "nested custom strong" }
+    }
+    if enabled & 1 != 0 && doc.cfg.strong_delta != 300 {
+        return doc.custom_strong(base, open, inherited, at)?
+    }
+    if base.spaced() && enabled & inherited & 1 != 0 {
+        fail Unsupported { at, reason: "nested strong weight" }
+    }
+    if open & doc.cfg.inline_rules != 0 {
+        return doc.styled_emphasis(base, open, first, inherited, at)?
+    }
+    doc.cfg.emphasis = (inherited | (enabled & 1)) ^ (enabled & 2)
+    let style = base
+    style.face = (base.face | (enabled & 1)) ^ (enabled & 2)
+    style
+}
+
+fn Document.styled_emphasis(mut doc: Document, base: Style, open: u8, first: u8, inherited: u8, at: u64)
+    -> Style fails { Unsupported } {
+    if doc.linking { fail Unsupported { at, reason: "matched emphasis inside link" } }
+    let n = doc.cfg.show_rules.to_u64()
+    if n > doc.show_rules.len() { fail Unsupported { at, reason: "missing inline rule in cell" } }
+    let style = base
+    // Reconstruct the unmodified italic bit before applying show-set
+    // properties in nesting order. Bold modifiers can only add weight.
+    style.face ^= inherited & 2
+    let effects = inherited
+    let selector = first
+    loop {
+        let body_only = false
+        for rule in doc.show_rules[..n] {
+            if rule.selector != selector { continue }
+            style = rule.apply(style, at)?
+            if rule.replacement is .Some(replace) { body_only = replace }
+        }
+        if !body_only {
+            if selector == 1 {
+                if doc.cfg.strong_delta != 0 { effects |= 1 }
+            } else { effects ^= 2 }
+        }
+        if open != 3 || selector != first { break }
+        selector ^= 3
+    }
+    if doc.cfg.collect_lines && base.size != style.size {
+        fail Unsupported { at, reason: "mixed-size justified emphasis" }
+    }
+    if doc.in_cell && style.face >= 8 {
+        fail Unsupported { at, reason: "custom emphasis font in a cell" }
+    }
+    doc.cfg.emphasis = effects
+    style.face = (style.face | (effects & 1)) ^ (effects & 2)
+    style
+}
+
+// Restrict callbacks to a text wrapper around the element or its body.
+// The placeholder is a distinct value, so a string or dictionary cannot
+// impersonate a matched element. A replacement skips the default emphasis.
+fn Cursor.inline_transform(mut c: Cursor, mut doc: Document, ctx: Context,
+                           selector: u8, level: u64, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let param = c.binding()?
+    if param == "_" { fail Unsupported { at, reason: "missing show parameter" } }
+    c.inline_trivia()?
+    c.require('=')?
+    c.require('>')?
+    c.inline_trivia()?
+    let suppress = c.suppress_space
+    let block = c.take('{')
+    if block { c.trivia()? }
+    let scope = ctx.child(ctx.checking, at)?
+    scope.bindings = ctx.local_frame(c.src[c.pos..], b"", at)?
+    scope.bindings.push(Arg { key: param.clone(), val: .MatchedBody(false) })
+    let args = Vec.new<Arg>()
+    let result: Value = .None
+    let setting = block && c.keyword("set")?
+    if setting { c.inline_trivia()? }
+    if c.keyword("text")? {
+        if lookup(scope.bindings, "text") is .Some(_) {
+            fail Unsupported { at, reason: "shadowed text transform" }
+        }
+        args = c.args(scope, 0)?
+        if setting {
+            c.end_statement()?
+            c.trivia()?
+            result = c.expr(scope, 0)?
+        } else if !ctx.checking {
+            if args.is_empty() { fail Unsupported { at, reason: "missing element in text transform" } }
+            let last = args.len() - 1
+            if args[last].key != "" { fail Unsupported { at, reason: "expected a final content argument" } }
+            result = args[last].val.clone()
+            args.truncate(last)
+        }
+    } else if !setting { result = c.expr(scope, 0)? }
+    else { fail Unsupported { at, reason: "unsupported show transform" } }
+    if block {
+        c.trivia()?
+        if c.take(';') { c.trivia()? }
+        c.require('}')?
+    }
+    c.suppress_space = suppress
+    c.end_statement()?
+    if ctx.checking { return }
+    let .MatchedBody(body_only) = result else {
+        fail Unsupported { at, reason: "show transform must preserve the element or its body" }
+    }
+    doc.register_rule(selector, level, "text", args, .Some(body_only), at)?
+}

@@ -1,0 +1,165 @@
+namespace typrst
+
+// Resolve only explicit paths and the user's PATH. Never search the input
+// directory for an executable. Also catch symlinks and hard links to us.
+fn typst_program(program: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Usage } {
+    let name = if program.is_empty() { std.sys.Env.var_non_empty("TYPRST_TYPST") ?? "typst" }
+               else { program.clone() }
+    let .Some(exe) = std.sys.which(name, .BinaryOnly) else {
+        fail Usage { message: "cannot start '${name}'. Install Typst or set TYPRST_TYPST to its executable." }
+    }
+    let this = std.sys.Process.self_path() ?? ""
+    if aliases(this, exe) {
+        fail Usage { message: "recursive Typst invocation. Set TYPRST_TYPST to the official Typst compiler." }
+    }
+    exe
+}
+
+// A wrapper may call typrst again through a different path. Pass a marker
+// down that chain, retaining the user's configuration and search paths.
+fn child_environment() -> Vec<str> needs { std.sys.Env } {
+    let env = Vec.new<str>()
+    for (key, value) in std.sys.Env.vars() {
+        if !key.starts_with("BLOOD_PROFILE_") { env.push("${key}=${value}") }
+    }
+    env.push("TYPRST_IN_REFERENCE=1")
+    env
+}
+
+// Pass an argv vector with the original source path and working directory.
+// Process.run_status connects stdin to the null device, so explicitly inherit
+// all three streams. PDF bytes must never pass through a text decoder.
+fn run_typst(exe: str, move args: Vec<str>) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    cmd.args = move args
+    cmd.env = .Some(child_environment())
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
+        own_group: false, reset_sigpipe: true,
+    })?
+    // All streams are inherited. close_exit can block in waitpid directly
+    // without the 10 ms polling interval used by IoChild.wait on POSIX.
+    let status = std.sys.IoChild.close_exit(move child)?
+    match status {
+        .Code(code) => code,
+        _ => { std.sys.Stdio.eprintln("error: Typst terminated: ${status}"); 1 },
+    }
+}
+
+fn compile_args(opts: Options, format: str, path: str, primary: bool) -> Vec<str> {
+    let args = Vec.new<str>()
+    for flag in opts.before { args.push(flag.clone()) }
+    args.push(if opts.watch { "watch" } else { "compile" })
+    args.push("--format")
+    args.push(format.clone())
+    for flag in opts.forward { args.push(flag.clone()) }
+    if primary {
+        if opts.make_deps != "" { args.push("--make-deps=${opts.deps}") }
+        else if opts.deps != "" { args.push("--deps=${opts.deps}") }
+        if opts.deps_format != "" { args.push("--deps-format=${opts.deps_format}") }
+        if opts.timings != "" { args.push("--timings=${opts.timings}") }
+        if opts.open != "" { args.push(opts.open.clone()) }
+    }
+    args.push("--")
+    args.push(opts.input.clone())
+    args.push(path.clone())
+    args
+}
+
+fn preview(exe: str, opts: Options) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if opts.svg.is_empty() || opts.svg == "/dev/null" { return 0 }
+    std.r#test.with_temp_dir("typrst-svg") { dir =>
+        let args = compile_args(opts, "svg", std.path.join(dir, "page-{0p}.svg"), false)
+        let code = run_typst(exe, move args)?
+        if code == 0 {
+            // An out-of-range page filter can legitimately select no images.
+            let entries = std.sys.Fs.list(dir)?
+            let filtered = false
+            for flag in opts.forward { if flag.starts_with("--pages=") { filtered = true } }
+            if entries.is_empty() && filtered {
+                std.sys.Stdio.eprintln("warning: no pages selected for SVG preview")
+            } else { stack_svgs(dir, opts.svg, entries)? }
+        }
+        code
+    }?
+}
+
+fn is_pdf(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat(path)?
+    if info.kind != .File || info.len < 14 { return false }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.bytes.cmp(std.sys.Fs.read_exact_at(fd, 0, 5)?, "%PDF-") != .Equal { return false }
+    let bytes = std.sys.Fs.read_exact_at(fd, info.len - 9, 9)?
+    let tail: [u8] = bytes
+    tail.find(0, tail.len(), "%%EOF") < tail.len()
+}
+
+fn export_pdf(exe: str, opts: Options) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.sys.Fs.resolve(output_parent(opts.output))?
+    // One filesystem makes publication a single rename. An unsuccessful
+    // compiler or preview cannot destroy the last good PDF.
+    std.r#test.with_temp_dir_in(base, "typrst-export") { dir =>
+        let file = std.path.join(dir, "output.pdf")
+        let args = compile_args(opts, "pdf", file, true)
+        let code = run_typst(exe, move args)?
+        if code == 0 {
+            if is_pdf(file)? { code = preview(exe, opts)? }
+            else {
+                std.sys.Stdio.eprintln("error: Typst did not produce a PDF")
+                code = 1
+            }
+        }
+        if code == 0 { std.sys.Fs.rename(file, opts.output)? }
+        code
+    }?
+}
+
+fn reference(opts: Options, start: u64) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let exe = try { typst_program(opts.typst)? } catch {
+        Usage { message, .. } => { std.sys.Stdio.eprintln("error: ${message}"); return 1 }
+    }
+    let status: u8 = 0
+    // JSON and Make dependency reports and viewers need the final output path.
+    if opts.format == "pdf" && opts.output != "-" && opts.output != "/dev/null" &&
+       (opts.deps == "" || (opts.deps_format == "zero" && opts.make_deps == "")) && opts.open == "" {
+        status = export_pdf(exe, opts)?
+    } else {
+        let args = compile_args(opts, opts.format, opts.output, true)
+        status = run_typst(exe, move args)?
+        if status == 0 { status = preview(exe, opts)? }
+    }
+    if opts.timing {
+        std.sys.Stdio.eprintln("engine=typst total_ns=${std.perf.now_ns()-start} status=${status}")
+    }
+    status
+}
+
+// Preserve the watcher's PID and signal handling on POSIX. A supervisor
+// stopping typrst must not leave the compiler watching in the background.
+fn watch_typst(opts: Options) -> u8
+    needs { std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Stdio }
+    fails { Usage, std.sys.IoError } {
+    let exe = typst_program(opts.typst)?
+    let args = compile_args(opts, opts.format, opts.output, true)
+    if std.os.target() is .Windows { return run_typst(exe, move args)? }
+    let argv = Vec.with_capacity<str>(args.len() + 1)
+    argv.push(exe.clone())
+    for arg in move args { argv.push(move arg) }
+    let env = try {
+        std.sys.Env.snapshot().unset("BLOOD_PROFILE_STATS_FD")
+            .unset("BLOOD_PROFILE_ALLOC_SITES").unset("BLOOD_PROFILE_STATS_PPID")
+            .set("TYPRST_IN_REFERENCE", "1")?
+    } catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: exe.clone() }
+    }
+    try { std.sys.exec_replace(exe, argv, env)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, exe),
+    }
+    1
+}

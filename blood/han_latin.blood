@@ -1,0 +1,184 @@
+namespace typrst
+
+// Latin pairs use rows 1–64. Kana pairs use rows 65–255 and cannot
+// cross the script boundary. Share a single table for both alphabets.
+const HAN_LATIN: u8 = 7
+const HAN_DASH: u8 = 8
+const HAN_TIMES: u8 = 9
+const HAN_UNIT: u8 = 10
+const HAN_MU_SLOT: u64 = 129
+
+@inline
+fn han_advance(face: Embedded, cp: u64) -> u64 {
+    if cp < 128 || cp == 0xb5 { return face.widths[cp].to_u64() }
+    if cp == 0x3bc { return face.widths[HAN_MU_SLOT].to_u64() }
+    if cp == HAN_BULLET { return face.widths[HAN_BULLET_SLOT].to_u64() }
+    1000
+}
+
+@inline
+fn han_latin_code(cp: u64) -> u64 {
+    if cp >= 48 && cp <= 57 { return cp - 47 }
+    if cp >= 65 && cp <= 90 { return cp - 54 }
+    if cp >= 97 && cp <= 122 { return cp - 60 }
+    if cp == 46 { return 63 }
+    if cp == 37 { return 64 }
+    0
+}
+
+fn han_metrics(info: FaceInfo, profile: HanProfile) -> ([u16; 256], Vec<i16>)
+    needs { std.sys.Fs } fails { BadFont, std.sys.IoError } {
+    let fd = std.sys.Fs.open(info.path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let file = std.sys.Fs.stat_fd(fd)?
+    if file.kind != .File { fail BadFont {} }
+    let header = han_header(fd, file.len, info)?
+    let cmap = han_table(fd, header, file.len, "cmap")?
+    let gpos = han_table(fd, header, file.len, "GPOS")?
+    if han_sum(cmap) != profile.mapping || han_sum(gpos) != profile.spacing { fail BadFont {} }
+    let sub = cmap_subtable(cmap)?
+    let part = table_region(header, "hmtx", file.len)?
+    if part.length < 8192 || be16(han_table(fd, header, file.len, "hhea")?, 34)? < 2048 { fail BadFont {} }
+    let metrics = read_font_region(fd, part.offset, 8192)?
+    let widths = [0u16; 256]
+    let ids = Vec.filled(256, 0u16)
+    for cp in 32..123u64 {
+        let code = han_latin_code(cp)
+        if code == 0 && cp != 32 && cp != 45 { continue }
+        let glyph = cmap_glyph(sub, cp)?
+        if glyph == 0 || glyph >= 128 { fail BadFont {} }
+        let width = be16(metrics, 4 * glyph)?
+        if width < 100 || width > 2000 { fail BadFont {} }
+        widths[cp] = width.to_u16()
+        ids[code] = glyph.to_u16()
+    }
+    // The micro sign and Greek mu have distinct code points and
+    // glyphs, even on faces where their outlines coincide.
+    for cp in [HAN_BULLET, 0xb5, 0x3bc] {
+        let slot = if cp == HAN_BULLET { HAN_BULLET_SLOT } else if cp == 0x3bc { HAN_MU_SLOT } else { cp }
+        let glyph = cmap_glyph(sub, cp)?
+        if glyph == 0 || glyph >= 2048 { fail BadFont {} }
+        widths[slot] = be16(metrics, 4 * glyph)?.to_u16()
+        if widths[slot] == 0 || widths[slot] > 1000 { fail BadFont {} }
+    }
+    let (kern, legacy) = pair_positions(gpos[..0], gpos, ids, 65535)?
+    if legacy { fail BadFont {} }
+    if profile.locale == HAN_JP {
+        let kana = kana_pairs(gpos, sub)?
+        for a in 1..65u64 {
+            for b in 1..65u64 { kana[256*a + b] = kern[256*a + b] }
+        }
+        return (widths, move kana)
+    }
+    (widths, move kern)
+}
+
+// Script letters, numerals and a prolonged sound mark meet the
+// quarter-em spacing rule. Punctuation and the common 〆 mark do not.
+@inline
+fn han_letter(cp: u64) -> bool {
+    (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3041 && cp <= 0x30ff && cp != 0x30fb) ||
+    cp == 0x3005 || cp == 0x3007
+}
+
+fn han_space_boundary(cp: u64, locale: u8, left: bool) -> bool {
+    let kind = han_kind(cp, locale, locale)
+    kind == HAN_LATIN || kind == 1 || (left && kind == HAN_ATTACHED)
+}
+
+fn han_widths(mut out: std.bytes.Bytes, widths: [u16; 256]) {
+    out.push_str("/W [32 [")
+    pdf_uint(mut out, widths[32].to_u64())
+    out.push_str("] 37 [")
+    pdf_uint(mut out, widths[37].to_u64())
+    out.push_str("] 45 [")
+    pdf_uint(mut out, widths[45].to_u64())
+    out.push_byte(' ')
+    pdf_uint(mut out, widths[46].to_u64())
+    for start in [48u64, 65, 97] {
+        out.push_str("] ")
+        pdf_uint(mut out, start)
+        out.push_str(" [")
+        let end = start + (if start == 48 { 10 } else { 26 })
+        for cp in start..end {
+            if cp != start { out.push_byte(' ') }
+            pdf_uint(mut out, widths[cp].to_u64())
+        }
+    }
+    out.push_str("] 181 [")
+    pdf_uint(mut out, widths[0xb5].to_u64())
+    out.push_str("] 956 [")
+    pdf_uint(mut out, widths[HAN_MU_SLOT].to_u64())
+    out.push_str("] 8226 [")
+    pdf_uint(mut out, widths[HAN_BULLET_SLOT].to_u64())
+    out.push_str("]] ")
+}
+
+// One strong, non-kana neighbor keeps a reshaped kana run from
+// extending across an already emitted space into the next word.
+fn han_strong(cp: u64) -> bool {
+    (cp >= 0x4e00 && cp <= 0x9fff) || (cp < 128 && (cp < 32 || letter(cp.to_u8())))
+}
+
+// Keep decimal points inside numeric runs and a percent sign with its
+// number. A heading prefix can also end in a period. These cases use
+// the same line break constraints as an unbroken Western word.
+@inline
+fn han_number_mark(src: [u8], i: u64, left: u64, prefix: bool) -> bool {
+    if left < 48 || left > 57 { return false }
+    if src[i] == '.' {
+        if i + 1 == src.len() { return prefix }
+        return digit(src[i + 1])
+    }
+    !prefix && (i + 1 == src.len() || src[i + 1] >= 128)
+}
+
+// Markup normally splits periods and hyphens. Keep a decimal or
+// range together and leave ellipses and dash shorthands to markup.
+fn Cursor.han_number_end(c: Cursor, heading: bool) -> u64 {
+    let i = c.pos
+    while i > 0 && i + 1 < c.src.len() && (c.src[i] == '.' || c.src[i] == '-') {
+        if !(digit(c.src[i - 1]) && digit(c.src[i + 1])) &&
+           !(c.src[i] == '-' && c.src[i - 1] >= 128 && c.src[i + 1] >= 128) { break }
+        i += 2
+        while i < c.src.len() && !special(c.src[i]) { i += 1 }
+    }
+    if heading && i > 0 && i < c.src.len() && c.src[i] == '.' && digit(c.src[i - 1]) &&
+       (i + 1 == c.src.len() || c.src[i + 1] <= 32) { i += 1 }
+    i
+}
+
+// A plain decimal at the start of a heading cannot carry a kana
+// adjustment into the next word across a space.
+fn Document.han_heading_number(doc: Document) -> bool {
+    if doc.heading == 0 || doc.lines.len() != doc.start || doc.runs.len() != doc.row.first + 1 { return false }
+    let label = doc.runs[doc.row.first]
+    if label.paired_latin {
+        for pos in label.lo..label.hi {
+            let ch = doc.glyphs.byte(pos)
+            if !digit(ch) && ch != '.' { return false }
+        }
+        return true
+    }
+    let i = label.lo
+    while i + 1 < label.hi {
+        let ch = doc.glyphs.byte(i + 1)
+        if doc.glyphs.byte(i) != 0 || (!digit(ch) && ch != '.') { return false }
+        i += 2
+    }
+    true
+}
+
+// Only accept micro prefixes before a Latin unit and keep numeric
+// ranges and products together. An ordinary hyphen between ideographs
+// may end a line. Fullwidth percent and temperature signs attach left.
+fn han_unit(cp: u64, left: u64, right: u64) -> bool {
+    let number = left >= 48 && left <= 57
+    let next = right >= 48 && right <= 57
+    match cp {
+        0xb5 | 0x3bc => number && right < 128 && letter(right.to_u8()),
+        45 => (number && next) || (han_letter(left) && han_letter(right)),
+        0xd7 => (number || han_letter(left)) && next,
+        _ => number && (right == 0 || right >= 128),
+    }
+}

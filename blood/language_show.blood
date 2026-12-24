@@ -1,0 +1,623 @@
+namespace typrst
+
+// The settings snapshot of a content block owns the visible prefix of
+// this document's show rules. A nested rule can reuse a slot only
+// after its previous owner has gone out of scope.
+@derive(Copy)
+struct ShowRule {
+    // Zero denotes headings. Inline selectors use the same bit values as
+    // the markup parser, 1 for strong and 2 for emphasis.
+    // Cell selectors use 8 for table and 16 for grid. Titles use 32,
+    // links 64, figures (including captions) 128 and equations 129.
+    selector: u8 = 0
+    cell: CellSelector = CellSelector {}
+    replacement: Option<bool> = .None
+    smallcaps: bool = false
+    wrapper: u16 = 0
+    pattern: Option<u8> = .None
+    underline: bool = false
+    paragraph: Option<Measure> = .None
+    block: ShowBlock = ShowBlock {}
+    level: u64 = 0
+    size: Option<Measure> = .None
+    fill: Option<u32> = .None
+    face: u8 = 0
+    mask: u8 = 0
+    tune: Option<u8> = .None
+    align: Option<u8> = .None
+}
+
+@derive(Copy)
+struct HeadingLayout {
+    wrapper: u16 = 0
+    pattern: u8 = 0
+    em: f64
+    align: u8
+    below: f64
+    sticky: bool
+    tail: Option<ParagraphTail> = .None
+}
+
+@derive(Copy)
+struct ShowBlock {
+    above: Option<Measure> = .None
+    below: Option<Measure> = .None
+    below_auto: bool = false
+    right: Option<Measure> = .None
+    left: Option<Measure> = .None
+    sticky: Option<bool> = .None
+    breakable: Option<bool> = .None
+}
+
+fn block_rule(args: Vec<Arg>, selector: u8, figure: bool, at: u64) -> ShowBlock fails { Unsupported } {
+    let title = selector == 32
+    let block = ShowBlock {}
+    let spacing: Option<Measure> = .None
+    for arg in args {
+        if figure && arg.key == "breakable" {
+            block.breakable = .Some(arg.val.boolean(at)?)
+            continue
+        }
+        if arg.key == "sticky" {
+            block.sticky = .Some(arg.val.boolean(at)?)
+            continue
+        }
+        if title && arg.key == "below" && arg.val is .Name(id) && id == "auto" {
+            block.below_auto = true
+            continue
+        }
+        if selector == 129 && arg.key == "inset" && arg.val is .Tuple(sides) {
+            for side in sides {
+                if side.key != "left" && side.key != "right" && side.key != "x" {
+                    fail Unsupported { at, reason: "vertical display equation inset" }
+                }
+                if !(side.val is .Measure(_)) { fail Unsupported { at, reason: "display equation inset" } }
+            }
+            block.left = side_measure(sides, "left")
+            block.right = side_measure(sides, "right")
+            continue
+        }
+        if title && arg.key == "inset" && arg.val is .Tuple(items) && items.len() == 1 &&
+           items[0].key == "right" && items[0].val is .Measure(m) {
+            block.right = .Some(m)
+            continue
+        }
+        let .Measure(m) = arg.val else { fail Unsupported { at, reason: "block spacing" } }
+        match arg.key {
+            "spacing" => { spacing = .Some(m) },
+            "above" => { block.above = .Some(m) },
+            "below" => { block.below = .Some(m) },
+            _ => fail Unsupported { at, reason: "unsupported block show rule" },
+        }
+    }
+    // Explicit sides override the shorthand regardless of argument order.
+    if block.above is .None { block.above = spacing }
+    if block.below is .None && !block.below_auto { block.below = spacing }
+    block
+}
+
+fn ShowBlock.overlay(mut block: ShowBlock, next: ShowBlock) {
+    if next.above is .Some(_) { block.above = next.above }
+    if next.below is .Some(_) || next.below_auto {
+        block.below = next.below
+        block.below_auto = next.below_auto
+    }
+    if next.right is .Some(_) { block.right = next.right }
+    if next.left is .Some(_) { block.left = next.left }
+    if next.sticky is .Some(_) { block.sticky = next.sticky }
+    if next.breakable is .Some(_) { block.breakable = next.breakable }
+}
+
+fn Document.block_gap(doc: Document, gap: Option<Measure>, fallback: f64, em: f64, at: u64)
+    -> f64 fails { Unsupported } {
+    let .Some(m) = gap else { return fallback }
+    let height = doc.paper.height - doc.paper.top - doc.paper.bottom
+    let amount = m.resolve(height, em, at)?
+    if amount < 0.0 { fail Unsupported { at, reason: "negative block spacing" } }
+    amount
+}
+
+fn Document.register_rule(mut doc: Document, selector: u8, level: u64, target: str, args: Vec<Arg>,
+                          replacement: Option<bool>, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let active = doc.cfg.show_rules.to_u64()
+    if doc.in_cell || active > doc.show_rules.len() || active >= 64 {
+        fail Unsupported { at, reason: "show rule scope" }
+    }
+    if doc.linking { fail Unsupported { at, reason: "show rule inside link" } }
+    if selector != 0 && selector < 8 && doc.page.has_margins() {
+        fail Unsupported { at, reason: "inline rules with page margins" }
+    }
+    if selector == 1 || selector == 2 {
+        for existing in doc.show_rules[..active] {
+            if existing.selector == selector && (replacement is .Some(_) || existing.replacement is .Some(_)) {
+                fail Unsupported { at, reason: "overlapping emphasis transforms" }
+            }
+        }
+    }
+    let rule = ShowRule { selector, level, replacement }
+    if selector == 64 && target == "underline" {
+        rule.underline = true
+    } else if target == "heading" && selector == 0 && args.len() == 1 && args[0].key == "numbering" {
+        rule.pattern = .Some(doc.headings.pattern(args[0].val, at)?)
+    } else if target == "smallcaps" && (selector == 0 || (selector == 128 && level >= 4)) {
+        rule.smallcaps = true
+    } else if target == "pad" && selector == 128 && level >= 4 {
+        if args.len() != 1 || args[0].key != "x" || !(args[0].val is .Measure(_)) {
+            fail Unsupported { at, reason: "expected symmetric caption padding" }
+        }
+        // Both sides of a centered caption receive this inset.
+        if args[0].val is .Measure(m) { rule.block.right = .Some(m) }
+    } else if target == "block" && (selector == 0 || selector == 32 || selector == 128 || selector == 129) {
+        rule.block = block_rule(args, selector, selector == 128 && level < 4, at)?
+        if selector == 129 && rule.block.sticky is .Some(_) {
+            fail Unsupported { at, reason: "sticky display equation" }
+        }
+    } else if target == "align" && (selector == 128 || selector == 129) {
+        let (x, y) = alignment_axes(single(args, at)?, at)?
+        if y != 3 { fail Unsupported { at, reason: "vertical block alignment" } }
+        rule.align = .Some(x)
+    } else if target == "align" && (selector == 0 || selector == 32) {
+        rule.align = .Some(alignment(single(args, at)?, at)?)
+    } else if target == "text" {
+        // Validate even if the rule never matches. Keep the size relative
+        // to each element and leave unspecified properties inherited.
+        if selector == 128 {
+            for arg in args {
+                if arg.key != "" && arg.key != "size" && arg.key != "fill" &&
+                   arg.key != "weight" && arg.key != "style" {
+                    fail Unsupported { at, reason: "figure text option" }
+                }
+            }
+        }
+        let style = doc.text_style(Style {}, args, at)?
+        rule.face = style.face
+        for arg in args {
+            if arg.key == "number-width" || arg.key == "number-type" || arg.key == "fractions" ||
+               arg.key == "alternates" || arg.key == "stylistic-set" || arg.key == "stretch" ||
+               (arg.key == "style" && arg.val is .Text(s) && s == "oblique") {
+                fail Unsupported { at, reason: "font selection in show-set" }
+            }
+            if arg.key == "tracking" || arg.key == "spacing" || arg.key == "baseline" ||
+               arg.key == "kerning" || arg.key == "ligatures" || arg.key == "slashed-zero" ||
+               arg.key == "overhang" || arg.key == "stroke" ||
+               arg.key == "top-edge" || arg.key == "bottom-edge" {
+                if selector >= 4 { fail Unsupported { at, reason: "text spacing selector" } }
+                rule.tune = .Some(style.tune)
+                continue
+            }
+            if arg.val is .Measure(m) { rule.size = .Some(m) }
+            if arg.val is .Color(fill) { rule.fill = .Some(fill.paint(at)?) }
+            if arg.key == "hyphenate" {
+                fail Unsupported { at, reason: "text spacing or hyphenation show-set rule" }
+            }
+            if arg.key == "lang" || arg.key == "region" {
+                fail Unsupported { at, reason: "localized show-set rule" }
+            }
+            if arg.key == "weight" {
+                rule.mask |= 1
+                if style.spaced() {
+                    if selector >= 4 && selector != 8 && selector != 16 {
+                        fail Unsupported { at, reason: "custom weight selector" }
+                    }
+                    rule.tune = .Some(style.tune)
+                }
+            }
+            if arg.key == "style" { rule.mask |= 2 }
+            if arg.key == "font" { rule.mask |= 252 }
+        }
+    } else { fail Unsupported { at, reason: "unsupported show-set transformation" } }
+    if selector == 4 {
+        // Text rules apply to the final text nodes, including raw labels,
+        // but not the surrounding spaces, equations or drawing primitives.
+        if rule.mask != 0 || rule.size is .Some(_) || rule.fill is .None {
+            fail Unsupported { at, reason: "text selectors require a fill" }
+        }
+        doc.cfg.text_fill = rule.fill
+        return
+    }
+    if selector == 64 && !rule.underline && (args.len() != 1 || rule.fill is .None) {
+        fail Unsupported { at, reason: "link selectors require a fill" }
+    }
+    if selector < 32 { doc.cfg.inline_rules |= selector }
+    doc.show_rules.truncate(active)
+    doc.show_rules.push(rule)
+    doc.cfg.show_rules += 1
+}
+
+fn ShowRule.apply(rule: ShowRule, base: Style, at: u64) -> Style fails { Unsupported } {
+    let style = base
+    if rule.size is .Some(m) {
+        style.size = m.resolve(0.0, style.size, at)?
+        if style.size < 0.01 || style.size > 10000.0 {
+            fail Unsupported { at, reason: "show rule size outside native range" }
+        }
+    }
+    if rule.fill is .Some(fill) { style.fill = fill }
+    if style.spaced() && rule.mask & 1 != 0 {
+        fail Unsupported { at, reason: "overlapping weight rule" }
+    }
+    if rule.tune is .Some(tune) {
+        if style.spaced() { fail Unsupported { at, reason: "overlapping text spacing rules" } }
+        style.tune = (style.tune & 192) | tune
+    }
+    style.face = (style.face & (rule.mask ^ 255)) | (rule.face & rule.mask)
+    style
+}
+
+fn Document.styled_heading(mut doc: Document, base: Style) -> Style fails { Unsupported } {
+    let n = doc.cfg.show_rules.to_u64()
+    // Table cells use an independent document for widths and layout.
+    if doc.in_cell || n > doc.show_rules.len() {
+        fail Unsupported { at: 0, reason: "heading selector in table cell" }
+    }
+    let style = base
+    let align = doc.cfg.align
+    let smallcaps = false
+    let wrapper: u16 = 0
+    let pattern = doc.cfg.heading.pattern
+    let paragraph: Option<Measure> = .None
+    let block = ShowBlock {}
+    for rule in doc.show_rules[..n] {
+        if rule.selector != 0 || (rule.level != 0 && rule.level != doc.heading) { continue }
+        style = rule.apply(style, 0)?
+        if rule.align is .Some(value) { align = value }
+        block.overlay(rule.block)
+        // A replacement emits fresh content. Of competing replacements
+        // the innermost one sees the original heading first.
+        if rule.wrapper != 0 { wrapper = rule.wrapper }
+        if rule.pattern is .Some(index) { pattern = index }
+        if rule.paragraph is .Some(m) {
+            if paragraph is .Some(_) { fail Unsupported { at: 0, reason: "multiple heading suffixes" } }
+            paragraph = .Some(m)
+        }
+        if rule.smallcaps {
+            if smallcaps { fail Unsupported { at: 0, reason: "overlapping smallcaps transforms" } }
+            smallcaps = true
+        }
+    }
+    if wrapper != 0 && (smallcaps || paragraph is .Some(_) || doc.headings.transforming) {
+        fail Unsupported { at: 0, reason: "nested heading transforms" }
+    }
+    // Apply show-set weights before choosing glyph variants. The regular
+    // Libertinus face supplies the supported small capitals.
+    if smallcaps {
+        if style.spaced() { fail Unsupported { at: 0, reason: "combined heading substitutions" } }
+        doc.headings.smallcaps = true
+        style = doc.variant_style("smallcaps", Vec.new(), .None, style, 0)?
+    }
+    // The built-in heading style expresses both vertical gaps in
+    // multiples of the final text size divided by its level's scale.
+    let em = style.size / heading_scale(doc.heading)
+    let above = em * (if doc.heading == 1 { 1.8 } else { 1.44 })
+    doc.before = doc.block_gap(block.above, above, style.size, 0)?
+    let below = doc.block_gap(block.below, 0.75 * em, style.size, 0)?
+    let sticky = if block.sticky is .Some(value) { value } else { true }
+    let tail: Option<ParagraphTail> = if paragraph is .Some(m) { .Some(doc.paragraph_tail(m, style)?) } else { .None }
+    doc.heading_layout = .Some(HeadingLayout { em, align, below, sticky, tail, wrapper, pattern })
+    style
+}
+
+// Spacing on a heading or figure's block is resolved at layout time.
+// These rules leave the surrounding paragraph's em unchanged.
+fn Document.stable_paragraph_em(doc: Document, local: bool) -> bool {
+    let count = doc.cfg.show_rules.to_u64()
+    if count > doc.show_rules.len() { return false }
+    for rule in doc.show_rules[..count] {
+        // A paragraph local to a plain text block cannot contain a
+        // heading. Its em therefore does not depend on heading styles.
+        if rule.selector == 0 && local && doc.heading == 0 { continue }
+        if rule.selector == 64 && rule.fill is .Some(_) { continue }
+        if rule.selector == 129 { continue }
+        if (rule.selector == 0 || rule.selector == 128) && rule.size is .None &&
+           rule.replacement is .None && rule.wrapper == 0 && rule.mask == 0 &&
+           rule.tune is .None && rule.align is .None && rule.paragraph is .None && !rule.smallcaps {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+fn Cursor.show_rule(mut c: Cursor, mut doc: Document, ctx: Context, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if c.peek() == '"' { c.literal_tail(mut doc, ctx, at)?; return }
+    if c.take('<') { c.show_label(mut doc, ctx, false, at)?; return }
+    if doc.list != 0 || !letter(c.peek()) {
+        fail Unsupported { at, reason: "unsupported show selector" }
+    }
+    let id = c.id()?
+    if lookup(ctx.bindings, id) is .Some(_) {
+        fail Unsupported { at, reason: "shadowed show selector" }
+    }
+    if id == "label" { c.show_label(mut doc, ctx, true, at)?; return }
+    if id == "regex" { c.regex_tail(mut doc, ctx, at)?; return }
+    if id == "math" && c.take('.') && c.keyword("equation")? {
+        let display = c.take('.')
+        if display {
+            if !c.keyword("where")? { fail Unsupported { at, reason: "equation selector" } }
+            let filter = c.args(ctx, 0)?
+            if !ctx.checking && (filter.len() != 1 || filter[0].key != "block" ||
+                                !(filter[0].val is .Bool(true))) {
+                fail Unsupported { at, reason: "expected a display equation selector" }
+            }
+        }
+        c.inline_trivia()?
+        c.require(':')?
+        c.inline_trivia()?
+        if !c.keyword("set")? { fail Unsupported { at, reason: "custom equation rendering" } }
+        c.inline_trivia()?
+        let target = c.binding()?
+        let args = c.args(ctx, 0)?
+        c.end_statement()?
+        if !ctx.checking {
+            if lookup(ctx.bindings, target) is .Some(_) {
+                fail Unsupported { at, reason: "shadowed equation settings" }
+            }
+            if target == "text" && !display {
+                if args.len() == 1 && args[0].key == "font" {
+                    // With just the pinned families, missing names produce
+                    // a warning at the show rule and keep NewCM Math. A
+                    // real text face instead changes layout and diagnostics.
+                    if bundled_fonts_only() && args[0].val is .Text(name) {
+                        if name.eq_ignore_ascii_case("New Computer Modern Math") {
+                            doc.cfg.equation.missing_font = false
+                            return
+                        }
+                        if missing_bundled_font(name) && !name.eq_ignore_ascii_case("Libertinus Serif") &&
+                           !name.eq_ignore_ascii_case("DejaVu Sans Mono") {
+                            let family = std.text.ascii_lower_str(name)
+                            doc.warnings.push("warning: unknown font family: ${family}")
+                            doc.cfg.equation.missing_font = true
+                            return
+                        }
+                    }
+                    fail Unsupported { at, reason: "equation font selection" }
+                }
+                if args.len() == 1 && args[0].key == "stylistic-set" && args[0].val.natural(99, at)? == 6 {
+                    doc.cfg.equation.chancery = true
+                    return
+                }
+                for arg in args {
+                    if arg.key == "weight" && text_weight(arg.val, at)? == 400 {
+                        doc.cfg.equation.regular = true
+                    } else if (arg.key == "" || arg.key == "size") && arg.val is .Measure(_) {
+                        doc.cfg.equation.styled = true
+                        doc.cfg.equation.sized = true
+                    } else if (arg.key == "" || arg.key == "fill") && arg.val is .Color(_) {
+                        doc.cfg.equation.styled = true
+                    } else {
+                        fail Unsupported { at, reason: "equation text option" }
+                    }
+                }
+            } else if target == "block" || (display && target == "align") {
+                doc.cfg.equation.spacing = true
+            } else {
+                fail Unsupported { at, reason: "equation style" }
+            }
+            doc.register_rule(129, 0, target, args, .None, at)?
+        }
+        return
+    }
+    // A package can export optional bibliography helpers. Check the
+    // transform's syntax without installing an unused rule. Executing
+    // it still needs bibliography-specific show support.
+    if ctx.checking && id == "bibliography" {
+        c.inline_trivia()?
+        c.require(':')?
+        c.inline_trivia()?
+        let _ = c.value_expr(ctx, 0, false)?
+        c.end_statement()?
+        return
+    }
+    if id == "ref" { c.reference_rule(mut doc, ctx, at)?; return }
+    if id == "outline" { c.outline_rule(mut doc, ctx, at)?; return }
+    if id == "raw" { c.raw_rule(mut doc, ctx, at)?; return }
+    if id == "quote" { c.quote_rule(mut doc, ctx, at)?; return }
+    if ctx.par_uses_em && id != "heading" && id != "link" && id != "title" && id != "strong" && id != "emph" {
+        fail Unsupported { at, reason: "em-based paragraph spacing with show selector" }
+    }
+    if id == "footnote" { c.note_rule(mut doc, ctx, at)?; return }
+    if id == "divider" { c.divider_rule(mut doc, ctx, at)?; return }
+    if id == "figure" { c.figure_rule(mut doc, ctx, at)?; return }
+    if id == "table" || id == "grid" {
+        c.cell_rule(mut doc, ctx, id == "grid", at)?
+        return
+    }
+    let selector: u8 = match id {
+        "heading" => 0, "strong" => 1, "emph" => 2, "text" => 4, "title" => 32, "link" => 64,
+        _ => fail Unsupported { at, reason: "unsupported show selector" },
+    }
+    let level: u64 = 0
+    if selector == 0 && c.take('.') {
+        if !c.keyword("where")? { fail Unsupported { at, reason: "unsupported heading selector" } }
+        let filters = c.args(ctx, 0)?
+        if !ctx.checking {
+            if filters.len() != 1 || filters[0].key != "level" {
+                fail Unsupported { at, reason: "expected a heading level" }
+            }
+            level = filters[0].val.natural(255, at)?
+            if level == 0 { fail Unsupported { at, reason: "expected a positive heading level" } }
+        }
+    }
+    c.inline_trivia()?
+    c.require(':')?
+    c.inline_trivia()?
+    if !c.keyword("set")? {
+        if selector == 1 || selector == 2 {
+            if ctx.par_uses_em { fail Unsupported { at, reason: "em-based paragraph spacing with inline transform" } }
+            c.inline_transform(mut doc, ctx, selector, 0, at)?
+            return
+        }
+        if selector == 64 && c.keyword("underline")? && lookup(ctx.bindings, "underline") is .None {
+            c.end_statement()?
+            if !ctx.checking { doc.register_rule(selector, level, "underline", Vec.new(), .None, at)? }
+            return
+        }
+        if selector == 0 && c.keyword("smallcaps")? && lookup(ctx.bindings, "smallcaps") is .None {
+            c.end_statement()?
+            if !ctx.checking { doc.register_rule(selector, level, "smallcaps", Vec.new(), .None, at)? }
+            return
+        }
+        if selector == 0 {
+            if c.keyword("none")? {
+                c.end_statement()?
+                if !ctx.checking {
+                    let index = doc.cfg.show_rules.to_u64()
+                    doc.register_rule(0, level, "text", Vec.new(), .None, at)?
+                    doc.show_rules[index].wrapper = OMIT_HEADING
+                }
+                return
+            }
+            c.heading_wrapper(mut doc, ctx, level, at)?
+            return
+        }
+        fail Unsupported { at, reason: "expected a show-set rule" }
+    }
+    c.inline_trivia()?
+    let target = c.binding()?
+    if target == "smallcaps" || target == "underline" || lookup(ctx.bindings, target) is .Some(_) {
+        fail Unsupported { at, reason: "unsupported set target" }
+    }
+    let args = c.args(ctx, 0)?
+    c.end_statement()?
+    if !ctx.checking {
+        if ctx.par_uses_em && selector != 64 && !(selector == 0 && target == "heading") {
+            if target != "text" { fail Unsupported { at, reason: "paragraph spacing with block rules" } }
+            for arg in args {
+                if selector == 0 && (arg.key == "size" || arg.key.is_empty()) &&
+                   arg.val is .Measure(m) && m.kind == .Length && m.em == 0.0 && m.raw == doc.cfg.text.size * 127.0 {
+                    continue
+                }
+                if !(arg.val is .Color(_)) && arg.key != "weight" && arg.key != "style" {
+                    fail Unsupported { at, reason: "paragraph spacing with heading size" }
+                }
+            }
+        }
+        doc.register_rule(selector, level, target, args, .None, at)?
+    }
+}
+
+// A selectorless show rule gets the rest of this lexical markup block
+// as its final argument. Bind it in the caller's environment and let
+// normal rendering validate it. Otherwise nested templates would lay
+// out the same content twice per level.
+fn Cursor.show_tail(mut c: Cursor, mut doc: Document, mut ctx: Context, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let args = Vec.new<Arg>()
+    let f: Value = .None
+    let caps = false
+    if c.has_arrow()? {
+        f = c.closure_expr(ctx, 0, at)?
+    } else {
+        let probe = c
+        let id = probe.binding()?
+        let field = ""
+        if probe.has_field() {
+            let member = probe
+            member.pos += 1
+            let key = member.id()?
+            if member.has_field() { probe = member; field = move key }
+        }
+        if id == "smallcaps" && field.is_empty() && lookup(ctx.bindings, id) is .None {
+            caps = true
+            if probe.take('.') {
+                if !probe.keyword("with")? { fail Unsupported { at, reason: "smallcaps method" } }
+                c.pos = probe.pos
+                args = c.args(ctx, 0)?
+            } else { c.pos = probe.pos }
+        } else if probe.take('.') && probe.keyword("with")? {
+            c.pos = probe.pos
+            args = c.args(ctx, 0)?
+            if !ctx.checking {
+                let .Some(template) = lookup(ctx.bindings, id) else {
+                    fail Unsupported { at, reason: "unknown show function" }
+                }
+                if field.is_empty() { f = template.to_owned() }
+                else if template is .Module(fields) && lookup(fields, field) is .Some(fun) {
+                    f = fun.to_owned()
+                } else { fail Unsupported { at, reason: "unknown module template" } }
+            }
+        } else { f = c.expr(ctx, 0)? }
+    }
+    c.end_statement()?
+    if ctx.checking { return }
+    if (!caps && !f.user_function()) || doc.heading != 0 || doc.list != 0 {
+        fail Unsupported { at, reason: "unsupported show transform" }
+    }
+    // A statement absorbs the first following space token, but a
+    // paragraph break belongs to the argument and must survive.
+    if c.suppress_space {
+        let start = c.pos
+        if c.take('\r') { let _ = c.take('\n') } else { c.pos += 1 }
+        c.skip()
+        if newline(c.peek()) { c.pos = start }
+    } else if c.pos < c.src.len() && !newline(c.peek()) {
+        fail Unsupported { at, reason: "inline show transform" }
+    }
+    let start = c.pos
+    c.pos = c.src.len()
+    let body = c.string_from(start)?
+    if caps {
+        if doc.has_text() || doc.in_cell { fail Unsupported { at, reason: "inline smallcaps transform" } }
+        let content = Value.Content(move body)
+        let inner = doc.variant_style("smallcaps", args, content, style, at)?
+        if inner.face != style.face { doc.prepare_face(inner, at)? }
+        ctx.emit(mut doc, move content, inner, at)?
+        return
+    }
+    // Context.check limits nesting to 40. Each active template uses one
+    // bit until its body is rendered or verified unused.
+    let bit = 1u64 << ctx.depth
+    let tail = Value.Bound {
+        body: body.clone(), bindings: ctx.capture(body, at)?, path: ctx.path.clone(), show_bit: bit, code: false, site: 0,
+    }
+    let result = invoke_function(f, mut args, ctx, 0, at, true, move tail)?
+    let previous = ctx.show_scope
+    ctx.show_scope = if ctx.whole_block() && !doc.has_text() { .Whole((ctx.depth + 1).to_u8()) } else { .Inline }
+    ctx.emit(mut doc, move result, style, at)?
+    ctx.show_scope = previous
+    if ctx.shown & bit != 0 { ctx.shown ^= bit }
+    else {
+        // Typst evaluates the tail even when its transform discarded it.
+        let _ = ctx.freeze(.Content(body), at)?
+    }
+}
+
+// Only a complete paragraph can inherit a template's local line spacing.
+// Track the exact depth of a terminal block so that siblings, list items
+// and loop iterations never accidentally take ownership of the paragraph.
+@derive(Copy)
+enum ShowScope { Off, Inline, Whole(u8) }
+
+fn Context.whole_block(ctx: Context) -> bool {
+    ctx.depth == 0 || ctx.show_scope is .Whole(n) && n.to_u64() == ctx.depth
+}
+
+@inline(always)
+fn Cursor.emit_scoped(c: Cursor, mut doc: Document, mut ctx: Context, move value: Value, style: Style, at: u64)
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    c.emit_tail(mut doc, mut ctx, move value, style, false, at)?
+}
+
+// During validation a stored template still has its closing brace.
+// Its final expression owns the same block as it will during replay.
+fn Cursor.emit_tail(c: Cursor, mut doc: Document, mut ctx: Context, move value: Value, style: Style,
+                    code: bool, at: u64) needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    if ctx.show_scope is .Off { ctx.emit(mut doc, move value, style, at)?; return }
+    let saved = ctx.show_scope
+    let block = doc.heading == 0 && doc.list == 0
+    if block && !doc.has_text() && saved is .Whole(depth) && depth.to_u64() == ctx.depth {
+        let probe = c
+        probe.trivia()?
+        if code && probe.take(';') { probe.trivia()? }
+        if probe.pos == probe.src.len() || (code && probe.peek() == '}') {
+            ctx.show_scope = .Whole(depth + 1)
+        }
+    }
+    ctx.emit(mut doc, move value, style, at)?
+    if block && doc.list != 0 {
+        fail Unsupported { at, reason: "list spanning an inline transformation" }
+    }
+    ctx.show_scope = saved
+}

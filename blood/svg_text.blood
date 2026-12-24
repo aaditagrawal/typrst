@@ -1,0 +1,203 @@
+namespace typrst
+
+// SVG text uses its own styling and user units. With only the bundled
+// families available, a missing family falls back to the document face.
+// prepare_image verifies that this is the default serif before painting.
+@derive(Copy)
+struct SvgLabel {
+    face: u8 = 0
+    ink: Option<u32>
+    size: f64 = 0.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    transform: SvgTransform = SvgTransform {}
+    underline: bool = false
+}
+
+fn svg_text_face(bytes: [u8]) -> u8 fails { BadImage } {
+    let start: u64 = 0
+    while start < bytes.len() {
+        let stop = bytes.find_byte(start, bytes.len(), ',')
+        let family = std.bytes.trim_ascii(bytes[start..stop])
+        for ch in family {
+            if !letter(ch) && !digit(ch) && ch != ' ' && ch != '-' { fail BadImage {} }
+        }
+        let name = svg_ascii(family)?
+        if name.contains("  ") { fail BadImage {} }
+        if name.eq_ignore_ascii_case("Libertinus Serif") { return 0 }
+        if name.eq_ignore_ascii_case("DejaVu Sans Mono") { return 4 }
+        if !missing_bundled_font(name) { fail BadImage {} }
+        start = stop + 1
+    }
+    0
+}
+
+fn Cursor.label_attributes(mut c: Cursor, mut label: SvgLabel, span: bool) fails { BadImage } {
+    let mask: u32 = 0
+    loop {
+        let begin = c.pos
+        c.svg_ws()
+        if c.take('>') { return }
+        if c.pos == begin { fail BadImage {} }
+        let (key, start) = c.svg_attribute()?
+        let bytes = c.src[start..c.pos]
+        let value = svg_ascii(bytes)?
+        c.pos += 1
+        let bit: u32 = match key {
+            "x" => { label.x = svg_length(bytes)?; 1 },
+            "y" => { label.y = svg_length(bytes)?; 2 },
+            "fill" if !span => { label.ink = svg_ink(bytes)?; 4 },
+            "font-family" if !span => { label.face |= svg_text_face(bytes)?; 8 },
+            "font-size" if !span => { label.size = svg_dimension(bytes, false)?; 16 },
+            "font-weight" if !span => {
+                if value == "bold" || value == "700" { label.face |= 1 }
+                else if value != "normal" && value != "400" { fail BadImage {} }
+                32
+            },
+            "font-style" if !span => {
+                if value == "italic" { label.face |= 2 }
+                else if value != "normal" { fail BadImage {} }
+                64
+            },
+            "letter-spacing" if !span && (value == "0em" || value == "0" || value == "normal") => 128,
+            "transform" if !span => { label.transform = svg_transform(bytes)?; 256 },
+            "text-decoration" if !span && value == "underline" => { label.underline = true; 512 },
+            "xml:space" if value == "preserve" || value == "default" => 1024,
+            "style" if !span && (value == "white-space: pre" || value == "white-space: pre;") => 2048,
+            _ => fail BadImage {},
+        }
+        if mask & bit != 0 { fail BadImage {} }
+        mask |= bit
+    }
+}
+
+struct SvgTextRun {
+    label: SvgLabel
+    color: u32
+    glyphs: Vec<u8>
+    positions: Vec<f32>
+}
+
+// Rotated glyphs need the page translation before rounding. Composing
+// the placement later in a PDF viewer can change how a text extractor
+// groups adjacent letters. Keep these labels in paint order above the
+// form and combine their transforms per placement.
+fn Pdf.svg_labels(mut p: Pdf, image: VectorImage, r: Rectangle, height: f32) {
+    let sx = r.width.to_f32() / image.width.to_f32()
+    let sy = r.height.to_f32() / image.height.to_f32()
+    let x = r.x.to_f32() + sx * image.x
+    let y = r.y.to_f32() + sy * image.y
+    shape_point(mut p.out, r.x, (height - r.y.to_f32() - r.height.to_f32()).to_f64(), " ")
+    shape_point(mut p.out, r.width, r.height, " re W n\n")
+    for run in image.labels {
+        let label = run.label
+        let t = label.transform
+        let w = sx * image.scale
+        let h = sy * image.scale
+        let a = (t.a.to_f32() * w).to_f64()
+        let b = (t.b.to_f32() * h).to_f64()
+        let c = (t.c.to_f32() * w).to_f64()
+        let d = (t.d.to_f32() * h).to_f64()
+        let dx = x + t.x.to_f32() * w
+        let dy = y + t.y.to_f32() * h
+        let py = label.y.to_f32().to_f64()
+        pdf_color(mut p.out, run.color)
+        for i in 0..run.glyphs.len() {
+            let px = run.positions[i].to_f64()
+            let u = dx + (px * a + py * c).to_f32()
+            let v = dy + (px * b + py * d).to_f32()
+            let m = SvgTransform { a, b: -b, c, d: -d, x: u.to_f64(), y: (height-v).to_f64() }
+            m.save(mut p.out)
+            p.out.push_str("BT /F")
+            p.out.push_u64(label.face.to_u64())
+            p.out.push_byte(' ')
+            pdf_precise(mut p.out, label.size)
+            p.out.push_str(" Tf 1 0 0 -1 0 0 Tm (")
+            escape_literal(mut p.out, run.glyphs[i..i+1])
+            p.out.push_str(") Tj ET Q\n")
+        }
+    }
+}
+
+fn Cursor.svg_label(mut c: Cursor, mut image: VectorImage, mut out: std.bytes.Bytes, paint: SvgPaint, root: bool)
+    fails { BadImage } {
+    if paint.shaded || paint.stroke is .Some(_) || paint.alpha.fill != 1.0 { fail BadImage {} }
+    let label = SvgLabel { ink: paint.fill }
+    c.label_attributes(mut label, false)?
+    let span = c.svg_take(b"<tspan")
+    if span { c.label_attributes(mut label, true)? }
+    let start = c.pos
+    let blank = true
+    while c.peek() != '<' {
+        let ch = c.peek()
+        if ch < 32 || ch > 126 || ch == '&' || ch == '>' || (blank && ch == ' ') { fail BadImage {} }
+        blank = ch == ' '
+        c.pos += 1
+    }
+    let end = c.pos
+    if blank || end - start > 256 || label.size < 1.0 || label.size > 512.0 ||
+       (label.underline && label.face >= 4) ||
+       (span && !c.svg_take(b"</tspan>")) || !c.svg_take(b"</text>") { fail BadImage {} }
+    let .Some(rgb) = label.ink else { fail BadImage {} }
+    let text = c.src[start..end]
+    let glyphs = std.bytes.Bytes.with_capacity(text.len())
+    let pairs = Vec.new<Adjustment>()
+    let style = Style { face: label.face, size: label.size }
+    let word = try { shape(mut glyphs, mut pairs, text, style, 0, 0, false, false)? }
+               catch { Unsupported { .. } => fail BadImage {} }
+    image.faces |= 1u8 << label.face
+    image.profiles |= color_profile_bit(rgb)
+    // Labels inside a group must stay inside its transform and clip.
+    // Decorations share their form's local coordinate space too.
+    let rotated = label.transform.b != 0.0 || label.transform.c != 0.0
+    let placed = (root && rotated && !label.underline) || !image.labels.is_empty()
+    let offsets = Vec.new<f32>()
+    if placed {
+        if !root || label.underline { fail BadImage {} }
+        image.layer_bytes += 150 * glyphs.len()
+        offsets.reserve(glyphs.len())
+    } else {
+        label.transform.save(mut out)
+        pdf_color(mut out, rgb)
+        out.push_str("BT /F")
+        out.push_u64(label.face.to_u64())
+        out.push_byte(' ')
+        pdf_precise(mut out, label.size)
+        out.push_str(" Tf ")
+    }
+    // SVG positions glyphs from the same origin with f32 advances.
+    // A PDF string would round the 1233/2048 em monospace advance to
+    // 602/1000 em and change the location of long or rotated labels.
+    let scale = label.size.to_f32() / (if label.face >= 4 { 2048.0f32 } else { 1000.0f32 })
+    let view = glyphs.view_of()
+    let x: f32 = 0.0
+    let pair: u64 = 0
+    for i in 0..view.len() {
+        if placed { offsets.push(label.x.to_f32() + x) }
+        else {
+            out.push_str("1 0 0 -1 ")
+            shape_point(mut out, (label.x.to_f32() + x).to_f64(), label.y, " Tm (")
+            escape_literal(mut out, view[i..i+1])
+            out.push_str(") Tj\n")
+        }
+        let units = if label.face >= 4 { 1233 } else { (metric(label.face, view[i]) & 4095).to_i32() }
+        if pair < pairs.len() && pairs[pair].at == i + 1 {
+            units += pairs[pair].by
+            pair += 1
+        }
+        x += units.to_f32() * scale
+    }
+    if placed {
+        image.labels.push(SvgTextRun { label, color: rgb, glyphs: glyphs.into_vec(), positions: move offsets })
+        return
+    }
+    out.push_str("ET\n")
+    if label.underline {
+        let index = label.face.to_u64() * 3
+        let offset = DECO_OFFSETS[index].to_f64() * label.size / 1000.0
+        let height = DECO_WEIGHTS[index].to_f64() * label.size / 1000.0
+        shape_point(mut out, label.x, label.y + offset - height * 0.5, " ")
+        shape_point(mut out, word.width, height, " re f\n")
+    }
+    out.push_str("Q\n")
+}

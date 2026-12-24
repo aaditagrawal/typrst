@@ -1,0 +1,149 @@
+namespace typrst
+
+// Use the standard library's strict decoder. The document provides
+// borrowed child iterators and exact collection sizes, so conversion
+// allocates just one Typst vector per JSON array or object.
+fn json_data(text: [u8], ctx: Context, at: u64) -> Value fails { Unsupported } {
+    let options = std.json.ParseOptions { max_depth: 40, surrogates: .Reject }
+    let data = try { std.json.Doc.parse_bytes_with(text, options)? } catch {
+        std.json.Bad { .. } => fail Unsupported { at, reason: "invalid JSON" }
+    }
+    let count: u64 = 0
+    ctx.check(at)?
+    let value = json_value(data.root(), mut count, at)?
+    ctx.check(at)?
+    value
+}
+
+// Serde's JSON decoder scales the significand by a power of ten.
+// With at most 15 digits and a scale through 10^22 both operands are
+// exactly representable in binary64. Delegate other decimal spellings
+// because a correctly rounded parser can give a different final bit.
+fn json_float(raw: [u8], at: u64) fails { Unsupported } {
+    let digits: u64 = 0
+    let scale: i64 = 0
+    let point = false
+    let exponent = false
+    let sign: i64 = 1
+    let power: i64 = 0
+    for ch in raw {
+        if ch == 'e' || ch == 'E' { exponent = true }
+        else if ch == '.' { point = true }
+        else if ch == '-' && exponent { sign = -1 }
+        else if digit(ch) {
+            if exponent {
+                power = power * 10 + (ch - '0').to_i64()
+                if power > 100 { fail Unsupported { at, reason: "large JSON exponent" } }
+            } else {
+                digits += 1
+                if point { scale -= 1 }
+            }
+        }
+    }
+    if digits > 15 || (scale + power * sign).abs() > 22 {
+        fail Unsupported { at, reason: "JSON number needs reference rounding" }
+    }
+}
+
+fn json_value(node: std.json.DocNode, mut count: u64, at: u64) -> Value fails { Unsupported } {
+    match node.kind() {
+        .Null => .None,
+        .Bool => {
+            let .Some(b) = node.as_bool() else { fail Unsupported { at, reason: "invalid JSON boolean" } }
+            .Bool(b)
+        },
+        .Str => {
+            let .Some(s) = node.as_str() else { fail Unsupported { at, reason: "invalid JSON string" } }
+            .Text(s)
+        },
+        .Number => {
+            if node.as_i64() is .Some(n) && !(n == 0 && node.raw_bytes()[0] == '-') {
+                number(n.to_f64(), "", at)?
+            } else {
+                json_float(node.raw_bytes(), at)?
+                let .Some(n) = node.as_f64() else { fail Unsupported { at, reason: "JSON number out of range" } }
+                numeric_value(n, true, at)?
+            }
+        },
+        .Array | .Object => {
+            let dict = node.is_object()
+            let len = node.len()
+            count += len
+            if count > 65536 || (dict && len > 256) {
+                fail Unsupported { at, reason: "too many JSON fields" }
+            }
+            if dict && len == 0 { return .EmptyDict }
+            let fields = Vec.with_capacity<Arg>(len)
+            if dict {
+                let iter = node.fields()
+                while iter.next(node) is .Some(item) {
+                    let key = item.key_str()
+                    if key.is_empty() || key.len() > 4096 || lookup(fields, key) is .Some(_) {
+                        fail Unsupported { at, reason: "expected distinct nonempty JSON keys" }
+                    }
+                    let val = json_value(item.value, mut count, at)?
+                    fields.push(Arg { key, val })
+                }
+            } else {
+                let iter = node.elems()
+                while iter.next(node) is .Some(item) {
+                    let val = json_value(item, mut count, at)?
+                    fields.push(Arg { key: "", val })
+                }
+            }
+            .Tuple(fields)
+        },
+    }
+}
+
+// Encode directly from the evaluator's values, retaining insertion order.
+// Inline JSON can be embedded in a raw block or consumed as bytes again.
+fn json_encode(args: Vec<Arg>, at: u64) -> Value fails { Unsupported } {
+    let v = with_option(args, "pretty", at)?
+    let pretty = if lookup(args, "pretty") is .Some(value) { value.boolean(at)? } else { true }
+    let out = std.bytes.Bytes.new()
+    write_json(mut out, v, pretty, 0, at)?
+    let text = try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => fail Unsupported { at, reason: "invalid JSON string" }
+    }
+    .Text(text)
+}
+
+fn json_indent(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte('\n')
+    for _ in 0..depth { out.push_str("  ") }
+}
+
+fn write_json(mut out: std.bytes.Bytes, v: Value, pretty: bool, depth: u64, at: u64)
+    fails { Unsupported } {
+    if depth > 40 || out.len() > 1048576 { fail Unsupported { at, reason: "JSON output limit" } }
+    match v {
+        .None => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Text(s) => std.json.push_str(mut out, s),
+        .Bytes(_) => std.json.push_str(mut out, repr_value(v, 0, at)?),
+        .Number { n, unit } if unit.is_empty() => out.push_str("${n.to_i64()}"),
+        .Float(_) => out.push_str(repr_value(v, 0, at)?),
+        .EmptyDict => out.push_str("{}"),
+        .Tuple(_) | .Range(_) => {
+            let n = if v is .Tuple(items) { items.len() } else { sequence_length(v, at)? }
+            let dict = v is .Tuple(fields) && n > 0 && !fields[0].key.is_empty()
+            out.push_byte(if dict { '{' } else { '[' })
+            for i in 0..n {
+                if i > 0 { out.push_byte(',') }
+                if pretty { json_indent(mut out, depth + 1) }
+                if v is .Tuple(items) {
+                    if dict {
+                        std.json.push_str(mut out, items[i].key)
+                        out.push_str(if pretty { ": " } else { ":" })
+                    }
+                    write_json(mut out, items[i].val, pretty, depth + 1, at)?
+                } else { write_json(mut out, sequence_item(v, i, at)?, pretty, depth + 1, at)? }
+            }
+            if pretty && n != 0 { json_indent(mut out, depth) }
+            out.push_byte(if dict { '}' } else { ']' })
+        },
+        _ => fail Unsupported { at, reason: "unsupported JSON value" },
+    }
+    if out.len() > 1048576 { fail Unsupported { at, reason: "JSON output limit" } }
+}

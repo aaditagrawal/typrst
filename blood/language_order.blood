@@ -1,0 +1,144 @@
+namespace typrst
+
+// Typst orders array keys lexicographically. Unsupported or incomparable
+// keys delegate, so sorting never invents a cross-type ordering.
+fn key_order(a: Value, b: Value, depth: u64, at: u64) -> std.Ordering fails { Unsupported } {
+    if depth > 16 { fail Unsupported { at, reason: "nested sort key" } }
+    if a.scalar_value() is .Some(x) && b.scalar_value() is .Some(y) {
+        return if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    if a is .Text(x) && b is .Text(y) { return std.bytes.cmp(x, y) }
+    if a is .Bool(x) && b is .Bool(y) {
+        return if x == y { .Equal } else if x { .Greater } else { .Less }
+    }
+    if a is .Tuple(x) && b is .Tuple(y) &&
+       (x.is_empty() || x[0].key.is_empty()) && (y.is_empty() || y[0].key.is_empty()) {
+        let n = if x.len() < y.len() { x.len() } else { y.len() }
+        for i in 0..n {
+            let order = key_order(x[i].val, y[i].val, depth + 1, at)?
+            if order != .Equal { return order }
+        }
+        return if x.len() == y.len() { .Equal } else if x.len() < y.len() { .Less } else { .Greater }
+    }
+    fail Unsupported { at, reason: "unsupported collection key comparison" }
+}
+
+// Typst calls by(left, right) in the original order of each pair.
+// Inclusive comparisons preserve ties; strict comparisons reverse them.
+// Recognize just a direct ordering of both parameters. Inline its sense
+// once, without allocating a callback frame for every pair of rows.
+@derive(Copy)
+struct SortOrder {
+    descending: bool = false
+    strict: bool = false
+}
+
+fn compare_callback(callback: Value, ctx: Context, at: u64) -> SortOrder fails { Unsupported } {
+    let .Function { params, body, origin, .. } = callback else {
+        fail Unsupported { at, reason: "expected a comparison function" }
+    }
+    if origin.view().recursive || params.len() != 2 || params[0].key == params[1].key {
+        fail Unsupported { at, reason: "unsupported comparison parameters" }
+    }
+    let frame = ctx.child(true, at)?
+    for param in params {
+        if param.sink || param.pattern is .Some(_) || param.fallback is .Some(_) || param.key == "_" {
+            fail Unsupported { at, reason: "complex comparison parameter" }
+        }
+        frame.bindings.push(Arg { key: param.key.clone(), val: .None })
+    }
+    if binary_callback(body, mut frame)? is .Some(p) && p.left < 2 && p.right < 2 && p.left != p.right &&
+       (p.op == "<" || p.op == "<=" || p.op == ">" || p.op == ">=") {
+        return SortOrder { descending: (p.op == ">" || p.op == ">=") != (p.left == 1), strict: p.op.len() == 1 }
+    }
+    fail Unsupported { at, reason: "custom comparator" }
+}
+
+// Stable bottom-up merge sort of indices. Values, including row dictionaries,
+// are copied only once into the result. Equal keys always favor the earlier row.
+fn sorted_indices(keys: Vec<Arg>, spec: SortOrder, at: u64) -> Vec<u64> fails { Unsupported } {
+    let n = keys.len()
+    let order = Vec.with_capacity<u64>(n)
+    let scratch = Vec.with_capacity<u64>(n)
+    let out_of_order: std.Ordering = if spec.descending { .Less } else { .Greater }
+    if spec.strict { for i in 0..n { order.push(n - 1 - i) } }
+    else { for i in 0..n { order.push(i) } }
+    let width: u64 = 1
+    while width < n {
+        let start: u64 = 0
+        while start < n {
+            let mid = if start + width < n { start + width } else { n }
+            let end = if mid + width < n { mid + width } else { n }
+            let a = start
+            let b = mid
+            while a < mid || b < end {
+                if b == end || (a != mid && key_order(keys[order[a]].val, keys[order[b]].val, 0, at)? != out_of_order) {
+                    scratch.push(order[a])
+                    a += 1
+                } else {
+                    scratch.push(order[b])
+                    b += 1
+                }
+            }
+            start = end
+        }
+        let old = std.mem.replace(mut order, move scratch)
+        scratch = move old
+        scratch.truncate(0)
+        width *= 2
+    }
+    order
+}
+
+fn order_rows(v: Value, keys: Vec<Arg>, distinct: bool, spec: SortOrder, ctx: Context, at: u64) -> Value fails { Unsupported } {
+    let order = sorted_indices(keys, spec, at)?
+    let out = Vec.with_capacity<Arg>(order.len())
+    if distinct {
+        // Keep only the first row per key, in original input order.
+        let seen = Vec.with_capacity<bool>(order.len())
+        for _ in 0..order.len() { seen.push(false) }
+        for i in 0..order.len() {
+            if i == 0 || key_order(keys[order[i-1]].val, keys[order[i]].val, 0, at)? != .Equal {
+                seen[order[i]] = true
+            }
+        }
+        for i in 0..order.len() {
+            if !seen[i] { continue }
+            ctx.check(at)?
+            out.push(Arg { key: "", val: sequence_item(v, i, at)? })
+        }
+    } else {
+        for i in order {
+            ctx.check(at)?
+            out.push(Arg { key: "", val: sequence_item(v, i, at)? })
+        }
+    }
+    .Tuple(out)
+}
+
+fn ordered_array(v: Value, distinct: bool, args: Vec<Arg>, ctx: Context, depth: u64, at: u64) -> Value
+    needs { std.sys.Fs, std.sys.Env } fails { Unsupported } {
+    let spec = SortOrder {}
+    let key = args.len()
+    for i in 0..args.len() {
+        if args[i].key == "key" { key = i }
+        else if !distinct && args[i].key == "by" { spec = compare_callback(args[i].val, ctx, at)? }
+        else { fail Unsupported { at, reason: "unsupported sort option" } }
+    }
+    if key == args.len() {
+        if v is .Range(r) {
+            if distinct || (r.step < 0) == spec.descending || r.count < 2 { return .Range(r) }
+            let first = r.first + (r.count - 1).to_i64() * r.step
+            return .Range(Sequence { first, step: -r.step, count: r.count })
+        }
+        let .Tuple(fields) = v else { fail Unsupported { at, reason: "expected array" } }
+        return order_rows(v, fields, distinct, spec, ctx, at)?
+    }
+    check_callback(args[key].val, at)?
+    if !distinct && array_size(v, at)? < 2 { return v.clone() }
+    let params = Vec.with_capacity<Arg>(1)
+    params.push(Arg { key: "", val: args[key].val.clone() })
+    let keys = transform(v, "map", params, ctx, depth, at)?
+    let .Tuple(fields) = keys else { fail Unsupported { at, reason: "missing sort keys" } }
+    order_rows(v, fields, distinct, spec, ctx, at)?
+}
