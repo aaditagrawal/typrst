@@ -1,0 +1,338 @@
+namespace ty
+
+// Layout of content into pages (typst-layout/src/pages/{mod,collect,run,finalize}.rs).
+
+// ------------------------------------------------------------------ collect
+
+// A part of the children: children[lo .. hi].
+@derive(Copy) enum PageItem {
+    Run { lo: u64, hi: u64, initial: Chain, loc: Locator },
+    // Tags in between pages, put at the start of the next one.
+    Tags { lo: u64, hi: u64 },
+    // Add a page if the number of pages so far is even or odd.
+    Parity { even: bool, initial: Chain, loc: Locator },
+}
+
+fn World.is_boundary(mut w: World, p: Pair) -> bool { w.is(p.c, E_PAGEBREAK) && w.bool_field(p.c, PAGEBREAK_BOUNDARY, p.st) }
+
+// Slices up the children into logical parts, processing styles and handling things like tags and weak pagebreaks.
+fn pages_collect(mut w: World, mut children: Vec<Pair>, mut l: SplitLocator, initial_styles: Chain) -> Vec<PageItem> {
+    let initial = initial_styles
+    let items: Vec<PageItem> = []
+    // When this is true, an empty page should be added at the end.
+    let staged_empty_page = true
+    let at: u64 = 0
+    let len = children.len()
+    // All children from here on are boundary pagebreaks.
+    let tail = len
+    while tail > 0 && w.is_boundary(children[tail - 1]) { tail -= 1 }
+    while at < len {
+        let p = children[at]
+        let span = w.span_of(p.c)
+        if w.is(p.c, E_PAGEBREAK) {
+            // Add a blank page if we encounter a strong pagebreak and there was a staged empty page.
+            let strong = !w.bool_field(p.c, PAGEBREAK_WEAK, p.st)
+            if strong && staged_empty_page { items.push(.Run { lo: at, hi: at, initial, loc: l.next(span.v) }) }
+
+            // Add an instruction to adjust the page parity if requested.
+            let to = w.field(p.c, PAGEBREAK_TO, p.st)
+            if !to.is_none() { items.push(.Parity { even: w.kw(to) == K_EVEN, initial: p.st, loc: l.next(span.v) }) }
+
+            // The initial styles for the next page are ours unless this is a "boundary" pagebreak, whose styles
+            // correspond to the styles _before_ the page set rule.
+            if !w.bool_field(p.c, PAGEBREAK_BOUNDARY, p.st) { initial = p.st }
+
+            // Stage an empty page after a strong pagebreak.
+            staged_empty_page = staged_empty_page || strong
+            at += 1
+            continue
+        }
+        // Find the end of the consecutive non-pagebreak run.
+        let end = at
+        while end < len && !w.is(children[end].c, E_PAGEBREAK) { end += 1 }
+
+        // Migrate start tags without accompanying end tags from before a pagebreak to after it.
+        end = pages_migrate_tags(w, mut children, at, end)
+        if end == at { continue }
+        let lo = at
+        at = end
+
+        // If all that is left now are tags, then we don't want to add a page just for them. We remember them and
+        // later insert them at the _very start_ of the next page, even before the header.
+        //
+        // We don't do this if all that's left is end boundary pagebreaks and if an empty page is still staged,
+        // since then we can just conceptually replace that final page with us.
+        let only_tags = true
+        for i in lo..end { if !w.is(children[i].c, E_TAG) { only_tags = false; break } }
+        if only_tags && !(staged_empty_page && at >= tail) {
+            items.push(.Tags { lo, hi: end })
+            continue
+        }
+
+        // Record a page run and then disregard a staged empty page because we have real content now.
+        items.push(.Run { lo, hi: end, initial, loc: l.next(span.v) })
+        staged_empty_page = false
+    }
+    if staged_empty_page { items.push(.Run { lo: len, hi: len, initial, loc: l.next(0) }) }
+    items
+}
+
+// Migrates trailing start tags without accompanying end tags from before a pagebreak to after it. Returns the new
+// position right before the pagebreaks. This is important because a tag can start on one page and end on another.
+fn pages_migrate_tags(w: World, mut children: Vec<Pair>, first: u64, mid: u64) -> u64 {
+    // The range from before the first trailing tag to after the last following pagebreak.
+    let start = mid
+    while start > first && w.is(children[start - 1].c, E_TAG) { start -= 1 }
+    let end = mid
+    while end < children.len() && w.is(children[end].c, E_PAGEBREAK) { end += 1 }
+    if start == mid { return mid }
+
+    // The tags which we won't migrate (because they are terminated).
+    let excluded: Set<u64> = Set.new<u64>()
+    for i in start..mid { let t = w.tag_of(children[i].c); if !t.start { excluded.insert(t.loc.v) } }
+
+    // Partition stably: excluded tags, pagebreaks, migrated tags.
+    let kept: Vec<Pair> = []
+    let moved: Vec<Pair> = []
+    for i in start..mid { let p = children[i]; if excluded.contains(w.tag_of(p.c).loc.v) { kept.push(p) } else { moved.push(p) } }
+    if moved.is_empty() { return mid }
+    let k = start
+    for p in kept { children[k] = p; k += 1 }
+    let out = k
+    let breaks: Vec<Pair> = []
+    for i in mid..end { breaks.push(children[i]) }
+    for p in breaks { children[k] = p; k += 1 }
+    for p in moved { children[k] = p; k += 1 }
+    out
+}
+
+// ------------------------------------------------------------------ run
+
+// A mostly finished layout for one page. Needs only knowledge of its exact page number to be finalized.
+@derive(Copy) pub struct LayoutedPage {
+    inner: FrameId, margin: Sides, margin_two_sided: bool, bleed: Sides, bleed_two_sided: bool, bind_left: bool,
+    header: Option<FrameId>, footer: Option<FrameId>, background: Option<FrameId>, foreground: Option<FrameId>,
+    fill: Value, numbering: Value, supplement: Content,
+}
+
+// PageElem::local_name_in
+pub fn World.page_name(mut w: World, st: Chain) -> str {
+    let lang = if w.prop(st, TEXT_LANG) is .Str(s) { w.owned(s) } else { "en" }
+    let country = if w.prop(st, TEXT_REGION) is .Str(s) { w.owned(s) } else { "" }
+    if symbols.localized(lang, country, "page") is .Some(t) { t } else { "page" }
+}
+// styles.resolve(TextElem::dir) == Dir::LTR
+fn World.pages_ltr(mut w: World, st: Chain) -> bool {
+    if w.prop(st, TEXT_DIR) is .Dir(d) { return d == .Ltr }
+    let lang = if w.prop(st, TEXT_LANG) is .Str(s) { w.owned(s) } else { "en" }
+    !contains_str(["ar", "dv", "fa", "he", "ks", "pa", "ps", "sd", "ug", "ur", "yi"], lang)
+}
+fn margin_side(v: Value, fs: f64, whole: f64, default: f64) -> f64 { if v is .Relative(r) { r.resolve(fs, whole) } else { default } }
+// Sides of a margin, resolved and relative to the page size.
+fn World.margin_sides(mut w: World, q: Quad, default: f64, st: Chain, size: Point) -> Sides {
+    let fs = w.font_size(st)
+    Sides { left: margin_side(q.a, fs, size.x, default), top: margin_side(q.b, fs, size.y, default), right: margin_side(q.c, fs, size.x, default), bottom: margin_side(q.d, fs, size.y, default) }
+}
+fn World.layout_marginal(mut w: World, content: Value, area: Point, align: Alignment, mut l: SplitLocator, st: Chain) -> Option<FrameId> needs { Io } fails { Err } {
+    let .Content(c) = content else { return .None }
+    let aligned = w.aligned(c, align)
+    .Some(layout_frame(mut w, aligned, l.next(w.span_of(c).v), st, Region { size: area, expand: Expand { x: true, y: true } })?)
+}
+
+// Layouts a page run with uniform properties. Memoized; the frames are only pushed into those of the pages.
+fn layout_page_run(mut w: World, children: [Pair], loc: Locator, initial: Chain) -> Vec<LayoutedPage> needs { Io } fails { Err } {
+    let key = flow_hash_locator(mix(29, w.flow_chain_hash(initial)), loc)
+    for p in children { key = mix(mix(key, w.content_key(p.c)), w.flow_chain_hash(p.st)) }
+    for k in [w.iter_key(key), first_key(key)] {
+        if w.x.pages.memo.lookup(k) is .Some(m) && w.memo_valid(m.dep) {
+            w.memo_use(m.dep)
+            return w.x.pages.runs.view_of()[m.lo.to_u64()..(m.lo + m.n).to_u64()].to_vec()
+        }
+        if !w.x.keep.on { break }
+    }
+    let mark = w.memo_begin()
+    let out = page_run_uncached(mut w, children, loc, initial)?
+    let lo = w.x.pages.runs.len().to_u32()
+    for p in out { w.x.pages.runs.push(p) }
+    w.x.pages.memo.insert(w.iter_key(key), PageMemo { dep: w.memo_end(mark), lo, n: out.len().to_u32() })
+    out
+}
+fn page_run_uncached(mut w: World, children: [Pair], loc: Locator, initial: Chain) -> Vec<LayoutedPage> needs { Io } fails { Err } {
+    let l = loc.split()
+    // Determine the page-wide styles.
+    let root = w.styles_root(children, initial)
+    let st = w.chain(Chain { }, root)
+
+    // When one of the lengths is infinite the page fits its content along that axis.
+    let wv = w.prop(st, PAGE_WIDTH)
+    let hv = w.prop(st, PAGE_HEIGHT)
+    let width = if wv is .Auto { INF } else { w.res_len(wv, st) }
+    let height = if hv is .Auto { INF } else { w.res_len(hv, st) }
+    let size = if w.bool_prop(st, PAGE_FLIPPED) { Point { x: height, y: width } } else { Point { x: width, y: height } }
+    let least = fmin(width, height)
+    if !is_finite(least) { least = A4_WIDTH }
+
+    // Determine the margins.
+    let mv = w.prop(st, PAGE_MARGIN)
+    let (mq, mtwo) = w.margin_parts(mv)
+    let margin = w.margin_sides(mq, abs_mul(least, 2.5 / 21.0), st, size)
+    let bv = w.prop(st, PAGE_BLEED)
+    let (bq, btwo) = w.margin_parts(bv)
+    let bleed = w.margin_sides(bq, 0.0, st, size)
+
+    let fill = w.prop(st, PAGE_FILL)
+    let foreground = w.prop(st, PAGE_FOREGROUND)
+    let background = w.prop(st, PAGE_BACKGROUND)
+    let av = w.prop(st, PAGE_HEADER_ASCENT)
+    let header_ascent = w.res_rel(av, st, margin.top)
+    let dv = w.prop(st, PAGE_FOOTER_DESCENT)
+    let footer_descent = w.res_rel(dv, st, margin.bottom)
+    let numbering = w.prop(st, PAGE_NUMBERING)
+    let supplement: Content = match w.prop(st, PAGE_SUPPLEMENT) {
+        .Auto => { let name = w.page_name(st); w.text(name) },
+        .Content(c) => c,
+        _ => EMPTY,
+    }
+    let number_align = if w.prop(st, PAGE_NUMBER_ALIGN) is .Alignment(a) { a } else { Alignment { x: .Center, y: .Bottom, has_x: true, has_y: true } }
+    let bind_left = match w.prop(st, PAGE_BINDING) { .Alignment(a) => a.x == .Left, _ => w.pages_ltr(st) }
+
+    // Construct the numbering (for header or footer).
+    let marginal: Value = .None
+    if !numbering.is_none() {
+        let both = match numbering { .Str(s) => numbering_pieces(w.s(s)) >= 2, _ => true }
+        let counter = w.page_counter()
+        let c = w.elem(E_COUNTER_DISPLAY, NO_SPAN, [fv(COUNTER_DISPLAY_COUNTER, .Counter(counter)), fv(COUNTER_DISPLAY_NUMBERING, numbering), fv(COUNTER_DISPLAY_BOTH, .Bool(both))])
+        // The Y alignment selects header or footer and is then ignored for aligning the actual number.
+        if number_align.has_x { c = w.aligned(c, Alignment { x: number_align.x, has_x: true }) }
+        marginal = .Content(c)
+    }
+    let on_top = number_align.has_y && number_align.y == .Top
+    let header = w.prop(st, PAGE_HEADER)
+    if header is .Auto { header = if on_top { marginal } else { .None } }
+    let footer = w.prop(st, PAGE_FOOTER)
+    if footer is .Auto { footer = if on_top { .None } else { marginal } }
+
+    // Layout the children.
+    let area = size.sub(margin.sum())
+    let regions = Regions.repeat(area, Expand { x: is_finite(area.x), y: is_finite(area.y) })
+    let columns = if w.prop(st, PAGE_COLUMNS) is .Int(n) { n.to_u32() } else { 1 }
+    let g = to_rel(w.prop(st, COLUMNS_GUTTER))
+    let gutter = Rel { rel: g.rel, abs: g.abs + (if g.em == 0.0 { 0.0 } else { g.em * w.font_size(st) }) }
+    let fragment = layout_flow(mut w, children, mut l, st, regions, columns, gutter, .Root)?
+
+    // Layout marginals.
+    if header is .Content(c) { header = .Content(w.artifact(c, K_HEADER)) }
+    if footer is .Content(c) { footer = .Content(w.artifact(c, K_FOOTER)) }
+    if background is .Content(c) { background = .Content(w.artifact(c, K_BACKGROUND)) }
+    let mid = Alignment { x: .Center, y: .Horizon, has_x: true, has_y: true }
+    let layouted = Vec.with_capacity<LayoutedPage>(fragment.len())
+    for inner in fragment {
+        let s = w.fsize(inner)
+        let header_size = Point { x: s.x, y: abs_sub(margin.top, header_ascent) }
+        let footer_size = Point { x: s.x, y: abs_sub(margin.bottom, footer_descent) }
+        let full = s.add(margin.sum()).add(bleed.sum())
+        let hf = w.layout_marginal(header, header_size, Alignment { y: .Bottom, has_y: true }, mut l, st)?
+        let ff = w.layout_marginal(footer, footer_size, Alignment { y: .Top, has_y: true }, mut l, st)?
+        let bf = w.layout_marginal(background, full, mid, mut l, st)?
+        let gf = w.layout_marginal(foreground, full, mid, mut l, st)?
+        layouted.push(LayoutedPage {
+            inner, margin, margin_two_sided: mtwo.is_true(), bleed, bleed_two_sided: btwo.is_true(), bind_left,
+            header: hf, footer: ff, background: bf, foreground: gf, fill, numbering, supplement,
+        })
+    }
+    layouted
+}
+
+// ------------------------------------------------------------------ finalize
+
+// Piece together the inner page frame and the marginals. We can only do this at the very end because inside/outside
+// margins require knowledge of the physical page number, which is unknown during layout.
+fn pages_finalize(mut w: World, mut counter: ManualPageCounter, mut tags: Vec<Tag>, p: LayoutedPage) -> Page needs { Io } fails { Err } {
+    // If two sided, left becomes inside and right becomes outside. Thus, for left-bound pages, we want to swap on
+    // even pages and for right-bound pages, we want to swap on odd pages.
+    let even = counter.physical % 2 == 0
+    let swap = even == p.bind_left
+    let margin = p.margin
+    let bleed = p.bleed
+    if p.margin_two_sided && swap { margin.left = p.margin.right; margin.right = p.margin.left }
+    if p.bleed_two_sided && swap { bleed.left = p.bleed.right; bleed.right = p.bleed.left }
+
+    // Create a frame for the full page.
+    let s = w.fsize(p.inner)
+    let size = s.add(margin.sum())
+    let frame = w.hard(size)
+    for t in tags { w.fpush(frame, Point { }, .Tag(t)) }
+    tags.clear()
+    let bleed_origin = Point { x: -bleed.left, y: -bleed.top }
+
+    // Add the "before" marginals. The order in which we push things here is important as it affects the relative
+    // ordering of introspectable elements and thus how counters resolve.
+    if p.background is .Some(f) { w.push_frame(frame, bleed_origin, f) }
+    if p.header is .Some(f) { w.push_frame(frame, Point { x: margin.left, y: 0.0 }, f) }
+
+    // Add the inner contents.
+    w.push_frame(frame, Point { x: margin.left, y: margin.top }, p.inner)
+
+    // Add the "after" marginals.
+    if p.footer is .Some(f) { let y = abs_sub(size.y, w.fsize(f).y); w.push_frame(frame, Point { x: margin.left, y }, f) }
+    if p.foreground is .Some(f) { w.push_frame(frame, bleed_origin, f) }
+
+    // Apply counter updates from within the page to the manual page counter.
+    counter.visit(mut w, frame)?
+
+    // Get this page's number and then bump the counter for the next page.
+    let number = counter.logical
+    counter.step()
+    Page { frame, bleed, fill: p.fill, numbering: p.numbering, supplement: p.supplement, number }
+}
+
+// ------------------------------------------------------------------ document
+
+fn layout_pages(mut w: World, mut children: Vec<Pair>, mut l: SplitLocator, st: Chain) -> Vec<Page> needs { Io } fails { Err } {
+    let items = pages_collect(mut w, mut children, mut l, st)
+    // Layout the page runs.
+    let runs: Vec<Vec<LayoutedPage>> = []
+    for it in items { if it is .Run { lo, hi, initial, loc } { runs.push(layout_page_run(mut w, children.view_of()[lo..hi], loc, initial)?) } }
+
+    let pages: Vec<Page> = []
+    let tags: Vec<Tag> = []
+    let counter = ManualPageCounter { }
+    let next: u64 = 0
+    // Collect and finalize the runs, handling things like page parity and tags between pages.
+    for it in items {
+        match it {
+            .Run { .. } => {
+                for p in runs[next] { pages.push(pages_finalize(mut w, mut counter, mut tags, p)?) }
+                next += 1
+            },
+            .Parity { even, initial, loc } => {
+                if (pages.len() % 2 == 0) != even { continue }
+                let blank = layout_page_run(mut w, [], loc, initial)?
+                pages.push(pages_finalize(mut w, mut counter, mut tags, blank[0])?)
+            },
+            .Tags { lo, hi } => for i in lo..hi { if w.is(children[i].c, E_TAG) { tags.push(w.tag_of(children[i].c)) } },
+        }
+    }
+    // Add the remaining tags to the very end of the last page.
+    if !tags.is_empty() && !pages.is_empty() {
+        let f = pages[pages.len() - 1].frame
+        let y = w.fsize(f).y
+        for t in tags { w.fpush(f, Point { x: 0.0, y }, .Tag(t)) }
+    }
+    pages
+}
+
+// layout_document: lays out content into w.doc. `loc` is Locator.root() except in a bundle.
+pub fn layout_document(mut w: World, content: Content, loc: Locator, outer: Chain) needs { Io } fails { Err } {
+    let l = loc.split()
+    // Mark the external styles as "outside" so that they are valid at the page level.
+    let all = w.chain_styles(outer)
+    let styles = w.styles_outside(all)
+    let st = w.chain(Chain { }, styles)
+    w.doc = Document.new()
+    w.populate_info(styles)
+    w.populate_locale(styles)
+    let children = w.realize(.Document, mut l, content, st)?.pairs
+    let pages = layout_pages(mut w, mut children, mut l, st)?
+    w.doc.pages = move pages
+}

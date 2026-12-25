@@ -1,0 +1,334 @@
+namespace hayro
+
+// hayro/src/renderer.rs: drawing onto a pixmap. The rasterizer is in strips.blood.
+
+// The bounds are x0, y0, x1, y1. An empty `a` is a rectangle that covers its pixels completely.
+struct Cover { x0: u32, y0: u32, x1: u32, y1: u32, a: Vec<u8> }
+struct Sheet { x0: u32, y0: u32, x1: u32, y1: u32, data: Vec<u8>, opacity: f32 = 1.0, mask: i32 = -1, blend: u8 = 0 }
+struct Target {
+    on: bool = false, w: u32 = 0, h: u32 = 0
+    sheets: Vec<Sheet>, clips: Vec<Cover>, masks: Vec<Vec<u8>>, mask_of: Map<str, i32>
+    in_pattern: bool = false, in_type3: bool = false
+}
+// quality: 0 nearest, 1 bilinear, 2 bicubic. `to`: from the pixels of the target to those of the image.
+struct Texture { data: Vec<u8>, w: u32, h: u32, quality: u8, repeat: bool, to: Affine }
+enum Ink { Solid([u8; 4]), Image(Texture) }
+
+fn Target.new() -> Target { Target { sheets: [], clips: [], masks: [], mask_of: Map.new() } }
+fn Target.sized(w: u32, h: u32) -> Target {
+    let t = Target { on: true, w, h, sheets: [], clips: [], masks: [], mask_of: Map.new() }
+    t.sheets.push(Sheet { x0: 0, y0: 0, x1: w, y1: h, data: Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4) })
+    t
+}
+fn Target.bounds(t: Target) -> [u32; 4] {
+    if t.clips.is_empty() { return [0, 0, t.w, t.h] }
+    let c = t.clips[t.clips.len() - 1]
+    [c.x0, c.y0, c.x1, c.y1]
+}
+
+/// Draws a page with `w` x `h` pixels: premultiplied RGBA.
+pub fn page_to_pixels(move f: PdfFile, move standard: Vec<Vec<u8>>, page: u32, w: u32, h: u32, x_scale: f32, y_scale: f32) -> Vec<u8> {
+    let p = f.pages[page.to_u64()]
+    let size = p.size()
+    let root = Affine { a: x_scale.to_f64(), d: y_scale.to_f64() }.mul(Affine { d: -1.0, f: size.y }.mul(Affine.new(p.matrix())))
+    let c = p.crop.intersect(p.media)
+    let crop = root.path(rect_path(raster.kurbo.Rect { x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 }))
+    let data = f.page_content(page)
+    let r = Run.new(move f, move standard, page, root)
+    r.c.boxes = [raster.kurbo.Rect { x0: 0.0, y0: 0.0, x1: w.to_f64(), y1: h.to_f64() }]
+    r.t = Target.sized(w, h)
+    r.push_clip(crop, false)
+    r.open_group(1.0, -1, 0)
+    r.interpret(move data)
+    r.close_group()
+    r.pop_clip()
+    std.mem.take(mut r.t.sheets[0].data)
+}
+
+fn Run.target_clip(mut r: Run, p: raster.kurbo.BezPath, even: bool) {
+    let c = cover_path(p, Affine {}, even, r.t.bounds())
+    if r.t.clips.len() > 0 { c.meet(r.t.clips[r.t.clips.len() - 1]) }
+    r.t.clips.push(move c)
+}
+fn Run.target_pop_clip(mut r: Run) { let _ = r.t.clips.try_pop() }
+fn Run.target_group(mut r: Run, opacity: f32, mask: i32, blend: u8) {
+    let m = r.target_mask(mask)
+    r.t.layer(opacity, m, blend)
+}
+fn Target.layer(mut t: Target, opacity: f32, mask: i32, blend: u8) {
+    let b = t.bounds()
+    t.sheets.push(Sheet { x0: b[0], y0: b[1], x1: b[2], y1: b[3], data: Vec.zeroed_u8((b[2] - b[0]).to_u64() * (b[3] - b[1]).to_u64() * 4), opacity, mask, blend })
+}
+fn Run.target_pop_group(mut r: Run) {
+    if r.t.sheets.len() < 2 { return }
+    let .Some(s) = r.t.sheets.try_pop() else { return }
+    let w = r.t.w.to_u64()
+    let last = r.t.sheets.len() - 1
+    let opacity = (s.opacity * 255.0 + 0.5).to_u32()
+    for y in s.y0..s.y1 {
+        for x in s.x0..s.x1 {
+            let i = ((y - s.y0).to_u64() * (s.x1 - s.x0).to_u64() + (x - s.x0).to_u64()) * 4
+            if s.data[i + 3] == 0 { continue }
+            let c: [u32; 4] = [s.data[i].to_u32(), s.data[i + 1].to_u32(), s.data[i + 2].to_u32(), s.data[i + 3].to_u32()]
+            if s.opacity != 1.0 { for k in 0..4 { c[k] = div255(c[k] * opacity) } }
+            if s.mask >= 0 { let m = r.t.masks[s.mask.to_u64()][y.to_u64() * w + x.to_u64()].to_u32(); for k in 0..4 { c[k] = div255(c[k] * m) } }
+            r.t.sheets[last].put(x, y, c, 255, 255, s.blend)
+        }
+    }
+}
+// The plane of a soft mask, or -1.
+priv fn Run.target_mask(mut r: Run, i: i32) -> i32 {
+    if i < 0 { return -1 }
+    let k = i.to_u64()
+    let key = "${r.masks[k].id},"
+    affine_key(r.masks[k].root, mut key)
+    if r.t.mask_of.lookup(key) is .Some(m) { return m }
+    let (w, h) = (r.t.w, r.t.h)
+    let c = rgba8(r.masks[k].background)
+    let fill = c[0] != 0 || c[1] != 0 || c[2] != 0 || c[3] != 255
+    let old = r.enter(Target.sized(w, h))
+    if fill {
+        let box = rect_path(raster.kurbo.Rect { x0: 0.0, y0: 0.0, x1: w.to_f64(), y1: h.to_f64() })
+        r.target_path(box, Affine {}, Paint { rgba: r.masks[k].background, tf: [] }, Draw { pen: Pen { dash: [] } })
+        r.t.layer(1.0, -1, 0)
+    }
+    r.run_mask(k)
+    if fill { r.target_pop_group() }
+    let done = r.leave(move old)
+    let plane = if r.masks[k].alpha { alpha_plane(done) } else { luma_plane(done) }
+    if r.masks[k].tf >= 0 {
+        let map: Vec<u8> = []
+        for v in 0..256u32 {
+            let out = v.to_f32() / 255.0
+            if r.eval(r.masks[k].tf.to_u32(), [out]) is .Some(x) { if x.len() > 0 { out = x[0] } }
+            map.push(byte_of(out))
+        }
+        for j in 0..plane.len() { plane[j] = map[plane[j].to_u64()] }
+    }
+    r.t.masks.push(move plane)
+    let m = r.t.masks.len().to_i32() - 1
+    let _ = r.t.mask_of.insert(key, m)
+    m
+}
+priv struct Outer { t: Target, mask: i32, blend: u8, forced: u8 }
+// Draws into another target until `leave`, which returns its pixels.
+priv fn Run.enter(mut r: Run, move t: Target) -> Outer {
+    let o = Outer { t: std.mem.replace(mut r.t, move t), mask: r.v.mask, blend: r.v.blend, forced: r.forced }
+    r.v.mask = -1
+    r.v.blend = 0
+    r.forced = 0
+    move o
+}
+priv fn Run.leave(mut r: Run, move o: Outer) -> Vec<u8> {
+    r.v.mask = o.mask
+    r.v.blend = o.blend
+    r.forced = o.forced
+    let t = std.mem.replace(mut r.t, move o.t)
+    std.mem.take(mut t.sheets[0].data)
+}
+priv fn alpha_plane(d: Vec<u8>) -> Vec<u8> { let out: Vec<u8> = Vec.with_capacity(d.len() / 4); for i in 0..d.len() / 4 { out.push(d[i * 4 + 3]) }; out }
+priv fn luma_plane(d: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len() / 4)
+    for i in 0..d.len() / 4 {
+        let l = d[i * 4].to_f32() / 255.0 * 0.2126 + d[i * 4 + 1].to_f32() / 255.0 * 0.7152 + d[i * 4 + 2].to_f32() / 255.0 * 0.0722
+        out.push((l * 255.0 + 0.5).to_u8())
+    }
+    out
+}
+fn byte_of(v: f32) -> u8 { let x = v * 255.0 + 0.5; if !(x > 0.0) { 0 } else if x >= 255.0 { 255 } else { x.to_u8() } }
+
+// --------------------------------------------------------------- paints
+priv fn reach(m: Affine) -> (f64, f64) { ((m.a * m.a + m.b * m.b).sqrt(), (m.c * m.c + m.d * m.d).sqrt()) }
+// Renderer::set_paint. `clip` becomes the clip path of a shading.
+priv fn Run.ink(mut r: Run, paint: Paint, p: raster.kurbo.BezPath, ts: Affine, stroke: bool, width: f64, mut clip: Option<raster.kurbo.BezPath>) -> Ink {
+    if paint.pat < 0 {
+        let c = rgba8(paint.rgba)
+        let a = c[3].to_f32() / 255.0
+        return .Solid([byte_of(c[0].to_f32() / 255.0 * a), byte_of(c[1].to_f32() / 255.0 * a), byte_of(c[2].to_f32() / 255.0 * a), c[3]])
+    }
+    let pat = paint.pat.to_u64()
+    if r.pats[pat].tile < 0 {
+        if r.shadings[r.pats[pat].shading.to_u64()].clip is .Some(q) { clip = .Some(paint.matrix.path(rect_path(q))) }
+        let b = ts.path(p).bounding_box()
+        if stroke { let (x, y) = reach(ts); let k = fmax(x, y) * width; b = raster.kurbo.Rect { x0: b.x0 - k, y0: b.y0 - k, x1: b.x1 + k, y1: b.y1 + k } }
+        b = intersect(b, raster.kurbo.Rect { x0: 0.0, y0: 0.0, x1: r.t.w.to_f64(), y1: r.t.h.to_f64() })
+        let w = fmax(b.width().to_f32().to_f64(), 1.0).ceil().to_u32()
+        let h = fmax(b.height().to_f32().to_f64(), 1.0).ceil().to_u32()
+        let data = r.shade_pixels(paint.pat.to_u32(), paint.matrix, paint.tf, raster.kurbo.Point.new(b.x0, b.y0), w, h)
+        return .Image(texture(move data, w, h, 1, true, Affine.translate(b.x0, b.y0)))
+    }
+    let tile = r.pats[pat].tile.to_u64()
+    let b = r.tiles[tile].bbox
+    let (bw, bh) = (b.width().to_f32(), b.height().to_f32())
+    let (rx, ry) = reach(paint.matrix)
+    let xs = rx.to_f32()
+    let ys = ry.to_f32()
+    if xs < 1.0 / bw { xs = 1.0 / bw }
+    if xs > 3000.0 / bw { xs = 3000.0 / bw }
+    if ys < 1.0 / bh { ys = 1.0 / bh }
+    if ys > 3000.0 / bh { ys = 3000.0 / bh }
+    let x_step = xs * r.tiles[tile].x_step
+    let y_step = ys * r.tiles[tile].y_step
+    let w = steps(x_step)
+    let h = steps(y_step)
+    if w == 0 || h == 0 || w.to_u64() * h.to_u64() > 40000000 { return .Solid([0, 0, 0, 0]) }
+    let start = Affine.scale(xs.to_f64(), ys.to_f64()).mul(Affine.translate(-b.x0, -b.y0))
+    let t = Target.sized(w, h)
+    t.in_pattern = true
+    let old = r.enter(move t)
+    r.run_tile(tile, start, stroke)
+    let data = r.leave(move old)
+    if x_step < 0.0 { start = start.mul(Affine { a: -1.0, e: (bw * xs).to_f64() }) }
+    if y_step < 0.0 { start = start.mul(Affine { d: -1.0, f: (bh * ys).to_f64() }) }
+    .Image(texture(move data, w, h, 1, true, paint.matrix.mul(start.inverse())))
+}
+priv fn steps(v: f32) -> u32 { let x = v.abs().round(); if !(x > 0.0) { 0 } else if x >= 65535.0 { 65535 } else { x.to_u32() } }
+priv fn tiny(v: f64) -> bool { v.to_f32().abs() <= 0.000244140625 }
+priv fn texture(move data: Vec<u8>, w: u32, h: u32, quality: u8, repeat: bool, m: Affine) -> Texture {
+    let q = quality
+    if q == 1 && tiny(m.a - 1.0) && tiny(m.b) && tiny(m.c) && tiny(m.d - 1.0) && tiny(m.e - m.e.floor()) && tiny(m.f - m.f.floor()) { q = 0 }
+    Texture { data: move data, w, h, quality: q, repeat, to: m.inverse() }
+}
+
+// ---------------------------------------------------------------- paths
+priv fn Run.fill_cover(mut r: Run, move c: Cover, ink: Ink) {
+    if r.t.clips.len() > 0 { c.meet(r.t.clips[r.t.clips.len() - 1]) }
+    let m = r.target_mask(r.v.mask)
+    let last = r.t.sheets.len() - 1
+    let w = r.t.w.to_u64()
+    if m >= 0 { r.t.sheets[last].paint(c, ink, r.t.masks[m.to_u64()], w, r.v.blend) } else { r.t.sheets[last].paint(c, ink, [], w, r.v.blend) }
+}
+fn Run.target_path(mut r: Run, p: raster.kurbo.BezPath, ts: Affine, paint: Paint, how: Draw) { r.target_draw(p, ts, paint, how, false, p) }
+priv fn Run.target_draw(mut r: Run, p: raster.kurbo.BezPath, ts: Affine, paint: Paint, how: Draw, is_text: bool, shape: raster.kurbo.BezPath) {
+    let width: f32 = 0.0
+    if how.stroke {
+        // set_stroke_properties
+        let least: f32 = if is_text { 0.25 } else { 1.0 }
+        width = if how.pen.width > 0.01 { how.pen.width } else { 0.01 }
+        let (x, y) = reach(ts)
+        let seen = width * fmax(x, y).to_f32()
+        if seen < least && !r.t.in_pattern && !r.t.in_type3 { width = width / seen * least }
+    }
+    let clip: Option<raster.kurbo.BezPath> = .None
+    let ink = r.ink(paint, shape, ts, how.stroke, width.to_f64(), mut clip)
+    let clipped = clip is .Some(_)
+    if clip is .Some(q) { r.target_clip(q, how.even && !how.stroke) }
+    let b = r.t.bounds()
+    if how.stroke {
+        let dashes: Vec<f64> = []
+        for d in how.pen.dash { dashes.push(d.to_f64()) }
+        let cap: raster.kurbo.Cap = if how.pen.cap == 1 { .Round } else if how.pen.cap == 2 { .Square } else { .Butt }
+        let join: raster.kurbo.Join = if how.pen.join == 1 { .Round } else if how.pen.join == 2 { .Bevel } else { .Miter }
+        let style = raster.kurbo.Stroke {
+            width: width.to_f64(), join, miter_limit: how.pen.miter.to_f64(), start_cap: cap, end_cap: cap, dashes: move dashes, dash_offset: how.pen.offset.to_f64(),
+        }
+        let outline = p.stroke(style, 0.25 / fmax(fmax(ts.a.abs(), ts.d.abs()), 1.0))
+        r.fill_cover(cover_path(outline, ts, false, b), ink)
+    } else if !is_text && as_rect(p) is .Some(q) && ts.b.abs() <= 0.000244140625 && ts.c.abs() <= 0.000244140625 {
+        r.fill_cover(cover_rect(ts.path(rect_path(q)).bounding_box(), b), ink)
+    } else { r.fill_cover(cover_path(p, ts, how.even, b), ink) }
+    if clipped { r.target_pop_clip() }
+}
+fn Run.target_glyph(mut r: Run, font: u64, glyph: u32, ts: Affine, glyph_ts: Affine, paint: Paint, how: Draw) {
+    let p = r.fonts[font].outline(glyph)
+    if p.els.is_empty() { return }
+    if how.stroke { let q = glyph_ts.path(p); r.target_draw(q, ts, paint, how, true, q) } else { r.target_draw(p, ts.mul(glyph_ts), paint, how, true, p) }
+}
+fn Run.target_shape(mut r: Run, g: Shape, ts: Affine, glyph_ts: Affine, paint: Paint, stroke: bool) {
+    if !stroke { r.t.in_type3 = true }
+    r.run_shape(g, ts, glyph_ts, paint)
+    if !stroke { r.t.in_type3 = false }
+}
+
+// --------------------------------------------------------------- images
+priv struct Bits { data: Vec<u8>, w: u32, h: u32, smooth: bool }
+// Renderer::draw_image for RGBA samples that are not premultiplied.
+priv fn Run.draw_bits(mut r: Run, move d: Bits, has_alpha: bool, ts: Affine) {
+    let m = ts
+    let (x, y) = reach(ts)
+    let (sx, sy) = (x.to_f32(), y.to_f32())
+    let quality: u8 = if d.smooth { 1 } else { 0 }
+    if sx < 1.0 || sy < 1.0 {
+        if r.t.in_type3 { quality = 2 }
+        let w = shrunk(d.w, sx)
+        let h = shrunk(d.h, sy)
+        d.data = resample(move d.data, d.w, d.h, w, h, has_alpha)
+        m = m.mul(Affine.scale(d.w.to_f64() / w.to_f64(), d.h.to_f64() / h.to_f64()))
+        d.w = w
+        d.h = h
+    }
+    if has_alpha {
+        for i in 0..d.data.len() / 4 {
+            let a = d.data[i * 4 + 3].to_f32() / 255.0
+            for k in 0..3 { d.data[i * 4 + k] = byte_of(d.data[i * 4 + k].to_f32() / 255.0 * a) }
+        }
+    }
+    if r.t.in_type3 {
+        let row = d.w.to_u64() * 4
+        let wide = row + 16
+        let out = Vec.zeroed_u8(wide * (d.h.to_u64() + 4))
+        for i in 0..d.h.to_u64() { let at = (i + 2) * wide + 8; for k in 0..row { out[at + k] = d.data[i * row + k] } }
+        d.data = move out
+        d.w += 4
+        d.h += 4
+        m = m.mul(Affine.translate(-2.0, -2.0))
+    }
+    let box = rect_path(raster.kurbo.Rect { x0: 0.0, y0: 0.0, x1: d.w.to_f64(), y1: d.h.to_f64() })
+    let c = cover_path(box, m, false, r.t.bounds())
+    // set_aliasing_threshold(1)
+    for i in 0..c.a.len() { if c.a[i] != 0 { c.a[i] = 255 } }
+    r.fill_cover(move c, Ink.Image(texture(move d.data, d.w, d.h, quality, false, m)))
+}
+priv fn shrunk(n: u32, k: f32) -> u32 { let v = (n.to_f32() * k).ceil(); if !(v >= 1.0) { 1 } else if v > 32767.0 { 32767 } else { v.to_u32() } }
+// The alpha channel that samples with this mask have on the whole target.
+priv fn Run.draw_alone(mut r: Run, a: Plane, color: u8, ts: Affine) -> Vec<u8> {
+    let data: Vec<u8> = Vec.with_capacity(a.data.len() * 4)
+    for v in a.data { data.push(color); data.push(color); data.push(color); data.push(v) }
+    let t = Target.sized(r.t.w, r.t.h)
+    let old = r.enter(move t)
+    r.draw_bits(Bits { data: move data, w: a.w, h: a.h, smooth: a.smooth }, true, ts)
+    r.leave(move old)
+}
+fn Run.target_image(mut r: Run, p: Picture, ts: Affine) {
+    let data: Vec<u8> = Vec.with_capacity(p.w.to_u64() * p.h.to_u64() * 4)
+    let n = p.w.to_u64() * p.h.to_u64()
+    for i in 0..n {
+        if p.gray { let g = p.data[i]; data.push(g); data.push(g); data.push(g) } else { for k in 0..3 { data.push(p.data[i * 3 + k]) } }
+        data.push(255)
+    }
+    if p.alpha is .Some(a) {
+        if a.w == p.w && a.h == p.h && a.smooth == p.smooth {
+            for i in 0..n { data[i * 4 + 3] = a.data[i] }
+            r.draw_bits(Bits { data: move data, w: p.w, h: p.h, smooth: p.smooth }, true, ts)
+            return
+        }
+        let alone = r.draw_alone(a, 0, ts.mul(Affine.scale(p.w.to_f64() / a.w.to_f64(), p.h.to_f64() / a.h.to_f64())))
+        r.t.masks.push(alpha_plane(alone))
+        let m = r.t.masks.len().to_i32() - 1
+        r.t.layer(1.0, m, 0)
+        r.draw_bits(Bits { data: move data, w: p.w, h: p.h, smooth: p.smooth }, false, ts)
+        r.target_pop_group()
+        return
+    }
+    r.draw_bits(Bits { data: move data, w: p.w, h: p.h, smooth: p.smooth }, false, ts)
+}
+fn Run.target_stencil(mut r: Run, p: Plane, ts: Affine, paint: Paint) {
+    let blend = r.v.blend
+    if paint.pat < 0 {
+        let c = rgba8(paint.rgba)
+        let own = c[3] != 255 || blend != 0
+        if own { r.t.layer(c[3].to_f32() / 255.0, -1, blend) }
+        let data: Vec<u8> = Vec.with_capacity(p.data.len() * 4)
+        for v in p.data { data.push(c[0]); data.push(c[1]); data.push(c[2]); data.push(v) }
+        r.draw_bits(Bits { data: move data, w: p.w, h: p.h, smooth: p.smooth }, true, ts)
+        if own { r.target_pop_group() }
+        return
+    }
+    let alone = r.draw_alone(p, 255, ts)
+    r.t.masks.push(luma_plane(alone))
+    let m = r.t.masks.len().to_i32() - 1
+    r.t.layer(1.0, m, blend)
+    let box = rect_path(raster.kurbo.Rect { x0: 0.0, y0: 0.0, x1: p.w.to_f64(), y1: p.h.to_f64() })
+    r.target_path(box, ts, paint, Draw { pen: Pen { dash: [] } })
+    r.target_pop_group()
+}

@@ -1,0 +1,648 @@
+// Ports the parts of icu_collator 2.2 (src/elements.rs, src/comparison.rs, src/provider.rs) and
+// icu_collections (char16trie) that hayagriva's sorting uses: default options, tertiary strength.
+// Instead of comparing two strings step by step, it builds a byte key per string whose order is the same.
+// Data comes from collate_table.blood and collate_data_*.blood (scripts/gen/csl_collate.*).
+namespace csl
+
+/// Offsets of the parts of one packed collation table.
+@derive(Copy)
+struct CollTab { end: u32, high: u32, l1: u64, l2: u64, data: u64, ces: u64, c32: u64, ctx: u64 }
+
+/// Compares text by the rules of one language.
+pub struct Collator {
+    /// The locale is not a language tag: hayagriva compares bytes then.
+    plain: bool,
+    /// CollationMetadata bits.
+    bits: u32,
+    /// The language's own table, empty if it uses the root's.
+    own: Vec<u8>,
+    t: CollTab, r: CollTab,
+    /// Script reordering: limit, 256 lead bytes, ranges. Empty without reordering.
+    order: Vec<u8>,
+    /// Secondary weights of U+0300..U+034E.
+    marks: Vec<u8>
+}
+
+@inline
+@overflow(wrap)
+fn w16(d: [u8], at: u64) -> u32 { std.bytes.load_u16_le(d, at).to_u32() }
+
+@inline
+@overflow(wrap)
+fn w32(d: [u8], at: u64) -> u32 { std.bytes.load_u32_le(d, at) }
+
+fn coll_tab(d: [u8]) -> CollTab {
+    CollTab {
+        end: w32(d, 0), high: w32(d, 4), l1: w32(d, 8).to_u64(), l2: w32(d, 12).to_u64(), data: w32(d, 16).to_u64(),
+        ces: w32(d, 20).to_u64(), c32: w32(d, 24).to_u64(), ctx: w32(d, 28).to_u64()
+    }
+}
+
+@inline
+@overflow(wrap)
+fn ce32_of(d: [u8], t: CollTab, c: u32) -> u32 {
+    if c >= t.end { return t.high }
+    let c = c.to_u64()
+    let b = w16(d, t.l1 + (c >> 10) * 2).to_u64()
+    let e = w16(d, t.l2 + (b * 32 + ((c >> 5) & 31)) * 2).to_u64()
+    w32(d, t.data + (e * 32 + (c & 31)) * 4)
+}
+
+fn alpha(s: view str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i) | 32
+        if c < 97 || c > 122 { return false }
+    }
+    true
+}
+
+/// The entry of COLL_MAP for a key such as `sr-Latn`: the data set it uses.
+fn coll_set(key: str) -> Option<u32> {
+    let lo: u64 = 0
+    let hi: u64 = COLL_MAP.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let e = COLL_MAP[mid]
+        match e.0.cmp(key) {
+            .Equal => { return .Some(e.1) },
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid }
+        }
+    }
+    .None
+}
+
+/// Finds the data set a language tag resolves to; None if it isn't a valid tag.
+fn coll_locale(tag: str) -> Option<u32> {
+    let parts = tag.split("-")
+    let lang = parts[0].lower()
+    if lang.len() < 2 || lang.len() == 4 || lang.len() > 8 || !alpha(lang) { return .None }
+    let script = ""
+    let area = ""
+    for i in 1..parts.len() {
+        let p = parts[i]
+        if p.len() == 0 || p.len() > 8 { return .None }
+        if p.len() == 1 { break }
+        if i == 1 && p.len() == 4 && alpha(p) { script = p.lower() }
+        else if area.is_empty() && (p.len() == 2 && alpha(p) || p.len() == 3 && !alpha(p)) { area = p.upper() }
+        else if p.len() < 4 { return .None }
+    }
+    if script.len() == 4 {
+        let first: view str = script[0..1]
+        let rest: view str = script[1..4]
+        let name = "${first.upper()}${rest}"
+        if coll_set("${lang}-${name}") is .Some(i) { return .Some(i) }
+        if COLL_SCRIPTS.contains(name) {
+            if coll_set("und-${name}") is .Some(i) { return .Some(i) }
+            return .Some(0)
+        }
+    } else if area.len() == 2 {
+        if coll_set("${lang}-${area}") is .Some(i) { return .Some(i) }
+    }
+    if coll_set(lang) is .Some(i) { return .Some(i) }
+    .Some(0)
+}
+
+pub fn Collator.new(locale: str) -> Collator {
+    let r = coll_tab(COLL_ROOT)
+    let set = coll_locale(locale)
+    let id = if set is .Some(i) { i } else { 0 }
+    let s = COLL_SETS[id.to_u64()]
+    let own = coll_part(s.1)
+    let marks = coll_part(s.3)
+    if marks.is_empty() { marks = coll_part(COLL_MARKS) }
+    let t = if own.is_empty() { r } else { coll_tab(own) }
+    Collator { plain: set == .None, bits: s.0, own, t, r, order: coll_part(s.2), marks }
+}
+
+fn coll_unpack(chunk: [u8], at: u64, len: u64, plain: u64) -> Vec<u8> {
+    let opts = std.compress.deflate.Options.default()
+    let bytes = std.compress.deflate.inflate(chunk[at..at + len], opts) catch { _ => Vec.new() }
+    if bytes.len() == plain { bytes } else { Vec.new() }
+}
+
+fn coll_part(i: i32) -> Vec<u8> {
+    if i < 0 { return Vec.new() }
+    let p = COLL_PARTS[i.to_u64()]
+    coll_chunk(p.0, p.1.to_u64(), p.2.to_u64(), p.3.to_u64())
+}
+
+/// Position in a trie of `contexts` (Char16TrieIterator).
+@derive(Copy)
+struct CtxTrie { pos: u64, left: i64, dead: bool }
+
+enum Step { NoMatch, NoValue, Mid(u32), Final(u32) }
+
+const COMMON: u64 = 0x05000500
+const FALLBACK: u32 = 0xC0
+
+@overflow(wrap)
+fn simple_ce(v: u32) -> Option<u64> {
+    let low = v & 0xFF
+    let x = v.to_u64()
+    if low < 0xC0 { return .Some(((x & 0xFFFF0000) << 32) | ((x & 0xFF00) << 16) | (low.to_u64() << 8)) }
+    if low == 0xC1 { return .Some(((x - low.to_u64()) << 32) | COMMON) }
+    if low & 15 == 2 { return .Some(x & 0xFFFFFF00) }
+    .None
+}
+
+/// The walk over one string (CollationElements): NFD text in, collation elements out.
+struct CollWalk { cs: Vec<u32>, i: u64, p0: u32, p1: u32, comb: Vec<u32>, held: Vec<u64>, ces: Vec<u64> }
+
+@inline
+fn CollWalk.before(mut k: CollWalk, c: u32) {
+    k.p1 = k.p0
+    k.p0 = c
+}
+
+@inline
+fn CollWalk.at_starter(k: CollWalk) -> bool { k.i >= k.cs.len() || uni.norm.combining_class(k.cs[k.i]) == 0 }
+
+fn CollWalk.collect(mut k: CollWalk) {
+    while !k.at_starter() {
+        k.comb.push(k.cs[k.i])
+        k.i += 1
+    }
+}
+
+fn ctx_step16(d: [u8], mut t: CtxTrie, c: u32) -> Step {
+    if t.dead { return .NoMatch }
+    let pos = t.pos
+    if t.left >= 0 {
+        if c != w16(d, pos) {
+            t.dead = true
+            return .NoMatch
+        }
+        pos += 2
+        t.pos = pos
+        t.left -= 1
+        if t.left < 0 && w16(d, pos) >= 0x40 { return ctx_value(d, pos) }
+        return .NoValue
+    }
+    let node = w16(d, pos)
+    pos += 2
+    loop {
+        if node < 0x30 { return ctx_branch(d, mut t, pos, node.to_u64(), c) }
+        if node < 0x40 {
+            if c != w16(d, pos) { break }
+            pos += 2
+            t.pos = pos
+            t.left = node.to_i64() - 0x31
+            if t.left < 0 && w16(d, pos) >= 0x40 { return ctx_value(d, pos) }
+            return .NoValue
+        }
+        if node & 0x8000 != 0 { break }
+        if node >= 0x7FC0 { pos += 4 } else if node >= 0x4040 { pos += 2 }
+        node &= 0x3F
+    }
+    t.dead = true
+    .NoMatch
+}
+
+fn ctx_branch(d: [u8], mut t: CtxTrie, from: u64, n: u64, c: u32) -> Step {
+    let pos = from
+    let len = n
+    if len == 0 {
+        len = w16(d, pos).to_u64()
+        pos += 2
+    }
+    len += 1
+    while len > 5 {
+        let delta = w16(d, pos + 2)
+        if c < w16(d, pos) {
+            len = len >> 1
+            pos += 2
+            if delta < 0xFC00 { pos += 2 + 2 * delta.to_u64() }
+            else if delta == 0xFFFF { pos += 6 + 2 * ((w16(d, pos + 2).to_u64() << 16) | w16(d, pos + 4).to_u64()) }
+            else { pos += 4 + 2 * (((delta - 0xFC00).to_u64() << 16) | w16(d, pos + 2).to_u64()) }
+        } else {
+            len = len - (len >> 1)
+            pos += if delta < 0xFC00 { 4 } else if delta == 0xFFFF { 8 } else { 6 }
+        }
+    }
+    loop {
+        if c == w16(d, pos) {
+            pos += 2
+            t.pos = pos
+            let node = w16(d, pos)
+            if len == 1 {
+                if node >= 0x40 { return ctx_value(d, pos) }
+                return .NoValue
+            }
+            if node & 0x8000 != 0 { return ctx_value(d, pos) }
+            pos += 2
+            if node < 0x4000 { pos += 2 * node.to_u64() }
+            else if node < 0x7FFF { pos += 2 + 2 * (((node - 0x4000).to_u64() << 16) | w16(d, pos).to_u64()) }
+            else { pos += 4 + 2 * ((w16(d, pos).to_u64() << 16) | w16(d, pos + 2).to_u64()) }
+            t.pos = pos
+            if w16(d, pos) >= 0x40 { return ctx_value(d, pos) }
+            return .NoValue
+        }
+        if len == 1 { break }
+        len -= 1
+        let lead = w16(d, pos + 2) & 0x7FFF
+        pos += if lead < 0x4000 { 4 } else if lead < 0x7FFF { 6 } else { 8 }
+    }
+    t.dead = true
+    .NoMatch
+}
+
+fn ctx_value(d: [u8], pos: u64) -> Step {
+    let lead = w16(d, pos)
+    if lead & 0x8000 != 0 {
+        let v = lead & 0x7FFF
+        if v < 0x4000 { return .Final(v) }
+        if v < 0x7FFF { return .Final(((v - 0x4000) << 16) | w16(d, pos + 2)) }
+        return .Final((w16(d, pos + 2) << 16) | w16(d, pos + 4))
+    }
+    if lead < 0x4040 { return .Mid((lead >> 6) - 1) }
+    if lead < 0x7FC0 { return .Mid((((lead & 0x7FC0) - 0x4040) << 10) | w16(d, pos + 2)) }
+    .Mid((w16(d, pos + 2) << 16) | w16(d, pos + 4))
+}
+
+fn ctx_step(d: [u8], mut t: CtxTrie, c: u32) -> Step {
+    if c <= 0xFFFF { return ctx_step16(d, mut t, c) }
+    match ctx_step16(d, mut t, (c >> 10) + 0xD7C0) {
+        .NoValue | .Mid(_) => ctx_step16(d, mut t, (c & 0x3FF) | 0xDC00),
+        _ => .NoMatch
+    }
+}
+
+// Collation::getThreeBytePrimaryForOffsetData
+@overflow(wrap)
+fn offset_primary(ce: u64, c: u32) -> u64 {
+    let p = (ce >> 32).to_i64()
+    let low = (ce & 0x7FFFFFFF).to_i64() - (ce & 0x80000000).to_i64()
+    let packed = low & 0x80 != 0
+    let o = (c.to_i64() - (low >> 8)) * (low & 0x7F) + ((p >> 8) & 0xFF) - 2
+    let r = (o % 254 + 2) << 8
+    o = o / 254
+    if packed {
+        o += ((p >> 16) & 0xFF) - 4
+        r |= (o % 251 + 4) << 16
+        o = o / 251
+    } else {
+        o += ((p >> 16) & 0xFF) - 2
+        r |= (o % 254 + 2) << 16
+        o = o / 254
+    }
+    ((r | ((p & 0xFF000000) + (o << 24))) & 0xFFFFFFFF).to_u64()
+}
+
+// CollationElement::new_implicit_from_char
+fn implicit_primary(c: u32) -> u64 {
+    let x = c + 1
+    let p = 2 + (x % 18) * 14
+    x = x / 18
+    p |= (2 + x % 254) << 8
+    x = x / 254
+    p |= (4 + x % 251) << 16
+    (p | 0xFE000000).to_u64()
+}
+
+/// Appends the elements of the starter (or unusual mark) `c`, whose CE32 is `v` in the table `d`.
+/// Returns how many of the following characters a contraction used up.
+@overflow(wrap)
+fn CollWalk.expand(mut k: CollWalk, d: [u8], t: CollTab, c: u32, first: u32, mut ahead: u64, mut starters: bool) -> u64 {
+    let v = first
+    let used: u64 = 0
+    loop {
+        if simple_ce(v) is .Some(ce) {
+            k.ces.push(ce)
+            return used
+        }
+        let at = (v >> 13).to_u64()
+        match v & 15 {
+            5 => {
+                for i in 0..((v >> 8) & 31).to_u64() {
+                    k.ces.push(if simple_ce(w32(d, t.c32 + (at + i) * 4)) is .Some(ce) { ce } else { 0xFFFD000005000500 })
+                }
+                return used
+            },
+            6 => {
+                for i in 0..((v >> 8) & 31).to_u64() { k.ces.push(std.bytes.load_u64_le(d, t.ces + (at + i) * 8)) }
+                return used
+            },
+            8 => {
+                let node = t.ctx + at * 2
+                v = (w16(d, node) << 16) | w16(d, node + 2)
+                let tr = CtxTrie { pos: node + 4, left: -1, dead: false }
+                for j in 0..2 {
+                    match ctx_step(d, mut tr, if j == 0 { k.p0 } else { k.p1 }) {
+                        .NoValue => {},
+                        .NoMatch => break,
+                        .Mid(x) => { v = x },
+                        .Final(x) => {
+                            v = x
+                            break
+                        }
+                    }
+                }
+            },
+            9 => used = k.contract(d, t, mut v, mut ahead, used, mut starters),
+            10 => { v = w32(d, t.c32 + at * 4) },
+            14 => {
+                k.ces.push((offset_primary(std.bytes.load_u64_le(d, t.ces + at * 8), c) << 32) | COMMON)
+                return used
+            },
+            15 => {
+                k.ces.push((implicit_primary(c) << 32) | COMMON)
+                return used
+            },
+            _ => {
+                k.ces.push(0xFFFD000005000500)
+                return used
+            }
+        }
+    }
+}
+
+/// Matches a contraction: first with the marks after the character, then with the following starters.
+fn CollWalk.contract(mut k: CollWalk, d: [u8], t: CollTab, mut v: u32, mut ahead: u64, was: u64, mut starters: bool) -> u64 {
+    let used = was
+    let flags = v
+    let node = t.ctx + (v >> 13).to_u64() * 2
+    v = (w16(d, node) << 16) | w16(d, node + 2)
+    if flags & 0x200 != 0 && k.comb.is_empty() { return used }
+    let tr = CtxTrie { pos: node + 4, left: -1, dead: false }
+    let best = tr
+    if k.match_marks(d, mut tr, mut best, mut v, 0, 0, true) { return used }
+    if flags & 0x800 == 0 || !k.comb.is_empty() { return used }
+    starters = true
+    loop {
+        let at = k.i + ahead
+        ahead += 1
+        if at >= k.cs.len() { return used }
+        let c = k.cs[at]
+        match ctx_step(d, mut tr, c) {
+            .NoValue => {},
+            .NoMatch => {
+                let ccc = uni.norm.combining_class(c)
+                if flags & 0x400 == 0 || ccc == 0 { return used }
+                // The last character is a mark: try the marks after it.
+                tr = best
+                let _ = k.match_marks(d, mut tr, mut best, mut v, k.i + ahead, ccc, false)
+                return used
+            },
+            .Mid(x) => {
+                best = tr
+                used = ahead
+                v = x
+            },
+            .Final(x) => {
+                v = x
+                return ahead
+            }
+        }
+    }
+}
+
+/// Discontiguous matching over marks, removing those that take part. True if a final value was reached.
+fn CollWalk.match_marks(mut k: CollWalk, d: [u8], mut tr: CtxTrie, mut best: CtxTrie, mut v: u32, base: u64, skipped: u8, near: bool) -> bool {
+    let skipped = skipped
+    k.held.clear()
+    let longest: u64 = 0
+    let attempt: u64 = 0
+    let i: u64 = 0
+    loop {
+        if base + i >= (if near { k.comb.len() } else { k.cs.len() }) { return false }
+        let c = if near { k.comb[base + i] } else { k.cs[base + i] }
+        let ccc = uni.norm.combining_class(c)
+        if ccc == 0 { return false }
+        let open = skipped < ccc
+        let step = ctx_step(d, mut tr, c)
+        let value: Option<u32> = match step {
+            .Mid(x) | .Final(x) => .Some(x),
+            _ => .None
+        }
+        if open && value is .Some(x) {
+            k.remove(near, base + i)
+            // Marks matched on the way without a value of their own.
+            while k.held.len() > 0 {
+                let j = k.held[k.held.len() - 1]
+                k.held.truncate(k.held.len() - 1)
+                k.remove(near, base + j)
+                i -= 1
+            }
+            v = x
+            if step is .Final(_) { return true }
+            attempt = 0
+            longest = i
+            best = tr
+        } else if step is .NoValue {
+            k.held.push(i)
+            i += 1
+        } else {
+            k.held.clear()
+            skipped = ccc
+            attempt += 1
+            i = longest + attempt
+            tr = best
+        }
+    }
+}
+
+fn drop_at(mut v: Vec<u32>, at: u64) {
+    for j in at + 1..v.len() { v[j - 1] = v[j] }
+    v.truncate(v.len() - 1)
+}
+
+fn CollWalk.remove(mut k: CollWalk, near: bool, at: u64) {
+    if near { drop_at(mut k.comb, at) } else { drop_at(mut k.cs, at) }
+}
+
+/// Appends the elements of the next starter and its marks (CollationElements::next).
+fn CollWalk.next(mut k: CollWalk, col: Collator) {
+    let c = k.cs[k.i]
+    k.i += 1
+    let root = col.own.is_empty()
+    let v: u32 = 0
+    if c >= 0x1100 && c < 0x1200 {
+        root = true
+        v = w32(COLL_JAMO, (c - 0x1100).to_u64() * 4)
+    } else {
+        v = if root { ce32_of(COLL_ROOT, col.r, c) } else { ce32_of(col.own, col.t, c) }
+        if v == FALLBACK && !root {
+            root = true
+            v = ce32_of(COLL_ROOT, col.r, c)
+        }
+    }
+    if k.at_starter() {
+        if simple_ce(v) is .Some(ce) {
+            k.ces.push(ce)
+            k.before(c)
+            return
+        }
+    }
+    k.comb.clear()
+    k.collect()
+    let ahead: u64 = 0
+    let starters = false
+    let c = c
+    loop {
+        let used = if root { k.expand(COLL_ROOT, col.r, c, v, mut ahead, mut starters) }
+            else { k.expand(col.own, col.t, c, v, mut ahead, mut starters) }
+        k.before(c)
+        let again = false
+        loop {
+            let i: u64 = 0
+            while i < k.comb.len() {
+                c = k.comb[i]
+                i += 1
+                let m = (c - 0x300).to_u64() * 2
+                if m < col.marks.len() {
+                    if c == 0x307 && col.bits & 64 != 0 && i < k.comb.len() {
+                        // Lithuanian ignores the dot before another accent.
+                        let n = k.comb[i]
+                        if n == 0x300 || n == 0x301 || n == 0x303 { continue }
+                    }
+                    k.ces.push((w16(col.marks, m).to_u64() << 16) | 0x500)
+                    k.p0 = 0xFFFF
+                    continue
+                }
+                again = true
+                break
+            }
+            if again {
+                for j in i..k.comb.len() { k.comb[j - i] = k.comb[j] }
+                k.comb.truncate(k.comb.len() - i)
+                break
+            }
+            for j in 0..used { k.before(k.cs[k.i + j]) }
+            k.i += used
+            k.comb.clear()
+            used = 0
+            if !starters { return }
+            starters = false
+            if k.at_starter() { return }
+            k.collect()
+        }
+        root = col.own.is_empty()
+        v = if root { ce32_of(COLL_ROOT, col.r, c) } else { ce32_of(col.own, col.t, c) }
+        if v == FALLBACK && !root {
+            root = true
+            v = ce32_of(COLL_ROOT, col.r, c)
+        }
+    }
+}
+
+// CollationReordering::reorder
+@overflow(wrap)
+fn Collator.reorder(col: Collator, p: u32) -> u32 {
+    if col.order.is_empty() { return p }
+    let b = col.order[4 + (p >> 24).to_u64()]
+    if b != 0 || p <= 1 { return (b.to_u32() << 24) | (p & 0xFFFFFF) }
+    if p >= w32(col.order, 0) { return p }
+    let at: u64 = 260
+    while at < col.order.len() {
+        let r = w32(col.order, at)
+        if (p | 0xFFFF) < r { return p + (r << 24) }
+        at += 4
+    }
+    p
+}
+
+fn nfd_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len() + 1)
+    let ascii = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 128 {
+            ascii = false
+            break
+        }
+        out.push(b.to_u32())
+    }
+    if ascii { return out }
+    out.clear()
+    for c: u32 in uni.norm.nfd(s).chars() { out.push(c) }
+    out
+}
+
+@inline
+@overflow(wrap)
+fn put16(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+/// A byte string whose order is the collation order.
+@overflow(wrap)
+pub fn Collator.key(col: Collator, s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() * 8 + 8)
+    if col.plain {
+        for i in 0..s.len() { out.push(s.byte(i)) }
+        return out
+    }
+    let k = CollWalk { cs: nfd_chars(s), i: 0, p0: 0xFFFF, p1: 0xFFFF, comb: Vec.new(), held: Vec.new(), ces: Vec.new() }
+    if k.cs.len() > 0 && !k.at_starter() {
+        // Always begin with a starter; its element doesn't count.
+        k.cs.push(0)
+        let j = k.cs.len() - 1
+        while j > 0 {
+            k.cs[j] = k.cs[j - 1]
+            j -= 1
+        }
+        k.cs[0] = 0xFFFF
+        k.next(col)
+        k.ces[0] = 0
+    }
+    while k.i < k.cs.len() { k.next(col) }
+    // Thai ignores punctuation (alternate=shifted).
+    let top = if col.bits & 256 != 0 { COLL_LAST[(col.bits & 3).to_u64()] << 16 } else { 0 }
+    let shifted = false
+    let n: u64 = 0
+    for z in 0..k.ces.len() {
+        let ce = k.ces[z]
+        let p = (ce >> 32).to_u32()
+        if p > 0x02000000 && p < top {
+            shifted = true
+            continue
+        }
+        if shifted && p == 0 { continue }
+        shifted = false
+        if p != 0 {
+            let q = col.reorder(p)
+            put16(mut out, q >> 16)
+            put16(mut out, q & 0xFFFF)
+        }
+        k.ces[n] = ce
+        n += 1
+    }
+    k.ces.truncate(n)
+    put16(mut out, 0)
+    put16(mut out, 1)
+    if col.bits & 128 != 0 {
+        // Canadian French compares accents from the end.
+        let from: u64 = 0
+        for z in 0..n + 1 {
+            if z < n {
+                let p = k.ces[z] >> 32
+                if p == 0 || p > 0x02000000 { continue }
+            }
+            for j in from..z {
+                let w = ((k.ces[z - 1 - (j - from)] >> 16) & 0xFFFF).to_u32()
+                if w != 0 { put16(mut out, w) }
+            }
+            put16(mut out, 0x100)
+            from = z + 1
+        }
+    } else {
+        for ce in k.ces {
+            let w = ((ce >> 16) & 0xFFFF).to_u32()
+            if w != 0 { put16(mut out, w) }
+        }
+        put16(mut out, 0x100)
+    }
+    let mask: u32 = if col.bits & 512 != 0 { 0xFF3F } else { 0x3F3F }
+    for ce in k.ces {
+        let w = (ce & 0xFFFF).to_u32() & mask
+        if w == 0 { continue }
+        if col.bits & 1024 != 0 && w > 0x100 {
+            if (ce >> 16) & 0xFFFF != 0 { w = w ^ 0xC000 } else { w = (w + 0x4000) & 0xFFFF }
+        }
+        put16(mut out, w)
+    }
+    put16(mut out, 0x100)
+    out
+}

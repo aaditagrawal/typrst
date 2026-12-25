@@ -1,0 +1,365 @@
+namespace ty
+
+// The font book: which faces exist and which one fits best (typst-library/src/text/font/book.rs and the
+// FontStore of typst-kit/src/fonts.rs).
+//
+// Embedded faces come from the generated table EMB_FONTS, so nothing is parsed at startup. System faces are
+// only looked up (font_scan.blood) when a family is neither embedded nor in a --font-path directory, or when
+// fallback needs every face. The rank order is that of the official CLI: system, embedded, --font-path.
+// Families that exist without the system fonts never get system faces, so that results do not depend on when
+// the system fonts were loaded.
+
+pub fn FontVariant.key(v: FontVariant) -> u64 { v.style.index().to_u64() | v.weight.to_u64() << 2 | v.stretch.to_u64() << 12 }
+
+// Tell the engine where the embedded files are. Call once at startup.
+pub fn World.text_init(mut w: World) needs { assets.Blob } {
+    if w.x.text.find_assets() { return }
+    // The executable cannot be read: copy everything now.
+    w.push_embedded()
+    for i in 0..EMB_FONTS.len() {
+        w.x.text.files[i].data = assets.font_copy(i)
+        w.x.text.files[i].loaded = true
+    }
+    for i in 0..14 { w.x.image.pdf_fonts.push(assets.pdf_font_copy(i)) }
+}
+// False if the executable's path is unknown.
+pub fn TextState.find_assets(mut t: TextState) -> bool needs { assets.Blob } {
+    let path: Vec<u8> = Vec.zeroed_u8(4096)
+    let out: Vec<u64> = [0]
+    let n = assets.Blob.locate(mut path, mut out)
+    if n == 0 { return false }
+    path.truncate(n)
+    let s = std.text.from_utf8(path) catch { _ => "" }
+    if s.is_empty() { return false }
+    t.exe = move s
+    t.exe_at = out[0]
+    true
+}
+// Bytes at an offset of lib/assets/data/assets.bin (see lib/assets/src/table.blood), read from the executable.
+pub fn World.asset_bytes(w: World, at: u64, len: u64) -> Option<Vec<u8>> needs { Io } {
+    if w.x.text.exe.is_empty() { return .None }
+    read_file_range(w.x.text.exe, w.x.text.exe_at + at, len)
+}
+priv fn read_file_range(path: str, at: u64, len: u64) -> Option<Vec<u8>> needs { Io } {
+    let into = std.bytes.Bytes.with_capacity(len)
+    let ok = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        while into.len() < len {
+            let n = std.sys.Fs.read_at(fd, at + into.len(), len - into.len(), mut into)?
+            if n == 0 { break }
+        }
+        into.len() == len
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { return .None }
+    .Some(std.bytes.Bytes.into_vec(move into))
+}
+
+priv fn World.push_embedded(mut w: World) {
+    if w.x.text.files.len() > 0 { return }
+    for i in 0..EMB_FONTS.len() {
+        w.x.text.files.push(FontFile { path: "", origin: .Embedded, at: EMB_FONTS[i].at, len: EMB_FONTS[i].len, data: [] })
+    }
+}
+
+// A TextState may be moved to another World (several compilations in one process): files and fonts stay, names
+// are interned again.
+priv fn World.book_ready(mut w: World) needs { Io } {
+    if w.x.fonts_bound { return }
+    w.x.fonts_bound = true
+    if w.x.text.ready {
+        w.rebind_book()
+        if w.x.text.ready { return }
+    }
+    w.x.text.ready = true
+    w.x.text.font_paths = w.opts.font_paths.clone()
+    w.x.text.use_system = w.opts.system_fonts
+    w.push_embedded()
+    if !w.x.text.ignore_embedded {
+        for i in 0..EMB_FONTS.len() {
+            let family = w.str(EMB_FONTS[i].family)
+            let key = w.sym(ascii_lower(EMB_FONTS[i].family))
+            w.x.text.covers.push(Cover { lo: 0, n: 0 })
+            w.push_face(FaceRec {
+                family, key, variant: FontVariant { style: font_style_of(EMB_FONTS[i].style), weight: EMB_FONTS[i].weight, stretch: EMB_FONTS[i].stretch },
+                flags: EMB_FONTS[i].flags, cov: i.to_u32(), file: i.to_u32(), index: 0,
+            }, true)
+        }
+    }
+    for i in 0..w.x.text.font_paths.len() {
+        let path = w.x.text.font_paths[i].clone()
+        let db = scan_fonts([path], false)
+        w.add_scanned(db, .Path)
+    }
+}
+priv fn World.rebind_book(mut w: World) {
+    let same = w.x.text.use_system == w.opts.system_fonts && w.x.text.font_paths.len() == w.opts.font_paths.len()
+    for i in 0..w.x.text.font_paths.len() { if same && w.x.text.font_paths[i] != w.opts.font_paths[i] { same = false } }
+    let old = std.mem.replace(mut w.x.text, TextState.new())
+    if !same {
+        // Another set of fonts: only the embedded files are of use.
+        w.x.text.exe = old.exe.clone()
+        w.x.text.exe_at = old.exe_at
+        while old.files.len() > EMB_FONTS.len() { let _ = old.files.try_pop() }
+        w.x.text.files = std.mem.take(mut old.files)
+        return
+    }
+    w.x.text = move old
+    let families: Map<u32, Vec<u32>> = Map.new()
+    for i in 0..w.x.text.faces.len() {
+        let before = w.x.text.faces[i].key.i
+        let name = w.x.text.names[i].clone()
+        let family = w.str(name)
+        let key = w.sym(uni.case.to_lower(name))
+        w.x.text.faces[i].family = family
+        w.x.text.faces[i].key = key
+        if !families.contains(key.i) { if w.x.text.families.lookup(before) is .Some(ids) { families.insert(key.i, ids) } }
+    }
+    w.x.text.families = move families
+    w.x.text.forget_world()
+}
+// Drop what refers to the world that used these fonts before.
+pub fn TextState.forget_world(mut t: TextState) {
+    t.selected.clear()
+    t.glyph_frames.clear()
+    t.latin_in_cjk = 0
+}
+priv fn World.push_face(mut w: World, f: FaceRec, listed: bool) -> u32 {
+    let id = w.x.text.faces.len().to_u32()
+    w.x.text.faces.push(f)
+    w.x.text.names.push(w.owned(f.family))
+    w.x.text.order.push(id)
+    if listed {
+        if w.x.text.families.lookup(f.key.i) is .Some(ids) { let v = move ids; v.push(id); w.x.text.families.insert(f.key.i, move v) }
+        else { w.x.text.families.insert(f.key.i, [id]) }
+    }
+    id
+}
+priv fn World.add_scanned(mut w: World, db: ScanDb, origin: FontOrigin) {
+    let cov0 = w.x.text.covers.len().to_u32()
+    let run0 = w.x.text.runs.len().to_u32()
+    for c in db.covers { w.x.text.covers.push(Cover { lo: c.lo + run0, n: c.n }) }
+    for r in db.runs { w.x.text.runs.push(r) }
+    // Families known so far stay as they are.
+    let known: Set<u32> = Set.new()
+    if origin == .System { for k in w.x.text.families.keys_view() { known.insert(k) } }
+    for i in 0..db.files.len() {
+        if db.files[i].n == 0 { continue }
+        let file = w.x.text.files.len().to_u32()
+        w.x.text.files.push(FontFile { path: db.files[i].path.clone(), origin, data: [] })
+        for k in db.files[i].lo.to_u64()..(db.files[i].lo + db.files[i].n).to_u64() {
+            let family = w.str(db.faces[k].family)
+            let key = w.sym(uni.case.to_lower(db.faces[k].family))
+            let axes = w.x.text.axes.len().to_u32()
+            for a in db.faces[k].axes { w.x.text.axes.push(a) }
+            w.push_face(FaceRec {
+                family, key, variant: db.faces[k].variant, flags: db.faces[k].flags, axes, axis_n: db.faces[k].axes.len().to_u32(),
+                cov: db.faces[k].cov + cov0, file, index: db.faces[k].index,
+            }, !known.contains(key.i))
+        }
+    }
+}
+// Make the system fonts part of the book.
+pub fn World.load_system_fonts(mut w: World) needs { Io } {
+    w.book_ready()
+    if w.x.text.system { return }
+    w.x.text.system = true
+    if !w.x.text.use_system { return }
+    let before = w.x.text.order.len()
+    let db = scan_fonts(system_font_dirs(), true)
+    w.add_scanned(db, .System)
+    // System faces rank first.
+    let order: Vec<u32> = Vec.with_capacity<u32>(w.x.text.order.len())
+    for i in before..w.x.text.order.len() { order.push(w.x.text.order[i]) }
+    for i in 0..before { order.push(w.x.text.order[i]) }
+    w.x.text.order = move order
+    w.x.text.selected.clear()
+}
+
+// All families for `typst fonts`: sorted by lowercase name, each with its book ids.
+pub fn World.font_families(mut w: World) -> Vec<Vec<u32>> needs { Io } {
+    w.load_system_fonts()
+    let slots: Map<u32, u32> = Map.new()
+    let out: Vec<Vec<u32>> = []
+    for i in 0..w.x.text.order.len() {
+        let id = w.x.text.order[i]
+        let key = w.x.text.faces[id.to_u64()].key.i
+        if slots.lookup(key) is .Some(s) { out[s.to_u64()].push(id) } else { slots.insert(key, out.len().to_u32()); out.push([id]) }
+    }
+    out.sort_by({ (a: Vec<u32>, b: Vec<u32>) -> Ordering => w.name(w.x.text.faces[a[0].to_u64()].key).cmp(w.name(w.x.text.faces[b[0].to_u64()].key)) })
+    out
+}
+pub fn World.face_info(w: World, book: u32) -> FaceRec { w.x.text.faces[book.to_u64()] }
+// Empty for embedded fonts.
+pub fn World.face_path(w: World, book: u32) -> view str { w.x.text.files[w.x.text.faces[book.to_u64()].file.to_u64()].path }
+
+// FontBook::contains_family / select_family(..).next().is_some(). `family` in lowercase.
+pub fn World.has_family(mut w: World, family: str) -> bool needs { Io } { let k = w.sym(family); w.family_loaded(k) }
+priv fn World.family_loaded(mut w: World, key: Sym) -> bool needs { Io } {
+    w.book_ready()
+    if w.x.text.families.contains(key.i) { return true }
+    if w.x.text.system { return false }
+    w.load_system_fonts()
+    w.x.text.families.contains(key.i)
+}
+
+// FontBook::select
+pub fn World.select_font(mut w: World, family: str, v: FontVariant) -> Option<u32> needs { Io } { let k = w.sym(family); w.select_family(k, v) }
+pub fn World.select_family(mut w: World, key: Sym, v: FontVariant) -> Option<u32> needs { Io } {
+    w.book_ready()
+    let k = key.i.to_u64() << 32 | v.key()
+    if w.x.text.selected.lookup(k) is .Some(hit) { return if hit < 0 { .None } else { .Some(hit.to_u32()) } }
+    let best: Option<u32> = if !w.family_loaded(key) { .None } else {
+        let score = Score { }
+        let best: Option<u32> = .None
+        if w.x.text.families.get_view(key.i) is .Some(ids) {
+            for i in 0..ids.len() {
+                let id = ids[i]
+                let s = w.x.text.score(id, .None, v)
+                if best is .None || s.beats(score) { best = .Some(id); score = s }
+            }
+        }
+        best
+    }
+    w.x.text.selected.insert(k, if best is .Some(b) { b.to_i64() } else { -1 })
+    best
+}
+
+// FontBook::select_fallback. `like` is a font id (the first font used), the result a book id.
+pub fn World.select_fallback(mut w: World, like: Option<u32>, v: FontVariant, text: str) -> Option<u32> needs { Io } {
+    let c: u32 = 0
+    let found = false
+    let at: u64 = 0
+    while at < text.len() {
+        let d = uni.decode(text, at)
+        at = d.at
+        if !uni.is_whitespace(d.c) && !uni.is_default_ignorable(d.c) { c = d.c; found = true; break }
+    }
+    if !found { return .None }
+    w.book_ready()
+    let base: Option<u32> = if like is .Some(l) { .Some(w.x.text.fonts[l.to_u64()].book) } else { .None }
+    let k = (if base is .Some(b) { b.to_u64() + 1 } else { 0u64 }) << 44 | v.key() << 21 | c.to_u64()
+    if w.x.text.fallbacks.lookup(k) is .Some(hit) { return if hit < 0 { .None } else { .Some(hit.to_u32()) } }
+    w.load_system_fonts()
+    w.x.text.decode_covers()
+    let words: Vec<(u64, u64)> = []
+    let kind: Option<Like> = if base is .Some(b) {
+        let f = w.x.text.faces[b.to_u64()]
+        uni.seg.unicode_words(w.s(f.family), mut words)
+        .Some(Like { family: f.family, flags: f.flags })
+    } else { .None }
+    let best: Option<u32> = .None
+    let score = Score { }
+    let tmp: Vec<(u64, u64)> = []
+    for id in w.x.text.order {
+        let f = w.x.text.faces[id.to_u64()]
+        if !w.x.text.covered(f.cov, c) { continue }
+        let s = w.x.text.score(id, kind, v)
+        if kind is .Some(l) { s.words = shared_prefix_words(w.s(f.family), w.s(l.family), words, mut tmp) }
+        if best is .None || s.beats(score) { best = .Some(id); score = s }
+    }
+    w.x.text.fallbacks.insert(k, if best is .Some(b) { b.to_i64() } else { -1 })
+    best
+}
+
+// Coverage::contains
+pub fn World.face_covers(mut w: World, book: u32, c: u32) -> bool { w.x.text.decode_covers(); w.x.text.covered(w.x.text.faces[book.to_u64()].cov, c) }
+fn TextState.covered(t: TextState, cov: u32, c: u32) -> bool {
+    let r = t.covers[cov.to_u64()]
+    // Number of bounds <= c; inside a range if odd.
+    let lo = r.lo.to_u64()
+    let n = r.n.to_u64()
+    let base = lo
+    while n > 0 {
+        let half = n / 2
+        if t.runs[base + half] <= c { base += half + 1; n -= half + 1 } else { n = half }
+    }
+    (base - lo) & 1 == 1
+}
+priv fn TextState.decode_covers(mut t: TextState) {
+    if t.ignore_embedded || t.covers.is_empty() || t.covers[0].n != 0 { return }
+    for i in 0..EMB_FONTS.len() {
+        let lo = t.runs.len().to_u32()
+        let p = EMB_FONTS[i].cov
+        let end = p + EMB_FONTS[i].cov_len
+        let at: u32 = 0
+        while p < end {
+            let x: u32 = 0
+            let shift: u32 = 0
+            loop {
+                let b = EMB_COVER[p].to_u32()
+                p += 1
+                x = x | (b & 127) << shift
+                if b < 128 { break }
+                shift += 7
+            }
+            at += x
+            t.runs.push(at)
+        }
+        t.covers[i] = Cover { lo, n: t.runs.len().to_u32() - lo }
+    }
+}
+
+@derive(Copy) struct Like { family: Str, flags: u8 }
+@derive(Copy) struct Score { mono: bool = false, serif: bool = false, words: u64 = 0, len: u32 = 0, style: u16 = 0, stretch: f64 = 0.0, weight: u16 = 0, variable: bool = false }
+// Whether the score is strictly better (tuple order of find_best_variant).
+fn Score.beats(a: Score, b: Score) -> bool {
+    if a.mono != b.mono { return a.mono }
+    if a.serif != b.serif { return a.serif }
+    if a.words != b.words { return a.words > b.words }
+    if a.len != b.len { return a.len < b.len }
+    if a.style != b.style { return a.style < b.style }
+    if a.stretch != b.stretch { return a.stretch < b.stretch }
+    if a.weight != b.weight { return a.weight < b.weight }
+    a.variable && !b.variable
+}
+priv fn style_distance(a: FontStyle, b: FontStyle) -> u16 { if a == b { 0 } else if a != .Normal && b != .Normal { 1 } else { 2 } }
+priv fn stretch_distance(a: u16, b: u16) -> f64 { fabs(a.to_f64() / 1000.0 - b.to_f64() / 1000.0) }
+priv fn weight_distance(a: u16, b: u16) -> u16 { if a > b { a - b } else { b - a } }
+priv fn u16_of(x: f32) -> i64 { if !(x > 0.0) { 0 } else if x >= 65535.0 { 65535 } else { x.to_i64() } }
+
+pub const AXIS_ITAL: u32 = 0x6974616C
+pub const AXIS_SLNT: u32 = 0x736C6E74
+pub const AXIS_WGHT: u32 = 0x77676874
+pub const AXIS_WDTH: u32 = 0x77647468
+pub const AXIS_OPSZ: u32 = 0x6F70737A
+
+// `distance` and `similarity` without the shared words.
+fn TextState.score(t: TextState, id: u32, like: Option<Like>, v: FontVariant) -> Score {
+    let f = t.faces[id.to_u64()]
+    let s = Score {
+        style: style_distance(f.variant.style, v.style), stretch: stretch_distance(f.variant.stretch, v.stretch),
+        weight: weight_distance(f.variant.weight, v.weight), variable: f.flags & FONT_VARIABLE != 0,
+    }
+    for i in f.axes.to_u64()..(f.axes + f.axis_n).to_u64() {
+        let a = t.axes[i]
+        match a.tag {
+            0x6974616C => s.style = std.num.min(s.style, style_distance(.Italic, v.style)),
+            0x736C6E74 => s.style = std.num.min(s.style, style_distance(.Oblique, v.style)),
+            0x77647468 => {
+                let lo = stretch_of_ratio(a.min.to_f64() / 100.0)
+                let hi = stretch_of_ratio(a.max.to_f64() / 100.0)
+                s.stretch = if v.stretch < lo { stretch_distance(lo, v.stretch) } else if v.stretch < hi { 0.0 } else { stretch_distance(v.stretch, hi) }
+            },
+            0x77676874 => {
+                let lo = clamp_weight(u16_of(a.min))
+                let hi = clamp_weight(u16_of(a.max))
+                s.weight = if v.weight < lo { lo - v.weight } else if v.weight < hi { 0 } else { v.weight - hi }
+            },
+            _ => (),
+        }
+    }
+    if like is .Some(l) {
+        s.mono = f.flags & FONT_MONOSPACE == l.flags & FONT_MONOSPACE
+        s.serif = f.flags & FONT_SERIF == l.flags & FONT_SERIF
+        s.len = f.family.len
+    }
+    s
+}
+priv fn shared_prefix_words(left: str, right: str, rw: [(u64, u64)], mut tmp: Vec<(u64, u64)>) -> u64 {
+    tmp.clear()
+    uni.seg.unicode_words(left, mut tmp)
+    let n: u64 = 0
+    while n < tmp.len() && n < rw.len() && left[tmp[n].0..tmp[n].1] == right[rw[n].0..rw[n].1] { n += 1 }
+    n
+}

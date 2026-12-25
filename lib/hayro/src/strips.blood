@@ -1,0 +1,623 @@
+namespace hayro
+
+// The parts of vello_common and vello_cpu (with its 8 bit pipeline) that hayro uses: flatten.rs, flatten_simd.rs, strip.rs, rect.rs,
+// clip.rs, encode.rs, fine/lowp and fine/highp/blend.rs. Coverage is computed for whole shapes instead of strips of tiles.
+// Also pic-scale's resampling with the Catmull-Rom filter.
+
+@inline(always) fn div255(v: u32) -> u32 { (v + 255) >> 8 }
+@inline(always) priv fn fma(a: f32, b: f32, c: f32) -> f32 { std.f32.fma(a, b, c) }
+
+// ------------------------------------------------------------ flattening
+priv struct Edge { x0: f32, y0: f32, x1: f32, y1: f32 }
+priv struct Flat { edges: Vec<Edge>, x: f32 = 0.0, y: f32 = 0.0, broken: bool = false }
+priv fn Flat.start(mut f: Flat, p: raster.kurbo.Point) { f.x = p.x.to_f32(); f.y = p.y.to_f32(); if !(p.x - p.x == 0.0) || !(p.y - p.y == 0.0) { f.broken = true } }
+priv fn Flat.line(mut f: Flat, p: raster.kurbo.Point) {
+    let (x, y) = (f.x, f.y)
+    f.start(p)
+    f.edges.push(Edge { x0: x, y0: y, x1: f.x, y1: f.y })
+}
+priv fn Flat.line32(mut f: Flat, x: f32, y: f32) {
+    f.edges.push(Edge { x0: f.x, y0: f.y, x1: x, y1: y })
+    f.x = x
+    f.y = y
+}
+priv const TOL: f64 = 0.25
+priv const TOL_2: f64 = 0.0625
+priv fn flatten(p: raster.kurbo.BezPath, ts: Affine, b: [u32; 4]) -> Vec<Edge> {
+    let f = Flat { edges: [] }
+    let left = 0.0f64
+    let top = (b[1] / 4 * 4).to_f64()
+    let right = b[2].to_f64()
+    let bottom = b[3].to_f64()
+    let start = raster.kurbo.Point.new(0.0, 0.0)
+    let last = start
+    for e in p.els {
+        match e {
+            .MoveTo(a) => {
+                let q = ts.apply(a)
+                if last.x != start.x || last.y != start.y { f.line(start) }
+                last = q
+                start = q
+                f.start(q)
+            },
+            .LineTo(a) => { last = ts.apply(a); f.line(last) },
+            .QuadTo(a, c) => {
+                let p1 = ts.apply(a)
+                let p2 = ts.apply(c)
+                if (last.x > right && p1.x > right && p2.x > right) || (last.y < top && p1.y < top && p2.y < top) || (last.y > bottom && p1.y > bottom && p2.y > bottom) {
+                    f.start(p2)
+                } else if (last.x < left && p1.x < left && p2.x < left) || nearest(last, p2, p1) <= 4.0 * TOL_2 { f.line(p2) } else { f.quad(last, p1, p2) }
+                last = p2
+            },
+            .CurveTo(a, c, d) => {
+                let p1 = ts.apply(a)
+                let p2 = ts.apply(c)
+                let p3 = ts.apply(d)
+                if (last.x > right && p1.x > right && p2.x > right && p3.x > right) || (last.y < top && p1.y < top && p2.y < top && p3.y < top)
+                    || (last.y > bottom && p1.y > bottom && p2.y > bottom && p3.y > bottom) { f.start(p3)
+                } else if (last.x < left && p1.x < left && p2.x < left && p3.x < left) || fmax(nearest(last, p3, p1), nearest(last, p3, p2)) <= 16.0 / 9.0 * TOL_2 { f.line(p3)
+                } else { f.cubic(last, p1, p2, p3) }
+                last = p3
+            },
+            .ClosePath => { if last.x != start.x || last.y != start.y { f.line(start); last = start } },
+        }
+    }
+    if last.x != start.x || last.y != start.y { f.line(start) }
+    if f.broken { return [] }
+    std.mem.take(mut f.edges)
+}
+priv fn nearest(a: raster.kurbo.Point, b: raster.kurbo.Point, p: raster.kurbo.Point) -> f64 { let (d, _) = (raster.kurbo.Line { p0: a, p1: b }).nearest(p); d }
+priv fn integral64(x: f64) -> f64 { x / (1.0 - 0.67 + (0.67 * 0.67 * 0.67 * 0.67 + 0.25 * x * x).sqrt().sqrt()) }
+priv fn inverse64(x: f64) -> f64 { x * (1.0 - 0.39 + (0.39 * 0.39 + 0.25 * x * x).sqrt()) }
+priv fn Flat.quad(mut f: Flat, p0: raster.kurbo.Point, p1: raster.kurbo.Point, p2: raster.kurbo.Point) {
+    let d01 = p1.sub(p0)
+    let d12 = p2.sub(p1)
+    let dd = d01.sub(d12)
+    let d02 = p2.sub(p0)
+    let recip = 1.0 / (d02.x * dd.y - d02.y * dd.x)
+    let cross = d02.x * dd.y - d02.y * dd.x
+    let x0 = d01.dot(dd) * recip
+    let x2 = d12.dot(dd) * recip
+    let scale = (cross / (dd.hypot() * (x2 - x0))).abs()
+    let a0 = integral64(x0)
+    let a2 = integral64(x2)
+    let val = 0.0f64
+    if scale - scale == 0.0 {
+        let da = (a2 - a0).abs()
+        let s = scale.sqrt()
+        val = if (x0 < 0.0) == (x2 < 0.0) { da * s } else { 0.5 * da / integral64(0.5 / s) }
+    }
+    let u0 = inverse64(a0)
+    let u2 = inverse64(a2)
+    let uscale = 1.0 / (u2 - u0)
+    let n = val.ceil()
+    if !(n >= 1.0) { n = 1.0 }
+    if n > 4096.0 { n = 4096.0 }
+    let step = 1.0 / n
+    let q = raster.kurbo.QuadBez.new(p0, p1, p2)
+    for i in 1..n.to_u32() {
+        let u = inverse64(a0 + (a2 - a0) * (i.to_f64() * step))
+        f.line(q.eval((u - u0) * uscale))
+    }
+    f.line(p2)
+}
+priv fn integral(x: f32) -> f32 { x / (fma(0.25, x * x, 0.2015112).sqrt().sqrt() + (1.0 - 0.67)) }
+priv fn inverse_integral(x: f32) -> f32 { x * ((1.0f32 - 0.39) + fma(0.25, x * x, 0.39f32 * 0.39).sqrt()) }
+priv const QUADS: [f64; 16] = [1.0, 64.0, 729.0, 4096.0, 15625.0, 46656.0, 117649.0, 262144.0, 531441.0, 1000000.0,
+    1771561.0, 2985984.0, 4826809.0, 7529536.0, 11390625.0, 16777216.0]
+// flatten_cubic_simd
+priv fn Flat.cubic(mut f: Flat, p0: raster.kurbo.Point, p1: raster.kurbo.Point, p2: raster.kurbo.Point, p3: raster.kurbo.Point) {
+    let accuracy = (0.25f32 * 0.1).to_f64()
+    let ex = (p2.x * 3.0 - p3.x) - (p1.x * 3.0 - p0.x)
+    let ey = (p2.y * 3.0 - p3.y) - (p1.y * 3.0 - p0.y)
+    let err = (ex * ex + ey * ey) / (432.0 * accuracy * accuracy)
+    let n: u64 = 16
+    for i in 0..16 { if err <= QUADS[i] { n = i + 1; break } }
+    // eval_cubics_simd
+    let c: [[f32; 2]; 4] = [[p0.x.to_f32(), p0.y.to_f32()], [p1.x.to_f32(), p1.y.to_f32()], [p2.x.to_f32(), p2.y.to_f32()], [p3.x.to_f32(), p3.y.to_f32()]]
+    let even: [[f32; 2]; 20] = [[0.0; 2]; 20]
+    let odd: [[f32; 2]; 20] = [[0.0; 2]; 20]
+    let dt = 0.5f32 / n.to_f32()
+    for k in 0..2 {
+        let qa = fma(c[1][k] - c[2][k], 3.0, c[3][k] - c[0][k])
+        let qb = fma(c[1][k], -2.0, c[0][k] + c[2][k]) * 3.0
+        let qc = (c[1][k] - c[0][k]) * 3.0
+        let t: [f32; 4] = [0.0, 2.0 * dt, dt, 3.0 * dt]
+        for i in 0..(n + 1) / 2 {
+            for j in 0..2 {
+                even[i * 2 + j][k] = fma(fma(fma(qa, t[j], qb), t[j], qc), t[j], c[0][k])
+                odd[i * 2 + j][k] = fma(fma(fma(qa, t[j + 2], qb), t[j + 2], qc), t[j + 2], c[0][k])
+            }
+            for j in 0..4 { t[j] += 4.0 * dt }
+        }
+        even[n][k] = c[3][k]
+    }
+    // estimate_subdiv_simd
+    let sqrt_tol = (0.25f32 * (1.0f32 - 0.1)).sqrt()
+    let a0: [f32; 16] = [0.0; 16]
+    let da: [f32; 16] = [0.0; 16]
+    let u0: [f32; 16] = [0.0; 16]
+    let uscale: [f32; 16] = [0.0; 16]
+    let val: [f32; 16] = [0.0; 16]
+    let sum: f32 = 0.0
+    for i in 0..n {
+        for k in 0..2 { odd[i][k] = fma(even[i + 1][k], -0.5, fma(odd[i][k], 2.0, even[i][k] * -0.5)) }
+        let ax = odd[i][0] - even[i][0]
+        let ay = odd[i][1] - even[i][1]
+        let bx = even[i + 1][0] - odd[i][0]
+        let by = even[i + 1][1] - odd[i][1]
+        let dx = ax - bx
+        let dy = ay - by
+        let cross = fma(dx, -(ay + by), (ax + bx) * dy)
+        let x0 = fma(by, dy, bx * dx) / cross
+        let x2 = fma(ay, dy, ax * dx) / cross
+        let scale = (cross / (fma(dy, dy, dx * dx).sqrt() * (x2 - x0))).abs()
+        a0[i] = integral(x0)
+        let a2 = integral(x2)
+        da[i] = a2 - a0[i]
+        let s = scale.sqrt()
+        let v = if (x0.to_bits() | x2.to_bits()) < 2147483648 { da[i].abs() * s } else { sqrt_tol * da[i].abs() / integral(sqrt_tol / s) }
+        val[i] = if v - v == 0.0 { v } else { 0.0 }
+        u0[i] = inverse_integral(a0[i])
+        uscale[i] = 1.0 / (inverse_integral(a2) - u0[i])
+        sum += val[i]
+    }
+    let m = (0.5 * sum / sqrt_tol).ceil()
+    let count: u64 = if !(m >= 1.0) { 1 } else if m > 100000.0 { 100000 } else { m.to_u64() }
+    let step = sum / count.to_f32()
+    let recip = 1.0 / step
+    let out: Vec<[f32; 2]> = []
+    let total: f32 = 0.0
+    let x0base: f32 = 0.0
+    for i in 0..n {
+        total += val[i]
+        let here = total * recip
+        let next = 1.0 + here.floor()
+        let until: u64 = if !(next > 0.0) { 0 } else if next > 200000.0 { 200000 } else { next.to_u64() }
+        if until > out.len() {
+            let dx = step / val[i]
+            let x0 = x0base * dx
+            let a: [f32; 4] = [0.0; 4]
+            for j in 0..4 { a[j] = fma(da[i], fma(j.to_f32(), dx, x0), a0[i]) }
+            let more = 4.0 * dx * da[i]
+            let j: u64 = 0
+            while out.len() < until {
+                let t = (inverse_integral(a[j]) - u0[i]) * uscale[i]
+                let q: [f32; 2] = [0.0, 0.0]
+                for k in 0..2 {
+                    let qa = fma(odd[i][k], -2.0, even[i][k]) + even[i + 1][k]
+                    q[k] = fma(fma(qa, t, (odd[i][k] - even[i][k]) * 2.0), t, even[i][k])
+                }
+                out.push(q)
+                j += 1
+                if j == 4 { j = 0; for l in 0..4 { a[l] += more } }
+            }
+        }
+        x0base = next - here
+    }
+    for i in 1..count {
+        if i < out.len() { let q = out[i]; if !(q[0] - q[0] == 0.0) || !(q[1] - q[1] == 0.0) { f.broken = true }; f.line32(q[0], q[1]) }
+    }
+    f.line32(even[n][0], even[n][1])
+}
+
+// ------------------------------------------------------------- coverage
+priv fn no_cover(b: [u32; 4]) -> Cover { Cover { x0: b[0], y0: b[1], x1: b[0], y1: b[1], a: [] } }
+priv fn clamp_px(v: f64, lo: u32, hi: u32) -> u32 { if !(v > lo.to_f64()) { lo } else if v >= hi.to_f64() { hi } else { v.to_u32() } }
+fn cover_path(p: raster.kurbo.BezPath, ts: Affine, even: bool, b: [u32; 4]) -> Cover {
+    if b[0] >= b[2] || b[1] >= b[3] { return no_cover(b) }
+    let edges = flatten(p, ts, b)
+    if edges.is_empty() { return no_cover(b) }
+    let (lx, ly, hx, hy) = (edges[0].x0, edges[0].y0, edges[0].x0, edges[0].y0)
+    for e in edges {
+        if e.x0 < lx { lx = e.x0 }
+        if e.x1 < lx { lx = e.x1 }
+        if e.x0 > hx { hx = e.x0 }
+        if e.x1 > hx { hx = e.x1 }
+        if e.y0 < ly { ly = e.y0 }
+        if e.y1 < ly { ly = e.y1 }
+        if e.y0 > hy { hy = e.y0 }
+        if e.y1 > hy { hy = e.y1 }
+    }
+    let x0 = clamp_px(lx.floor().to_f64(), b[0], b[2])
+    let y0 = clamp_px(ly.floor().to_f64(), b[1], b[3])
+    let x1 = clamp_px(hx.ceil().to_f64(), b[0], b[2])
+    let y1 = clamp_px(hy.ceil().to_f64(), b[1], b[3])
+    if x0 >= x1 || y0 >= y1 { return no_cover(b) }
+    let w = (x1 - x0).to_u64()
+    let h = (y1 - y0).to_u64()
+    // For each pixel its own area and what is added from it on.
+    let area: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let step: Vec<f32> = Vec.filled((w + 1) * h, 0.0f32)
+    let left = x0.to_f32()
+    for e in edges {
+        if e.y0 == e.y1 { continue }
+        if e.x0 < left && e.x1 < left { add_edge(Edge { x0: left, y0: e.y0, x1: left, y1: e.y1 }, x0, y0, x1, y1, mut area, mut step); continue }
+        if e.x0 < left || e.x1 < left {
+            let y = (e.y0.to_f64() + (left - e.x0).to_f64() * ((e.y1 - e.y0).to_f64() / (e.x1 - e.x0).to_f64())).to_f32()
+            if e.x0 < left {
+                add_edge(Edge { x0: left, y0: e.y0, x1: left, y1: y }, x0, y0, x1, y1, mut area, mut step)
+                add_edge(Edge { x0: left, y0: y, x1: e.x1, y1: e.y1 }, x0, y0, x1, y1, mut area, mut step)
+            } else {
+                add_edge(Edge { x0: e.x0, y0: e.y0, x1: left, y1: y }, x0, y0, x1, y1, mut area, mut step)
+                add_edge(Edge { x0: left, y0: y, x1: left, y1: e.y1 }, x0, y0, x1, y1, mut area, mut step)
+            }
+            continue
+        }
+        add_edge(e, x0, y0, x1, y1, mut area, mut step)
+    }
+    let out = Vec.zeroed_u8(w * h)
+    let all = true
+    for y in 0..h {
+        let sum: f32 = 0.0
+        for x in 0..w {
+            sum += step[y * (w + 1) + x]
+            let near = sum.round()
+            if (sum - near).abs() < 0.00001 { sum = near }
+            let v = sum + area[y * w + x]
+            let c = if even { let half = fma(v, 0.5, 0.5).floor(); fma(-2.0, half, v).abs() } else { v.abs() }
+            let q = fma(c, 255.0, 0.5)
+            let k: u8 = if q >= 255.0 { 255 } else { q.to_u8() }
+            if k != 255 { all = false }
+            out[y * w + x] = k
+        }
+    }
+    Cover { x0, y0, x1, y1, a: if all { [] } else { move out } }
+}
+// One line in one shape: strip.rs, with coordinates relative to tiles of 4x4 pixels.
+priv fn add_edge(e: Edge, bx0: u32, by0: u32, bx1: u32, by1: u32, mut area: Vec<f32>, mut step: Vec<f32>) {
+    if e.y0 == e.y1 { return }
+    let w = (bx1 - bx0).to_u64()
+    let sign: f32 = if e.y0 > e.y1 { 1.0 } else { -1.0 }
+    let (tx, ty, ux, uy) = if e.y0 < e.y1 { (e.x0, e.y0, e.x1, e.y1) } else { (e.x1, e.y1, e.x0, e.y0) }
+    let first = clamp_px(ty.floor().to_f64(), by0, by1)
+    let end = clamp_px(uy.ceil().to_f64(), by0, by1)
+    let slope = (ux - tx).to_f64() / (uy - ty).to_f64()
+    for y in first..end {
+        // The pixels of this row that the line can touch
+        let ya = fmax(y.to_f64(), ty.to_f64())
+        let yb = fmin(y.to_f64() + 1.0, uy.to_f64())
+        let xa = tx.to_f64() + (ya - ty.to_f64()) * slope
+        let xb = tx.to_f64() + (yb - ty.to_f64()) * slope
+        let lo = clamp_px((fmin(xa, xb) - 0.001).floor(), bx0, bx1)
+        let hi = clamp_px((fmax(xa, xb) + 0.001).floor() + 1.0, bx0, bx1)
+        let tile_y = (y / 4 * 4).to_f32()
+        let top = ty - tile_y
+        let bottom = uy - tile_y
+        let py = (y % 4).to_f32()
+        let ymin = if top > py { top } else { py }
+        let ymax = if bottom < py + 1.0 { bottom } else { py + 1.0 }
+        let row = (y - by0).to_u64()
+        let acc: f32 = 0.0
+        let x = lo
+        let tile: u32 = 0
+        let (lx, y_slope, x_slope, base): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+        while x < hi {
+            if x == lo || x % 4 == 0 {
+                tile = x / 4 * 4
+                lx = tx - tile.to_f32()
+                y_slope = (bottom - top) / ((ux - tile.to_f32()) - lx)
+                x_slope = 1.0 / y_slope
+                base = fma(top, -x_slope, lx)
+            }
+            let px = (x - tile).to_f32()
+            let y_left = fma(px - lx, y_slope, top)
+            if !(y_left > ymin) { y_left = ymin }
+            if y_left > ymax { y_left = ymax }
+            let y_right = fma(px + 1.0 - lx, y_slope, top)
+            if !(y_right > ymin) { y_right = ymin }
+            if y_right > ymax { y_right = ymax }
+            let height = (y_right - y_left).abs()
+            let part = height * fma(fma(y_right, x_slope, base) + fma(y_left, x_slope, base), -0.5, px + 1.0)
+            let i = row * w + (x - bx0).to_u64()
+            area[i] += fma(part, sign, acc)
+            acc = fma(height, sign, acc)
+            x += 1
+        }
+        // Everything right of the line sees its full height.
+        if hi < bx1 { step[row * (w + 1) + (hi - bx0).to_u64()] += if hi > lo { acc } else { (ymax - ymin) * sign } }
+    }
+}
+// rect.rs
+fn cover_rect(q: raster.kurbo.Rect, b: [u32; 4]) -> Cover {
+    if !(q.x1 > q.x0) || !(q.y1 > q.y0) || b[0] >= b[2] || b[1] >= b[3] { return no_cover(b) }
+    let (l, t, r, u) = (q.x0.to_f32(), q.y0.to_f32(), q.x1.to_f32(), q.y1.to_f32())
+    let x0 = clamp_px(l.floor().to_f64(), b[0], b[2])
+    let y0 = clamp_px(t.floor().to_f64(), b[1], b[3])
+    let x1 = clamp_px(r.ceil().to_f64(), b[0], b[2])
+    let y1 = clamp_px(u.ceil().to_f64(), b[1], b[3])
+    if x0 >= x1 || y0 >= y1 { return no_cover(b) }
+    let xs: Vec<f32> = []
+    let all = true
+    for x in x0..x1 { let c = overlap(x, l, r); if c != 1.0 { all = false }; xs.push(c) }
+    let ys: Vec<f32> = []
+    for y in y0..y1 { let c = overlap(y, t, u); if c != 1.0 { all = false }; ys.push(c) }
+    if all { return Cover { x0, y0, x1, y1, a: [] } }
+    let out: Vec<u8> = Vec.with_capacity(xs.len() * ys.len())
+    for c in ys { for d in xs { out.push((d * c * 255.0 + 0.5).to_u8()) } }
+    Cover { x0, y0, x1, y1, a: move out }
+}
+priv fn overlap(p: u32, lo: f32, hi: f32) -> f32 {
+    let a = if lo > p.to_f32() { lo } else { p.to_f32() }
+    let b = if hi < p.to_f32() + 1.0 { hi } else { p.to_f32() + 1.0 }
+    if b - a > 0.0 { if b - a < 1.0 { b - a } else { 1.0 } } else { 0.0 }
+}
+priv fn smaller(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+priv fn larger(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+// The intersection of two covers.
+fn Cover.meet(mut c: Cover, o: Cover) {
+    let x0 = larger(c.x0, o.x0)
+    let y0 = larger(c.y0, o.y0)
+    let x1 = larger(smaller(c.x1, o.x1), x0)
+    let y1 = larger(smaller(c.y1, o.y1), y0)
+    if o.a.is_empty() && x0 == c.x0 && x1 == c.x1 && y0 == c.y0 && y1 == c.y1 { return }
+    if c.a.is_empty() && o.a.is_empty() { c.x0 = x0; c.y0 = y0; c.x1 = x1; c.y1 = y1; return }
+    let out: Vec<u8> = Vec.with_capacity((x1 - x0).to_u64() * (y1 - y0).to_u64())
+    let cw = (c.x1 - c.x0).to_u64()
+    let ow = (o.x1 - o.x0).to_u64()
+    for y in y0..y1 {
+        let i = (y - c.y0).to_u64() * cw + (x0 - c.x0).to_u64()
+        let j = (y - o.y0).to_u64() * ow + (x0 - o.x0).to_u64()
+        for k in 0..(x1 - x0).to_u64() {
+            let a: u32 = if c.a.is_empty() { 255 } else { c.a[i + k].to_u32() }
+            let b: u32 = if o.a.is_empty() { 255 } else { o.a[j + k].to_u32() }
+            out.push(div255(a * b).to_u8())
+        }
+    }
+    c.x0 = x0
+    c.y0 = y0
+    c.x1 = x1
+    c.y1 = y1
+    // An empty list would mean full coverage.
+    c.a = move out
+}
+
+// ------------------------------------------------------------ composition
+// Source over with the coverage `cover` and the mask value `mask`.
+@inline(always) fn Sheet.put(mut s: Sheet, x: u32, y: u32, src: [u32; 4], cover: u32, mask: u32, blend: u8) {
+    let i = ((y - s.y0).to_u64() * (s.x1 - s.x0).to_u64() + (x - s.x0).to_u64()) * 4
+    if blend == 0 && mask == 255 {
+        if cover == 255 {
+            if src[3] == 255 { for k in 0..4 { s.data[i + k] = src[k].to_u8() }; return }
+            let inv = 255 - src[3]
+            for k in 0..4 { s.data[i + k] = least255(div255(s.data[i + k].to_u32() * inv) + src[k]) }
+            return
+        }
+        let inv = 255 - div255(src[3] * cover)
+        for k in 0..4 { s.data[i + k] = least255(div255(s.data[i + k].to_u32() * inv + src[k] * cover)) }
+        return
+    }
+    let bg: [u32; 4] = [s.data[i].to_u32(), s.data[i + 1].to_u32(), s.data[i + 2].to_u32(), s.data[i + 3].to_u32()]
+    let c = if blend == 0 { src } else { mix(src, bg, blend) }
+    let m = if cover == 255 { mask } else if mask == 255 { cover } else { div255(cover * mask) }
+    let inv = 255 - c[3]
+    for k in 0..4 {
+        let v = c[k] + div255(inv * bg[k])
+        if v > 255 { v = 255 }
+        if m != 255 { v = div255(m * v + (255 - m) * bg[k]) }
+        s.data[i + k] = least255(v)
+    }
+}
+@inline(always) priv fn least255(v: u32) -> u8 { if v > 255 { 255 } else { v.to_u8() } }
+// `mask` belongs to the whole target, whose width is `width`; empty if there is none.
+fn Sheet.paint(mut s: Sheet, c: Cover, ink: Ink, mask: [u8], width: u64, blend: u8) {
+    let x0 = larger(c.x0, s.x0)
+    let y0 = larger(c.y0, s.y0)
+    let x1 = smaller(c.x1, s.x1)
+    let y1 = smaller(c.y1, s.y1)
+    if x0 >= x1 || y0 >= y1 { return }
+    let w = (c.x1 - c.x0).to_u64()
+    for y in y0..y1 {
+        let row = (y - c.y0).to_u64() * w
+        for x in x0..x1 {
+            let a: u32 = if c.a.is_empty() { 255 } else { c.a[row + (x - c.x0).to_u64()].to_u32() }
+            if a == 0 { continue }
+            let m: u32 = if mask.len() == 0 { 255 } else { mask[y.to_u64() * width + x.to_u64()].to_u32() }
+            if m == 0 { continue }
+            match ink {
+                .Solid(q) => s.put(x, y, [q[0].to_u32(), q[1].to_u32(), q[2].to_u32(), q[3].to_u32()], a, m, blend),
+                .Image(t) => {
+                    let px = x.to_f64() + 0.5
+                    let py = y.to_f64() + 0.5
+                    s.put(x, y, t.sample((t.to.a * px + t.to.c * py + t.to.e).to_f32(), (t.to.b * px + t.to.d * py + t.to.f).to_f32()), a, m, blend)
+                },
+            }
+        }
+    }
+}
+@inline(always) priv fn extend(v: f32, n: u32, repeat: bool) -> u32 {
+    let max = n.to_f32()
+    let x = if repeat { fma(max, -(v * (1.0 / max)).floor(), v) } else { v }
+    if !(x > 0.0) { 0 } else if x >= max - 1.0 { n - 1 } else { x.to_u32() }
+}
+priv fn Texture.at(t: Texture, x: u32, y: u32) -> [u32; 4] {
+    let i = (y.to_u64() * t.w.to_u64() + x.to_u64()) * 4
+    [t.data[i].to_u32(), t.data[i + 1].to_u32(), t.data[i + 2].to_u32(), t.data[i + 3].to_u32()]
+}
+fn Texture.sample(t: Texture, x: f32, y: f32) -> [u32; 4] {
+    if t.quality == 0 { return t.at(extend(x, t.w, t.repeat), extend(y, t.h, t.repeat)) }
+    if t.quality == 2 { return t.cubic_sample(x, y) }
+    let x_part = (x + 0.5) - (x + 0.5).floor()
+    let y_part = (y + 0.5) - (y + 0.5).floor()
+    let fx = fma(x_part, 255.0, 0.5).to_u32()
+    let fy = fma(y_part, 255.0, 0.5).to_u32()
+    let xa = extend(x - 0.5, t.w, t.repeat)
+    let xb = extend(x + 0.5, t.w, t.repeat)
+    let ya = extend(y - 0.5, t.h, t.repeat)
+    let yb = extend(y + 0.5, t.h, t.repeat)
+    let (p, q, r, s) = (t.at(xa, ya), t.at(xb, ya), t.at(xa, yb), t.at(xb, yb))
+    let out: [u32; 4] = [0; 4]
+    for k in 0..4 {
+        let one = div255(p[k] * (255 - fx) + q[k] * fx)
+        let two = div255(r[k] * (255 - fx) + s[k] * fx)
+        out[k] = div255(one * (255 - fy) + two * fy)
+    }
+    out
+}
+// `weights` of fine/common/image.rs: the Mitchell filter.
+priv const MITCHELL: [[f32; 4]; 4] = [[0.055555556, -0.5, 0.8333333, -0.3888889], [0.8888889, 0.0, -2.0, 1.1666666], [0.055555556, 0.5, 1.5, -1.1666666], [0.0, 0.0, -0.33333334, 0.3888889]]
+priv fn bicubic(t: f32) -> [f32; 4] {
+    let out: [f32; 4] = [0.0; 4]
+    for i in 0..4 { let c = MITCHELL[i]; out[i] = fma(fma(fma(c[3], t, c[2]), t, c[1]), t, c[0]) }
+    out
+}
+priv fn Texture.cubic_sample(t: Texture, x: f32, y: f32) -> [u32; 4] {
+    let cx = bicubic((x + 0.5) - (x + 0.5).floor())
+    let cy = bicubic((y + 0.5) - (y + 0.5).floor())
+    let sum: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        let px = extend(x + (i.to_f32() - 1.5), t.w, t.repeat)
+        for j in 0..4 {
+            let c = t.at(px, extend(y + (j.to_f32() - 1.5), t.h, t.repeat))
+            for k in 0..4 { sum[k] = fma(cx[i] * cy[j], c[k].to_f32(), sum[k]) }
+        }
+    }
+    let out: [u32; 4] = [0; 4]
+    let a = sum[3] / 255.0
+    for k in 0..4 { let v = sum[k] / 255.0; out[k] = byte_of(if v > a { a } else { v }).to_u32() }
+    out
+}
+
+// -------------------------------------------------------------- blending
+priv fn mix(s: [u32; 4], b: [u32; 4], mode: u8) -> [u32; 4] {
+    let sa = s[3].to_f32() * (1.0 / 255.0)
+    let ba = b[3].to_f32() * (1.0 / 255.0)
+    let cs: [f32; 3] = [0.0; 3]
+    let cb: [f32; 3] = [0.0; 3]
+    for k in 0..3 {
+        if sa != 0.0 { cs[k] = s[k].to_f32() * (1.0 / 255.0) / sa }
+        if ba != 0.0 { cb[k] = b[k].to_f32() * (1.0 / 255.0) / ba }
+    }
+    let m = match mode {
+        12 => with_lum(with_sat(cs, sat(cb)), lum(cb)),
+        13 => with_lum(with_sat(cb, sat(cs)), lum(cb)),
+        14 => with_lum(cs, lum(cb)),
+        15 => with_lum(cb, lum(cs)),
+        _ => [blend_one(cs[0], cb[0], mode), blend_one(cs[1], cb[1], mode), blend_one(cs[2], cb[2], mode)],
+    }
+    let out: [u32; 4] = [0, 0, 0, s[3]]
+    for k in 0..3 { out[k] = byte_of(((1.0 - ba) * cs[k] + ba * m[k]) * sa).to_u32() }
+    out
+}
+priv fn hard(s: f32, b: f32) -> f32 { if s <= 0.5 { b * (s * 2.0) } else { let t = 2.0 * s - 1.0; t + b - b * t } }
+priv fn blend_one(s: f32, b: f32, mode: u8) -> f32 {
+    match mode {
+        1 => s * b,
+        2 => b + s - s * b,
+        3 => hard(b, s),
+        4 => if s < b { s } else { b },
+        5 => if s > b { s } else { b },
+        6 => if b == 0.0 { 0.0 } else if s == 1.0 { 1.0 } else { let v = b / (1.0 - s); if v < 1.0 { v } else { 1.0 } },
+        7 => if b == 1.0 { 1.0 } else if s == 0.0 { 0.0 } else { let v = (1.0 - b) / s; 1.0 - (if v < 1.0 { v } else { 1.0 }) },
+        8 => hard(s, b),
+        9 => {
+            let d = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { b.sqrt() }
+            if s <= 0.5 { b - (1.0 - 2.0 * s) * b * (1.0 - b) } else { b + (2.0 * s - 1.0) * (d - b) }
+        },
+        10 => if s <= b { b - s } else { s - b },
+        11 => (s + b) - 2.0 * (s * b),
+        _ => s,
+    }
+}
+priv fn lum(c: [f32; 3]) -> f32 { 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2] }
+priv fn low3(c: [f32; 3]) -> f32 { let v = c[0]; for k in 1..3 { if c[k] < v { v = c[k] } }; v }
+priv fn high3(c: [f32; 3]) -> f32 { let v = c[0]; for k in 1..3 { if c[k] > v { v = c[k] } }; v }
+priv fn sat(c: [f32; 3]) -> f32 { high3(c) - low3(c) }
+priv fn with_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c)
+    let o: [f32; 3] = [c[0] + d, c[1] + d, c[2] + d]
+    let m = lum(o)
+    let n = low3(o)
+    let x = high3(o)
+    for k in 0..3 {
+        if n < 0.0 { o[k] = m + ((o[k] - m) * m) / (m - n) }
+        if x > 1.0 { o[k] = m + ((o[k] - m) * (1.0 - m)) / (x - m) }
+    }
+    o
+}
+priv fn with_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let n = low3(c)
+    let d = high3(c) - n
+    if d == 0.0 { return [0.0, 0.0, 0.0] }
+    [(c[0] - n) * s / d, (c[1] - n) * s / d, (c[2] - n) * s / d]
+}
+
+// ------------------------------------------------------------ resampling
+priv struct Tap { start: u64, w: Vec<i32> }
+priv fn catmull_rom(d: f32) -> f32 {
+    let x = d.abs()
+    if x < 1.0 { return (9.0 * (x * x * x) + -15.0 * (x * x) + 6.0) * (1.0 / 6.0) }
+    if x < 2.0 { return (-3.0 * (x * x * x) + 15.0 * (x * x) + -24.0 * x + 12.0) * (1.0 / 6.0) }
+    0.0
+}
+priv fn taps(from: u32, to: u32) -> Vec<Tap> {
+    let scale = from.to_f32() / to.to_f32()
+    let cutoff = if scale > 1.0 { scale } else { 1.0 }
+    let size = (4.0 * cutoff).round()
+    let radius = size / 2.0
+    let out: Vec<Tap> = []
+    for i in 0..to {
+        let center = (i.to_f32() + 0.5) * scale
+        if center > from.to_f32() { center = from.to_f32() }
+        let lo = (center - radius).floor()
+        if lo < 0.0 { lo = 0.0 }
+        let hi = (center + radius).ceil()
+        if hi > lo + size { hi = lo + size }
+        if hi > from.to_f32() { hi = from.to_f32() }
+        let raw: Vec<f32> = []
+        let sum: f32 = 0.0
+        for k in lo.to_u32()..hi.to_u32() { let v = catmull_rom((k.to_f32() - (center - 0.5)).abs() * (1.0 / cutoff)); raw.push(v); sum += v }
+        let w: Vec<i32> = []
+        for v in raw {
+            let q = if sum != 0.0 { v * (1.0 / sum) } else { v }
+            let n = q.to_f64() * 32768.0
+            w.push(if n >= 32767.0 { 32767 } else if n <= -32768.0 { -32768 } else { n.to_i32() })
+        }
+        out.push(Tap { start: lo.to_u64(), w: move w })
+    }
+    out
+}
+priv fn narrow(v: i32) -> u8 { let x = v >> 15; if x <= 0 { 0 } else if x >= 255 { 255 } else { x.to_u8() } }
+// RGBA samples; with `has_alpha` they are premultiplied in between.
+fn resample(move d: Vec<u8>, w: u32, h: u32, nw: u32, nh: u32, has_alpha: bool) -> Vec<u8> {
+    if w == nw && h == nh { return move d }
+    if has_alpha { for i in 0..d.len() / 4 { let a = d[i * 4 + 3].to_u32(); for k in 0..3 { let v = d[i * 4 + k].to_u32() * a + 127; d[i * 4 + k] = (v / 255).to_u8() } } }
+    let cur = move d
+    let row = w.to_u64() * 4
+    if h != nh {
+        let out = Vec.zeroed_u8(row * nh.to_u64())
+        let y: u64 = 0
+        for t in taps(h, nh) {
+            let line = out.slice_mut(y * row, (y + 1) * row)
+            for x in 0..row {
+                let sum: i32 = 16384
+                for k in 0..t.w.len() { sum += t.w[k] * cur[(t.start + k) * row + x].to_i32() }
+                line[x] = narrow(sum)
+            }
+            y += 1
+        }
+        cur = move out
+    }
+    if w != nw {
+        let list = taps(w, nw)
+        let out: Vec<u8> = Vec.with_capacity(nw.to_u64() * nh.to_u64() * 4)
+        for y in 0..nh.to_u64() {
+            for t in list {
+                for c in 0..4 {
+                    let sum: i32 = 16384
+                    for k in 0..t.w.len() { sum += t.w[k] * cur[y * row + (t.start + k) * 4 + c].to_i32() }
+                    out.push(narrow(sum))
+                }
+            }
+        }
+        cur = move out
+    }
+    if has_alpha {
+        for i in 0..cur.len() / 4 {
+            let a = cur[i * 4 + 3].to_u32()
+            if a == 0 { continue }
+            for k in 0..3 { let v = (cur[i * 4 + k].to_u32() * 255 + a / 2) / a; cur[i * 4 + k] = if v > 255 { 255 } else { v.to_u8() } }
+        }
+    }
+    cur
+}

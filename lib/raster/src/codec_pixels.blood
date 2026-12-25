@@ -1,0 +1,130 @@
+// Ports the parts of the image crate's DynamicImage typst uses: color types, conversions, flips and rotations.
+namespace raster.codec
+
+@derive(Copy, Eq, Show)
+pub enum ColorType { L8, La8, Rgb8, Rgba8, L16, La16, Rgb16, Rgba16 }
+
+pub fn ColorType.channels(c: ColorType) -> u64 {
+    match c {
+        .L8 => 1, .L16 => 1,
+        .La8 => 2, .La16 => 2,
+        .Rgb8 => 3, .Rgb16 => 3,
+        .Rgba8 => 4, .Rgba16 => 4,
+    }
+}
+pub fn ColorType.has_alpha(c: ColorType) -> bool { let n = c.channels(); n == 2 || n == 4 }
+pub fn ColorType.has_color(c: ColorType) -> bool { c.channels() > 2 }
+pub fn ColorType.is_wide(c: ColorType) -> bool {
+    match c { .L16 => true, .La16 => true, .Rgb16 => true, .Rgba16 => true, _ => false }
+}
+
+/// Decoded samples, interleaved and unpremultiplied. 8-bit samples are in `data`, 16-bit ones in `wide`.
+pub struct Pixels { width: u32, height: u32, color: ColorType, data: Vec<u8>, wide: Vec<u16> }
+
+pub fn Pixels.from_u8(width: u32, height: u32, color: ColorType, move data: Vec<u8>) -> Pixels {
+    Pixels { width, height, color, data: move data, wide: Vec.new() }
+}
+pub fn Pixels.from_u16(width: u32, height: u32, color: ColorType, move wide: Vec<u16>) -> Pixels {
+    Pixels { width, height, color, data: Vec.new(), wide: move wide }
+}
+pub fn Pixels.count(p: Pixels) -> u64 { p.width.to_u64() * p.height.to_u64() }
+
+@inline(always)
+fn narrow(v: u16) -> u8 { ((v.to_u32() + 128) / 257).to_u8() }
+@inline(always)
+fn Pixels.get8(p: Pixels, i: u64, is_wide: bool) -> u8 { if is_wide { narrow(p.wide[i]) } else { p.data[i] } }
+
+/// The color samples in 8 bits without alpha (1 or 3 channels), as embedded in PDFs.
+pub fn Pixels.color_channel(p: Pixels) -> Vec<u8> {
+    let ch = p.color.channels()
+    let is_wide = p.color.is_wide()
+    if !is_wide && (ch == 1 || ch == 3) { return p.data.clone() }
+    let keep: u64 = if ch > 2 { 3 } else { 1 }
+    let n = p.count()
+    let out = Vec.zeroed_u8(n * keep)
+    for i in 0..n { for c in 0..keep { out[i * keep + c] = p.get8(i * ch + c, is_wide) } }
+    out
+}
+/// The alpha samples in 8 bits, `.None` for opaque color types.
+pub fn Pixels.alpha_channel(p: Pixels) -> Option<Vec<u8>> {
+    if !p.color.has_alpha() { return .None }
+    let ch = p.color.channels()
+    let is_wide = p.color.is_wide()
+    let n = p.count()
+    let out = Vec.zeroed_u8(n)
+    for i in 0..n { out[i] = p.get8(i * ch + ch - 1, is_wide) }
+    .Some(out)
+}
+/// Straight RGBA8.
+pub fn Pixels.to_rgba8(p: Pixels) -> Vec<u8> {
+    let ch = p.color.channels()
+    let is_wide = p.color.is_wide()
+    if ch == 4 && !is_wide { return p.data.clone() }
+    let n = p.count()
+    let out = Vec.zeroed_u8(n * 4)
+    for i in 0..n {
+        let c = p.get8(i * ch, is_wide)
+        out[i * 4] = c
+        out[i * 4 + 1] = if ch > 2 { p.get8(i * ch + 1, is_wide) } else { c }
+        out[i * 4 + 2] = if ch > 2 { p.get8(i * ch + 2, is_wide) } else { c }
+        out[i * 4 + 3] = if ch == 2 || ch == 4 { p.get8(i * ch + ch - 1, is_wide) } else { 255 }
+    }
+    out
+}
+
+// Moves pixels: destination (x, y) of a `w` x `h` image takes source pixel `a + x * dx + y * dy`.
+fn remap<T: std.Copy>(src: [T], ch: u64, w: u64, h: u64, a: i64, dx: i64, dy: i64) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(src.len())
+    for y in 0..h {
+        let at = a + y.to_i64() * dy
+        for _x in 0..w {
+            for c in 0..ch { let v: T = src[at.to_u64() * ch + c]; out.push(v) }
+            at += dx
+        }
+    }
+    out
+}
+
+fn Pixels.remapped(p: Pixels, w: u32, h: u32, a: i64, dx: i64, dy: i64) -> Pixels {
+    let ch = p.color.channels()
+    Pixels {
+        width: w, height: h, color: p.color,
+        data: if p.data.is_empty() { Vec.new() } else { remap(p.data, ch, w.to_u64(), h.to_u64(), a, dx, dy) },
+        wide: if p.wide.is_empty() { Vec.new() } else { remap(p.wide, ch, w.to_u64(), h.to_u64(), a, dx, dy) },
+    }
+}
+
+// The image crate's in-place flips take 16-bit samples through 8 bits; only pixels on the axis are spared.
+fn Pixels.degrade(mut p: Pixels, orientation: u32) {
+    let ch = p.color.channels()
+    let w = p.width.to_u64()
+    let h = p.height.to_u64()
+    for y in 0..h {
+        for x in 0..w {
+            let is_mid_x = w % 2 == 1 && x == w / 2
+            let is_mid_y = h % 2 == 1 && y == h / 2
+            if if orientation == 3 { is_mid_x && is_mid_y } else if orientation == 4 { is_mid_y } else { is_mid_x } { continue }
+            for c in 0..ch {
+                let k = (y * w + x) * ch + c
+                p.wide[k] = narrow(p.wide[k]).to_u16() * 257
+            }
+        }
+    }
+}
+
+/// Applies an EXIF orientation (1-8); other values keep the image.
+pub fn Pixels.oriented(move p: Pixels, orientation: u32) -> Pixels {
+    let w = p.width.to_i64()
+    let h = p.height.to_i64()
+    let n = w * h
+    if n == 0 { return p }
+    if p.color.is_wide() && orientation >= 2 && orientation <= 7 && orientation != 6 { p.degrade(orientation) }
+    if orientation == 2 { return p.remapped(p.width, p.height, w - 1, -1, w) }
+    if orientation == 3 { return p.remapped(p.width, p.height, n - 1, -1, -w) }
+    if orientation == 4 { return p.remapped(p.width, p.height, n - w, 1, -w) }
+    if orientation == 5 { return p.remapped(p.height, p.width, 0, w, 1) }
+    if orientation == 6 { return p.remapped(p.height, p.width, n - w, -w, 1) }
+    if orientation == 7 { return p.remapped(p.height, p.width, n - 1, -w, -1) }
+    if orientation == 8 { return p.remapped(p.height, p.width, w - 1, w, -1) }
+    p
+}

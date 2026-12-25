@@ -1,0 +1,705 @@
+// The tokenizer of yaml-rust 0.4 (scanner.rs), which syntect uses for `.sublime-syntax` files.
+namespace highlight
+
+/// A place in a source: characters before it, and its line and column, both from one.
+@derive(Copy)
+pub struct Position { pub index: u64, pub line: u64, pub column: u64 }
+
+/// Why a syntax or theme could not be read.
+pub struct LoadError { pub message: str, pub at: Option<Position> = .None }
+
+@derive(Copy)
+struct Mark { index: u64, line: u64, col: u64 }
+
+const T_STREAM_START: u8 = 0
+const T_STREAM_END: u8 = 1
+const T_VERSION: u8 = 2
+const T_TAG_DIRECTIVE: u8 = 3
+const T_DOC_START: u8 = 4
+const T_DOC_END: u8 = 5
+const T_BLOCK_SEQ: u8 = 6
+const T_BLOCK_MAP: u8 = 7
+const T_BLOCK_END: u8 = 8
+const T_FLOW_SEQ: u8 = 9
+const T_FLOW_SEQ_END: u8 = 10
+const T_FLOW_MAP: u8 = 11
+const T_FLOW_MAP_END: u8 = 12
+const T_BLOCK_ENTRY: u8 = 13
+const T_FLOW_ENTRY: u8 = 14
+const T_KEY: u8 = 15
+const T_VALUE: u8 = 16
+const T_ALIAS: u8 = 17
+const T_ANCHOR: u8 = 18
+const T_TAG: u8 = 19
+const T_SCALAR: u8 = 20
+
+/// `text` is a name, a scalar or a tag handle; `more` is a tag suffix.
+struct Token { mark: Mark, kind: u8, text: str = "", more: str = "", plain: bool = false }
+
+@derive(Copy)
+struct SimpleKey { possible: bool, required: bool, number: u64, mark: Mark }
+
+struct Scanner {
+    s: Vec<u32>,
+    mark: Mark,
+    tokens: Vec<Token>,
+    /// Tokens before this index of `tokens` were taken.
+    taken: u64,
+    started: bool,
+    ended: bool,
+    value_at: u64,
+    key_allowed: bool,
+    keys: Vec<SimpleKey>,
+    indent: i64,
+    indents: Vec<i64>,
+    flow: u32,
+}
+
+fn scan_error(m: Mark, info: str) -> LoadError {
+    LoadError {
+        message: "Invalid YAML file syntax: $info at line ${m.line} column ${m.col + 1}",
+        at: .Some(Position { index: m.index, line: m.line, column: m.col + 1 }),
+    }
+}
+
+fn is_break(c: u32) -> bool { c == '\n' || c == '\r' }
+fn is_breakz(c: u32) -> bool { is_break(c) || c == 0 }
+fn is_blank(c: u32) -> bool { c == ' ' || c == '\t' }
+fn is_blankz(c: u32) -> bool { is_blank(c) || is_breakz(c) }
+fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+fn is_name(c: u32) -> bool { is_digit(c) || ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_' || c == '-' }
+fn is_flow(c: u32) -> bool { c == ',' || c == '[' || c == ']' || c == '{' || c == '}' }
+
+fn hex_value(c: u32) -> Option<u32> {
+    if is_digit(c) { return .Some(c - 48) }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { .Some(l - 87) } else { .None }
+}
+
+fn Scanner.new(text: str) -> Scanner {
+    let b: [u8] = text
+    let s = Vec.with_capacity<u32>(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        s.push(decode_at(b, i))
+        i = i + utf8_len(b[i])
+    }
+    Scanner {
+        s, mark: Mark { index: 0, line: 1, col: 0 }, tokens: Vec.new<Token>(), taken: 0, started: false, ended: false, value_at: 0,
+        key_allowed: true, keys: Vec.new<SimpleKey>(), indent: -1, indents: Vec.new<i64>(), flow: 0,
+    }
+}
+
+@inline
+fn Scanner.at(c: Scanner, k: u64) -> u32 {
+    let i = c.mark.index + k
+    if i < c.s.len() { c.s[i] } else { 0 }
+}
+
+@inline
+fn Scanner.skip(mut c: Scanner) {
+    if c.at(0) == '\n' {
+        c.mark.line = c.mark.line + 1
+        c.mark.col = 0
+    } else {
+        c.mark.col = c.mark.col + 1
+    }
+    c.mark.index = c.mark.index + 1
+}
+
+fn Scanner.skip_line(mut c: Scanner) {
+    if c.at(0) == '\r' && c.at(1) == '\n' {
+        c.skip()
+        c.skip()
+    } else if is_break(c.at(0)) { c.skip() }
+}
+
+fn Scanner.read_break(mut c: Scanner, mut s: str) {
+    s.push("\n")
+    c.skip_line()
+}
+
+fn Scanner.take(mut c: Scanner, mut s: str) {
+    std.text.push_scalar(mut s, c.at(0))
+    c.skip()
+}
+
+fn Scanner.skip_blanks(mut c: Scanner) { while is_blank(c.at(0)) { c.skip() } }
+
+fn Scanner.skip_comment(mut c: Scanner) { while !is_breakz(c.at(0)) { c.skip() } }
+
+fn Scanner.push(mut c: Scanner, mark: Mark, kind: u8) { c.tokens.push(Token { mark, kind }) }
+
+/// Inserts a token before the one with the given number.
+fn Scanner.insert(mut c: Scanner, number: u64, mark: Mark, kind: u8) {
+    c.push(mark, kind)
+    let i = c.tokens.len() - 1
+    while i > number {
+        c.tokens.swap(i, i - 1)
+        i = i - 1
+    }
+}
+
+/// The next token, or `.None` after the end.
+fn Scanner.next(mut c: Scanner) -> Option<Token> fails { LoadError } {
+    if c.ended { return .None }
+    loop {
+        let more = c.taken == c.tokens.len()
+        if !more {
+            c.stale_keys()?
+            for k in c.keys { if k.possible && k.number == c.taken { more = true } }
+        }
+        if !more { break }
+        c.fetch()?
+    }
+    let t = c.tokens[c.taken].clone()
+    c.taken = c.taken + 1
+    if t.kind == T_STREAM_END { c.ended = true }
+    .Some(t)
+}
+
+fn Scanner.stale_keys(mut c: Scanner) fails { LoadError } {
+    for i in 0..c.keys.len() {
+        let k = c.keys[i]
+        if k.possible && (k.mark.line < c.mark.line || k.mark.index + 1024 < c.mark.index) {
+            if k.required { fail scan_error(c.mark, "simple key expect ':'") }
+            c.keys[i].possible = false
+        }
+    }
+}
+
+fn Scanner.at_document(c: Scanner, x: u32) -> bool {
+    c.mark.col == 0 && c.at(0) == x && c.at(1) == x && c.at(2) == x && is_blankz(c.at(3))
+}
+
+fn Scanner.fetch(mut c: Scanner) fails { LoadError } {
+    if !c.started {
+        c.started = true
+        c.push(c.mark, T_STREAM_START)
+        c.keys.push(SimpleKey { possible: false, required: false, number: 0, mark: Mark { index: 0, line: 0, col: 0 } })
+        return
+    }
+    c.skip_to_token()
+    c.stale_keys()?
+    c.unroll(c.mark.col.to_i64())
+    let x = c.at(0)
+    let y = c.at(1)
+    if x == 0 {
+        if c.mark.col != 0 {
+            c.mark.col = 0
+            c.mark.line = c.mark.line + 1
+        }
+        c.unroll(-1)
+        c.remove_key()?
+        c.key_allowed = false
+        c.push(c.mark, T_STREAM_END)
+        return
+    }
+    if c.mark.col == 0 && x == '%' { return c.fetch_directive()? }
+    if c.at_document('-') { return c.fetch_document(T_DOC_START)? }
+    if c.at_document('.') { return c.fetch_document(T_DOC_END)? }
+    if x == '[' { return c.fetch_flow_start(T_FLOW_SEQ)? }
+    if x == '{' { return c.fetch_flow_start(T_FLOW_MAP)? }
+    if x == ']' { return c.fetch_flow_end(T_FLOW_SEQ_END)? }
+    if x == '}' { return c.fetch_flow_end(T_FLOW_MAP_END)? }
+    if x == ',' {
+        c.remove_key()?
+        c.key_allowed = true
+        c.push(c.mark, T_FLOW_ENTRY)
+        c.skip()
+        return
+    }
+    if x == '-' && is_blankz(y) { return c.fetch_entry()? }
+    if x == '?' && is_blankz(y) { return c.fetch_key()? }
+    if x == ':' && (is_blankz(y) || (c.flow > 0 && (is_flow(y) || c.mark.index == c.value_at))) { return c.fetch_value()? }
+    if x == '*' { return c.fetch_anchor(T_ALIAS)? }
+    if x == '&' { return c.fetch_anchor(T_ANCHOR)? }
+    if x == '!' {
+        c.save_key()?
+        c.key_allowed = false
+        let t = c.scan_tag()?
+        c.tokens.push(t)
+        return
+    }
+    if (x == '|' || x == '>') && c.flow == 0 {
+        c.save_key()?
+        c.key_allowed = true
+        let t = c.scan_block(x == '|')?
+        c.tokens.push(t)
+        return
+    }
+    if x == '\'' || x == '"' {
+        c.save_key()?
+        c.key_allowed = false
+        let t = c.scan_quoted(x == '\'')?
+        c.value_at = c.mark.index
+        c.tokens.push(t)
+        return
+    }
+    if x == '%' || x == '@' || x == '`' {
+        let s = ""
+        std.text.push_scalar(mut s, x)
+        fail scan_error(c.mark, "unexpected character: `$s'")
+    }
+    c.save_key()?
+    c.key_allowed = false
+    let t = c.scan_plain()?
+    c.tokens.push(t)
+}
+
+fn Scanner.skip_to_token(mut c: Scanner) {
+    loop {
+        let x = c.at(0)
+        if x == ' ' || (x == '\t' && (c.flow > 0 || !c.key_allowed)) { c.skip() } else if is_break(x) {
+            c.skip_line()
+            if c.flow == 0 { c.key_allowed = true }
+        } else if x == '#' { c.skip_comment() } else { return }
+    }
+}
+
+fn Scanner.fetch_directive(mut c: Scanner) fails { LoadError } {
+    c.unroll(-1)
+    c.remove_key()?
+    c.key_allowed = false
+    let m = c.mark
+    c.skip()
+    let name = ""
+    let after = c.mark
+    while is_name(c.at(0)) { c.take(mut name) }
+    if name.is_empty() { fail scan_error(after, "while scanning a directive, could not find expected directive name") }
+    if !is_blankz(c.at(0)) { fail scan_error(after, "while scanning a directive, found unexpected non-alphabetical character") }
+    let t = Token { mark: m, kind: T_TAG_DIRECTIVE }
+    if name == "YAML" {
+        c.skip_blanks()
+        c.scan_number(m)?
+        if c.at(0) != '.' { fail scan_error(m, "while scanning a YAML directive, did not find expected digit or '.' character") }
+        c.skip()
+        c.scan_number(m)?
+        t.kind = T_VERSION
+    } else if name == "TAG" {
+        c.skip_blanks()
+        t.text = c.scan_handle(true, m)?
+        c.skip_blanks()
+        t.more = c.scan_uri("", m)?
+        if !is_blankz(c.at(0)) { fail scan_error(m, "while scanning TAG, did not find expected whitespace or line break") }
+    } else { c.skip_comment() }
+    c.skip_blanks()
+    if c.at(0) == '#' { c.skip_comment() }
+    if !is_breakz(c.at(0)) { fail scan_error(m, "while scanning a directive, did not find expected comment or line break") }
+    c.skip_line()
+    c.tokens.push(t)
+}
+
+fn Scanner.scan_number(mut c: Scanner, m: Mark) fails { LoadError } {
+    let n: u32 = 0
+    while is_digit(c.at(0)) {
+        if n == 9 { fail scan_error(m, "while scanning a YAML directive, found extremely long version number") }
+        n = n + 1
+        c.skip()
+    }
+    if n == 0 { fail scan_error(m, "while scanning a YAML directive, did not find expected version number") }
+}
+
+fn Scanner.scan_tag(mut c: Scanner) -> Token fails { LoadError } {
+    let m = c.mark
+    let handle = ""
+    let suffix = ""
+    if c.at(1) == '<' {
+        c.skip()
+        c.skip()
+        suffix = c.scan_uri("", m)?
+        if c.at(0) != '>' { fail scan_error(m, "while scanning a tag, did not find the expected '>'") }
+        c.skip()
+    } else {
+        handle = c.scan_handle(false, m)?
+        if handle.len() >= 2 && handle.ends_with("!") { suffix = c.scan_uri("", m)? } else {
+            suffix = c.scan_uri(handle, m)?
+            handle = "!"
+            if suffix.is_empty() {
+                handle = ""
+                suffix = "!"
+            }
+        }
+    }
+    if !is_blankz(c.at(0)) { fail scan_error(m, "while scanning a tag, did not find expected whitespace or line break") }
+    Token { mark: m, kind: T_TAG, text: handle, more: suffix }
+}
+
+fn Scanner.scan_handle(mut c: Scanner, directive: bool, m: Mark) -> str fails { LoadError } {
+    let s = ""
+    if c.at(0) != '!' { fail scan_error(m, "while scanning a tag, did not find expected '!'") }
+    c.take(mut s)
+    while is_name(c.at(0)) { c.take(mut s) }
+    if c.at(0) == '!' { c.take(mut s) } else if directive && s != "!" {
+        fail scan_error(m, "while parsing a tag directive, did not find expected '!'")
+    }
+    s
+}
+
+fn is_uri(c: u32) -> bool {
+    is_name(c) || match c {
+        ';' | '/' | '?' | ':' | '@' | '&' | '=' | '+' | '$' | ',' | '.' | '!' | '~' | '*' | '\'' | '(' | ')' | '[' | ']' | '%' => true,
+        _ => false,
+    }
+}
+
+fn Scanner.scan_uri(mut c: Scanner, head: str, m: Mark) -> str fails { LoadError } {
+    let s = if head.len() > 1 { head[1..head.len()].clone() } else { "" }
+    let n = head.len()
+    while is_uri(c.at(0)) {
+        if c.at(0) == '%' {
+            let x = c.scan_escape(m)?
+            std.text.push_scalar(mut s, x)
+        } else { c.take(mut s) }
+        n = n + 1
+    }
+    if n == 0 { fail scan_error(m, "while parsing a tag, did not find expected tag URI") }
+    s
+}
+
+fn Scanner.scan_escape(mut c: Scanner, m: Mark) -> u32 fails { LoadError } {
+    let width: u32 = 0
+    let code: u32 = 0
+    loop {
+        let hi = hex_value(c.at(1))
+        let lo = hex_value(c.at(2))
+        if c.at(0) != '%' || hi.is_none() || lo.is_none() { fail scan_error(m, "while parsing a tag, did not find URI escaped octet") }
+        let octet = (hi ?? 0) * 16 + (lo ?? 0)
+        if width == 0 {
+            width = if octet < 0x80 { 1 } else if (octet & 0xE0) == 0xC0 { 2 } else if (octet & 0xF0) == 0xE0 { 3 } else if (octet & 0xF8) == 0xF0 { 4 } else { 0 }
+            if width == 0 { fail scan_error(m, "while parsing a tag, found an incorrect leading UTF-8 octet") }
+            code = octet
+        } else {
+            if (octet & 0xC0) != 0x80 { fail scan_error(m, "while parsing a tag, found an incorrect trailing UTF-8 octet") }
+            // As in yaml-rust, octets are concatenated rather than decoded.
+            code = ((code & 0xff_ffff) << 8) + octet
+        }
+        c.skip()
+        c.skip()
+        c.skip()
+        width = width - 1
+        if width == 0 { break }
+    }
+    if !is_scalar_value(code) { fail scan_error(m, "while parsing a tag, found an invalid UTF-8 codepoint") }
+    code
+}
+
+fn is_scalar_value(c: u32) -> bool { c < 0xD800 || (c > 0xDFFF && c <= CP_MAX) }
+
+fn Scanner.fetch_anchor(mut c: Scanner, kind: u8) fails { LoadError } {
+    c.save_key()?
+    c.key_allowed = false
+    let m = c.mark
+    let s = ""
+    c.skip()
+    while is_name(c.at(0)) { c.take(mut s) }
+    let x = c.at(0)
+    let ends = is_blankz(x) || x == '?' || x == ':' || x == ',' || x == ']' || x == '}' || x == '%' || x == '@' || x == '`'
+    if s.is_empty() || !ends {
+        fail scan_error(m, "while scanning an anchor or alias, did not find expected alphabetic or numeric character")
+    }
+    c.tokens.push(Token { mark: m, kind, text: s })
+}
+
+fn Scanner.fetch_flow_start(mut c: Scanner, kind: u8) fails { LoadError } {
+    c.save_key()?
+    c.keys.push(SimpleKey { possible: false, required: false, number: 0, mark: Mark { index: 0, line: 0, col: 0 } })
+    if c.flow == 255 { fail scan_error(c.mark, "recursion limit exceeded") }
+    c.flow = c.flow + 1
+    c.key_allowed = true
+    c.push(c.mark, kind)
+    c.skip()
+}
+
+fn Scanner.fetch_flow_end(mut c: Scanner, kind: u8) fails { LoadError } {
+    c.remove_key()?
+    if c.flow > 0 {
+        c.flow = c.flow - 1
+        c.keys.truncate(c.keys.len() - 1)
+    }
+    c.key_allowed = false
+    c.push(c.mark, kind)
+    c.skip()
+}
+
+fn Scanner.fetch_entry(mut c: Scanner) fails { LoadError } {
+    if c.flow > 0 { fail scan_error(c.mark, "\"-\" is only valid inside a block") }
+    if !c.key_allowed { fail scan_error(c.mark, "block sequence entries are not allowed in this context") }
+    c.roll(c.mark.col, NO_NUMBER, T_BLOCK_SEQ, c.mark)
+    c.remove_key()?
+    c.key_allowed = true
+    c.push(c.mark, T_BLOCK_ENTRY)
+    c.skip()
+}
+
+fn Scanner.fetch_document(mut c: Scanner, kind: u8) fails { LoadError } {
+    c.unroll(-1)
+    c.remove_key()?
+    c.key_allowed = false
+    c.push(c.mark, kind)
+    c.skip()
+    c.skip()
+    c.skip()
+}
+
+fn Scanner.scan_block(mut c: Scanner, literal: bool) -> Token fails { LoadError } {
+    let m = c.mark
+    let chomp: i32 = 0
+    let increment: u64 = 0
+    let string = ""
+    let leading = ""
+    let trailing = ""
+    let blank = false
+    c.skip()
+    for _ in 0..2 {
+        let x = c.at(0)
+        if (x == '+' || x == '-') && chomp == 0 {
+            chomp = if x == '+' { 1 } else { -1 }
+            c.skip()
+        } else if is_digit(x) && increment == 0 {
+            if x == '0' { fail scan_error(m, "while scanning a block scalar, found an indentation indicator equal to 0") }
+            increment = (x - 48).to_u64()
+            c.skip()
+        }
+    }
+    c.skip_blanks()
+    if c.at(0) == '#' { c.skip_comment() }
+    if !is_breakz(c.at(0)) { fail scan_error(m, "while scanning a block scalar, did not find expected comment or line break") }
+    c.skip_line()
+    let indent: u64 = 0
+    if increment > 0 { indent = if c.indent >= 0 { c.indent.to_u64() + increment } else { increment } }
+    indent = c.block_breaks(indent, mut trailing)?
+    let start = c.mark
+    while c.mark.col == indent && c.at(0) != 0 {
+        let now = is_blank(c.at(0))
+        if !literal && !leading.is_empty() && !blank && !now {
+            if trailing.is_empty() { string.push(" ") }
+        } else { string.push(leading) }
+        leading = ""
+        string.push(trailing)
+        trailing = ""
+        blank = now
+        while !is_breakz(c.at(0)) { c.take(mut string) }
+        if c.at(0) == 0 { break }
+        c.read_break(mut leading)
+        indent = c.block_breaks(indent, mut trailing)?
+    }
+    if chomp != -1 { string.push(leading) }
+    if chomp == 1 { string.push(trailing) }
+    Token { mark: start, kind: T_SCALAR, text: string }
+}
+
+/// Skips indentation and blank lines; returns the indentation, which is detected if it is 0.
+fn Scanner.block_breaks(mut c: Scanner, indent: u64, mut breaks: str) -> u64 fails { LoadError } {
+    let most: u64 = 0
+    loop {
+        while (indent == 0 || c.mark.col < indent) && c.at(0) == ' ' { c.skip() }
+        most = std.num.max(most, c.mark.col)
+        if (indent == 0 || c.mark.col < indent) && c.at(0) == '\t' {
+            fail scan_error(c.mark, "while scanning a block scalar, found a tab character where an indentation space is expected")
+        }
+        if !is_break(c.at(0)) { break }
+        c.read_break(mut breaks)
+    }
+    if indent > 0 { return indent }
+    std.num.max(std.num.max(most, (c.indent + 1).to_u64()), 1u64)
+}
+
+/// Adds folded line breaks to a scalar.
+fn fold_breaks(mut string: str, mut leading: str, mut trailing: str) {
+    if leading.is_empty() { string.push(trailing) } else if trailing.is_empty() { string.push(" ") } else { string.push(trailing) }
+    leading = ""
+    trailing = ""
+}
+
+fn Scanner.scan_quoted(mut c: Scanner, single: bool) -> Token fails { LoadError } {
+    let m = c.mark
+    let string = ""
+    let leading = ""
+    let trailing = ""
+    let spaces = ""
+    let quote: u32 = if single { '\'' } else { '"' }
+    c.skip()
+    loop {
+        if c.at_document('-') || c.at_document('.') {
+            fail scan_error(m, "while scanning a quoted scalar, found unexpected document indicator")
+        }
+        if c.at(0) == 0 { fail scan_error(m, "while scanning a quoted scalar, found unexpected end of stream") }
+        let broken = false
+        while !is_blankz(c.at(0)) {
+            let x = c.at(0)
+            if x == quote {
+                if !single || c.at(1) != '\'' { break }
+                string.push("'")
+                c.skip()
+                c.skip()
+            } else if x == '\\' && !single {
+                if is_break(c.at(1)) {
+                    c.skip()
+                    c.skip_line()
+                    broken = true
+                    break
+                }
+                c.scan_quoted_escape(m, mut string)?
+            } else { c.take(mut string) }
+        }
+        if c.at(0) == quote { break }
+        while is_blank(c.at(0)) || is_break(c.at(0)) {
+            if is_blank(c.at(0)) {
+                if broken { c.skip() } else { c.take(mut spaces) }
+            } else if broken { c.read_break(mut trailing) } else {
+                spaces = ""
+                c.read_break(mut leading)
+                broken = true
+            }
+        }
+        if broken { fold_breaks(mut string, mut leading, mut trailing) } else {
+            string.push(spaces)
+            spaces = ""
+        }
+    }
+    c.skip()
+    Token { mark: m, kind: T_SCALAR, text: string }
+}
+
+fn Scanner.scan_quoted_escape(mut c: Scanner, m: Mark, mut string: str) fails { LoadError } {
+    let digits: u64 = 0
+    let value: u32 = 0
+    match c.at(1) {
+        '0' => { value = 0 },
+        'a' => { value = 7 },
+        'b' => { value = 8 },
+        't' | '\t' => { value = 9 },
+        'n' => { value = 10 },
+        'v' => { value = 11 },
+        'f' => { value = 12 },
+        'r' => { value = 13 },
+        'e' => { value = 27 },
+        ' ' | '"' | '\'' | '\\' => { value = c.at(1) },
+        'N' => { value = 0x85 },
+        '_' => { value = 0xA0 },
+        'L' => { value = 0x2028 },
+        'P' => { value = 0x2029 },
+        'x' => { digits = 2 },
+        'u' => { digits = 4 },
+        'U' => { digits = 8 },
+        _ => fail scan_error(m, "while parsing a quoted scalar, found unknown escape character"),
+    }
+    c.skip()
+    c.skip()
+    let wide: u64 = 0
+    for _ in 0..digits {
+        let .Some(d) = hex_value(c.at(0)) else { fail scan_error(m, "while parsing a quoted scalar, did not find expected hexadecimal number") }
+        wide = wide * 16 + d.to_u64()
+        c.skip()
+    }
+    if digits > 0 {
+        if wide > 0x10FFFF || !is_scalar_value(wide.to_u32()) {
+            fail scan_error(m, "while parsing a quoted scalar, found invalid Unicode character escape code")
+        }
+        value = wide.to_u32()
+    }
+    std.text.push_scalar(mut string, value)
+}
+
+fn Scanner.scan_plain(mut c: Scanner) -> Token fails { LoadError } {
+    let indent = c.indent + 1
+    let m = c.mark
+    let string = ""
+    let leading = ""
+    let trailing = ""
+    let spaces = ""
+    let broken = false
+    loop {
+        if c.at_document('-') || c.at_document('.') || c.at(0) == '#' { break }
+        while !is_blankz(c.at(0)) {
+            let x = c.at(0)
+            if x == ':' && (is_blankz(c.at(1)) || (c.flow > 0 && is_flow(c.at(1)))) { break }
+            if c.flow > 0 && is_flow(x) { break }
+            if broken {
+                fold_breaks(mut string, mut leading, mut trailing)
+                broken = false
+            } else if !spaces.is_empty() {
+                string.push(spaces)
+                spaces = ""
+            }
+            c.take(mut string)
+        }
+        if !is_blank(c.at(0)) && !is_break(c.at(0)) { break }
+        while is_blank(c.at(0)) || is_break(c.at(0)) {
+            if is_blank(c.at(0)) {
+                if broken && c.mark.col.to_i64() < indent && c.at(0) == '\t' { fail scan_error(m, "while scanning a plain scalar, found a tab") }
+                if broken { c.skip() } else { c.take(mut spaces) }
+            } else if broken { c.read_break(mut trailing) } else {
+                spaces = ""
+                c.read_break(mut leading)
+                broken = true
+            }
+        }
+        if c.flow == 0 && c.mark.col.to_i64() < indent { break }
+    }
+    if broken { c.key_allowed = true }
+    Token { mark: m, kind: T_SCALAR, text: string, plain: true }
+}
+
+fn Scanner.fetch_key(mut c: Scanner) fails { LoadError } {
+    let m = c.mark
+    if c.flow == 0 {
+        if !c.key_allowed { fail scan_error(m, "mapping keys are not allowed in this context") }
+        c.roll(m.col, NO_NUMBER, T_BLOCK_MAP, m)
+    }
+    c.remove_key()?
+    c.key_allowed = c.flow == 0
+    c.skip()
+    c.push(m, T_KEY)
+}
+
+fn Scanner.fetch_value(mut c: Scanner) fails { LoadError } {
+    let k = c.keys[c.keys.len() - 1]
+    let m = c.mark
+    if k.possible {
+        c.insert(k.number, k.mark, T_KEY)
+        c.roll(k.mark.col, k.number, T_BLOCK_MAP, m)
+        c.keys[c.keys.len() - 1].possible = false
+        c.key_allowed = false
+    } else {
+        if c.flow == 0 {
+            if !c.key_allowed { fail scan_error(m, "mapping values are not allowed in this context") }
+            c.roll(m.col, NO_NUMBER, T_BLOCK_MAP, m)
+        }
+        c.key_allowed = c.flow == 0
+    }
+    c.skip()
+    c.push(m, T_VALUE)
+}
+
+const NO_NUMBER: u64 = 0xffff_ffff_ffff
+
+/// Starts a block collection if the column is further right than the current one.
+fn Scanner.roll(mut c: Scanner, col: u64, number: u64, kind: u8, m: Mark) {
+    if c.flow > 0 || c.indent >= col.to_i64() { return }
+    c.indents.push(c.indent)
+    c.indent = col.to_i64()
+    if number == NO_NUMBER { c.push(m, kind) } else { c.insert(number, m, kind) }
+}
+
+fn Scanner.unroll(mut c: Scanner, col: i64) {
+    if c.flow > 0 { return }
+    while c.indent > col {
+        c.push(c.mark, T_BLOCK_END)
+        c.indent = c.indents.try_pop() ?? -1
+    }
+}
+
+fn Scanner.save_key(mut c: Scanner) fails { LoadError } {
+    if !c.key_allowed { return }
+    let required = c.flow > 0 && c.indent == c.mark.col.to_i64()
+    c.remove_key()?
+    c.keys[c.keys.len() - 1] = SimpleKey { possible: true, required, number: c.tokens.len(), mark: c.mark }
+}
+
+fn Scanner.remove_key(mut c: Scanner) fails { LoadError } {
+    let i = c.keys.len() - 1
+    if c.keys[i].possible && c.keys[i].required { fail scan_error(c.mark, "simple key expected") }
+    c.keys[i].possible = false
+}

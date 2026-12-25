@@ -1,0 +1,241 @@
+// Ports resvg 0.47 filter/{color_matrix,component_transfer,composite,morphology,displacement_map,
+// convolve_matrix}.rs: per-pixel filters on RGBA bytes.
+namespace usvg
+
+@inline(always)
+fn unit_u8(c: f32) -> u8 { (bound01(c, 1.0) * 255.0).to_u8() }
+
+fn color_matrix(m: ColorMatrix, mut d: Vec<u8>) {
+    match m {
+        .Matrix(v) => matrix4(v, mut d)
+        .Saturate(s) => {
+            let v = if s > 0.0 { s } else { 0.0 }
+            matrix3([
+                0.213 + 0.787 * v, 0.715 - 0.715 * v, 0.072 - 0.072 * v
+                0.213 - 0.213 * v, 0.715 + 0.285 * v, 0.072 - 0.072 * v
+                0.213 - 0.213 * v, 0.715 - 0.715 * v, 0.072 + 0.928 * v
+            ], mut d)
+        }
+        .HueRotate(deg) => {
+            let r = (deg * (std.f32.PI / 180.0)).to_f64()
+            let a = r.cos().to_f32()
+            let b = r.sin().to_f32()
+            matrix3([
+                0.213 + 0.787 * a - 0.213 * b, 0.715 - 0.715 * a - 0.715 * b, 0.072 - 0.072 * a + 0.928 * b
+                0.213 - 0.213 * a + 0.143 * b, 0.715 + 0.285 * a + 0.140 * b, 0.072 - 0.072 * a - 0.283 * b
+                0.213 - 0.213 * a - 0.787 * b, 0.715 - 0.715 * a + 0.715 * b, 0.072 + 0.928 * a + 0.072 * b
+            ], mut d)
+        }
+        .LuminanceToAlpha => {
+            let i: u64 = 0
+            while i + 3 < d.len() {
+                let v = d[i].to_f32() / 255.0 * 0.2125 + d[i + 1].to_f32() / 255.0 * 0.7154 + d[i + 2].to_f32() / 255.0 * 0.0721
+                d[i] = 0
+                d[i + 1] = 0
+                d[i + 2] = 0
+                d[i + 3] = unit_u8(v)
+                i += 4
+            }
+        }
+    }
+}
+
+fn matrix4(m: [f32], mut d: [u8]) {
+    let none = matrix4_px(m, vu(0))
+    let i: u64 = 0
+    while i < d.len {
+        let v = load8(d, i)
+        store8(if std.simd.boolx8.all(v == vu(0)) { none } else { matrix4_px(m, v) }, mut d, i)
+        i += 32
+    }
+}
+@inline(always)
+fn matrix4_px(m: [f32], v: simd<u32, 8>) -> simd<u32, 8> {
+    let p = split8(v)
+    let k = vf(255.0)
+    let q = Px8 { r: p.r / k, g: p.g / k, b: p.b / k, a: p.a / k }
+    join8(Px8 { r: matrix4_row(m[0..5], q), g: matrix4_row(m[5..10], q), b: matrix4_row(m[10..15], q), a: matrix4_row(m[15..20], q) })
+}
+@inline(always)
+fn matrix4_row(m: [f32], q: Px8) -> simd<f32, 8> {
+    let v = q.r * vf(m[0]) + q.g * vf(m[1]) + q.b * vf(m[2]) + q.a * vf(m[3]) + vf(m[4])
+    std.simd.f32x8.select(v > vf(1.0), vf(1.0), std.simd.f32x8.select(v < vf(0.0), vf(0.0), v)) * vf(255.0)
+}
+
+fn matrix3(m: [f32; 9], mut d: Vec<u8>) {
+    let i: u64 = 0
+    while i + 3 < d.len() {
+        let r = d[i].to_f32() / 255.0
+        let g = d[i + 1].to_f32() / 255.0
+        let b = d[i + 2].to_f32() / 255.0
+        for k in 0..3u64 {
+            let o = k * 3
+            d[i + k] = unit_u8(r * m[o] + g * m[o + 1] + b * m[o + 2])
+        }
+        i += 4
+    }
+}
+
+// Applies a transfer function to one channel through a table of all 256 inputs.
+fn transfer(mut d: Vec<u8>, channel: u64, f: TransferFn) {
+    match f {
+        .Identity => return
+        .Table(v) => if v.len() == 0 { return }
+        .Discrete(v) => if v.len() == 0 { return }
+        _ => {}
+    }
+    let lut: Vec<u8> = Vec.with_capacity(256)
+    for i in 0u32..256 { lut.push(unit_u8(transfer_value(f, i.to_f32() / 255.0))) }
+    let i = channel
+    while i < d.len() {
+        d[i] = lut[d[i].to_u64()]
+        i += 4
+    }
+}
+
+fn transfer_value(f: TransferFn, c: f32) -> f32 {
+    match f {
+        .Identity => c
+        .Table(v) => {
+            let n = v.len() - 1
+            let nf = n.to_f32()
+            let k = (c * nf).floor().to_u64()
+            if k >= n { return v[n] }
+            v[k] + (c - k.to_f32() / nf) * nf * (v[k + 1] - v[k])
+        }
+        .Discrete(v) => {
+            let k = (c * v.len().to_f32()).floor().to_u64()
+            v[if k < v.len() { k } else { v.len() - 1 }]
+        }
+        .Linear { slope, intercept } => slope * c + intercept
+        .Gamma { amplitude, exponent, offset } => amplitude * pow32(c, exponent) + offset
+    }
+}
+
+// powf of f32 values through f64, like the correctly rounded platform functions.
+fn pow32(a: f32, b: f32) -> f32 { a.to_f64().pow(b.to_f64()).to_f32() }
+
+fn arithmetic(k1: f32, k2: f32, k3: f32, k4: f32, a: [u8], b: [u8], mut d: Vec<u8>) {
+    let i: u64 = 0
+    while i + 3 < d.len() {
+        let al = arithmetic_value(k1, k2, k3, k4, a[i + 3], b[i + 3], 1.0)
+        if !approx_zero_ulps(al, 4) {
+            for k in i..i + 3 { d[k] = (arithmetic_value(k1, k2, k3, k4, a[k], b[k], al) * 255.0).to_u8() }
+            d[i + 3] = (al * 255.0).to_u8()
+        }
+        i += 4
+    }
+}
+
+@inline(always)
+fn arithmetic_value(k1: f32, k2: f32, k3: f32, k4: f32, a: u8, b: u8, max: f32) -> f32 {
+    let x = a.to_f32() / 255.0
+    let y = b.to_f32() / 255.0
+    bound01(k1 * x * y + k2 * x + k3 * y + k4, max)
+}
+
+// resvg evaluates the full window for every pixel. The window is a box, so rows and columns can be
+// processed one after the other, each with the van Herk sliding extremum.
+fn morphology(dilate: bool, rx: f32, ry: f32, mut p: raster.Pixmap) {
+    let w = p.width.to_u64()
+    let h = p.height.to_u64()
+    let columns = least(rx.ceil().to_u32().to_u64() * 2, w)
+    let rows = least(ry.ceil().to_u32().to_u64() * 2, h)
+    let line: Vec<u8> = []
+    for y in 0..h { for c in 0..4u64 { extremum(dilate, columns, mut p.data, (y * w) * 4 + c, 4, w, mut line) } }
+    for x in 0..w { for c in 0..4u64 { extremum(dilate, rows, mut p.data, x * 4 + c, w * 4, h, mut line) } }
+}
+
+// Extremum over the positions i - size / 2 .. i - size / 2 + size inside the line.
+@overflow(wrap)
+fn extremum(dilate: bool, size: u64, mut d: Vec<u8>, at: u64, step: u64, n: u64, mut b: Vec<u8>) {
+    if size <= 1 { return }
+    // Pad with neutral values and precompute block prefixes and suffixes.
+    let neutral: u8 = if dilate { 0 } else { 255 }
+    let left = size / 2
+    let total = n + size
+    b.clear()
+    b.resize_u8(total * 3, neutral)
+    for i in 0..n { b[left + i] = d[at + i * step] }
+    for i in 0..total {
+        let v = b[i]
+        b[total + i] = if i % size == 0 { v } else { pick(dilate, b[total + i - 1], v) }
+    }
+    let i = total
+    while i > 0 {
+        i = i - 1
+        let v = b[i]
+        b[total * 2 + i] = if i + 1 == total || (i + 1) % size == 0 { v } else { pick(dilate, b[total * 2 + i + 1], v) }
+    }
+    for k in 0..n { d[at + k * step] = pick(dilate, b[total * 2 + k], b[total + k + size - 1]) }
+}
+
+@inline(always)
+fn pick(dilate: bool, a: u8, b: u8) -> u8 { if (a > b) == dilate { a } else { b } }
+
+fn displace(scale: f32, sx: f32, sy: f32, cx: u64, cy: u64, src: raster.Pixmap, map: raster.Pixmap, mut out: raster.Pixmap) {
+    let w = src.width.to_i32()
+    let h = src.height.to_i32()
+    let i: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let dx = map.data[i + cx].to_f32() / 255.0 - 0.5
+            let dy = map.data[i + cy].to_f32() / 255.0 - 0.5
+            let ox = (x.to_f32() + dx * sx * scale).round().to_i32()
+            let oy = (y.to_f32() + dy * sy * scale).round().to_i32()
+            if ox >= 0 && ox < w && oy >= 0 && oy < h {
+                let k = (oy.to_u64() * w.to_u64() + ox.to_u64()) * 4
+                for c in 0..4u64 { out.data[i + c] = src.data[k + c] }
+            }
+            i += 4
+        }
+    }
+}
+
+fn wrap_index(v: i32, n: i32) -> i32 {
+    let r = v % n
+    if r < 0 { r + n } else { r }
+}
+
+fn clamp_index(v: i32, n: i32) -> i32 { if v < 0 { 0 } else if v >= n { n - 1 } else { v } }
+
+fn convolve(m: Convolve, mut p: raster.Pixmap) {
+    let w = p.width.to_i32()
+    let h = p.height.to_i32()
+    let src = p.data.clone()
+    let at: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let s: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            for oy in 0..m.rows {
+                for ox in 0..m.columns {
+                    let tx = x - m.target_x.to_i32() + ox.to_i32()
+                    let ty = y - m.target_y.to_i32() + oy.to_i32()
+                    match m.edge_mode {
+                        .None => if tx < 0 || tx >= w || ty < 0 || ty >= h { continue }
+                        .Duplicate => {
+                            tx = clamp_index(tx, w)
+                            ty = clamp_index(ty, h)
+                        }
+                        .Wrap => {
+                            tx = wrap_index(tx, w)
+                            ty = wrap_index(ty, h)
+                        }
+                    }
+                    let k = m.data[((m.rows - oy - 1) * m.columns + (m.columns - ox - 1)).to_u64()]
+                    let o = (ty.to_u64() * w.to_u64() + tx.to_u64()) * 4
+                    for c in 0..4u64 { s[c] = s[c] + src[o + c].to_f32() / 255.0 * k }
+                }
+            }
+            let a = if m.preserve_alpha { src[at + 3].to_f32() / 255.0 } else { s[3] / m.divisor + m.bias }
+            let ba = bound01(a, 1.0)
+            for c in 0..3u64 {
+                let v = s[c] / m.divisor + m.bias * a
+                v = if m.preserve_alpha { bound01(v, 1.0) * ba } else { bound01(v, ba) }
+                p.data[at + c] = (v * 255.0 + 0.5).to_u8()
+            }
+            p.data[at + 3] = (ba * 255.0 + 0.5).to_u8()
+            at += 4
+        }
+    }
+}

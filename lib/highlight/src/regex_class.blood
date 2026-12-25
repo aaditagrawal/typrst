@@ -1,0 +1,486 @@
+// Character classes with the syntax and semantics of regex-syntax 0.8.
+// Ports: ast/parse.rs (parse_set_class), hir/translate.rs (class items), unicode.rs, hir/interval.rs.
+namespace highlight
+
+const CP_MAX: u32 = 0x10FFFF
+
+/// Sorted, non-overlapping, non-adjacent inclusive ranges, stored as lo/hi pairs.
+struct Ranges { v: Vec<u32> }
+
+fn Ranges.new() -> Ranges { Ranges { v: Vec.new<u32>() } }
+
+@inline
+fn Ranges.push(mut r: Ranges, lo: u32, hi: u32) {
+    r.v.push(lo)
+    r.v.push(hi)
+}
+
+fn Ranges.push_all(mut r: Ranges, o: Ranges) {
+    for x in o.v { r.v.push(x) }
+}
+
+/// Sort and merge.
+fn Ranges.normalize(mut r: Ranges) {
+    let n = r.v.len()
+    let sorted = true
+    let i: u64 = 2
+    while i < n {
+        if r.v[i] <= r.v[i - 1] || r.v[i] - r.v[i - 1] < 2 {
+            sorted = false
+            break
+        }
+        i = i + 2
+    }
+    if sorted { return }
+    let keys: Vec<u64> = Vec.with_capacity<u64>(n / 2)
+    i = 0
+    while i < n {
+        keys.push((r.v[i].to_u64() << 32) | r.v[i + 1].to_u64())
+        i = i + 2
+    }
+    keys.sort()
+    r.v.clear()
+    let lo: u32 = (keys[0] >> 32).to_u32()
+    let hi: u32 = (keys[0] & 0xffff_ffffu64).to_u32()
+    for k in keys {
+        let a: u32 = (k >> 32).to_u32()
+        let b: u32 = (k & 0xffff_ffffu64).to_u32()
+        if a <= hi + 1 {
+            if b > hi { hi = b }
+        } else {
+            r.push(lo, hi)
+            lo = a
+            hi = b
+        }
+    }
+    r.push(lo, hi)
+}
+
+fn Ranges.negate(mut r: Ranges) {
+    r.normalize()
+    let out: Vec<u32> = Vec.with_capacity<u32>(r.v.len() + 2)
+    let at: u32 = 0
+    let done = false
+    let i: u64 = 0
+    while i < r.v.len() {
+        if r.v[i] > at {
+            out.push(at)
+            out.push(r.v[i] - 1)
+        }
+        if r.v[i + 1] >= CP_MAX {
+            done = true
+            break
+        }
+        at = r.v[i + 1] + 1
+        i = i + 2
+    }
+    if !done {
+        out.push(at)
+        out.push(CP_MAX)
+    }
+    r.v = move out
+}
+
+fn Ranges.intersect(mut r: Ranges, mut o: Ranges) {
+    r.normalize()
+    o.normalize()
+    let out = Vec.new<u32>()
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < r.v.len() && j < o.v.len() {
+        let lo = std.num.max(r.v[i], o.v[j])
+        let hi = std.num.min(r.v[i + 1], o.v[j + 1])
+        if lo <= hi {
+            out.push(lo)
+            out.push(hi)
+        }
+        if r.v[i + 1] < o.v[j + 1] { i = i + 2 } else { j = j + 2 }
+    }
+    r.v = move out
+}
+
+fn Ranges.difference(mut r: Ranges, mut o: Ranges) {
+    o.negate()
+    r.intersect(mut o)
+}
+
+fn Ranges.symmetric_difference(mut r: Ranges, mut o: Ranges) {
+    let both = r.clone()
+    both.intersect(mut o)
+    r.push_all(o)
+    r.normalize()
+    r.difference(mut both)
+}
+
+@inline
+fn fold_at(i: u64) -> u32 {
+    (UNI_FOLDS[i].to_u32() << 16) | (UNI_FOLDS[i + 1].to_u32() << 8) | UNI_FOLDS[i + 2].to_u32()
+}
+
+/// First entry of the simple case folding table whose key is not below `c`.
+fn fold_lower_bound(c: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = UNI_FOLDS.len() / 6
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if fold_at(mid * 6) < c { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Adds every simple case variant of the members.
+fn Ranges.case_fold(mut r: Ranges) {
+    let n = r.v.len()
+    let count = UNI_FOLDS.len() / 6
+    let i: u64 = 0
+    while i < n {
+        let lo = r.v[i]
+        let hi = r.v[i + 1]
+        let k = fold_lower_bound(lo)
+        while k < count && fold_at(k * 6) <= hi {
+            let t = fold_at(k * 6 + 3)
+            if t < lo || t > hi { r.push(t, t) }
+            k = k + 1
+        }
+        i = i + 2
+    }
+    r.normalize()
+}
+
+/// The canonical representative (smallest member) of the simple case folding orbit of `c`.
+fn fold_key(c: u32) -> u32 {
+    let best = c
+    let k = fold_lower_bound(c)
+    while k * 6 < UNI_FOLDS.len() && fold_at(k * 6) == c {
+        let t = fold_at(k * 6 + 3)
+        if t < best { best = t }
+        k = k + 1
+    }
+    best
+}
+
+fn Ranges.add_table(mut r: Ranges, offset: u64) {
+    let i = offset
+    let n = uvar(UNI_RANGES, mut i)
+    let at: u32 = 0
+    for _ in 0..n {
+        let lo = at + uvar(UNI_RANGES, mut i).to_u32()
+        let hi = lo + uvar(UNI_RANGES, mut i).to_u32()
+        r.push(lo, hi)
+        at = hi
+    }
+}
+
+/// Reads a LEB128 number.
+fn uvar(d: [u8], mut i: u64) -> u64 {
+    let x: u64 = 0
+    let shift: u64 = 0
+    while d[i] > 127 {
+        x = x | ((d[i] & 127).to_u64() << shift)
+        shift = shift + 7
+        i = i + 1
+    }
+    x = x | (d[i].to_u64() << shift)
+    i = i + 1
+    x
+}
+
+/// Value text of `key` in the generated index, or `.None`.
+fn uni_lookup(key: str) -> Option<str> {
+    let pat = ";$key="
+    let at = UNI_INDEX.find(pat) catch { NotFound { .. } => return .None }
+    let start = at + pat.len()
+    let end = UNI_INDEX.find_from(";", start) catch { NotFound { .. } => return .None }
+    let v: view str = UNI_INDEX[start..end]
+    .Some(v.to_owned())
+}
+
+fn uni_table(key: str) -> Option<u64> {
+    let .Some(v) = uni_lookup(key) else { return .None }
+    let n: u64 = 0
+    let b: [u8] = v
+    for c in b {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// UAX44-LM3 loose matching.
+fn uni_name(raw: str) -> str {
+    let d: [u8] = raw
+    let start: u64 = 0
+    if d.len() >= 2 && (d[0] | 32) == 'i' && (d[1] | 32) == 's' { start = 2 }
+    let out = ""
+    for i in start..d.len() {
+        let b = d[i]
+        if b == ' ' || b == '_' || b == '-' || b > 127 { continue }
+        out.push(ascii_str(if b >= 'A' && b <= 'Z' { b + 32 } else { b }))
+    }
+    if start == 2 && out == "c" { return "isc" }
+    out
+}
+
+fn ascii_str(b: u8) -> str {
+    let s = ""
+    std.text.push_scalar(mut s, b.to_u32())
+    s
+}
+
+/// Table offset of `\p{name}`; `.None` when regex-syntax rejects it.
+fn uni_property(name: str) -> Option<u64> {
+    let eq: Option<(u64, u64)> = if name.contains("!=") {
+        .Some((name.find("!=") catch { NotFound { .. } => 0 }, 2))
+    } else if name.contains(":") {
+        .Some((name.find(":") catch { NotFound { .. } => 0 }, 1))
+    } else if name.contains("=") {
+        .Some((name.find("=") catch { NotFound { .. } => 0 }, 1))
+    } else { .None }
+    if eq is .Some(p) {
+        let prop = uni_name(name[0..p.0])
+        let value = uni_name(name[p.0 + p.1..name.len()])
+        let .Some(canon) = uni_lookup("n:$prop") else { return .None }
+        if canon == "General_Category" { return uni_table("g:$value") }
+        if canon == "Script" { return uni_table("s:$value") }
+        if canon == "Script_Extensions" { return uni_table("x:$value") }
+        return .None
+    }
+    let norm = uni_name(name)
+    if norm != "cf" && norm != "sc" && norm != "lc" {
+        if uni_table("b:$norm") is .Some(t) { return .Some(t) }
+        if uni_lookup("n:$norm") is .Some(_) { return .None }
+    }
+    if uni_table("g:$norm") is .Some(t) { return .Some(t) }
+    uni_table("s:$norm")
+}
+
+fn ascii_class(name: str) -> Option<[u8]> {
+    match name {
+        "alnum" => .Some("09AZaz"),
+        "alpha" => .Some("AZaz"),
+        "ascii" => .Some("\0\x7f"),
+        "blank" => .Some("\t\t  "),
+        "cntrl" => .Some("\0\x1f\x7f\x7f"),
+        "digit" => .Some("09"),
+        "graph" => .Some("!~"),
+        "lower" => .Some("az"),
+        "print" => .Some(" ~"),
+        "punct" => .Some("!/:@[`{~"),
+        "space" => .Some("\t\r  "),
+        "upper" => .Some("AZ"),
+        "word" => .Some("09AZ__az"),
+        "xdigit" => .Some("09AFaf"),
+        _ => .None,
+    }
+}
+
+enum BadClass { Bad }
+
+struct ClassParser { d: Vec<u8>, i: u64, casei: bool }
+
+/// One parsed class element: a single character or a whole set.
+enum ClassPart { Char(u32), Set(Ranges) }
+
+fn ClassParser.at(p: ClassParser) -> u8 { if p.i < p.d.len() { p.d[p.i] } else { 0 } }
+fn ClassParser.peek(p: ClassParser) -> u8 { if p.i + 1 < p.d.len() { p.d[p.i + 1] } else { 0 } }
+
+fn ClassParser.need(p: ClassParser) fails { BadClass } {
+    if p.i >= p.d.len() { fail .Bad }
+}
+
+/// Parses the text of a `Delegate` expression: a bracketed class, `\d`, `\p{..}` and so on.
+fn parse_class_text(text: str, casei: bool) -> Ranges fails { BadClass } {
+    let p = ClassParser { d: std.bytes.of_str(text), i: 0, casei }
+    let r = if p.at() == '[' {
+        p.set()?
+    } else {
+        match p.escape()? {
+            .Char(c) => { let r = Ranges.new(); r.push(c, c); r },
+            .Set(s) => s,
+        }
+    }
+    if p.i != p.d.len() { fail .Bad }
+    r.normalize()
+    r
+}
+
+/// Parses from `[` through the matching `]`.
+fn ClassParser.set(mut p: ClassParser) -> Ranges fails { BadClass } {
+    p.i = p.i + 1
+    p.need()?
+    let negated = false
+    if p.at() == '^' {
+        negated = true
+        p.i = p.i + 1
+        p.need()?
+    }
+    let cur = Ranges.new()
+    while p.at() == '-' {
+        cur.push(45, 45)
+        p.i = p.i + 1
+        p.need()?
+    }
+    if cur.v.is_empty() && p.at() == ']' {
+        cur.push(93, 93)
+        p.i = p.i + 1
+        p.need()?
+    }
+    let lhs = Ranges.new()
+    let op: u8 = 0
+    loop {
+        p.need()?
+        let c = p.at()
+        if c == '[' {
+            if p.ascii() is .Some(s) {
+                cur.push_all(s)
+                continue
+            }
+            let inner = p.set()?
+            cur.push_all(inner)
+        } else if c == ']' {
+            p.i = p.i + 1
+            break
+        } else if (c == '&' || c == '-' || c == '~') && p.peek() == c {
+            p.i = p.i + 2
+            apply_class_op(mut lhs, op, mut cur, p.casei)
+            op = c
+            cur = Ranges.new()
+        } else {
+            p.range(mut cur)?
+        }
+    }
+    apply_class_op(mut lhs, op, mut cur, p.casei)
+    if p.casei { lhs.case_fold() }
+    if negated { lhs.negate() }
+    lhs
+}
+
+/// Folds `rhs` into `lhs` with the pending operator; `op == 0` moves it over.
+fn apply_class_op(mut lhs: Ranges, op: u8, mut rhs: Ranges, casei: bool) {
+    rhs.normalize()
+    if op == 0 {
+        lhs.v = std.mem.replace(mut rhs.v, Vec.new<u32>())
+        return
+    }
+    if casei {
+        lhs.case_fold()
+        rhs.case_fold()
+    }
+    if op == '&' {
+        lhs.intersect(mut rhs)
+    } else if op == '-' {
+        lhs.difference(mut rhs)
+    } else {
+        lhs.symmetric_difference(mut rhs)
+    }
+}
+
+/// `[:name:]` or `[:^name:]` at the cursor.
+fn ClassParser.ascii(mut p: ClassParser) -> Option<Ranges> {
+    let i = p.i + 1
+    let n = p.d.len()
+    if i >= n || p.d[i] != ':' { return .None }
+    i = i + 1
+    let negated = false
+    if i < n && p.d[i] == '^' {
+        negated = true
+        i = i + 1
+    }
+    let start = i
+    while i < n && p.d[i] != ':' { i = i + 1 }
+    if i + 1 >= n || p.d[i + 1] != ']' { return .None }
+    let name = std.text.from_utf8_slice(p.d[start..i]) catch { std.Malformed { .. } => return .None }
+    let .Some(pairs) = ascii_class(name) else { return .None }
+    let r = Ranges.new()
+    let k: u64 = 0
+    while k < pairs.len() {
+        r.push(pairs[k].to_u32(), pairs[k + 1].to_u32())
+        k = k + 2
+    }
+    r.normalize()
+    if p.casei { r.case_fold() }
+    if negated { r.negate() }
+    p.i = i + 2
+    .Some(r)
+}
+
+fn ClassParser.range(mut p: ClassParser, mut out: Ranges) fails { BadClass } {
+    let a = p.item()?
+    p.need()?
+    if p.at() != '-' || p.peek() == ']' || p.peek() == '-' {
+        match a {
+            .Char(c) => out.push(c, c),
+            .Set(s) => out.push_all(s),
+        }
+        return
+    }
+    p.i = p.i + 1
+    p.need()?
+    let b = p.item()?
+    let .Char(lo) = a else { fail .Bad }
+    let .Char(hi) = b else { fail .Bad }
+    if lo > hi { fail .Bad }
+    out.push(lo, hi)
+}
+
+fn ClassParser.item(mut p: ClassParser) -> ClassPart fails { BadClass } {
+    if p.at() == '\\' { return p.escape()? }
+    let c = decode_at(p.d, p.i)
+    p.i = p.i + utf8_len(p.at())
+    ClassPart.Char(c)
+}
+
+/// The escapes that fancy-regex passes through; it resolves all others itself.
+fn ClassParser.escape(mut p: ClassParser) -> ClassPart fails { BadClass } {
+    p.i = p.i + 1
+    p.need()?
+    let c = p.at()
+    let r = Ranges.new()
+    p.i = p.i + 1
+    let lower = c | 32
+    if lower == 'd' || lower == 's' || lower == 'w' {
+        r.add_table(uni_table(if lower == 'd' { "d" } else if lower == 's' { "s" } else { "w" }) ?? 0)
+        if c < 'a' { r.negate() }
+        return ClassPart.Set(move r)
+    }
+    if lower == 'p' {
+        p.need()?
+        let name = ""
+        let negated = c == 'P'
+        if p.at() == '{' {
+            let start = p.i + 1
+            let end = start
+            while end < p.d.len() && p.d[end] != '}' { end = end + 1 }
+            if end >= p.d.len() { fail .Bad }
+            name = std.text.from_utf8_slice(p.d[start..end]) catch { std.Malformed { .. } => fail .Bad }
+            p.i = end + 1
+        } else {
+            let len = utf8_len(p.at())
+            name = std.text.from_utf8_slice(p.d[p.i..p.i + len]) catch { std.Malformed { .. } => fail .Bad }
+            if name == "\\" { fail .Bad }
+            p.i = p.i + len
+        }
+        let .Some(t) = uni_property(name) else { fail .Bad }
+        r.add_table(t)
+        if p.casei { r.case_fold() }
+        if negated { r.negate() }
+        return ClassPart.Set(move r)
+    }
+    if c > 127 || (c >= '0' && c <= '9') || (lower >= 'a' && lower <= 'z') || c == '<' || c == '>' { fail .Bad }
+    ClassPart.Char(c.to_u32())
+}
+
+@inline
+fn utf8_len(b: u8) -> u64 {
+    if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+}
+
+/// Decodes the character at a boundary of valid UTF-8.
+@inline
+fn decode_at(s: [u8], i: u64) -> u32 {
+    let b: u32 = s[i].to_u32()
+    if b < 0x80 { return b }
+    if b < 0xe0 { return ((b & 0x1f) << 6) | (s[i + 1] & 0x3f).to_u32() }
+    if b < 0xf0 { return ((b & 0xf) << 12) | ((s[i + 1] & 0x3f).to_u32() << 6) | (s[i + 2] & 0x3f).to_u32() }
+    ((b & 7) << 18) | ((s[i + 1] & 0x3f).to_u32() << 12) | ((s[i + 2] & 0x3f).to_u32() << 6) | (s[i + 3] & 0x3f).to_u32()
+}

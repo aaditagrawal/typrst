@@ -1,0 +1,346 @@
+// Ports zune-jpeg 0.5: huffman.rs and bitstream.rs.
+namespace raster.codec
+
+fn jpg_err(m: str) -> Error { Error.Failed { msg: "Format error decoding Jpeg: ${m}" } }
+fn jpg_static(m: str) -> Error { jpg_err("\"${m}\"") }
+
+const UN_ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+const LOOKAHEAD: u32 = 9
+const LOOK_SIZE: u64 = 512
+
+// `lookup` holds length << 9 | symbol, `fast_ac` value << 8 | run << 4 | bits for short AC codes.
+struct Huffman { is_set: bool, maxcode: [i32; 18], offset: [i32; 18], lookup: Vec<i32>, fast_ac: Vec<i32>, values: Vec<u8> }
+
+fn Huffman.empty() -> Huffman {
+    Huffman { is_set: false, maxcode: [0i32; 18], offset: [0i32; 18], lookup: Vec.new(), fast_ac: Vec.new(), values: Vec.new() }
+}
+
+fn bad_table() -> Error { jpg_err("Error decoding huffman values: Bad Huffman Table") }
+
+@overflow(wrap)
+fn Huffman.build(counts: [u8], symbols: [u8], is_dc: bool) -> Huffman fails { Error } {
+    let t = Huffman.empty()
+    t.is_set = true
+    t.values = symbols.to_vec()
+    while t.values.len() < 256 { t.values.push(0) }
+    t.lookup = Vec.filled(LOOK_SIZE, 5120)
+    let sizes: Vec<u32> = Vec.new()
+    let codes: Vec<u32> = Vec.new()
+    let code: u32 = 0
+    for l in 1..17 {
+        let first = codes.len()
+        for _k in 0..counts[l - 1] {
+            sizes.push(l.to_u32())
+            codes.push(code)
+            code += 1
+        }
+        if counts[l - 1] == 0 {
+            t.maxcode[l] = -1
+        } else {
+            t.maxcode[l] = (code << (16 - l.to_u32())).to_i32()
+            t.offset[l] = first.to_i32() - codes[first].to_i32()
+        }
+        if counts[l - 1] > 0 && code >= (1u32 << l.to_u32()) { fail bad_table() }
+        code = code << 1
+    }
+    t.maxcode[0] = -1
+    t.maxcode[17] = 1048575
+    for i in 0..codes.len() {
+        let l = sizes[i]
+        if l > LOOKAHEAD { break }
+        let at = (codes[i] << (LOOKAHEAD - l)).to_u64()
+        for k in 0..(1u64 << (LOOKAHEAD - l).to_u64()) { t.lookup[at + k] = (l.to_i32() << 9) | t.values[i].to_i32() }
+    }
+    if is_dc {
+        for i in 0..codes.len() { if t.values[i] > 15 { fail bad_table() } }
+        return t
+    }
+    t.fast_ac = Vec.filled(LOOK_SIZE, 0i32)
+    for i in 0..LOOK_SIZE {
+        let e = t.lookup[i]
+        let len = e >> 9
+        if len > LOOKAHEAD.to_i32() { continue }
+        let run = (e >> 4) & 15
+        let mag = e & 15
+        if mag == 0 || len + mag > LOOKAHEAD.to_i32() { continue }
+        let k = ((i.to_i32() << len) & 511) >> (9 - mag)
+        let m = 1i32 << (mag - 1)
+        if k < m { k = k + (-1i32 << mag) + 1 }
+        if k >= -128 && k <= 127 { t.fast_ac[i] = (k << 8) + (run << 4) + len + mag }
+    }
+    t
+}
+
+// Entropy-coded bits: `aligned` keeps the unread ones at the top. `marker` is 0 when none was met.
+struct Bits {
+    at: u64, buffer: u64, aligned: u64, left: u32, marker: u32, seen_eoi: bool, overread: bool,
+    low_mask: i32, start: u32, end: u32, eob_run: i32,
+}
+
+fn Bits.new(at: u64) -> Bits {
+    Bits { at, buffer: 0, aligned: 0, left: 0, marker: 0, seen_eoi: false, overread: false, low_mask: 1, start: 0, end: 0, eob_run: 0 }
+}
+fn Bits.reset(mut b: Bits) {
+    b.left = 0
+    b.marker = 0
+    b.buffer = 0
+    b.aligned = 0
+    b.eob_run = 0
+}
+
+@inline(always) @overflow(wrap)
+fn Bits.align(mut b: Bits) { b.aligned = b.buffer << (64 - b.left).to_u64() }
+
+@overflow(wrap)
+fn Bits.refill(mut b: Bits, d: [u8]) fails { Error } {
+    if b.left >= 32 { return }
+    if b.marker != 0 || b.seen_eoi {
+        b.buffer = b.buffer << 32
+        b.left += 32
+        b.align()
+        return
+    }
+    if b.overread {
+        if b.left == 0 { fail jpg_err("Exhausted data in the image") }
+        return
+    }
+    if b.at + 4 <= d.len() {
+        let w = std.bytes.load_u32_be(d, b.at)
+        let x = w ^ 4294967295
+        if ((x - 16843009) & w & 2155905152) == 0 {
+            b.buffer = (b.buffer << 32) | w.to_u64()
+            b.left += 32
+            b.at += 4
+            b.align()
+            return
+        }
+    }
+    for _k in 0..4 { if !b.refill_byte(d)? { return } }
+    b.align()
+}
+
+@overflow(wrap)
+fn Bits.refill_byte(mut b: Bits, d: [u8]) -> bool fails { Error } {
+    let v: u32 = if b.at < d.len() { d[b.at].to_u32() } else { 0 }
+    b.at += 1
+    if b.at >= d.len() { b.overread = true }
+    b.buffer = (b.buffer << 8) | v.to_u64()
+    b.left += 8
+    if v != 255 { return true }
+    let next: u32 = 255
+    while next == 255 {
+        next = if b.at < d.len() { d[b.at].to_u32() } else { 0 }
+        b.at += 1
+    }
+    if next == 0 { return true }
+    b.buffer = b.buffer >> 8
+    b.left -= 8
+    if b.left != 0 { b.align() }
+    b.marker = next
+    if !is_known_marker(next) { fail jpg_static("Unknown marker in bit stream") }
+    if next == 217 {
+        b.buffer = b.buffer << 8
+        b.left += 8
+        b.align()
+    }
+    false
+}
+
+fn is_known_marker(m: u32) -> bool {
+    m == 254 || (m >= 192 && m <= 194) || m == 196 || m == 204 || (m >= 208 && m <= 226) && m != 222 && m != 223 || m == 237 || m == 238
+}
+
+@inline(always) @overflow(wrap)
+fn Bits.peek9(b: Bits) -> u64 { b.aligned >> 55 }
+@inline(always) @overflow(wrap)
+fn Bits.drop(mut b: Bits, n: u32) {
+    b.left = if b.left > n { b.left - n } else { 0 }
+    b.aligned = b.aligned << n.to_u64()
+}
+@inline(always) @overflow(wrap)
+fn Bits.get(mut b: Bits, n: u32) -> i32 {
+    if n == 0 { return 0 }
+    let v = (b.aligned >> (64 - n).to_u64()).to_i32()
+    b.aligned = b.aligned << n.to_u64()
+    b.left = if b.left > n { b.left - n } else { 0 }
+    v
+}
+@inline(always) @overflow(wrap)
+fn huff_extend(x: i32, n: u32) -> i32 {
+    let s = n.to_i32()
+    if s == 0 { 0 } else if x < (1i32 << (s - 1)) { x + (-1i32 << s) + 1 } else { x }
+}
+
+// Finishes a symbol whose lookup entry is `e`.
+@inline(always) @overflow(wrap)
+fn Bits.symbol(mut b: Bits, t: Huffman, e: i32) -> i32 fails { Error } {
+    let len = (e >> 9).to_u32()
+    if len <= LOOKAHEAD {
+        if len > b.left { fail jpg_static("Code length ${len}  more than bits left ${b.left}") }
+        b.drop(len)
+        return e & 511
+    }
+    b.long_symbol(t)?
+}
+@overflow(wrap)
+fn Bits.long_symbol(mut b: Bits, t: Huffman) -> i32 fails { Error } {
+    let v = (b.aligned >> 48).to_i32()
+    let len: u32 = LOOKAHEAD + 1
+    while len < 17 && v >= t.maxcode[len.to_u64()] { len += 1 }
+    if len == 17 { fail jpg_static("Bad Huffman Code, corrupt JPEG") }
+    if len > b.left { fail jpg_static("Code length ${len}  more than bits left ${b.left}") }
+    let at = ((v >> (16 - len.to_i32())) + t.offset[len.to_u64()]) & 255
+    b.drop(len)
+    t.values[at.to_u64()].to_i32()
+}
+
+@inline @overflow(wrap)
+fn Bits.dc(mut b: Bits, d: [u8], t: Huffman, pred: i32) -> i32 fails { Error } {
+    b.refill(d)?
+    let s = b.symbol(t, t.lookup[b.peek9()])?.to_u32()
+    if s == 0 { return pred }
+    pred + huff_extend(b.get(s), s)
+}
+
+// Decodes and dequantizes one baseline block into zeroed `block`; returns the number of coefficients seen.
+@overflow(wrap)
+fn Bits.block(mut b: Bits, d: [u8], dc: Huffman, ac: Huffman, qt: [i32], mut block: [i32], mut pred: i32) -> u64 fails { Error } {
+    if b.left < 1 && b.marker != 0 { fail jpg_static("No more bytes left in stream before marker") }
+    pred = b.dc(d, dc, pred)?
+    block[0] = pred * qt[0]
+    let pos: u64 = 1
+    while pos < 64 {
+        if b.left < 32 { b.refill(d)? }
+        let i = b.peek9()
+        let fast = ac.fast_ac[i]
+        if fast != 0 {
+            pos += ((fast >> 4) & 15).to_u64()
+            let z = UN_ZIGZAG[if pos > 63 { 63 } else { pos }].to_u64()
+            block[z] = (fast >> 8) * qt[z]
+            b.drop((fast & 15).to_u32())
+            pos += 1
+            continue
+        }
+        let s = b.symbol(ac, ac.lookup[i])?
+        let run = (s >> 4).to_u64()
+        let size = (s & 15).to_u32()
+        if size != 0 {
+            pos += run
+            let z = UN_ZIGZAG[pos & 63].to_u64()
+            block[z] = huff_extend(b.get(size), size) * qt[z]
+            pos += 1
+        } else if run != 15 {
+            return pos
+        } else {
+            pos += 16
+        }
+    }
+    64
+}
+
+@inline(always) @overflow(wrap)
+fn wrap16(v: i32) -> i16 { ((v << 16) >> 16).to_i16() }
+
+@overflow(wrap)
+fn Bits.prog_dc(mut b: Bits, d: [u8], dc: Huffman, is_first: bool, mut out: i16, mut pred: i32) fails { Error } {
+    if is_first {
+        pred = b.dc(d, dc, pred)?
+        out = wrap16(pred * b.low_mask)
+        return
+    }
+    if b.left < 1 {
+        b.refill(d)?
+        if b.left < 1 { fail jpg_static("Marker found where not expected in refine bit") }
+    }
+    if b.get(1) == 1 { out = wrap16(out.to_i32() + b.low_mask) }
+}
+
+@overflow(wrap)
+fn Bits.prog_ac_first(mut b: Bits, d: [u8], ac: Huffman, mut block: [i16]) fails { Error } {
+    let k = b.start
+    while true {
+        b.refill(d)?
+        let i = b.peek9()
+        let fast = ac.fast_ac[i]
+        if fast != 0 {
+            k += ((fast >> 4) & 15).to_u32()
+            block[UN_ZIGZAG[(if k > 63 { 63 } else { k }).to_u64()].to_u64()] = wrap16((fast >> 8) * b.low_mask)
+            b.drop((fast & 15).to_u32())
+            k += 1
+        } else {
+            let s = b.symbol(ac, ac.lookup[i])?
+            let run = (s >> 4).to_u32()
+            let size = (s & 15).to_u32()
+            if size != 0 {
+                k += run
+                block[UN_ZIGZAG[(k & 63).to_u64()].to_u64()] = wrap16(huff_extend(b.get(size), size) * b.low_mask)
+                k += 1
+            } else {
+                if run != 15 {
+                    b.eob_run = (1i32 << run.to_i32()) + b.get(run) - 1
+                    return
+                }
+                k += 16
+            }
+        }
+        if k > b.end { return }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn refined(v: i16, bit: i32, is_up: bool) -> i16 { wrap16(if is_up { v.to_i32() + bit } else { v.to_i32() - bit }) }
+
+@overflow(wrap)
+fn Bits.prog_ac_refine(mut b: Bits, d: [u8], ac: Huffman, mut block: [i16]) fails { Error } {
+    let bit = b.low_mask
+    let k = b.start
+    if b.eob_run == 0 {
+        while true {
+            b.refill(d)?
+            let s = b.symbol(ac, ac.lookup[b.peek9()])?
+            let run = s >> 4
+            let value = s & 15
+            if value == 0 {
+                if run != 15 {
+                    b.eob_run = (1i32 << run) + b.get(run.to_u32())
+                    break
+                }
+            } else {
+                value = if b.get(1) == 1 { bit } else { 0 - bit }
+            }
+            while k <= b.end {
+                let z = UN_ZIGZAG[(k & 63).to_u64()].to_u64()
+                let c = block[z]
+                if c != 0 {
+                    if b.left < 1 {
+                        b.refill(d)?
+                        if b.left < 1 && b.marker != 0 { fail jpg_static("Marker found where not expected in refine bit") }
+                    }
+                    if b.get(1) == 1 && (c.to_i32() & bit) == 0 { block[z] = refined(c, bit, c > 0) }
+                } else {
+                    run -= 1
+                    if run < 0 { break }
+                }
+                if k == b.end { break }
+                k += 1
+            }
+            if value != 0 { block[UN_ZIGZAG[(k & 63).to_u64()].to_u64()] = wrap16(value) }
+            k += 1
+            if k > b.end { break }
+        }
+    }
+    if b.eob_run <= 0 { return }
+    b.refill(d)?
+    while k <= b.end {
+        let z = UN_ZIGZAG[(k & 63).to_u64()].to_u64()
+        let c = block[z]
+        if c != 0 && b.get(1) == 1 && (c.to_i32() & bit) == 0 { block[z] = refined(c, bit, c >= 0) }
+        if b.left < 1 { b.refill(d)? }
+        k += 1
+    }
+    b.eob_run -= 1
+}

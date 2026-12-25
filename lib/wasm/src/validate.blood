@@ -1,0 +1,554 @@
+/// Function body and constant expression validation. Ports wasmparser 0.228 `validator/operators.rs`
+/// and `VisitConstOperator` of `validator/core.rs` for the features wasmi 1.0.9 enables.
+namespace wasm
+
+@derive(Copy, Eq)
+pub enum CtrlKind { Block, Loop, If, Else }
+
+@derive(Copy)
+struct Ctrl { kind: CtrlKind, unreachable: bool, height: u32, ty: BlockType }
+
+/// Validation state, reused from one body to the next.
+pub struct Validator {
+    ops: Vec<u8> = Vec.new(),
+    ctrl: Vec<Ctrl> = Vec.new(),
+    locals: Vec<u8> = Vec.new(),
+    popped: Vec<u8> = Vec.new(),
+    /// Height and reachability of the innermost frame.
+    height: u64 = 0,
+    unreachable: bool = false,
+    /// Position of the `end` that closed the body.
+    end_at: u64 = NO_OFFSET,
+}
+
+pub fn subtype(a: u8, b: u8) -> bool { a == b || (b == FUNCREF && (a == FUNCREF_NN || a == FUNC_NN)) }
+
+@inline
+pub fn is_ref(t: u8) -> bool { t == FUNCREF || t == EXTERNREF || t == FUNCREF_NN || t == FUNC_NN }
+
+@cold
+priv fn beyond_end(off: u64) -> WasmError { err_at("operators remaining after end of function", off) }
+
+@inline
+priv fn Validator.push(mut v: Validator, t: u8) { v.ops.push(t) }
+
+@inline
+priv fn Validator.pop(mut v: Validator, want: u8, off: u64) fails { WasmError } {
+    let n: u64 = v.ops.len()
+    if n > v.height && v.ops[n - 1] == want {
+        v.ops.truncate(n - 1)
+        return
+    }
+    let _ = v.pop_slow(want, off)?
+}
+
+/// Pops one operand; `want` 0 takes any type. Returns the type found, or `BOTTOM` in unreachable code.
+priv fn Validator.pop_slow(mut v: Validator, want: u8, off: u64) -> u8 fails { WasmError } {
+    if v.ctrl.len() == 0 { fail beyond_end(off) }
+    if v.ops.len() == v.height {
+        if v.unreachable { return BOTTOM }
+        fail err_at("type mismatch: expected ${if want == 0 { "a type" } else { type_name(want) }} but nothing on stack", off)
+    }
+    let t: u8 = v.ops.pop() ?? BOTTOM
+    if want != 0 && t != BOTTOM && !subtype(t, want) {
+        fail err_at("type mismatch: expected ${type_name(want)}, found ${type_name(t)}", off)
+    }
+    t
+}
+
+priv fn Validator.pop_all(mut v: Validator, types: [u8], off: u64) fails { WasmError } {
+    let i: u64 = types.len()
+    while i > 0 {
+        i -= 1
+        v.pop(types[i], off)?
+    }
+}
+
+priv fn Validator.push_all(mut v: Validator, types: [u8]) {
+    for t in types { v.ops.push(t) }
+}
+
+priv fn Validator.set_unreachable(mut v: Validator, off: u64) fails { WasmError } {
+    let n: u64 = v.ctrl.len()
+    if n == 0 { fail beyond_end(off) }
+    v.ctrl[n - 1].unreachable = true
+    v.unreachable = true
+    v.ops.truncate(v.height)
+}
+
+priv fn Validator.push_ctrl(mut v: Validator, m: Module, kind: CtrlKind, ty: BlockType) {
+    v.height = v.ops.len()
+    v.unreachable = false
+    v.ctrl.push(Ctrl { kind, unreachable: false, height: v.height.to_u32(), ty })
+    v.push_all(m.block_params(ty))
+}
+
+priv fn Validator.pop_ctrl(mut v: Validator, m: Module, off: u64) -> Ctrl fails { WasmError } {
+    let n: u64 = v.ctrl.len()
+    if n == 0 { fail beyond_end(off) }
+    let c: Ctrl = v.ctrl[n - 1]
+    v.pop_all(m.block_results(c.ty), off)?
+    if v.ops.len() != v.height { fail err_at("type mismatch: values remaining on stack at end of block", off) }
+    v.ctrl.truncate(n - 1)
+    if n > 1 {
+        v.height = v.ctrl[n - 2].height.to_u64()
+        v.unreachable = v.ctrl[n - 2].unreachable
+    } else {
+        // No frame left: every further pop takes the slow path and fails.
+        v.height = NO_OFFSET
+    }
+    c
+}
+
+@inline
+priv fn Validator.frame(v: Validator, depth: u32, off: u64) -> Ctrl fails { WasmError } {
+    let n: u64 = v.ctrl.len()
+    if n == 0 { fail beyond_end(off) }
+    if depth.to_u64() >= n { fail err_at("unknown label: branch depth too large", off) }
+    v.ctrl[n - 1 - depth.to_u64()]
+}
+
+/// The operand types a branch to `c` takes along.
+@inline
+priv fn label_types(m: Module, c: Ctrl) -> [u8] from { m } {
+    if c.kind == .Loop { m.block_params(c.ty) } else { m.block_results(c.ty) }
+}
+
+priv fn Validator.block(mut v: Validator, m: Module, kind: CtrlKind, b: BlockType, off: u64) fails { WasmError } {
+    if b.kind == 1 { check_type(b.v, off)? }
+    if b.kind == 2 && b.v.to_u64() >= m.types.len() { fail err_at("unknown type: type index out of bounds", off) }
+    if kind == .If { v.pop(I32, off)? }
+    v.pop_all(m.block_params(b), off)?
+    v.push_ctrl(m, kind, b)
+}
+
+priv fn Validator.end(mut v: Validator, m: Module, off: u64) fails { WasmError } {
+    let c: Ctrl = v.pop_ctrl(m, off)?
+    if c.kind == .If {
+        v.push_ctrl(m, .Else, c.ty)
+        let _ = v.pop_ctrl(m, off)?
+    }
+    v.push_all(m.block_results(c.ty))
+    if v.ctrl.len() == 0 && v.end_at == NO_OFFSET { v.end_at = off }
+}
+
+priv fn Validator.ret(mut v: Validator, m: Module, off: u64) fails { WasmError } {
+    if v.ctrl.len() == 0 { fail beyond_end(off) }
+    v.pop_all(m.block_results(v.ctrl[0].ty), off)?
+    v.set_unreachable(off)?
+}
+
+priv fn Validator.call(mut v: Validator, m: Module, t: u32, tail: bool, off: u64) fails { WasmError } {
+    if tail {
+        if v.ctrl.len() == 0 { fail beyond_end(off) }
+        let mine: [u8] = m.block_results(v.ctrl[0].ty)
+        let theirs: [u8] = m.results(t)
+        let same: bool = mine.len() == theirs.len()
+        for i in 0..mine.len() { if same && !subtype(theirs[i], mine[i]) { same = false } }
+        if !same {
+            fail err_at("type mismatch: current function requires result type [${type_list(mine)}] but callee returns [${type_list(theirs)}]", off)
+        }
+        v.pop_all(m.params(t), off)?
+        v.push_all(m.results(t))
+        return v.ret(m, off)?
+    }
+    v.pop_all(m.params(t), off)?
+    v.push_all(m.results(t))
+}
+
+priv fn type_list(ts: [u8]) -> str {
+    let s: str = ""
+    for i in 0..ts.len() {
+        if i > 0 { s.push(" ") }
+        s.push(type_name(ts[i]))
+    }
+    s
+}
+
+priv fn Validator.br_table(mut v: Validator, m: Module, d: [u8], mut p: u64, end: u64, off: u64) fails { WasmError } {
+    let from: u64 = p
+    skip_br_table(d, mut p, end)?
+    v.pop(I32, off)?
+    let q: u64 = from
+    let n: u32 = rd_u32(d, mut q, end)?
+    let targets: u64 = q
+    for i in 0..n { let _ = rd_u32(d, mut q, end)? }
+    let last: Ctrl = v.frame(rd_u32(d, mut q, end)?, off)?
+    let default: [u8] = label_types(m, last)
+    q = targets
+    for i in 0..n {
+        let c: Ctrl = v.frame(rd_u32(d, mut q, end)?, off)?
+        let types: [u8] = label_types(m, c)
+        if types.len() != default.len() { fail err_at("type mismatch: br_table target labels have different number of types", off) }
+        v.popped.clear()
+        let k: u64 = types.len()
+        while k > 0 {
+            k -= 1
+            let found: u8 = v.pop_slow(types[k], off)?
+            v.popped.push(found)
+        }
+        while v.popped.len() > 0 { v.ops.push(v.popped.pop() ?? BOTTOM) }
+    }
+    v.pop_all(default, off)?
+    v.set_unreachable(off)?
+}
+
+priv fn Validator.select(mut v: Validator, off: u64) fails { WasmError } {
+    v.pop(I32, off)?
+    let a: u8 = v.pop_slow(0, off)?
+    let b: u8 = v.pop_slow(0, off)?
+    if is_ref(a) || is_ref(b) { fail err_at("type mismatch: select only takes integral types", off) }
+    if a != BOTTOM && b != BOTTOM && a != b { fail err_at("type mismatch: select operands have different types", off) }
+    v.push(if a == BOTTOM { b } else { a })
+}
+
+@inline
+priv fn Validator.local(v: Validator, i: u32, off: u64) -> u8 fails { WasmError } {
+    if i.to_u64() >= v.locals.len() { fail err_at("unknown local $i: local index out of bounds", off) }
+    v.locals[i.to_u64()]
+}
+
+priv fn global_at(m: Module, i: u32, off: u64) -> GlobalType fails { WasmError } {
+    if i.to_u64() >= m.globals.len() { fail err_at("unknown global: global index out of bounds", off) }
+    m.globals[i.to_u64()]
+}
+
+priv fn table_at(m: Module, i: u32, off: u64) -> TableType fails { WasmError } {
+    if i.to_u64() >= m.tables.len() { fail err_at("unknown table $i: table index out of bounds", off) }
+    m.tables[i.to_u64()]
+}
+
+@inline
+priv fn index_type(is64: bool) -> u8 { if is64 { I64 } else { I32 } }
+
+@inline
+priv fn memory_index(m: Module, i: u32, off: u64) -> u8 fails { WasmError } {
+    if i.to_u64() >= m.memories.len() { fail err_at("unknown memory $i", off) }
+    index_type(m.memories[i.to_u64()].is64)
+}
+
+@inline
+priv fn check_memarg(m: Module, a: MemArg, max_align: u8, off: u64) -> u8 fails { WasmError } {
+    let t: u8 = memory_index(m, a.memory, off)?
+    if a.align > max_align.to_u32() { fail err_at("malformed memop alignment: alignment must not be larger than natural", off) }
+    if t == I32 && a.offset > 0xFFFF_FFFF { fail err_at("offset out of range: must be <= 2**32", off) }
+    t
+}
+
+priv fn check_data(m: Module, i: u32, off: u64) fails { WasmError } {
+    let n: u32 = m.data_count ?? { fail err_at("data count section required", off) }
+    if i >= n { fail err_at("unknown data segment $i", off) }
+}
+
+priv fn elem_at(m: Module, i: u32, off: u64) -> u8 fails { WasmError } {
+    if i.to_u64() >= m.elems.len() { fail err_at("unknown elem segment $i: segment index out of bounds", off) }
+    m.elems[i.to_u64()].ty
+}
+
+priv fn func_at(m: Module, i: u32, off: u64) -> u32 fails { WasmError } {
+    if i.to_u64() >= m.funcs.len() { fail err_at("unknown function $i: function index out of bounds", off) }
+    m.funcs[i.to_u64()]
+}
+
+/// Applies a packed signature: up to three pops, then one push. Type byte 1 stands for the index type.
+@inline
+priv fn Validator.apply(mut v: Validator, sig: u32, idx: u8, off: u64) fails { WasmError } {
+    let s: u32 = sig
+    for i in 0..3 {
+        let t: u8 = (s & 0xFF).to_u8()
+        if t == 0 { break }
+        v.pop(if t == 1 { idx } else { t }, off)?
+        s = s >> 8
+    }
+    let r: u8 = (sig >> 24).to_u8()
+    if r != 0 { v.push(if r == 1 { idx } else { r }) }
+}
+
+priv fn Validator.reset(mut v: Validator) {
+    v.ops.clear()
+    v.ctrl.clear()
+    v.locals.clear()
+    v.height = 0
+    v.unreachable = false
+    v.end_at = NO_OFFSET
+}
+
+priv fn Validator.finish(v: Validator, off: u64) fails { WasmError } {
+    if v.ctrl.len() != 0 { fail err_at("control frames remain at end of function: END opcode expected", off) }
+    if off != v.end_at + 1 { fail beyond_end(off) }
+}
+
+pub fn validate_body(m: Module, mut v: Validator, d: [u8], from: u64, end: u64, ty: u32) fails { WasmError } {
+    v.reset()
+    v.ctrl.push(Ctrl { kind: .Block, unreachable: false, height: 0, ty: BlockType { kind: 2, v: ty } })
+    for t in m.params(ty) { v.locals.push(t) }
+    let p: u64 = from
+    let groups: u32 = rd_u32(d, mut p, end)?
+    for i in 0..groups {
+        let off: u64 = p
+        let n: u64 = rd_u32(d, mut p, end)?.to_u64()
+        let t: u8 = check_type(rd_val_type(d, mut p, end)?, off)?
+        if v.locals.len() + n > 50000 { fail err_at("too many locals: locals exceed maximum", off) }
+        for k in 0..n { v.locals.push(t) }
+    }
+    while p < end { v.op(m, d, mut p, end, from)? }
+    v.finish(p)?
+}
+
+priv fn Validator.op(mut v: Validator, m: Module, d: [u8], mut p: u64, end: u64, body: u64) fails { WasmError } {
+    let off: u64 = p
+    let op: u32 = d[p].to_u32()
+    p += 1
+    match op {
+        0x00 => v.set_unreachable(off)?,
+        0x01 => {}
+        0x02 | 0x03 | 0x04 => {
+            let b: BlockType = rd_block_type(d, mut p, end)?
+            v.block(m, if op == 2 { .Block } else if op == 3 { .Loop } else { .If }, b, off)?
+        }
+        0x05 => {
+            let c: Ctrl = v.pop_ctrl(m, off)?
+            if c.kind != .If { fail err_at("else found outside of an `if` block", off) }
+            v.push_ctrl(m, .Else, c.ty)
+        }
+        0x0B => v.end(m, off)?,
+        0x0C => {
+            let l: u32 = rd_u32(d, mut p, end)?
+            let c: Ctrl = v.frame(l, off)?
+            let types: [u8] = label_types(m, c)
+            v.pop_all(types, off)?
+            v.set_unreachable(off)?
+        }
+        0x0D => {
+            let l: u32 = rd_u32(d, mut p, end)?
+            v.pop(I32, off)?
+            let c: Ctrl = v.frame(l, off)?
+            let types: [u8] = label_types(m, c)
+            v.pop_all(types, off)?
+            v.push_all(types)
+        }
+        0x0E => v.br_table(m, d, mut p, end, off)?,
+        0x0F => v.ret(m, off)?,
+        0x10 | 0x12 => {
+            let f: u32 = rd_u32(d, mut p, end)?
+            v.call(m, func_at(m, f, off)?, op == 0x12, off)?
+        }
+        0x11 | 0x13 => {
+            let t: u32 = rd_u32(d, mut p, end)?
+            let table: TableType = table_at(m, rd_u32(d, mut p, end)?, off)?
+            if table.elem != FUNCREF { fail err_at("type mismatch: indirect calls must go through a table with type <= funcref", off) }
+            v.pop(index_type(table.is64), off)?
+            if t.to_u64() >= m.types.len() { fail err_at("unknown type: type index out of bounds", off) }
+            v.call(m, t, op == 0x13, off)?
+        }
+        0x1A => { let _ = v.pop_slow(0, off)? }
+        0x1B => v.select(off)?,
+        0x1C => {
+            // wasmparser reports this one position relative to the body.
+            if rd_u32(d, mut p, end)? != 1 { fail err_at("invalid result arity", p - body) }
+            let t: u8 = check_type(rd_val_type(d, mut p, end)?, off)?
+            v.pop(I32, off)?
+            v.pop(t, off)?
+            v.pop(t, off)?
+            v.push(t)
+        }
+        0x20 => v.push(v.local(rd_u32(d, mut p, end)?, off)?),
+        0x21 => v.pop(v.local(rd_u32(d, mut p, end)?, off)?, off)?,
+        0x22 => {
+            let t: u8 = v.local(rd_u32(d, mut p, end)?, off)?
+            v.pop(t, off)?
+            v.push(t)
+        }
+        0x23 => v.push(global_at(m, rd_u32(d, mut p, end)?, off)?.ty),
+        0x24 => {
+            let g: GlobalType = global_at(m, rd_u32(d, mut p, end)?, off)?
+            if !g.mutable { fail err_at("global is immutable: cannot modify it with `global.set`", off) }
+            v.pop(g.ty, off)?
+        }
+        0x25 => {
+            let t: TableType = table_at(m, rd_u32(d, mut p, end)?, off)?
+            v.pop(index_type(t.is64), off)?
+            v.push(t.elem)
+        }
+        0x26 => {
+            let t: TableType = table_at(m, rd_u32(d, mut p, end)?, off)?
+            v.pop(t.elem, off)?
+            v.pop(index_type(t.is64), off)?
+        }
+        0x3F | 0x40 => {
+            let i: u8 = memory_index(m, rd_u32(d, mut p, end)?, off)?
+            if op == 0x40 { v.pop(i, off)? }
+            v.push(i)
+        }
+        0x41 => {
+            let _ = rd_i32(d, mut p, end)?
+            v.push(I32)
+        }
+        0x42 => {
+            let _ = rd_i64(d, mut p, end)?
+            v.push(I64)
+        }
+        0x43 => {
+            skip_bytes(mut p, end, 4)?
+            v.push(F32)
+        }
+        0x44 => {
+            skip_bytes(mut p, end, 8)?
+            v.push(F64)
+        }
+        0xD0 => v.push(check_type(rd_heap_type(d, mut p, end, 0)?, off)?),
+        0xD1 => {
+            let t: u8 = v.pop_slow(0, off)?
+            if t != BOTTOM && !is_ref(t) { fail err_at("type mismatch: expected ref but found ${type_name(t)}", off) }
+            v.push(I32)
+        }
+        0xD2 => {
+            let f: u32 = rd_u32(d, mut p, end)?
+            func_at(m, f, off)?
+            if f.to_u64() >= m.referenced.len() || !m.referenced[f.to_u64()] { fail err_at("undeclared function reference", off) }
+            v.push(FUNCREF_NN)
+        }
+        0xFC => v.op_misc(m, d, mut p, end, off)?,
+        0xFD => v.op_simd(m, d, mut p, end, off)?,
+        _ => {
+            if op >= 0x45 && op <= 0xC4 { v.apply(SIG[op], 0, off)? } else if op >= 0x28 && op <= 0x3E {
+                let a: MemArg = rd_memarg(d, mut p, end)?
+                v.apply(SIG[op], check_memarg(m, a, ALIGN[op], off)?, off)?
+            } else {
+                p = off
+                fail disabled(skip_op(d, mut p, end)?, off)
+            }
+        }
+    }
+}
+
+priv fn Validator.op_misc(mut v: Validator, m: Module, d: [u8], mut p: u64, end: u64, off: u64) fails { WasmError } {
+    let c: u32 = rd_u32(d, mut p, end)?
+    if c <= 7 { return v.apply(SIG_FC[c], 0, off)? }
+    if c > 0x11 {
+        p = off
+        fail disabled(skip_op(d, mut p, end)?, off)
+    }
+    let a: u32 = rd_u32(d, mut p, end)?
+    let b: u32 = if c == 8 || c == 0xA || c == 0xC || c == 0xE { rd_u32(d, mut p, end)? } else { 0 }
+    match c {
+        0x08 => {
+            let i: u8 = memory_index(m, b, off)?
+            check_data(m, a, off)?
+            v.pop(I32, off)?
+            v.pop(I32, off)?
+            v.pop(i, off)?
+        }
+        0x09 => check_data(m, a, off)?,
+        0x0A => {
+            let dst: u8 = memory_index(m, a, off)?
+            let src: u8 = memory_index(m, b, off)?
+            v.pop(if src == I32 { I32 } else { dst }, off)?
+            v.pop(src, off)?
+            v.pop(dst, off)?
+        }
+        0x0B => {
+            let i: u8 = memory_index(m, a, off)?
+            v.pop(i, off)?
+            v.pop(I32, off)?
+            v.pop(i, off)?
+        }
+        0x0C => {
+            let t: TableType = table_at(m, b, off)?
+            let e: u8 = elem_at(m, a, off)?
+            if !subtype(e, t.elem) { fail err_at("type mismatch", off) }
+            v.pop(I32, off)?
+            v.pop(I32, off)?
+            v.pop(index_type(t.is64), off)?
+        }
+        0x0D => { let _ = elem_at(m, a, off)? }
+        0x0E => {
+            let src: TableType = table_at(m, b, off)?
+            let dst: TableType = table_at(m, a, off)?
+            if !subtype(src.elem, dst.elem) { fail err_at("type mismatch", off) }
+            v.pop(index_type(src.is64 && dst.is64), off)?
+            v.pop(index_type(src.is64), off)?
+            v.pop(index_type(dst.is64), off)?
+        }
+        0x0F => {
+            let t: TableType = table_at(m, a, off)?
+            v.pop(index_type(t.is64), off)?
+            v.pop(t.elem, off)?
+            v.push(index_type(t.is64))
+        }
+        0x10 => v.push(index_type(table_at(m, a, off)?.is64)),
+        _ => {
+            let t: TableType = table_at(m, a, off)?
+            v.pop(index_type(t.is64), off)?
+            v.pop(t.elem, off)?
+            v.pop(index_type(t.is64), off)?
+        }
+    }
+}
+
+priv fn Validator.op_simd(mut v: Validator, m: Module, d: [u8], mut p: u64, end: u64, off: u64) fails { WasmError } {
+    let q: u64 = p
+    let c: u32 = skip_prefixed(d, mut p, end, 0xFD, off)?
+    if c > 0xFF { fail disabled(0xFD0000 | c, off) }
+    let idx: u8 = 0
+    if simd_is_mem(c) {
+        let _ = rd_u32(d, mut q, end)?
+        let a: MemArg = rd_memarg(d, mut q, end)?
+        idx = check_memarg(m, a, ALIGN_FD[c], off)?
+    }
+    v.apply(SIG_FD[c], idx, off)?
+}
+
+@cold
+priv fn disabled(code: u32, off: u64) -> WasmError {
+    let c: u32 = code & 0xFFFF
+    let what: str = match code >> 16 {
+        0xFB => "gc",
+        0xFC => if c == 0x12 { "memory control" } else { "wide arithmetic" },
+        0xFD => "relaxed SIMD",
+        0xFE => if c <= 0x4E { "threads" } else { "shared-everything-threads" },
+        _ => match c {
+            0x06 | 0x07 | 0x09 | 0x18 | 0x19 => "legacy exceptions",
+            0x08 | 0x0A | 0x1F => "exceptions",
+            0x14 | 0x15 | 0xD4 | 0xD5 | 0xD6 => "function references",
+            0xD3 => "gc",
+            _ => "stack switching",
+        },
+    }
+    err_at("$what support is not enabled", off)
+}
+
+/// Validates a constant expression that must yield `want`. `declare` records `ref.func` targets as referenced.
+pub fn validate_const(mut m: Module, mut v: Validator, d: [u8], from: u64, end: u64, want: u8, declare: bool) fails { WasmError } {
+    v.reset()
+    v.ctrl.push(Ctrl { kind: .Block, unreachable: false, height: 0, ty: BlockType { kind: 1, v: want.to_u32() } })
+    let p: u64 = from
+    while p < end {
+        let off: u64 = p
+        let op: u8 = d[p]
+        match op {
+            0x41 | 0x42 | 0x43 | 0x44 | 0x0B | 0xD0 | 0x6A | 0x6B | 0x6C | 0x7C | 0x7D | 0x7E => {}
+            0x23 => {
+                let q: u64 = p + 1
+                let i: u32 = rd_u32(d, mut q, end)?
+                let g: GlobalType = if i.to_u64() < m.globals.len() { m.globals[i.to_u64()] } else {
+                    fail err_at("unknown global $i: global index out of bounds", off)
+                }
+                if i >= m.imported_globals { fail err_at("constant expression required: global.get of locally defined global", off) }
+                if g.mutable { fail err_at("constant expression required: global.get of mutable global", off) }
+            }
+            0xD2 => {
+                let q: u64 = p + 1
+                let f: u32 = rd_u32(d, mut q, end)?
+                if declare { mark_referenced(mut m, f) }
+            }
+            _ => {
+                let q: u64 = p
+                let code: u32 = skip_op(d, mut q, end)?
+                if code != 0xFD000C { fail err_at("constant expression required: non-constant operator: visit_${op_name(code)}", off) }
+            }
+        }
+        v.op(m, d, mut p, end, from)?
+    }
+    v.finish(p)?
+}

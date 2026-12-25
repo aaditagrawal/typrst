@@ -1,0 +1,585 @@
+namespace shaper
+
+// Port of ttf-parser `aat.rs`, `tables/{kern,kerx,morx,feat,ankr}.rs`: Apple layout tables.
+// Subtables are found and checked once; iteration ends at the first malformed one like upstream.
+
+/// A `kern` or `kerx` subtable; `off` is the data after the subtable header of `header` bytes.
+@derive(Copy)
+struct KernSub {
+    format: u32
+    off: u64
+    end: u64
+    header: u32
+    horizontal: bool
+    variable: bool
+    cross_stream: bool
+    machine: bool
+    tuples: u32 = 0
+    st: ExtState = ExtState {}
+    /// Actions or anchor points of a state machine.
+    data: u64 = 0
+    /// Glyph count for lookups.
+    glyphs: u32 = 0
+}
+
+/// An extended state table.
+@derive(Copy)
+struct ExtState {
+    classes: u32 = 0
+    lookup: u64 = 0
+    states: u64 = 0
+    entries: u64 = 0
+    end: u64 = 0
+    glyphs: u32 = 0
+}
+
+@derive(Copy)
+struct Entry {
+    state: u32 = 0
+    flags: u32 = 0
+    a: u32 = 0xFFFF
+    b: u32 = 0xFFFF
+}
+
+@derive(Copy)
+struct MorxSub {
+    kind: u32
+    coverage: u32
+    flags: u32
+    off: u64
+    end: u64
+    st: ExtState = ExtState {}
+    /// Contextual lookup offsets, ligature actions or inserted glyphs.
+    data: u64 = 0
+    components: u64 = 0
+    ligatures: u64 = 0
+}
+
+@derive(Copy)
+struct MorxChain {
+    default_flags: u32
+    features: u64
+    feature_count: u32
+    first: u32
+    count: u32
+}
+
+pub struct Aat {
+    has_kern: bool = false
+    kern: Vec<KernSub>
+    has_kerx: bool = false
+    kerx: Vec<KernSub>
+    has_morx: bool = false
+    chains: Vec<MorxChain>
+    morx: Vec<MorxSub>
+    feat: Tab = Tab {}
+    ankr_lookup: u64 = 0
+    ankr_glyphs: u64 = 0
+    ankr_end: u64 = 0
+    glyphs: u32
+}
+
+pub fn Aat.parse(d: [u8], dir: Directory, glyphs: u32) -> Aat {
+    let a = Aat { kern: Vec.new(), kerx: Vec.new(), chains: Vec.new(), morx: Vec.new(), glyphs }
+    a.parse_kern(d, dir.find(d, "kern"))
+    a.parse_kerx(d, dir.find(d, "kerx"))
+    a.parse_morx(d, dir.find(d, "morx"))
+    let t = dir.find(d, "feat")
+    if t.off != 0 && be32(d, t.off) == 0x00010000 && fits(t.end, t.off, 12) && fits(t.end, t.off + 12, be16(d, t.off + 4).to_u64() * 12) {
+        a.feat = t
+    }
+    let k = dir.find(d, "ankr")
+    if k.off != 0 && fits(k.end, k.off, 12) && be16(d, k.off) == 0 {
+        let l = k.off + be32(d, k.off + 4).to_u64()
+        let g = k.off + be32(d, k.off + 8).to_u64()
+        if fits(k.end, g, 0) && alookup_ok(d, l, k.end, glyphs) {
+            a.ankr_lookup = l
+            a.ankr_glyphs = g
+            a.ankr_end = k.end
+        }
+    }
+    a
+}
+
+// ---- lookups
+
+/// Whether a lookup table parses.
+fn alookup_ok(d: [u8], o: u64, end: u64, glyphs: u32) -> bool {
+    if !fits(end, o, 2) {
+        return false
+    }
+    match be16(d, o) {
+        0 => fits(end, o + 2, glyphs.to_u64() * 2)
+        2 | 4 => bsearch_len(d, o, end, 6) > 0
+        6 => bsearch_len(d, o, end, 4) > 0
+        8 => fits(end, o, 6) && fits(end, o + 6, be16(d, o + 4).to_u64() * 2)
+        10 => fits(end, o, 8)
+        _ => false
+    }
+}
+
+/// Number of records of a binary search table without the termination record; 0 when malformed.
+fn bsearch_len(d: [u8], o: u64, end: u64, size: u64) -> u64 {
+    let n = be16(d, o + 4).to_u64()
+    if !fits(end, o, 12) || be16(d, o + 2).to_u64() != size || n == 0 || !fits(end, o + 12, n * size) {
+        return 0
+    }
+    let last = o + 12 + (n - 1) * size
+    if be16(d, last) == 0xFFFF && (size == 4 || be16(d, last + 2) == 0xFFFF) { n - 1 } else { n }
+}
+
+/// Value of a glyph in a lookup that passed `alookup_ok`, or -1.
+fn alookup(d: [u8], o: u64, end: u64, glyphs: u32, g: u32) -> i32 {
+    let f = be16(d, o)
+    match f {
+        0 => if g < glyphs { be16(d, o + 2 + g.to_u64() * 2).to_i32() } else { -1 }
+        2 | 4 | 6 => {
+            let size: u64 = if f == 6 { 4 } else { 6 }
+            let lo: u64 = 0
+            let hi = bsearch_len(d, o, end, size)
+            while lo < hi {
+                let m = (lo + hi - 1) / 2
+                let r = o + 12 + m * size
+                let last = be16(d, r)
+                let first = if f == 6 { last } else { be16(d, r + 2) }
+                if g < first {
+                    hi = m
+                } else if g > last {
+                    lo = m + 1
+                } else {
+                    let v = be16(d, r + size - 2)
+                    if f != 4 {
+                        return v.to_i32()
+                    }
+                    let p = o + v.to_u64() + (g - first).to_u64() * 2
+                    return if fits(end, p, 2) { be16(d, p).to_i32() } else { -1 }
+                }
+            }
+            -1
+        }
+        8 => {
+            let first = be16(d, o + 2)
+            if g < first || g - first >= be16(d, o + 4) { -1 } else { be16(d, o + 6 + (g - first).to_u64() * 2).to_i32() }
+        }
+        10 => {
+            let size = be16(d, o + 2).to_u64()
+            let first = be16(d, o + 4)
+            let n = be16(d, o + 6)
+            if g < first || g - first >= n || !fits(end, o + 8, n.to_u64() * size) {
+                return -1
+            }
+            let p = o + 8 + (g - first).to_u64() * size
+            match size {
+                1 => be8(d, p).to_i32()
+                2 => be16(d, p).to_i32()
+                4 => be16(d, p + 2).to_i32()
+                _ => -1
+            }
+        }
+        _ => -1
+    }
+}
+
+// ---- extended state tables
+
+fn parse_ext_state(d: [u8], o: u64, end: u64, glyphs: u32) -> Option<ExtState> {
+    if !fits(end, o, 16) {
+        return .None
+    }
+    let s = ExtState {
+        classes: be32(d, o)
+        lookup: o + be32(d, o + 4).to_u64()
+        states: o + be32(d, o + 8).to_u64()
+        entries: o + be32(d, o + 12).to_u64()
+        end
+        glyphs
+    }
+    if !alookup_ok(d, s.lookup, end, glyphs) || !fits(end, s.states, 0) || !fits(end, s.entries, 0) {
+        return .None
+    }
+    .Some(s)
+}
+
+/// Class of a glyph, 1 when out of bounds.
+@inline
+fn ExtState.class(s: ExtState, d: [u8], g: u32) -> u32 {
+    if g == 0xFFFF {
+        return 2
+    }
+    let v = alookup(d, s.lookup, s.end, s.glyphs, g)
+    if v < 0 { 1 } else { v.to_u32() }
+}
+
+/// The entry for a class with `extra` payload words.
+@inline
+fn ExtState.entry(s: ExtState, d: [u8], state: u32, class0: u32, extra: u64) -> Option<Entry> {
+    let class = if class0 >= s.classes { 1 } else { class0 }
+    let i = s.states + (state.to_u64() * s.classes.to_u64() + class.to_u64()) * 2
+    if !fits(s.end, i, 2) {
+        return .None
+    }
+    let size = 4 + extra * 2
+    let e = s.entries + be16(d, i).to_u64() * size
+    if !fits(s.end, e, size) {
+        return .None
+    }
+    let r = Entry { state: be16(d, e), flags: be16(d, e + 2) }
+    if extra > 0 {
+        r.a = be16(d, e + 4)
+        if extra > 1 {
+            r.b = be16(d, e + 6)
+        }
+    }
+    .Some(r)
+}
+
+// ---- kern and kerx
+
+fn Aat.parse_kern(mut a: Aat, d: [u8], t: Tab) {
+    if t.off == 0 || !fits(t.end, t.off, 4) {
+        return
+    }
+    let aat = be16(d, t.off) != 0
+    if aat && !fits(t.end, t.off, 8) {
+        return
+    }
+    a.has_kern = true
+    let count = if aat { be32(d, t.off + 4) } else { be16(d, t.off + 2) }
+    let p = t.off + (if aat { 8 } else { 4 })
+    if count == 0 {
+        return
+    }
+    // Upstream iterates to the end of the table whatever the count.
+    while p < t.end {
+        let header: u64 = if aat { 8 } else { 6 }
+        if !fits(t.end, p, header) {
+            return
+        }
+        let format = be8(d, p + (if aat { 5 } else { 4 }))
+        let cov = be8(d, p + (if aat { 4 } else { 5 }))
+        let len = if aat { be32(d, p).to_u64() } else { be16(d, p + 2).to_u64() }
+        if !aat && count == 1 {
+            len = t.end - p
+        }
+        if len < header || !fits(t.end, p, len) || format > 3 || (!aat && format != 0 && format != 2) {
+            return
+        }
+        let s = KernSub {
+            format
+            off: p + header
+            end: p + len
+            header: header.to_u32()
+            horizontal: if aat { cov & 0x80 == 0 } else { cov & 1 != 0 }
+            variable: aat && cov & 0x20 != 0
+            cross_stream: if aat { cov & 0x40 != 0 } else { cov & 4 != 0 }
+            machine: format == 1
+        }
+        if format == 0 {
+            if !fits(s.end, s.off, 2) || !fits(s.end, s.off + 8, be16(d, s.off).to_u64() * 6) {
+                return
+            }
+        } else if format == 1 {
+            let c = s.off + be16(d, s.off + 2).to_u64()
+            if !fits(s.end, s.off, 8) || !fits(s.end, c, 4) || !fits(s.end, c + 4, be16(d, c + 2).to_u64()) {
+                return
+            }
+            if !fits(s.end, s.off + be16(d, s.off + 4).to_u64(), 0) || !fits(s.end, s.off + be16(d, s.off + 6).to_u64(), 0) {
+                return
+            }
+        }
+        a.kern.push(s)
+        p += len
+    }
+}
+
+fn Aat.parse_kerx(mut a: Aat, d: [u8], t: Tab) {
+    if t.off == 0 || !fits(t.end, t.off, 8) {
+        return
+    }
+    a.has_kerx = true
+    let p = t.off + 8
+    for _i in 0..be32(d, t.off + 4) {
+        if !fits(t.end, p, 12) {
+            return
+        }
+        let len = be32(d, p).to_u64()
+        let cov = be8(d, p + 4)
+        let format = be8(d, p + 7)
+        if len < 12 || !fits(t.end, p, len) {
+            return
+        }
+        let s = KernSub {
+            format
+            off: p + 12
+            end: p + len
+            header: 12
+            horizontal: cov & 0x80 == 0
+            variable: cov & 0x20 != 0
+            cross_stream: cov & 0x40 != 0
+            machine: format == 1 || format == 4
+            tuples: be32(d, p + 8)
+            glyphs: a.glyphs
+        }
+        match format {
+            0 => {
+                if !fits(s.end, s.off, 4) || !fits(s.end, s.off + 16, be32(d, s.off).to_u64() * 6) {
+                    return
+                }
+            }
+            1 | 4 => {
+                s.st = parse_ext_state(d, s.off, s.end, a.glyphs) ?? return
+                let v = be32(d, s.off + 16)
+                if !fits(s.end, s.off + 16, 4) || (format == 4 && v >> 30 != 1) {
+                    return
+                }
+                s.data = s.off + (if format == 4 { v & 0x00FFFFFF } else { v }).to_u64()
+                if !fits(s.end, s.data, 0) {
+                    return
+                }
+            }
+            2 | 6 => {}
+            _ => return
+        }
+        a.kerx.push(s)
+        p += len
+    }
+}
+
+fn format2_class(d: [u8], p: u64, end: u64, g: u32) -> u32 {
+    let first = be16(d, p)
+    if !fits(end, p, 4) || g < first {
+        return 0
+    }
+    let n = be16(d, p + 2)
+    if !fits(end, p + 4, n.to_u64() * 2) || g - first >= n { 0 } else { be16(d, p + 4 + (g - first).to_u64() * 2) }
+}
+
+/// Kerning of a glyph pair, zero when there is none.
+fn KernSub.pair(s: KernSub, d: [u8], left: u32, right: u32) -> i32 {
+    match s.format {
+        0 => {
+            let wide = s.header == 12
+            let base = s.off + (if wide { 16 } else { 8 })
+            let lo: u64 = 0
+            let hi = if wide { be32(d, s.off).to_u64() } else { be16(d, s.off).to_u64() }
+            let key = (left << 16) | right
+            while lo < hi {
+                let m = (lo + hi) / 2
+                let k = be32(d, base + m * 6)
+                if k == key {
+                    return bei16(d, base + m * 6 + 4)
+                }
+                if k < key {
+                    lo = m + 1
+                } else {
+                    hi = m
+                }
+            }
+            0
+        }
+        2 => {
+            let wide = s.header == 12
+            let h = s.header.to_u64()
+            if !fits(s.end, s.off, if wide { 16 } else { 8 }) {
+                return 0
+            }
+            let lt = if wide { be32(d, s.off + 4).to_u64() } else { be16(d, s.off + 2).to_u64() }
+            let rt = if wide { be32(d, s.off + 8).to_u64() } else { be16(d, s.off + 4).to_u64() }
+            let arr = if wide { be32(d, s.off + 12).to_u64() } else { be16(d, s.off + 6).to_u64() }
+            if lt < h || rt < h || arr < h {
+                return 0
+            }
+            let lc = format2_class(d, s.off + lt - h, s.end, left).to_u64()
+            let rc = format2_class(d, s.off + rt - h, s.end, right).to_u64()
+            if lc < arr - h || lc + rc < h {
+                return 0
+            }
+            let p = s.off + lc + rc - h
+            if fits(s.end, p, 2) { bei16(d, p) } else { 0 }
+        }
+        3 => {
+            let n = be16(d, s.off).to_u64()
+            let values = be8(d, s.off + 2).to_u64()
+            let lefts = be8(d, s.off + 3)
+            let rights = be8(d, s.off + 4)
+            let v = s.off + 6
+            let l = v + values * 2
+            let r = l + n
+            let x = r + n
+            if !fits(s.end, x, (lefts * rights).to_u64()) || left.to_u64() >= n || right.to_u64() >= n {
+                return 0
+            }
+            let lc = be8(d, l + left.to_u64())
+            let rc = be8(d, r + right.to_u64())
+            let i = lc * rights + rc
+            if lc > lefts || rc > rights || i >= lefts * rights {
+                return 0
+            }
+            let k = be8(d, x + i.to_u64()).to_u64()
+            if k < values { bei16(d, v + k * 2) } else { 0 }
+        }
+        6 => s.pair6(d, left, right)
+        _ => 0
+    }
+}
+
+fn KernSub.pair6(s: KernSub, d: [u8], left: u32, right: u32) -> i32 {
+    if !fits(s.end, s.off, 24) {
+        return 0
+    }
+    let off = [be32(d, s.off + 8).to_u64(), be32(d, s.off + 12).to_u64(), be32(d, s.off + 16).to_u64(), be32(d, s.off + 20).to_u64()]
+    for i in 0u64..4u64 {
+        if off[i] < 12 || !fits(s.end, s.off + off[i] - 12, 0) {
+            return 0
+        }
+        off[i] = s.off + off[i] - 12
+    }
+    if !alookup_ok(d, off[0], s.end, s.glyphs) || !alookup_ok(d, off[1], s.end, s.glyphs) {
+        return 0
+    }
+    let l = std.num.max(alookup(d, off[0], s.end, s.glyphs, left), 0).to_u64()
+    let r = std.num.max(alookup(d, off[1], s.end, s.glyphs, right), 0).to_u64()
+    let v: u64 = 0
+    if be32(d, s.off) & 1 != 0 {
+        let p = off[2] + (l + r) * 4
+        if !fits(s.end, p, 4) {
+            return 0
+        }
+        v = be32(d, p).to_u64()
+    } else {
+        let p = off[2] + ((l + r) & 0xFFFF) * 2
+        if !fits(s.end, p, 2) {
+            return 0
+        }
+        v = be16(d, p).to_u64()
+    }
+    if fits(s.end, off[3] + v, 2) { bei16(d, off[3] + v) } else { 0 }
+}
+
+/// An anchor point of a glyph; the origin when missing.
+fn Aat.anchor(a: Aat, d: [u8], g: u32, i: u32) -> (i32, i32) {
+    let v = alookup(d, a.ankr_lookup, a.ankr_end, a.glyphs, g)
+    if v < 0 {
+        return (0, 0)
+    }
+    let p = a.ankr_glyphs + v.to_u64()
+    let n = be32(d, p)
+    if !fits(a.ankr_end, p, 4) || !fits(a.ankr_end, p + 4, n.to_u64() * 4) || i >= n {
+        return (0, 0)
+    }
+    (bei16(d, p + 4 + i.to_u64() * 4), bei16(d, p + 6 + i.to_u64() * 4))
+}
+
+// ---- morx and feat
+
+fn Aat.parse_morx(mut a: Aat, d: [u8], t: Tab) {
+    if t.off == 0 || !fits(t.end, t.off, 8) {
+        return
+    }
+    a.has_morx = true
+    let p = t.off + 8
+    for _i in 0..be32(d, t.off + 4) {
+        if !fits(t.end, p, 16) {
+            return
+        }
+        let len = be32(d, p + 4).to_u64()
+        let nf = be32(d, p + 8)
+        let head = 16 + nf.to_u64() * 12
+        if len < head || !fits(t.end, p, len) {
+            return
+        }
+        let first = a.morx.len()
+        a.parse_morx_subtables(d, p + head, p + len, be32(d, p + 12))
+        a.chains.push(MorxChain {
+            default_flags: be32(d, p)
+            features: p + 16
+            feature_count: nf
+            first: first.to_u32()
+            count: (a.morx.len() - first).to_u32()
+        })
+        p += len
+    }
+}
+
+fn Aat.parse_morx_subtables(mut a: Aat, d: [u8], p0: u64, end: u64, count: u32) {
+    let p = p0
+    // Upstream does not count; it stops at the end of the data or at a malformed subtable.
+    if count == 0 {
+        return
+    }
+    while p < end {
+        if !fits(end, p, 12) {
+            return
+        }
+        let len = be32(d, p).to_u64()
+        if len < 12 || !fits(end, p, len) {
+            return
+        }
+        let s = MorxSub { kind: be8(d, p + 7), coverage: be8(d, p + 4), flags: be32(d, p + 8), off: p + 12, end: p + len }
+        let x = s.off + 16
+        match s.kind {
+            0 | 1 | 2 | 5 => {
+                s.st = parse_ext_state(d, s.off, s.end, a.glyphs) ?? return
+                if s.kind != 0 {
+                    s.data = s.off + be32(d, x).to_u64()
+                    if !fits(s.end, x, 4) || !fits(s.end, s.data, 0) {
+                        return
+                    }
+                }
+                if s.kind == 2 {
+                    s.components = s.off + be32(d, x + 4).to_u64()
+                    s.ligatures = s.off + be32(d, x + 8).to_u64()
+                    if !fits(s.end, x, 12) || !fits(s.end, s.components, 0) || !fits(s.end, s.ligatures, 0) {
+                        return
+                    }
+                }
+            }
+            4 => {
+                if !alookup_ok(d, s.off, s.end, a.glyphs) {
+                    return
+                }
+            }
+            _ => return
+        }
+        a.morx.push(s)
+        p += len
+    }
+}
+
+/// Whether `feat` names a feature type with settings: 0 no, 1 yes, 2 yes and exclusive.
+fn Aat.feature_state(a: Aat, d: [u8], kind: u32) -> u32 {
+    let t = a.feat
+    if t.off == 0 {
+        return 0
+    }
+    let lo: u64 = 0
+    let hi = be16(d, t.off + 4).to_u64()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let r = t.off + 12 + m * 12
+        let k = be16(d, r)
+        if k == kind {
+            let n = be16(d, r + 2).to_u64()
+            if n == 0 || !fits(t.end, t.off + be32(d, r + 4).to_u64(), n * 4) {
+                return 0
+            }
+            return if be8(d, r + 8) & 0x80 != 0 { 2 } else { 1 }
+        }
+        if k < kind {
+            lo = m + 1
+        } else {
+            hi = m
+        }
+    }
+    0
+}
+
+/// Whether a `kern` subtable is a state machine, or has cross-stream values.
+pub fn Aat.kern_with(a: Aat, machine: bool) -> bool {
+    for i in 0..a.kern.len() {
+        if if machine { a.kern[i].machine } else { a.kern[i].cross_stream } {
+            return true
+        }
+    }
+    false
+}

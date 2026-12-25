@@ -1,0 +1,390 @@
+namespace shaper
+
+// Port of rustybuzz `hb/ot_map.rs`: features to lookups with masks and stages. Table 0 is GSUB,
+// table 1 GPOS.
+
+pub const F_NONE: u32 = 0
+pub const F_GLOBAL: u32 = 1
+pub const F_HAS_FALLBACK: u32 = 2
+pub const F_MANUAL_ZWNJ: u32 = 4
+pub const F_MANUAL_ZWJ: u32 = 8
+pub const F_MANUAL_JOINERS: u32 = 12
+pub const F_GLOBAL_SEARCH: u32 = 0x10
+pub const F_RANDOM: u32 = 0x20
+pub const F_PER_SYLLABLE: u32 = 0x40
+
+const GLOBAL_BIT_SHIFT: u32 = 31
+const GLOBAL_BIT_MASK: u32 = 0x80000000
+
+@derive(Copy)
+pub struct FeatureInfo {
+    tag: u32
+    seq: u32
+    max_value: u32
+    flags: u32
+    default_value: u32
+    stage: [u32; 2]
+}
+
+@derive(Copy)
+pub struct FeatureMap {
+    tag: u32
+    index: [i32; 2]
+    stage: [u32; 2]
+    shift: u32
+    mask: u32
+    one_mask: u32
+    flags: u32
+}
+
+@derive(Copy)
+pub struct LookupMap {
+    index: u32
+    /// Joiner, random and syllable flags (`F_*`).
+    flags: u32
+    mask: u32
+}
+
+@derive(Copy)
+pub struct Stage {
+    /// End of the stage's lookups.
+    last: u64
+    pause: u32
+}
+
+pub struct OtMap {
+    found: [bool; 2] = [false, false]
+    chosen: [u32; 2] = [0, 0]
+    global_mask: u32 = 0
+    features: Vec<FeatureMap>
+    gsub: Vec<LookupMap>
+    gpos: Vec<LookupMap>
+    gsub_stages: Vec<Stage>
+    gpos_stages: Vec<Stage>
+}
+
+pub struct MapBuilder {
+    found: [bool; 2] = [false, false]
+    chosen: [u32; 2] = [0, 0]
+    /// Language system tables, zero when missing.
+    sys: [u64; 2] = [0, 0]
+    stage: [u32; 2] = [0, 0]
+    infos: Vec<FeatureInfo>
+    gsub_pauses: Vec<u32>
+    gpos_pauses: Vec<u32>
+    simple: bool = false
+}
+
+pub fn MapBuilder.new(font: Font, d: [u8], script: u32, lang: str) -> MapBuilder {
+    let b = MapBuilder { infos: Vec.with_capacity(48), gsub_pauses: Vec.new(), gpos_pauses: Vec.new() }
+    let scripts: Vec<u32> = Vec.new()
+    let langs: Vec<u32> = Vec.new()
+    tags_from_script_and_language(script, lang, mut scripts, mut langs)
+    b.select(d, 0, font.gsub, scripts, langs)
+    b.select(d, 1, font.gpos, scripts, langs)
+    b
+}
+
+fn MapBuilder.select(mut b: MapBuilder, d: [u8], t: u64, l: Layout, scripts: [u32], langs: [u32]) {
+    let c = l.select_script(d, scripts)
+    if c.index < 0 {
+        return
+    }
+    b.found[t] = c.found
+    b.chosen[t] = c.tag
+    b.sys[t] = l.lang_sys(d, c.index, l.select_language(d, c.index, langs))
+}
+
+fn MapBuilder.find(b: MapBuilder, font: Font, d: [u8], t: u64, k: u32) -> i32 {
+    if t == 0 { font.gsub.find_feature(d, b.sys[0], k) } else { font.gpos.find_feature(d, b.sys[1], k) }
+}
+
+pub fn MapBuilder.has_feature(b: MapBuilder, font: Font, d: [u8], k: u32) -> bool {
+    b.find(font, d, 0, k) >= 0 || b.find(font, d, 1, k) >= 0
+}
+
+pub fn MapBuilder.add(mut b: MapBuilder, k: u32, flags: u32, value: u32) {
+    if k == 0 {
+        return
+    }
+    let seq = b.infos.len().to_u32()
+    let default_value = if flags & F_GLOBAL != 0 { value } else { 0 }
+    b.infos.push(FeatureInfo { tag: k, seq, max_value: value, flags, default_value, stage: b.stage })
+}
+
+pub fn MapBuilder.enable(mut b: MapBuilder, k: u32, flags: u32, value: u32) {
+    b.add(k, flags | F_GLOBAL, value)
+}
+
+pub fn MapBuilder.disable(mut b: MapBuilder, k: u32) {
+    b.add(k, F_GLOBAL, 0)
+}
+
+pub fn MapBuilder.gsub_pause(mut b: MapBuilder, pause: u32) {
+    b.gsub_pauses.push(pause)
+    b.stage[0] += 1
+}
+
+pub fn MapBuilder.gpos_pause(mut b: MapBuilder, pause: u32) {
+    b.gpos_pauses.push(pause)
+    b.stage[1] += 1
+}
+
+fn FeatureInfo.after(a: FeatureInfo, b: FeatureInfo) -> bool {
+    if a.tag != b.tag { a.tag > b.tag } else { a.seq > b.seq }
+}
+
+fn MapBuilder.dedup(mut b: MapBuilder) {
+    let n = b.infos.len()
+    if n == 0 {
+        return
+    }
+    if !b.simple {
+        for i in 1..n {
+            let x = b.infos[i]
+            let k = i
+            while k > 0 && b.infos[k - 1].after(x) {
+                b.infos[k] = b.infos[k - 1]
+                k -= 1
+            }
+            b.infos[k] = x
+        }
+    }
+    let j: u64 = 0
+    for i in 1..n {
+        let x = b.infos[i]
+        if x.tag != b.infos[j].tag {
+            j += 1
+            b.infos[j] = x
+            continue
+        }
+        let y = b.infos[j]
+        if x.flags & F_GLOBAL != 0 {
+            y.flags |= F_GLOBAL
+            y.max_value = x.max_value
+            y.default_value = x.default_value
+        } else {
+            y.flags &= ~F_GLOBAL
+            y.max_value = std.num.max(y.max_value, x.max_value)
+        }
+        y.flags |= x.flags & F_HAS_FALLBACK
+        y.stage[0] = std.num.min(y.stage[0], x.stage[0])
+        y.stage[1] = std.num.min(y.stage[1], x.stage[1])
+        b.infos[j] = y
+    }
+    b.infos.truncate(j + 1)
+}
+
+pub fn MapBuilder.compile(mut b: MapBuilder, font: Font, d: [u8]) -> OtMap {
+    let required = [font.gsub.required_feature(d, b.sys[0]), font.gpos.required_feature(d, b.sys[1])]
+    let required_tag: [u32; 2] = [0, 0]
+    if required[0] >= 0 {
+        required_tag[0] = font.gsub.feature_tag(d, required[0].to_u32())
+    }
+    if required[1] >= 0 {
+        required_tag[1] = font.gpos.feature_tag(d, required[1].to_u32())
+    }
+    let required_stage: [u32; 2] = [0, 0]
+    let m = OtMap {
+        found: b.found
+        chosen: b.chosen
+        global_mask: GLOBAL_BIT_MASK
+        features: Vec.with_capacity(b.infos.len())
+        gsub: Vec.new()
+        gpos: Vec.new()
+        gsub_stages: Vec.new()
+        gpos_stages: Vec.new()
+    }
+    let next_bit: u32 = 4
+    b.dedup()
+    for i in 0..b.infos.len() {
+        let x = b.infos[i]
+        let plain = x.flags & F_GLOBAL != 0 && x.max_value == 1
+        let bits: u32 = if plain { 0 } else { std.num.min(8, 32 - x.max_value.leading_zeros()) }
+        if x.max_value == 0 || next_bit + bits >= GLOBAL_BIT_SHIFT {
+            continue
+        }
+        let index: [i32; 2] = [b.find(font, d, 0, x.tag), b.find(font, d, 1, x.tag)]
+        for t in 0u64..2 {
+            if required[t] >= 0 && required_tag[t] == x.tag {
+                required_stage[t] = x.stage[t]
+            }
+        }
+        if index[0] < 0 && index[1] < 0 && x.flags & F_GLOBAL_SEARCH != 0 {
+            index = [font.gsub.find_any_feature(d, x.tag), font.gpos.find_any_feature(d, x.tag)]
+        }
+        if index[0] < 0 && index[1] < 0 && x.flags & F_HAS_FALLBACK == 0 {
+            continue
+        }
+        let shift = GLOBAL_BIT_SHIFT
+        let mask = GLOBAL_BIT_MASK
+        if !plain {
+            shift = next_bit
+            mask = (1u32 << (next_bit + bits)) - (1u32 << next_bit)
+            next_bit += bits
+            m.global_mask |= (x.default_value << shift) & mask
+        }
+        m.features.push(FeatureMap { tag: x.tag, index, stage: x.stage, shift, mask, one_mask: (1u32 << shift) & mask, flags: x.flags })
+    }
+    if b.simple {
+        for i in 1..m.features.len() {
+            let x = m.features[i]
+            let k = i
+            while k > 0 && m.features[k - 1].tag > x.tag {
+                m.features[k] = m.features[k - 1]
+                k -= 1
+            }
+            m.features[k] = x
+        }
+    }
+    b.gsub_pause(P_NONE)
+    b.gpos_pause(P_NONE)
+    collect_stages(d, font.gsub, font.coords, 0, m.features, required[0], required_stage[0], b.gsub_pauses, mut m.gsub, mut m.gsub_stages)
+    collect_stages(d, font.gpos, font.coords, 1, m.features, required[1], required_stage[1], b.gpos_pauses, mut m.gpos, mut m.gpos_stages)
+    m
+}
+
+
+fn collect_stages(
+    d: [u8]
+    l: Layout
+    coords: [i16]
+    t: u64
+    features: [FeatureMap]
+    required: i32
+    required_stage: u32
+    pauses: [u32]
+    mut out: Vec<LookupMap>
+    mut stages: Vec<Stage>
+) {
+    let variation = l.find_variation(d, coords)
+    let last: u64 = 0
+    for s in 0..pauses.len() {
+        if required >= 0 && required_stage.to_u64() == s {
+            add_lookups(d, l, required.to_u32(), variation, GLOBAL_BIT_MASK, 0, mut out)
+        }
+        for f in features {
+            if f.index[t] >= 0 && f.stage[t].to_u64() == s {
+                add_lookups(d, l, f.index[t].to_u32(), variation, f.mask, f.flags & (F_MANUAL_JOINERS | F_RANDOM | F_PER_SYLLABLE), mut out)
+            }
+        }
+        let n = out.len()
+        if last + 1 < n {
+            sort_lookups(mut out, last)
+            let j = last
+            for i in j + 1..n {
+                let x = out[i]
+                if x.index != out[j].index {
+                    j += 1
+                    out[j] = x
+                } else {
+                    out[j].mask |= x.mask
+                    out[j].flags |= x.flags & F_MANUAL_JOINERS
+                }
+            }
+            out.truncate(j + 1)
+        }
+        last = out.len()
+        stages.push(Stage { last, pause: pauses[s] })
+    }
+}
+
+/// The order of upstream's derived `Ord`; `auto_*` flags sort before their manual variants there
+/// reversed (`false` first).
+fn lookup_key(x: LookupMap) -> u64 {
+    let k = x.index.to_u64() << 36
+    if x.flags & F_MANUAL_ZWNJ == 0 {
+        k |= 1u64 << 35
+    }
+    if x.flags & F_MANUAL_ZWJ == 0 {
+        k |= 1u64 << 34
+    }
+    if x.flags & F_RANDOM != 0 {
+        k |= 1u64 << 33
+    }
+    k | (x.mask.to_u64() << 1) | (if x.flags & F_PER_SYLLABLE != 0 { 1 } else { 0 })
+}
+
+/// Insertion sort: features mostly list their lookups in order.
+fn sort_lookups(mut v: Vec<LookupMap>, from: u64) {
+    for i in from + 1..v.len() {
+        let x = v[i]
+        let key = lookup_key(x)
+        if lookup_key(v[i - 1]) <= key {
+            continue
+        }
+        let lo = from
+        let hi = i
+        while lo < hi {
+            let m = (lo + hi) / 2
+            if lookup_key(v[m]) <= key {
+                lo = m + 1
+            } else {
+                hi = m
+            }
+        }
+        let k = i
+        while k > lo {
+            v[k] = v[k - 1]
+            k -= 1
+        }
+        v[lo] = x
+    }
+}
+
+fn add_lookups(d: [u8], l: Layout, feature: u32, variation: i64, mask: u32, flags: u32, mut out: Vec<LookupMap>) {
+    let a = l.feature_lookups(d, feature, variation)
+    if a == 0 {
+        return
+    }
+    let count = l.lookups.len().to_u32()
+    for i in 0..be16(d, a).to_u64() {
+        let index = be16(d, a + 2 + i * 2)
+        if index < count {
+            out.push(LookupMap { index, flags, mask })
+        }
+    }
+}
+
+fn OtMap.find(m: OtMap, k: u32) -> i64 {
+    let lo: u64 = 0
+    let hi = m.features.len()
+    while lo < hi {
+        let i = (lo + hi) / 2
+        let t = m.features[i].tag
+        if t == k {
+            return i.to_i64()
+        }
+        if t < k {
+            lo = i + 1
+        } else {
+            hi = i
+        }
+    }
+    -1
+}
+
+pub fn OtMap.mask(m: OtMap, k: u32) -> u32 {
+    let i = m.find(k)
+    if i < 0 { 0 } else { m.features[i.to_u64()].mask }
+}
+
+pub fn OtMap.shift(m: OtMap, k: u32) -> u32 {
+    let i = m.find(k)
+    if i < 0 { 0 } else { m.features[i.to_u64()].shift }
+}
+
+pub fn OtMap.one_mask(m: OtMap, k: u32) -> u32 {
+    let i = m.find(k)
+    if i < 0 { 0 } else { m.features[i.to_u64()].one_mask }
+}
+
+pub fn OtMap.feature_index(m: OtMap, t: u64, k: u32) -> i32 {
+    let i = m.find(k)
+    if i < 0 { -1 } else { m.features[i.to_u64()].index[t] }
+}
+
+pub fn OtMap.feature_stage(m: OtMap, t: u64, k: u32) -> i64 {
+    let i = m.find(k)
+    if i < 0 { -1 } else { m.features[i.to_u64()].stage[t].to_i64() }
+}

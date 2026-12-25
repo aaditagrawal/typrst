@@ -1,0 +1,213 @@
+// Raster images: JPEG passthrough and raw samples.
+// Ports krilla/src/graphics/image.rs.
+namespace pdfw
+
+@derive(Copy, Eq, Hash)
+pub enum ImageSpace { Luma, Rgb, Cmyk }
+
+fn ImageSpace.n(s: ImageSpace) -> u64 {
+    match s {
+        .Luma => 1
+        .Rgb => 3
+        .Cmyk => 4
+    }
+}
+fn ImageSpace.color(s: ImageSpace) -> Color {
+    match s {
+        .Luma => .Luma(0)
+        .Rgb => .Rgb(0, 0, 0)
+        .Cmyk => .Cmyk(0, 0, 0, 0)
+    }
+}
+
+struct ImageDef {
+    jpeg: bool,
+    /// Compressed JPEG file or raw interleaved samples; emptied once written.
+    data: Vec<u8>,
+    alpha: Vec<u8>,
+    has_alpha: bool,
+    w: u32,
+    h: u32,
+    space: ImageSpace,
+    sixteen: bool,
+    invert: bool,
+    icc: Vec<u8>,
+    interpolate: bool,
+    r: u32,
+}
+
+/// Description of a JPEG file as krilla reads it.
+@derive(Copy)
+pub struct JpegInfo { w: u32, h: u32, space: ImageSpace, components: u8 }
+
+/// Scans the JPEG headers up to the first frame header.
+pub fn jpeg_info(d: [u8]) -> JpegInfo fails { PdfError } {
+    if d.len() < 4 || d[0] != 0xff || d[1] != 0xd8 { fail .Image { loc: 0, message: "illegal start bytes" } }
+    let i: u64 = 2
+    while i + 4 <= d.len() {
+        if d[i] != 0xff {
+            i += 1
+            continue
+        }
+        let m = d[i + 1]
+        if m == 0xff {
+            i += 1
+            continue
+        }
+        if m == 0 || m == 1 || (m >= 0xd0 && m <= 0xd8) {
+            i += 2
+            continue
+        }
+        if m == 0xd9 || m == 0xda { break }
+        let len = d[i + 2].to_u64() * 256 + d[i + 3].to_u64()
+        let sof = m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc
+        if sof && i + 10 <= d.len() {
+            let h = d[i + 5].to_u32() * 256 + d[i + 6].to_u32()
+            let w = d[i + 7].to_u32() * 256 + d[i + 8].to_u32()
+            let n = d[i + 9]
+            if w == 0 || h == 0 { fail .Image { loc: 0, message: "failed to read image dimensions" } }
+            let s: ImageSpace = match n {
+                1 => .Luma
+                3 => .Rgb
+                4 => .Cmyk
+                _ => fail .Image { loc: 0, message: "failed to read image colorspace" }
+            }
+            return JpegInfo { w: w, h: h, space: s, components: n }
+        }
+        i += 2 + len
+    }
+    fail .Image { loc: 0, message: "failed to read image dimensions" }
+}
+
+/// ICC profile from the APP2 segments, empty when there is none or it is incomplete.
+pub fn jpeg_icc(d: [u8]) -> Vec<u8> {
+    let parts: Vec<(u64, u64)> = []
+    let have: u64 = 0
+    let i: u64 = 2
+    while i + 4 <= d.len() {
+        if d[i] != 0xff { break }
+        let m = d[i + 1]
+        if m == 0xff {
+            i += 1
+            continue
+        }
+        if m == 0xda || m == 0xd9 { break }
+        let len = d[i + 2].to_u64() * 256 + d[i + 3].to_u64()
+        let end = i + 2 + len
+        if len < 2 || end > d.len() { break }
+        if m == 0xe2 && len >= 16 {
+            let tag: [u8; 12] = b"ICC_PROFILE\x00"
+            let same = true
+            for k in 0..12 {
+                if d[i + 4 + k] != tag[k] { same = false }
+            }
+            if same {
+                let seq = d[i + 16].to_u64()
+                let count = d[i + 17].to_u64()
+                while parts.len() < count { parts.push((0, 0)) }
+                if seq >= 1 && seq <= parts.len() {
+                    parts[seq - 1] = (i + 18, end)
+                    have += 1
+                }
+            }
+        }
+        i = end
+    }
+    let out: Vec<u8> = []
+    if have == 0 || have != parts.len() { return out }
+    for p in parts {
+        let (a, b) = p
+        out.push_bytes(d[a..b])
+    }
+    out
+}
+
+fn all_opaque(a: [u8]) -> bool {
+    for x in a {
+        if x != 255 { return false }
+    }
+    true
+}
+
+/// Splits interleaved samples with a trailing alpha channel. 8 bit masks that are fully opaque are dropped.
+pub fn split_alpha(src: [u8], channels: u64, sixteen: bool, mut color: Vec<u8>, mut alpha: Vec<u8>) {
+    let b: u64 = if sixteen { 2 } else { 1 }
+    let px = channels * b
+    let n = src.len() / px
+    color.reserve(n * (px - b))
+    alpha.reserve(n * b)
+    for i in 0..n {
+        let at = i * px
+        for k in 0..px - b { color.push(src[at + k]) }
+        for k in px - b..px { alpha.push(src[at + k]) }
+    }
+    if !sixteen && all_opaque(alpha) { alpha.clear() }
+}
+
+/// Writes the image objects of `im` and returns the XObject ref.
+fn Sc.image(mut sc: Sc, mut im: ImageDef) -> u32 fails { PdfError } {
+    let loc = sc.loc
+    if im.sixteen && sc.version() == .V14 { fail .SixteenBitImage { loc: loc } }
+    let r = sc.w.new_ref()
+    let mask: u32 = 0
+    if im.has_alpha {
+        sc.error(.Transparency)
+        mask = sc.w.new_ref()
+    }
+    let icc: u32 = 0
+    let n = im.space.n()
+    if im.icc.len() > 0 && icc_components(im.icc) == n {
+        if sc.version().supports_icc(icc_major(im.icc), icc_minor(im.icc)) { icc = sc.icc_cs(im.icc, n) }
+    }
+    if im.interpolate { sc.error(.ImageInterpolation) }
+    let c = im.space.color()
+    let cs = sc.color_cs(c)
+    let bpc: i64 = if im.sixteen { 16 } else { 8 }
+    let write_mask = im.alpha.len() > 0
+    if write_mask {
+        sc.w.stream(mask, CAT_S_IMAGES, std.mem.take(mut im.alpha), .Flate)
+        sc.w.kname("Type", "XObject")
+        sc.w.kname("Subtype", "Image")
+        sc.w.filter_here()
+        sc.w.kint("Width", im.w.to_i64())
+        sc.w.kint("Height", im.h.to_i64())
+        sc.w.kname("ColorSpace", "DeviceGray")
+        if im.interpolate { sc.w.kbool("Interpolate", true) }
+        sc.w.kint("BitsPerComponent", bpc)
+        sc.w.end_stream()
+    }
+    sc.w.stream(r, CAT_S_IMAGES, std.mem.take(mut im.data), if im.jpeg { .Dct } else { .Flate })
+    sc.w.kname("Type", "XObject")
+    sc.w.kname("Subtype", "Image")
+    sc.w.filter_here()
+    sc.w.kint("Width", im.w.to_i64())
+    sc.w.kint("Height", im.h.to_i64())
+    sc.w.key("ColorSpace")
+    if icc != 0 { sc.w.rf(icc) } else { sc.cs_value(cs, c) }
+    if im.interpolate { sc.w.kbool("Interpolate", true) }
+    if im.invert {
+        sc.w.key("Decode")
+        sc.w.arr()
+        for _ in 0..n {
+            sc.w.int(1)
+            sc.w.int(0)
+        }
+        sc.w.end_arr()
+    }
+    sc.w.kint("BitsPerComponent", bpc)
+    if write_mask { sc.w.kref("SMask", mask) }
+    sc.w.end_stream()
+    r
+}
+
+// Unit square, y up, scaled to w x h.
+fn Cb.draw_image(mut b: Cb, mut sc: Sc, x: u32, w: f32, h: f32) {
+    b.begin()
+    b.cur.ctm = b.cur.ctm.concat(Transform.row(w, 0.0, 0.0, 0.0f32 - h, 0.0, h))
+    b.expand(Rect.ltrb(0.0, 0.0, 1.0, 1.0))
+    b.emit_state(mut sc)
+    let i = b.res.xo.reg(x)
+    b.c.rname(120, i)
+    b.c.op("Do")
+    b.end()
+}

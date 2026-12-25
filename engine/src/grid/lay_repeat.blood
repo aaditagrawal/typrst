@@ -1,0 +1,229 @@
+namespace ty
+
+// Headers and footers: typst-layout/src/grid/repeated.rs
+
+// Checks whether a region break could help a situation where we're out of space for the next row: either we could
+// progress at the top of the region, or another region break is possible and non-repeating rows have been placed.
+fn GridLay.may_progress_with_repeats(l: GridLay) -> bool {
+    l.could_progress_at_top || l.regions.has_last && l.regions.size.y != l.initial_after_repeats
+}
+
+// Returns the new consecutive header count.
+fn GridLay.place_new_headers(mut l: GridLay, mut w: World, count_in: u64) -> u64 needs { Io } fails { Err } {
+    let count = count_in + 1
+    let lo = l.upcoming
+    let hi = lo + count
+    let latest = l.headers[hi - 1]
+    if hi < l.headers.len() {
+        let next = l.headers[hi]
+        // More headers coming, so wait until we reach them.
+        if !latest.short_lived && next.start == latest.end && !next.short_lived { return count }
+    }
+    l.upcoming = hi
+
+    // Assuming non-conflicting headers sorted by increasing y, this must be the header with the lowest level.
+    let first_level = l.headers[lo].level
+
+    // Stop repeating conflicting headers, even if the new headers are short-lived or won't repeat.
+    let first_conflicting: u64 = 0
+    while first_conflicting < l.repeating_headers.len() && l.repeating_headers[first_conflicting].level < first_level { first_conflicting += 1 }
+    l.repeating_headers.truncate(first_conflicting)
+
+    // Ensure upcoming rows won't see that these headers will occupy any space in future regions anymore.
+    for i in first_conflicting..l.repeating_header_heights.len() { l.repeating_header_height = abs_sub(l.repeating_header_height, l.repeating_header_heights[i]) }
+    if first_conflicting < l.repeating_header_heights.len() { l.repeating_header_heights.truncate(first_conflicting) }
+
+    if latest.short_lived {
+        // Layout short-lived headers immediately, without orphan prevention: conflicting headers follow, so they never
+        // actually get to repeat.
+        l.flush_orphans()
+        l.layout_new_headers(mut w, lo, hi, true)?
+    } else {
+        // Try to place pending headers at least once.
+        let snapshot_created = l.layout_new_headers(mut w, lo, hi, false)?
+        // Queue the new headers. They will remain pending due to orphan prevention until a row is laid out after them.
+        l.pending_lo = lo
+        l.pending_hi = hi
+        // Region probably couldn't progress: mark new pending headers as final.
+        if !snapshot_created { l.flush_orphans() }
+    }
+    0
+}
+
+// Lays out rows belonging to a header, returning the header height (auto and fixed size rows only).
+fn GridLay.layout_header_rows(mut l: GridLay, mut w: World, header: GridHeader, disambiguator: u64, as_short_lived: bool, is_being_repeated: bool) -> f64 needs { Io } fails { Err } {
+    let height = 0.0f64
+    for y in header.start..header.end {
+        let state = l.layout_row_with_state(mut w, y, disambiguator, GlRowState { has_height: true, in_active_repeatable: !as_short_lived, is_being_repeated })?
+        height = abs_add(height, state.height)
+    }
+    height
+}
+
+// Called each time an additional row has been laid out in a region to indicate that orphan prevention has succeeded.
+fn GridLay.flush_orphans(mut l: GridLay) {
+    l.lrows_orphan_snapshot = .None
+    l.flush_pending_headers()
+}
+
+// All currently pending headers have been successfully placed once.
+fn GridLay.flush_pending_headers(mut l: GridLay) {
+    for i in l.pending_lo..l.pending_hi {
+        let h = l.headers[i]
+        // The vector remains sorted by increasing levels.
+        if h.repeated { l.repeating_headers.push(h) }
+    }
+    l.pending_lo = 0
+    l.pending_hi = 0
+}
+
+// Lays out the rows of repeating and pending headers at the top of the region. Assumes the footer height for the current
+// region has already been calculated. Skips regions as necessary to fit all headers and all footers.
+fn GridLay.layout_active_headers(mut l: GridLay, mut w: World) needs { Io } fails { Err } {
+    // Generate different locations for content in headers across its repetitions.
+    let disambiguator = l.finished.len()
+    let base = l.regions.base().y
+    let header_height = 0.0f64
+    for h in l.repeating_headers { header_height = abs_add(header_height, l.simulate_header(mut w, h, base, disambiguator)?) }
+    for i in l.pending_lo..l.pending_hi { header_height = abs_add(header_height, l.simulate_header(mut w, l.headers[i], base, disambiguator)?) }
+
+    // While skipping regions, footer height won't be automatically re-calculated until the end.
+    let skipped_region = false
+    while l.unbreakable_rows_left == 0 && !fits(l.regions.size.y, header_height) && l.may_progress_with_repeats() {
+        // Advance regions without any output until we can place the header and the footer.
+        let empty = w.soft(Point { })
+        l.finish_region_internal(w, empty, [], GlHeaderInfo { })
+        skipped_region = true
+        l.regions.size.y = abs_sub(l.regions.size.y, l.footer_height)
+        l.initial_after_repeats = l.regions.size.y
+    }
+
+    if skipped_region && l.repeated_footer() is .Some(footer) {
+        // Simulate the footer again; the region's 'full' might have changed.
+        l.regions.size.y = abs_add(l.regions.size.y, l.footer_height)
+        l.footer_height = l.simulate_footer(mut w, footer, l.regions.base().y, disambiguator)?
+        l.regions.size.y = abs_sub(l.regions.size.y, l.footer_height)
+    }
+
+    // Group of headers is unbreakable. Thus, no risk of 'finish_region' being recursively called from 'layout_row'.
+    for h in l.repeating_headers { l.unbreakable_rows_left += h.end - h.start }
+    l.unbreakable_rows_left += l.header_row_count(l.pending_lo, l.pending_hi)
+
+    let repeating = l.repeating_headers.len()
+    l.last_repeated_header_end = if repeating > 0 { l.repeating_headers[repeating - 1].end } else { 0 }
+
+    // Reset the header height for this region. It will be re-calculated when laying out each header row.
+    l.repeating_header_height = 0.0
+    l.repeating_header_heights.clear()
+
+    let may_progress = l.may_progress_with_repeats()
+    // Enable orphan prevention for headers at the top of the region. Otherwise, we will flush pending headers below.
+    if may_progress { l.lrows_orphan_snapshot = .Some(l.lrows.len()) }
+
+    let i: u64 = 0
+    while i < l.repeating_headers.len() {
+        let header = l.repeating_headers[i]
+        let height = l.layout_header_rows(mut w, header, disambiguator, false, true)?
+        l.repeating_header_height = abs_add(l.repeating_header_height, height)
+        // Sorted according to increasing levels, like 'repeating_headers' and 'pending_headers'.
+        l.repeating_header_heights.push(height)
+        i += 1
+    }
+
+    l.repeated_header_rows = l.lrows.len()
+    l.initial_after_repeats = l.regions.size.y
+
+    let has_non_repeated_pending_header = false
+    let lo = l.pending_lo
+    let hi = l.pending_hi
+    for k in lo..hi {
+        let header = l.headers[k]
+        if !header.repeated {
+            l.initial_after_repeats = l.regions.size.y
+            has_non_repeated_pending_header = true
+        }
+        let height = l.layout_header_rows(mut w, header, disambiguator, false, false)?
+        if header.repeated {
+            l.repeating_header_height = abs_add(l.repeating_header_height, height)
+            l.repeating_header_heights.push(height)
+        }
+    }
+    if !has_non_repeated_pending_header { l.initial_after_repeats = l.regions.size.y }
+
+    // Flush pending headers immediately, as placing them again later won't help.
+    if !may_progress { l.flush_orphans() }
+}
+
+// Lays out headers[lo .. hi], found for the first time during row layout. If 'short_lived' is true, these headers are
+// immediately followed by a conflicting header. Returns whether orphan prevention was successfully set up.
+fn GridLay.layout_new_headers(mut l: GridLay, mut w: World, lo: u64, hi: u64, short_lived: bool) -> bool needs { Io } fails { Err } {
+    // At first, only consider the height of the given headers. However, for upcoming regions, we will have to consider
+    // repeating headers as well.
+    let header_height = 0.0f64
+    for i in lo..hi { header_height = abs_add(header_height, l.simulate_header(mut w, l.headers[i], l.regions.base().y, 0)?) }
+
+    // After the first region skip, the new headers will go at the top of the region, but after the repeating headers.
+    while l.unbreakable_rows_left == 0 && !fits(l.regions.size.y, header_height) && l.may_progress_with_repeats() { l.finish_region(mut w, false)? }
+
+    // Remove new headers at the end of the region if the upcoming row doesn't fit.
+    let should_snapshot = !short_lived && l.lrows_orphan_snapshot.is_none() && l.may_progress_with_repeats()
+    if should_snapshot { l.lrows_orphan_snapshot = .Some(l.lrows.len()) }
+
+    let at_top = l.regions.size.y == l.initial_after_repeats
+    l.unbreakable_rows_left += l.header_row_count(lo, hi)
+
+    for i in lo..hi {
+        let header = l.headers[i]
+        let height = l.layout_header_rows(mut w, header, 0, false, false)?
+        // Only store this header height if it is actually going to become a pending header.
+        if !short_lived && header.repeated {
+            l.repeating_header_height = abs_add(l.repeating_header_height, height)
+            l.repeating_header_heights.push(height)
+            if at_top { l.initial_after_repeats = l.regions.size.y }
+        } else { at_top = false }
+    }
+    should_snapshot
+}
+
+// The expected height of a header's group of rows. Any rowspan in a header is fully contained within that header.
+fn GridLay.simulate_header(l: GridLay, mut w: World, header: GridHeader, base: f64, disambiguator: u64) -> f64 needs { Io } fails { Err } {
+    if header.end <= header.start { return 0.0 }
+    let group = l.simulate_unbreakable_row_group(mut w, header.start, header.end - header.start, base, disambiguator)?
+    group.height
+}
+fn GridLay.simulate_footer(l: GridLay, mut w: World, footer: GridFooter, base: f64, disambiguator: u64) -> f64 needs { Io } fails { Err } {
+    if footer.end <= footer.start { return 0.0 }
+    let group = l.simulate_unbreakable_row_group(mut w, footer.start, footer.end - footer.start, base, disambiguator)?
+    group.height
+}
+
+// Updates `footer_height` by simulating the footer, and skips to fitting region.
+fn GridLay.prepare_footer(mut l: GridLay, mut w: World, footer: GridFooter, disambiguator: u64) needs { Io } fails { Err } {
+    let footer_height = l.simulate_footer(mut w, footer, l.regions.base().y, disambiguator)?
+    let skipped_region = false
+    while l.unbreakable_rows_left == 0 && !fits(l.regions.size.y, footer_height) && l.regions.may_progress() {
+        // Advance regions without any output until we can place the footer.
+        let empty = w.soft(Point { })
+        l.finish_region_internal(w, empty, [], GlHeaderInfo { })
+        skipped_region = true
+    }
+    // Simulate the footer again if the region's 'full' might have changed.
+    l.footer_height = if skipped_region { l.simulate_footer(mut w, footer, l.regions.base().y, disambiguator)? } else { footer_height }
+}
+
+// Lays out all rows in the footer. They are unbreakable.
+fn GridLay.layout_footer(mut l: GridLay, mut w: World, footer: GridFooter, disambiguator: u64, is_being_repeated: bool) needs { Io } fails { Err } {
+    // Ensure footer rows have their own height available.
+    l.regions.size.y = abs_add(l.regions.size.y, l.footer_height)
+    l.unbreakable_rows_left += l.nrows - footer.start
+    for y in footer.start..l.nrows {
+        l.layout_row_with_state(mut w, y, disambiguator, GlRowState { in_active_repeatable: footer.repeated, is_being_repeated })?
+    }
+}
+
+// The total amount of rows in headers[lo .. hi].
+fn GridLay.header_row_count(l: GridLay, lo: u64, hi: u64) -> u64 {
+    let n: u64 = 0
+    for i in lo..hi { n += l.headers[i].end - l.headers[i].start }
+    n
+}

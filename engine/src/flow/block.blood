@@ -1,0 +1,299 @@
+namespace ty
+
+// typst-layout/src/flow/block.rs
+
+// What a block draws around its content, resolved lazily.
+@derive(Copy) struct BlockDeco { fill: Option<Paint>, stroke: Value, stroked: bool, clip: bool, outset: Value, radius: Value }
+
+fn World.block_deco(mut w: World, elem: Content, st: Chain) -> BlockDeco {
+    let fill = to_paint(w.field(elem, BLOCK_FILL, st))
+    let stroke = w.field(elem, BLOCK_STROKE, st)
+    let clip = w.bool_field(elem, BLOCK_CLIP, st)
+    let stroked = w.has_strokes(stroke)
+    let drawn = clip || stroked || fill.is_some()
+    BlockDeco {
+        fill, stroke, stroked, clip,
+        outset: if drawn { w.field(elem, BLOCK_OUTSET, st) } else { Value.None },
+        radius: if drawn { w.field(elem, BLOCK_RADIUS, st) } else { Value.None },
+    }
+}
+// Whether any side of a `Sides<Option<Option<Stroke>>>` is stroked.
+pub fn World.has_strokes(w: World, v: Value) -> bool {
+    let .Sides(q) = v else { return false }
+    let s = w.quad_at(q)
+    s.a is .Stroke(_) || s.b is .Stroke(_) || s.c is .Stroke(_) || s.d is .Stroke(_)
+}
+
+// Rel sizing -> forced extent.
+fn World.sized(mut w: World, v: Value, st: Chain, base: f64) -> f64 {
+    match v {
+        .Relative(_) | .Length(_) | .Ratio(_) => rel_to(w.resolve_rel(v, st), base),
+        _ => base,
+    }
+}
+
+// Lay this out as an unbreakable block.
+pub fn layout_single_block(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Region) -> FrameId needs { Io } fails { Err } {
+    // Fetch sizing properties.
+    let width = w.field(elem, BLOCK_WIDTH, st)
+    let height = w.field(elem, BLOCK_HEIGHT, st)
+    let inset_v = w.field(elem, BLOCK_INSET, st)
+    let inset = w.resolve_sides(inset_v, st)
+
+    // Build the pod regions.
+    let pod = unbreakable_pod(mut w, width, height, inset, st, reg.size)
+
+    // Layout the body.
+    let body = w.field(elem, BLOCK_BODY, st)
+    let explicit = true
+    let frame = match body {
+        // If we have content as our body, just layout it.
+        .Content(b) => layout_frame(mut w, b, loc, st, pod)?,
+        .Opaque(q) => {
+            explicit = false
+            let cb = w.quad_at(q)
+            let kind = if cb.b is .Int(k) { k } else { 0 }
+            let target = if cb.c is .Content(c) { c } else { EMPTY }
+            if kind >= LAY_SINGLE {
+                // If we have a child that wants to layout with just access to the
+                // base region, give it that.
+                call_single_layouter(mut w, kind, target, loc, st, pod)?
+            } else {
+                // If we have a child that wants to layout with full region access,
+                // we layout it.
+                let expand = Expand { x: (pod.expand.x || reg.expand.x) && is_finite(pod.size.x), y: (pod.expand.y || reg.expand.y) && is_finite(pod.size.y) }
+                call_multi_layouter(mut w, kind, target, loc, st, Regions.one(Region { size: pod.size, expand }))?[0]
+            }
+        },
+        // If we have no body, just create one frame. Its size will be
+        // adjusted below.
+        _ => w.hard(Point { }),
+    }
+
+    // Explicit blocks are boundaries for gradient relativeness.
+    if explicit { w.set_hard(frame) }
+
+    // Enforce a correct frame size on the expanded axes. Do this before
+    // applying the inset, since the pod shrunk.
+    let size = w.fsize(frame)
+    w.set_fsize(frame, Point { x: if pod.expand.x { pod.size.x } else { size.x }, y: if pod.expand.y { pod.size.y } else { size.y } })
+
+    // Apply the inset.
+    if !inset.is_zero() { pad_grow(mut w, frame, inset) }
+
+    // Prepare fill and stroke.
+    let deco = w.block_deco(elem, st)
+
+    // Clip the contents, if requested.
+    if deco.clip { w.block_clip(frame, deco, st) }
+
+    // Add fill and/or stroke.
+    if deco.fill.is_some() || deco.stroked { w.block_paint(frame, deco, st, w.span_of(elem)) }
+
+    // Assign label to each frame in the fragment.
+    let label = w.node(elem).label
+    if !label.is_none() { w.flabel(frame, label) }
+    frame
+}
+
+// Lay this out as a breakable block.
+pub fn layout_multi_block(mut w: World, elem: Content, loc: Locator, st: Chain, regions: Regions) -> Vec<FrameId> needs { Io } fails { Err } {
+    // Fetch sizing properties.
+    let width = w.field(elem, BLOCK_WIDTH, st)
+    let height = w.field(elem, BLOCK_HEIGHT, st)
+    let inset_v = w.field(elem, BLOCK_INSET, st)
+    let inset = w.resolve_sides(inset_v, st)
+
+    // Build the pod regions.
+    let pod = breakable_pod(mut w, width, height, inset, st, regions)
+
+    // Layout the body.
+    let body = w.field(elem, BLOCK_BODY, st)
+    let explicit = true
+    let fragment: Vec<FrameId> = match body {
+        // If we have content as our body, just layout it.
+        .Content(b) => {
+            let frames = layout_fragment(mut w, b, loc, st, pod)?
+            // If the body is automatically sized and produced more than one
+            // fragment, ensure that the width was consistent across all
+            // regions. If it wasn't, we need to relayout with expansion.
+            let uneven = false
+            if !pod.expand.x {
+                for i in 1..frames.len() { if !approx_eq(w.fsize(frames[i - 1]).x, w.fsize(frames[i]).x) { uneven = true } }
+            }
+            if uneven {
+                let max_width = w.fsize(frames[0]).x
+                for f in frames { max_width = fmax(max_width, w.fsize(f).x) }
+                let wide = pod
+                wide.size.x = max_width
+                wide.expand.x = true
+                frames = layout_fragment(mut w, b, loc, st, wide)?
+            }
+            move frames
+        },
+        .Opaque(q) => {
+            explicit = false
+            let cb = w.quad_at(q)
+            let kind = if cb.b is .Int(k) { k } else { 0 }
+            let target = if cb.c is .Content(c) { c } else { EMPTY }
+            if kind >= LAY_SINGLE {
+                [call_single_layouter(mut w, kind, target, loc, st, Region { size: pod.base(), expand: pod.expand })?]
+            } else {
+                // For auto-sized multi-layouters, we propagate the outer expansion
+                // so that they can decide for themselves. We also ensure again to
+                // only expand if the size is finite.
+                let wide = pod
+                wide.expand = Expand { x: (pod.expand.x || regions.expand.x) && is_finite(pod.size.x), y: (pod.expand.y || regions.expand.y) && is_finite(pod.size.y) }
+                call_multi_layouter(mut w, kind, target, loc, st, wide)?
+            }
+        },
+        // If we have no body, just create one frame plus one per backlog
+        // region. We create them zero-sized; if necessary, their size will
+        // be adjusted below.
+        _ => {
+            let frames: Vec<FrameId> = [w.hard(Point { })]
+            if pod.expand.y { for _ in 0..pod.backlog_n { frames.push(w.hard(Point { })) } }
+            move frames
+        },
+    }
+
+    // Prepare fill and stroke.
+    let deco = w.block_deco(elem, st)
+    let has_fill_or_stroke = deco.fill.is_some() || deco.stroked
+    let has_inset = !inset.is_zero()
+
+    // Skip filling, stroking and labeling the first frame if it is empty and
+    // a non-empty one follows.
+    let skip_first = false
+    if fragment.len() > 1 && w.fempty(fragment[0]) {
+        for i in 1..fragment.len() { if !w.fempty(fragment[i]) { skip_first = true; break } }
+    }
+
+    // Post-process to apply insets, clipping, fills, and strokes.
+    let span = w.span_of(elem)
+    let label = w.node(elem).label
+    let at = pod
+    for i in 0..fragment.len() {
+        let frame = fragment[i]
+        // Explicit blocks are boundaries for gradient relativeness.
+        if explicit { w.set_hard(frame) }
+
+        // Enforce a correct frame size on the expanded axes. Do this before
+        // applying the inset, since the pod shrunk.
+        let size = w.fsize(frame)
+        w.set_fsize(frame, Point { x: if pod.expand.x { at.size.x } else { size.x }, y: if pod.expand.y { at.size.y } else { size.y } })
+
+        // Apply the inset.
+        if has_inset { pad_grow(mut w, frame, inset) }
+
+        // Clip the contents, if requested.
+        if deco.clip { w.block_clip(frame, deco, st) }
+
+        // Add fill and/or stroke.
+        if has_fill_or_stroke && (i > 0 || !skip_first) { w.block_paint(frame, deco, st, span) }
+
+        // `pod.iter()` ends after the backlog unless there is a last region.
+        if at.backlog_n == 0 && !at.has_last { break }
+        at = w.next_region(at)
+    }
+
+    // Assign label to each frame in the fragment. Skip empty orphan frames, as
+    // a label would make them non-empty.
+    if !label.is_none() { for i in 0..fragment.len() { if i > 0 || !skip_first { w.flabel(fragment[i], label) } } }
+    fragment
+}
+
+fn World.block_clip(mut w: World, frame: FrameId, d: BlockDeco, st: Chain) {
+    let curve = clip_rect(mut w, w.fsize(frame), d.radius, d.stroke, d.outset, st)
+    w.fclip(frame, curve)
+}
+fn World.block_paint(mut w: World, frame: FrameId, d: BlockDeco, st: Chain, span: Span) {
+    fill_and_stroke(mut w, frame, d.fill, d.stroke, d.outset, d.radius, st, span)
+}
+pub fn World.set_hard(mut w: World, f: FrameId) { w.frames[f.i.to_u64()].hard = true }
+
+// Builds the pod region for an unbreakable sized container. `width` and `height` are Sizings
+// (.Auto, .Relative or .Fraction).
+pub fn unbreakable_pod(mut w: World, width: Value, height: Value, inset: RelSides, st: Chain, base: Point) -> Region {
+    // Resolve the size.
+    // - For auto, the whole region is available.
+    // - Fr is handled outside and already factored into the `region`,
+    //   so we can treat it equivalently to 100%.
+    let size = Point { x: w.sized(width, st, base.x), y: w.sized(height, st, base.y) }
+
+    // Take the inset, if any, into account.
+    if !inset.is_zero() { size = pad_shrink(size, inset) }
+
+    // If the child is manually, the size is forced and we should enable
+    // expansion.
+    Region { size, expand: Expand { x: !width.is_auto() && is_finite(size.x), y: !height.is_auto() && is_finite(size.y) } }
+}
+
+// Builds the pod regions for a breakable sized container.
+fn breakable_pod(mut w: World, width: Value, height: Value, inset: RelSides, st: Chain, regions: Regions) -> Regions {
+    let base = regions.base()
+    // The vertical region sizes we're about to build. If the block is automatically
+    // sized, we can just inherit the regions.
+    let pod = regions
+    if height is .Relative(_) || height is .Length(_) || height is .Ratio(_) {
+        // Resolve the sizing to a concrete size.
+        let resolved = rel_to(w.resolve_rel(height, st), base.y)
+        // Distribute the fixed height across a start region and a backlog.
+        pod = block_distribute(mut w, resolved, regions)
+        // Since we're manually sized, the resolved size is the base height.
+        pod.full = resolved
+        // If the height is manually sized, we don't want a final repeatable
+        // region.
+        pod.has_last = false
+        pod.last = 0.0
+    }
+
+    // Resolve the horizontal sizing to a concrete width.
+    if width is .Relative(_) || width is .Length(_) || width is .Ratio(_) { pod.size.x = rel_to(w.resolve_rel(width, st), base.x) }
+
+    // Take the inset, if any, into account, applying it to the
+    // individual region components.
+    if !inset.is_zero() { pod = w.shrink_regions(pod, inset) }
+
+    // If the child is manually, the size is forced and we should enable
+    // expansion.
+    pod.expand = Expand { x: !width.is_auto() && is_finite(pod.size.x), y: !height.is_auto() && is_finite(pod.size.y) }
+    pod
+}
+
+// Distribute a fixed height spread over existing regions into a new first
+// height and a new backlog.
+//
+// Note that, if the given height fits within the first region, no backlog is
+// generated and the first region's height shrinks to fit exactly the given
+// height. In particular, negative and zero heights always fit in any region,
+// so such heights are always directly returned as the new first region
+// height.
+fn block_distribute(mut w: World, height: f64, regions: Regions) -> Regions {
+    let out = regions
+    out.backlog_n = 0
+    // Build new region heights from old regions.
+    let remaining = height
+    if remaining <= 0.0 { out.size.y = remaining; return out }
+
+    let buf: Vec<f64> = []
+    let r = regions
+    loop {
+        let limited = fmin(fmax(r.size.y, 0.0), remaining)
+        buf.push(limited)
+        remaining = flow_nz(remaining - limited)
+        if remaining <= EPS || !r.may_break() || (!r.may_progress() && limited <= EPS) { break }
+        r = w.next_region(r)
+    }
+
+    // If there is still something remaining, apply it to the
+    // last region (it will overflow, but there's nothing else
+    // we can do).
+    if remaining > EPS { let k = buf.len() - 1; buf[k] = buf[k] + remaining }
+
+    // Distribute the heights to the first region and the backlog. There is no last region,
+    // since the height is fixed.
+    out.size.y = buf[0]
+    if buf.len() > 1 { out = w.set_backlog(out, buf.view_of()[1..buf.len()]) }
+    out
+}

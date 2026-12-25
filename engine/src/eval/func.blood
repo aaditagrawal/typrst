@@ -1,0 +1,464 @@
+namespace ty
+
+// Functions and calls (typst-library/src/foundations/func.rs, the call half of typst-eval/src/call.rs,
+// Trace of typst-library/src/diag.rs, Route of typst-library/src/engine.rs).
+
+// ------------------------------------------------------------------ route
+
+// Rust keeps one nesting counter for calls, layouts, show rules and HTML with a limit per kind.
+// World.check_show_depth is in content/realize.blood, check_layout_depth in flow/flow.blood.
+fn World.route_len(w: World) -> u32 { w.route.calls + w.route.layouts + w.route.shows + w.route.html }
+pub fn World.check_call_depth(mut w: World) fails { Err } {
+    if w.route_len() > 80 { w.err<()>("maximum function call depth exceeded")? }
+}
+pub fn World.check_html_depth(mut w: World) fails { Err } {
+    if w.route_len() > 72 { w.hinted<()>(NO_SPAN, "maximum HTML depth exceeded", "try to reduce the amount of nesting of your HTML")? }
+}
+
+// ------------------------------------------------------------------ trace points
+
+// Add a trace point to the errors since `mark`, except those inside of `span`.
+pub fn World.trace_point(mut w: World, mark: u64, msg: str, span: Span) {
+    if span.is_detached() { return }
+    for i in mark..w.errs.len() {
+        let e = w.errs[i].span
+        if e.v != 0 && e.file() == span.file() && w.span_within(e, span) { continue }
+        w.errs[i].trace.push(Trace { msg: msg.clone(), span })
+    }
+}
+fn World.ev_trace_call(mut w: World, mark: u64, name: Option<Sym>, span: Span) {
+    let msg = if name is .Some(s) { "while calling `${w.name(s)}`" } else { "while calling function" }
+    w.trace_point(mark, msg, span)
+}
+
+// ------------------------------------------------------------------ functions
+
+pub fn World.func_name(w: World, func: Func) -> Option<Sym> {
+    let f = func
+    while f.kind == .With { f = w.withs[f.id.to_u64()].base }
+    match f.kind {
+        .Native => .Some(Sym { i: FUNCS[f.id.to_u64()].name }),
+        .Element => .Some(Sym { i: ELEMS[f.id.to_u64()].name }),
+        .Closure => { let s = w.closures[f.id.to_u64()].name; if s.i == 0 { .None } else { .Some(s) } },
+        .Plugin => .Some(w.plugin_name(f.id)),
+        .Symbol => math_symbol_func_name(f.id),
+        .With => .None,
+    }
+}
+pub fn World.func_title(w: World, func: Func) -> Option<str> {
+    let f = func
+    while f.kind == .With { f = w.withs[f.id.to_u64()].base }
+    match f.kind {
+        .Native => .Some(w.name(Sym { i: FUNCS[f.id.to_u64()].title }).to_owned()),
+        .Element => .Some(w.name(Sym { i: ELEMS[f.id.to_u64()].title }).to_owned()),
+        _ => .None,
+    }
+}
+// Func::repr
+pub fn World.func_repr(w: World, f: Func) -> str {
+    if f.kind == .With { return "(..) => .." }
+    if w.func_name(f) is .Some(s) { w.name(s).to_owned() } else { "(..) => .." }
+}
+// Func::scope. `.None` for user-defined functions.
+pub fn World.func_scope(w: World, func: Func) -> Option<u16> {
+    let f = func
+    while f.kind == .With { f = w.withs[f.id.to_u64()].base }
+    match f.kind {
+        .Native => .Some(FUNCS[f.id.to_u64()].scope),
+        .Element => .Some(ELEMS[f.id.to_u64()].scope),
+        _ => .None,
+    }
+}
+pub fn World.func_eq(w: World, a: Func, b: Func) -> bool {
+    if a.kind != b.kind { return false }
+    if a.id == b.id { return true }
+    match a.kind {
+        // Closures are equal if they come from the same expression and captured equal values.
+        .Closure => {
+            let i = a.id.to_u64()
+            let j = b.id.to_u64()
+            let same = if w.x.keep.on { w.code_key(i) == w.code_key(j) } else { w.closures[i].file == w.closures[j].file && w.closures[i].node == w.closures[j].node }
+            if !same || w.closures[i].captured.len() != w.closures[j].captured.len() || w.closures[i].defaults.len() != w.closures[j].defaults.len() { return false }
+            for k in 0..w.closures[i].defaults.len() { if !w.equal(w.closures[i].defaults[k], w.closures[j].defaults[k]) { return false } }
+            for k in 0..w.closures[i].captured.len() {
+                let x = w.closures[i].captured[k]
+                let y = w.closures[j].captured[k]
+                if x.name != y.name || !w.equal(x.val, y.val) { return false }
+            }
+            true
+        },
+        .With => {
+            let x = w.withs[a.id.to_u64()]
+            let y = w.withs[b.id.to_u64()]
+            w.func_eq(x.base, y.base) && w.args_eq(x.args, y.args)
+        },
+        _ => false,
+    }
+}
+pub fn World.args_eq(w: World, a: Args, b: Args) -> bool {
+    // to_pos() and to_named() are equal.
+    let x = w.args_items(a)
+    let y = w.args_items(b)
+    if x.len() != y.len() { return false }
+    let j: u64 = 0
+    for i in 0..x.len() {
+        if x[i].name.i != 0 {
+            let l = w.args_last(a, x[i].name)
+            let r = w.args_last(b, x[i].name)
+            if l is .Some(p) && r is .Some(q) { if !w.equal(p, q) { return false } } else { return false }
+            continue
+        }
+        while j < y.len() && y[j].name.i != 0 { j += 1 }
+        if j >= y.len() || !w.equal(x[i].val, y[j].val) { return false }
+        j += 1
+    }
+    true
+}
+// The last argument with a name.
+fn World.args_last(w: World, a: Args, name: Sym) -> Option<Value> {
+    let items = w.args_items(a)
+    let i = items.len()
+    while i > 0 { i -= 1; if items[i].name == name { return .Some(items[i].val) } }
+    .None
+}
+
+// Func::call: parses the arguments, runs the function and reports leftover arguments.
+pub fn World.call(mut w: World, f: Func, cx: Ctx, a: Args) -> Value needs { Io } fails { Err } {
+    if w.args[a.i.to_u64()].span.v == 0 { w.args[a.i.to_u64()].span = f.span }
+    match f.kind {
+        .Native => w.call_native_func(f.id, cx, a)?,
+        .Closure => w.memo_call(f, cx, a)?,
+        .Element => {
+            let mark = w.errs.len()
+            let c = try { w.construct(f.id.to_u16(), a)? } catch { Err { .. } => { let s = w.args_span(a); w.at<Content>(mark, s)? } }
+            w.args_finish(a)?
+            .Content(c)
+        },
+        .With => {
+            let base = w.withs[f.id.to_u64()]
+            let all = w.args_join(base.args, a)
+            let v = w.call(base.base, cx, all)?
+            w.args_drop(all)
+            v
+        },
+        .Symbol => {
+            let mark = w.errs.len()
+            let v = try { math_symbol_call(mut w, f.id, a)? } catch { Err { .. } => { let s = w.args_span(a); w.at<Value>(mark, s)? } }
+            w.args_finish(a)?
+            v
+        },
+        .Plugin => {
+            let span = w.args_span(a)
+            let mark = w.errs.len()
+            let v = try {
+                w.x.memo.steps += 8
+                let list: Vec<BytesId> = []
+                if w.arg_all(a, C_BYTES)? is .Array(x) { for v in w.items(x) { if v is .Bytes(b) { list.push(b) } } }
+                w.plugin_call(f.id, list)?
+            } catch { Err { .. } => w.at<BytesId>(mark, span)? }
+            w.args_finish(a)?
+            .Bytes(v)
+        },
+    }
+}
+fn World.call_native_func(mut w: World, id: u32, cx: Ctx, a: Args) -> Value needs { Io } fails { Err } {
+    if id == F_TYPE_CONSTRUCT {
+        // `type(x)` is asked all the time and needs no casts.
+        let o = w.args[a.i.to_u64()]
+        if o.n == 1 {
+            let it = w.arg_items[o.lo.to_u64()]
+            if !it.taken && it.name.i == 0 { w.arg_items[o.lo.to_u64()].taken = true; return .Type(w.type_of(it.val)) }
+        }
+    }
+    let mark = w.errs.len()
+    let top = w.stack.len()
+    let outer = w.x.eval.cx
+    if id == F_EVAL { w.x.eval.cx = cx }     // eval() runs in the caller's context
+    let v = try { let b = w.parse_params(id, a)?; if !FUNCS[id.to_u64()].args { w.args_finish(a)? }; call_native(mut w, id, cx, a, b)? } catch { Err { .. } => {
+        if id == F_EVAL { w.x.eval.cx = outer }
+        w.stack.truncate(top)
+        w.spans.truncate(top)
+        let s = w.args_span(a)
+        w.at<Value>(mark, s)?
+    } }
+    if id == F_EVAL { w.x.eval.cx = outer }
+    w.stack.truncate(top)
+    w.spans.truncate(top)
+    w.args_finish(a)?
+    v
+}
+// Call with positional values. The arguments get the function's span (Func::call), `span` if it has none.
+pub fn World.call_vals(mut w: World, f: Func, cx: Ctx, vals: [Value], span: Span) -> Value needs { Io } fails { Err } {
+    let a = w.args_of(f.span.or(span), vals)
+    let v = w.call(f, cx, a)?
+    w.args_drop(a)
+    v
+}
+// `a` followed by the remaining items of `b`, with the span of `b`.
+fn World.args_join(mut w: World, a: Args, b: Args) -> Args {
+    let x = w.args[a.i.to_u64()]
+    let y = w.args[b.i.to_u64()]
+    let lo = w.arg_items.len().to_u32()
+    for i in x.lo.to_u64()..(x.lo + x.n).to_u64() { let it = w.arg_items[i]; if !it.taken { w.arg_items.push(it) } }
+    for i in y.lo.to_u64()..(y.lo + y.n).to_u64() { let it = w.arg_items[i]; if !it.taken { w.arg_items.push(it) } }
+    w.args.push(ArgsObj { span: y.span, lo, n: w.arg_items.len().to_u32() - lo })
+    Args { i: (w.args.len() - 1).to_u32() }
+}
+// Free arguments that nothing refers to anymore if they are the latest ones.
+fn World.args_drop(mut w: World, a: Args) {
+    let k = a.i.to_u64()
+    if k + 1 != w.args.len() { return }
+    let o = w.args[k]
+    if (o.lo + o.n).to_u64() != w.arg_items.len() { return }
+    w.arg_items.truncate(o.lo.to_u64())
+    w.args.truncate(k)
+}
+
+// ------------------------------------------------------------------ closures
+
+fn World.call_closure(mut w: World, f: Func, cx: Ctx, a: Args) -> Value needs { Io } fails { Err } {
+    let save = w.ev_save()
+    let v = try { w.ev_run_closure(f, cx, a)? } catch { Err { .. } => { w.ev_restore(save); fail Err { } } }
+    w.ev_restore(save)
+    v
+}
+
+// eval_closure
+fn World.ev_run_closure(mut w: World, func: Func, cx: Ctx, a: Args) -> Value needs { Io } fails { Err } {
+    let id = func.id.to_u64()
+    let file = w.closures[id].file
+    let node = w.closures[id].node
+    let is_context = w.closures[id].is_context
+    let kind: u8 = if is_context { 2 } else { 1 }
+    w.route.calls += 1
+    w.ev_fresh(file, kind, cx)
+    for i in 0..w.closures[id].captured.len() {
+        let c = w.closures[id].captured[i]
+        w.ev_push_var(c.name, c.val, c.span, 0, kind)
+    }
+    let body = node
+    if !is_context {
+        // Provide the closure itself for recursive calls.
+        let name = w.closures[id].name
+        if name.i != 0 { w.ev_bind(name, .Func(func), NO_SPAN, 0) }
+        w.ev_bind_params(id, file, node, a)?
+        body = syn.closure_body(w.sources[file.to_u64()].tree, node)
+    }
+    w.args_finish(a)?
+    let out = w.ev(file, body)?
+    let flow = w.x.eval.flow
+    match flow.kind {
+        .None => out,
+        .Return => if flow.has_val { flow.val } else { out },
+        _ => w.ev_forbidden<Value>(flow)?,
+    }
+}
+fn World.ev_bind_params(mut w: World, id: u64, file: u32, node: u32, a: Args) needs { Io } fails { Err } {
+    let params = syn.closure_params(w.sources[file.to_u64()].tree, node)
+    let (lo, hi) = w.tkids(file, params)
+    let num_pos = w.closures[id].num_pos.to_u64()
+    let given: u64 = 0
+    for it in w.args_items(a) { if it.name.i == 0 && !it.taken { given += 1 } }
+    let has_sink = false
+    let sink_name: Option<u32> = .None
+    let sink_lo: u64 = 0          // range of sunk positional arguments on the eval args stack
+    let sink_hi: u64 = 0
+    let next_default: u64 = 0
+    for c in lo..hi {
+        let k = w.tk(file, c)
+        if k is .Named {
+            let ident = syn.first_child(w.sources[file.to_u64()].tree, c, .Ident)
+            let d = w.closures[id].defaults[next_default]
+            next_default += 1
+            let name = w.ev_sym(file, ident)
+            let v = if w.args_named(a, name) is .Some(it) { it.val } else { d }
+            w.ev_define(file, ident, v)
+        } else if k is .Spread {
+            has_sink = true
+            sink_name = syn.spread_sink_ident(w.sources[file.to_u64()].tree, c)
+            if given >= num_pos {
+                sink_lo = w.x.eval.args.len()
+                for _ in 0..given - num_pos {
+                    let .Some(it) = w.args_eat(a) else { let s = w.args_span(a); return w.bail<()>(s, "not enough arguments")? }
+                    it.taken = false
+                    w.x.eval.args.push(it)
+                }
+                sink_hi = w.x.eval.args.len()
+            }
+        } else if k is .Ident {
+            let it: Arg = if w.args_eat(a) is .Some(x) { x } else { let n = w.ev_text(file, c); w.args_expect(a, n)? }
+            w.ev_define(file, c, it.val)
+        } else if syn.is_pattern(k) {
+            let it: Arg = if w.args_eat(a) is .Some(x) { x } else { w.args_expect(a, "pattern parameter")? }
+            w.ev_destructure(file, c, it.val, false)?
+        }
+    }
+    if !has_sink { return }
+    // Remaining args are captured regardless of whether the sink is named.
+    let rest = w.args_take(a)
+    if sink_name is .Some(ident) {
+        // args_take built `rest` last, so the sunk positional arguments can follow in place.
+        for i in sink_lo..sink_hi { let it = w.x.eval.args[i]; w.arg_items.push(it) }
+        w.args[rest.i.to_u64()].n += (sink_hi - sink_lo).to_u32()
+        w.ev_define(file, ident, .Args(rest))
+    }
+}
+
+// Closure expressions.
+fn World.ev_closure(mut w: World, f: u32, n: u32) -> Value needs { Io } fails { Err } {
+    let params = syn.closure_params(w.sources[f.to_u64()].tree, n)
+    let (lo, hi) = w.tkids(f, params)
+    let defaults: Vec<Value> = []
+    let num_pos: u32 = 0
+    for c in lo..hi {
+        let k = w.tk(f, c)
+        if k is .Named {
+            let e = syn.last_expr(w.sources[f.to_u64()].tree, c)
+            let v = w.ev(f, e)?
+            defaults.push(v)
+        } else if syn.is_pattern(k) { num_pos += 1 }
+    }
+    let captured = w.ev_capture(f, n, n)
+    let name = if syn.closure_name(w.sources[f.to_u64()].tree, n) is .Some(i) { w.ev_sym(f, i) } else { NO_SYM }
+    w.closures.push(Closure { file: f, node: n, name, is_context: false, defaults: move defaults, captured: move captured, num_pos, cap: w.sources[f.to_u64()].syms[n.to_u64()] })
+    let span = w.ev_span(f, params)
+    .Func(Func { kind: .Closure, id: (w.closures.len() - 1).to_u32(), span })
+}
+// Context expressions.
+fn World.ev_contextual(mut w: World, f: u32, n: u32) -> Content {
+    let body = syn.first_expr(w.sources[f.to_u64()].tree, n)
+    let captured = w.ev_capture(f, n, body)
+    w.closures.push(Closure { file: f, node: body, name: NO_SYM, is_context: true, defaults: [], captured: move captured, num_pos: 0, cap: w.sources[f.to_u64()].syms[n.to_u64()] })
+    let span = w.ev_span(f, body)
+    w.elem(E_CONTEXT, span, [fv(CONTEXT_FUNC, .Func(Func { kind: .Closure, id: (w.closures.len() - 1).to_u32(), span }))])
+}
+
+// ------------------------------------------------------------------ captured variables
+
+// The current values of the free variables below `root`. The names are computed once per
+// expression; library names are not captured since closures see the library directly. In Typst they are captured too, which
+// shows for names that occur both in code and in math: the later one wins everywhere in the closure (`pi` is known in the
+// code of a closure that has a `$pi$`). Those are listed with CAP_MATH or CAP_CODE.
+fn World.ev_capture(mut w: World, f: u32, key: u32, root: u32) -> Vec<Capture> {
+    let at = w.sources[f.to_u64()].syms[key.to_u64()]
+    if at == 0 {
+        let v = CapVisit { bound: [], names: [], seen: Set.new(), inner: Map.new() }
+        w.cap_visit(mut v, f, root)
+        let lo = w.x.eval.cap_names.len().to_u32()
+        for s in v.names {
+            let m = v.math.lookup(s) ?? 0
+            w.x.eval.cap_names.push(if m == IN_MATH | IN_CODE { s | CAP_CODE } else if m == IN_MATH | IN_CODE | LAST_MATH { s | CAP_MATH } else { s })
+        }
+        w.x.eval.caps.push((lo, w.x.eval.cap_names.len().to_u32()))
+        at = (w.x.eval.caps.len() - 1).to_u32()
+        w.sources[f.to_u64()].syms[key.to_u64()] = at
+    }
+    let (lo, hi) = w.x.eval.caps[at.to_u64()]
+    let out: Vec<Capture> = []
+    for i in lo..hi {
+        let name = w.x.eval.cap_names[i.to_u64()]
+        let s = Sym { i: name & (CAP_CODE - 1) }
+        let k = w.ev_find(s)
+        if k == 0 {
+            if name >= CAP_CODE { 
+                let math = name >= CAP_MATH
+                let l = w.ev_library(s, math)
+                if l is .None { l = w.ev_library(s, !math) }
+                if l is .Some(x) { out.push(Capture { name: s, val: x.0, span: NO_SPAN }) }
+            }
+            continue
+        }
+        let b = w.x.eval.vars[(k - 1).to_u64()]
+        w.ev_release(b.val)
+        out.push(Capture { name: s, val: b.val, span: b.span })
+    }
+    out
+}
+
+// CapturesVisitor: `bound` is the stack of internal bindings, `inner` counts them per name.
+struct CapVisit { bound: Vec<u32>, names: Vec<u32>, seen: Set<u32>, inner: Map<u32, u32>, math: Map<u32, u32> = Map.new() }
+const CAP_CODE: u32 = 1073741824
+const CAP_MATH: u32 = 2147483648
+// Where a name occurs: `math` has no entry for names that are only in code.
+const IN_MATH: u32 = 1
+const IN_CODE: u32 = 2
+const LAST_MATH: u32 = 4
+fn CapVisit.bind(mut v: CapVisit, s: Sym) {
+    v.bound.push(s.i)
+    v.inner.insert(s.i, (v.inner.lookup(s.i) ?? 0) + 1)
+}
+fn CapVisit.exit(mut v: CapVisit, to: u64) {
+    while v.bound.len() > to {
+        let s = v.bound[v.bound.len() - 1]
+        v.bound.truncate(v.bound.len() - 1)
+        v.inner.insert(s, (v.inner.lookup(s) ?? 1) - 1)
+    }
+}
+fn World.cap_visit(mut w: World, mut v: CapVisit, f: u32, n: u32) {
+    if n == syn.MISSING { return }
+    match w.tk(f, n) {
+        .Ident | .MathIdent => {
+            let s = w.ev_sym(f, n)
+            if (v.inner.lookup(s.i) ?? 0) == 0 {
+                let new = v.seen.insert(s.i)
+                if new { v.names.push(s.i) }
+                if w.tk(f, n) is .MathIdent {
+                    let m = v.math.lookup(s.i) ?? (if new { 0u32 } else { IN_CODE })
+                    v.math.insert(s.i, m | IN_MATH | LAST_MATH)
+                } else if !new { if v.math.lookup(s.i) is .Some(_) { v.math.insert(s.i, IN_MATH | IN_CODE) } }
+            }
+        },
+        .CodeBlock | .ContentBlock => {
+            let mark = v.bound.len()
+            w.cap_children(mut v, f, n)
+            v.exit(mark)
+        },
+        .FieldAccess => { let t = syn.first_expr(w.sources[f.to_u64()].tree, n); w.cap_visit(mut v, f, t) },
+        .MathFieldAccess => { let t = syn.math_access(w.sources[f.to_u64()].tree, n); w.cap_visit(mut v, f, t) },
+        .Closure => {
+            let params = syn.closure_params(w.sources[f.to_u64()].tree, n)
+            let (lo, hi) = w.tkids(f, params)
+            for c in lo..hi { if w.tk(f, c) is .Named { let e = syn.last_expr(w.sources[f.to_u64()].tree, c); w.cap_visit(mut v, f, e) } }
+            let mark = v.bound.len()
+            if syn.closure_name(w.sources[f.to_u64()].tree, n) is .Some(i) { let s = w.ev_sym(f, i); v.bind(s) }
+            for c in lo..hi {
+                let k = w.tk(f, c)
+                if k is .Named { let i = syn.first_child(w.sources[f.to_u64()].tree, c, .Ident); let s = w.ev_sym(f, i); v.bind(s) }
+                else if k is .Spread { if syn.spread_sink_ident(w.sources[f.to_u64()].tree, c) is .Some(i) { let s = w.ev_sym(f, i); v.bind(s) } }
+                else if syn.is_pattern(k) { w.cap_bind_all(mut v, f, syn.pattern_bindings(w.sources[f.to_u64()].tree, c)) }
+            }
+            let body = syn.closure_body(w.sources[f.to_u64()].tree, n)
+            w.cap_visit(mut v, f, body)
+            v.exit(mark)
+        },
+        .LetBinding => {
+            if syn.let_init(w.sources[f.to_u64()].tree, n) is .Some(e) { w.cap_visit(mut v, f, e) }
+            w.cap_bind_all(mut v, f, syn.let_bindings(w.sources[f.to_u64()].tree, n))
+        },
+        .ForLoop => {
+            let (pattern, iterable, body) = syn.for_parts(w.sources[f.to_u64()].tree, n)
+            w.cap_visit(mut v, f, iterable)
+            let mark = v.bound.len()
+            w.cap_bind_all(mut v, f, syn.pattern_bindings(w.sources[f.to_u64()].tree, pattern))
+            w.cap_visit(mut v, f, body)
+            v.exit(mark)
+        },
+        .ModuleImport => {
+            let src = syn.import_source(w.sources[f.to_u64()].tree, n)
+            w.cap_visit(mut v, f, src)
+            if syn.import_kind(w.sources[f.to_u64()].tree, n) is .Items(items) {
+                let list = syn.import_items(w.sources[f.to_u64()].tree, items)
+                for it in list { let i = syn.import_item_bound(w.sources[f.to_u64()].tree, it); let s = w.ev_sym(f, i); v.bind(s) }
+            }
+        },
+        .Named => { let e = syn.last_expr(w.sources[f.to_u64()].tree, n); w.cap_visit(mut v, f, e) },
+        _ => w.cap_children(mut v, f, n),
+    }
+}
+fn World.cap_children(mut w: World, mut v: CapVisit, f: u32, n: u32) {
+    let (lo, hi) = w.tkids(f, n)
+    for c in lo..hi { w.cap_visit(mut v, f, c) }
+}
+fn World.cap_bind_all(mut w: World, mut v: CapVisit, f: u32, idents: [u32]) {
+    for i in idents { let s = w.ev_sym(f, i); v.bind(s) }
+}

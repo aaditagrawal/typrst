@@ -1,0 +1,767 @@
+namespace shaper
+
+// Port of rustybuzz `hb/ot_layout_gsubgpos.rs`: glyph matching, contextual lookups, ligation.
+
+pub const MAX_NESTING: u32 = 64
+pub const MAX_CONTEXT: u64 = 64
+
+pub const LF_RIGHT_TO_LEFT: u32 = 1
+pub const LF_IGNORE_MARKS: u32 = 8
+pub const LF_IGNORE_FLAGS: u32 = 0x0E
+pub const LF_USE_MARK_SET: u32 = 0x10
+pub const LF_MARK_ATTACH: u32 = 0xFF00
+
+/// State of a lookup application (`hb_ot_apply_context_t`).
+@derive(Copy)
+pub struct Ctx {
+    gpos: bool
+    mask: u32 = 1
+    props: u32 = 0
+    per_syllable: bool = false
+    auto_zwnj: bool = true
+    auto_zwj: bool = true
+    random: bool = false
+    random_state: u32 = 1
+    last_base: i64 = -1
+    last_base_until: u64 = 0
+    nesting: u32 = 0
+    digest: Digest = Digest {}
+}
+
+const M_ANY: u32 = 0
+const M_GLYPH: u32 = 1
+const M_CLASS: u32 = 2
+const M_COVERAGE: u32 = 3
+
+/// What the skipping iterator matches: an array of glyphs, classes or coverage offsets.
+@derive(Copy)
+struct Matcher {
+    kind: u32 = 0
+    base: u64 = 0
+    arr: u64 = 0
+}
+
+@inline
+fn Matcher.test(m: Matcher, d: [u8], g: u32, i: u64) -> bool {
+    let v = be16(d, m.arr + i * 2)
+    match m.kind {
+        1 => v == g
+        2 => class_of(d, m.base, g) == v
+        _ => v != 0 && coverage(d, m.base + v.to_u64(), g) >= 0
+    }
+}
+
+@inline
+pub fn check_props(font: Font, d: [u8], x: Info, props: u32) -> bool {
+    let gp = x.gprops.to_u32()
+    if gp & props & LF_IGNORE_FLAGS != 0 {
+        return false
+    }
+    if gp & GP_MARK != 0 && props & (LF_USE_MARK_SET | LF_MARK_ATTACH) != 0 {
+        if props & LF_USE_MARK_SET != 0 {
+            return font.gdef.present && font.gdef.in_mark_set(d, x.glyph & 0xFFFF, props >> 16)
+        }
+        return props & LF_MARK_ATTACH == gp & LF_MARK_ATTACH
+    }
+    true
+}
+
+const SKIP_NO: u32 = 0
+const SKIP_YES: u32 = 1
+const SKIP_MAYBE: u32 = 2
+
+const R_SKIP: u32 = 0
+pub const R_MATCH: u32 = 1
+const R_NOT: u32 = 2
+
+/// `skipping_iterator_t`
+@derive(Copy)
+pub struct Skip {
+    props: u32
+    mask: u32
+    syl: u8
+    zwnj: bool
+    zwj: bool
+    hidden: bool
+    m: Matcher
+    data: u64 = 0
+    idx: u64
+    end: u64
+    unsafe_at: u64 = 0
+}
+
+@inline
+pub fn Skip.new(b: Buf, c: Ctx, start: u64, context: bool) -> Skip {
+    Skip {
+        props: c.props
+        mask: if context { std.u32.MAX } else { c.mask }
+        syl: if c.per_syllable && b.idx == start { b.info[b.idx].syl } else { 0 }
+        zwnj: c.gpos || (context && c.auto_zwnj)
+        zwj: context || c.auto_zwj
+        hidden: c.gpos
+        m: Matcher {}
+        idx: start
+        end: b.len
+    }
+}
+
+@inline
+fn Skip.may_skip(s: Skip, font: Font, d: [u8], x: Info) -> u32 {
+    if !check_props(font, d, x, s.props) {
+        return SKIP_YES
+    }
+    if x.uprops.to_u32() & UP_IGNORABLE != 0 && x.is_default_ignorable() && (s.zwnj || !x.is_zwnj()) && (s.zwj || !x.is_zwj()) && (s.hidden || !x.is_hidden()) {
+        return SKIP_MAYBE
+    }
+    SKIP_NO
+}
+
+@inline
+pub fn Skip.classify(s: Skip, font: Font, d: [u8], x: Info) -> u32 {
+    let skip = s.may_skip(font, d, x)
+    if skip == SKIP_YES {
+        return R_SKIP
+    }
+    let no = x.mask & s.mask == 0 || (s.syl != 0 && s.syl != x.syl)
+    if !no {
+        if s.m.kind == M_ANY {
+            if skip == SKIP_NO {
+                return R_MATCH
+            }
+        } else if s.m.test(d, x.glyph & 0xFFFF, s.data) {
+            return R_MATCH
+        }
+    }
+    if skip == SKIP_NO { R_NOT } else { R_SKIP }
+}
+
+@inline
+pub fn Skip.next(mut s: Skip, font: Font, d: [u8], b: Buf) -> bool {
+    while s.idx + 1 < s.end {
+        s.idx += 1
+        let r = s.classify(font, d, b.info[s.idx])
+        if r == R_MATCH {
+            s.data += 1
+            return true
+        }
+        if r == R_NOT {
+            break
+        }
+    }
+    s.unsafe_at = s.idx + 1
+    false
+}
+
+@inline
+pub fn Skip.prev(mut s: Skip, font: Font, d: [u8], b: Buf) -> bool {
+    while s.idx > 0 {
+        s.idx -= 1
+        let r = s.classify(font, d, b.out_at(s.idx))
+        if r == R_MATCH {
+            s.data += 1
+            return true
+        }
+        if r == R_NOT {
+            s.unsafe_at = if s.idx > 1 { s.idx - 1 } else { 0 }
+            return false
+        }
+    }
+    s.unsafe_at = 0
+    false
+}
+
+/// Result of matching an input sequence.
+@derive(Copy)
+struct Hit {
+    end: u64 = 0
+    comps: u32 = 0
+}
+
+fn match_input(font: Font, d: [u8], mut b: Buf, c: Ctx, n: u64, m: Matcher, mut hit: Hit) -> bool {
+    let count = n + 1
+    if count > MAX_CONTEXT {
+        return false
+    }
+    let mp = c.nesting.to_u64() * MAX_CONTEXT
+    let it = Skip.new(b, c, b.idx, false)
+    it.m = m
+    let first = b.info[b.idx]
+    let first_id = first.lig_id()
+    let first_comp = first.lig_comp()
+    let total: u32 = 0
+    let ligbase: u32 = 0
+    for k in 1..count {
+        if !it.next(font, d, b) {
+            hit.end = it.unsafe_at
+            return false
+        }
+        b.mp[mp + k] = it.idx.to_i64()
+        let x = b.info[it.idx]
+        let id = x.lig_id()
+        let comp = x.lig_comp()
+        if first_id != 0 && first_comp != 0 {
+            if first_id != id || first_comp != comp {
+                if ligbase == 0 {
+                    let j = b.out_len
+                    let found = false
+                    while j > 0 && b.out_at(j - 1).lig_id() == first_id {
+                        j -= 1
+                        if b.out_at(j).lig_comp() == 0 {
+                            found = true
+                            break
+                        }
+                    }
+                    ligbase = if found && it.may_skip(font, d, b.out_at(j)) == SKIP_YES { 2 } else { 1 }
+                }
+                if ligbase == 1 {
+                    return false
+                }
+            }
+        } else if id != 0 && comp != 0 && id != first_id {
+            return false
+        }
+        total += x.lig_num_comps()
+    }
+    hit.end = it.idx + 1
+    hit.comps = (total + first.lig_num_comps()) & 255
+    b.mp[mp] = b.idx.to_i64()
+    true
+}
+
+fn match_backtrack(font: Font, d: [u8], b: Buf, c: Ctx, n: u64, m: Matcher, mut start: u64) -> bool {
+    if n == 0 {
+        start = b.backtrack_len()
+        return true
+    }
+    let it = Skip.new(b, c, b.backtrack_len(), true)
+    it.m = m
+    for _i in 0..n {
+        if !it.prev(font, d, b) {
+            start = it.unsafe_at
+            return false
+        }
+    }
+    start = it.idx
+    true
+}
+
+fn match_lookahead(font: Font, d: [u8], b: Buf, c: Ctx, n: u64, m: Matcher, from: u64, mut end: u64) -> bool {
+    if n == 0 {
+        end = from
+        return true
+    }
+    let it = Skip.new(b, c, from - 1, true)
+    it.m = m
+    for _i in 0..n {
+        if !it.next(font, d, b) {
+            end = it.unsafe_at
+            return false
+        }
+    }
+    end = it.idx + 1
+    true
+}
+
+// ---- contextual lookups
+
+/// Absolute offset of the `i`th offset array item (itself an array16), or zero.
+@inline
+pub fn set_at(d: [u8], end: u64, base: u64, arr: u64, i: u32) -> u64 {
+    if i >= be16(d, arr) {
+        return 0
+    }
+    let v = be16(d, arr + 2 + i.to_u64() * 2).to_u64()
+    if v == 0 || !fits(end, base + v, 2) || !fits(end, base + v + 2, be16(d, base + v).to_u64() * 2) { 0 } else { base + v }
+}
+
+/// The parts of a contextual rule; `n` counts the glyphs after the first.
+@derive(Copy)
+struct Rule {
+    back: u64 = 0
+    nback: u64 = 0
+    input: u64 = 0
+    n: u64 = 0
+    ahead: u64 = 0
+    nahead: u64 = 0
+    recs: u64 = 0
+    nrecs: u64 = 0
+}
+
+fn parse_rule(d: [u8], end: u64, o: u64, chain: bool) -> Option<Rule> {
+    let r = Rule {}
+    if !chain {
+        let n = be16(d, o).to_u64()
+        r.nrecs = be16(d, o + 2).to_u64()
+        r.input = o + 4
+        if n == 0 || !fits(end, o, 4) || !fits(end, o + 4, (n - 1) * 2 + r.nrecs * 4) {
+            return .None
+        }
+        r.n = n - 1
+        r.recs = r.input + r.n * 2
+        return .Some(r)
+    }
+    r.nback = be16(d, o).to_u64()
+    r.back = o + 2
+    let p = r.back + r.nback * 2
+    let n = be16(d, p).to_u64()
+    if n == 0 {
+        return .None
+    }
+    r.n = n - 1
+    r.input = p + 2
+    p = r.input + r.n * 2
+    r.nahead = be16(d, p).to_u64()
+    r.ahead = p + 2
+    p = r.ahead + r.nahead * 2
+    r.nrecs = be16(d, p).to_u64()
+    r.recs = p + 2
+    if !fits(end, p, 2) || !fits(end, r.recs, r.nrecs * 4) {
+        return .None
+    }
+    .Some(r)
+}
+
+/// The glyph after the current one when no rule may skip it: -1 unknown, -2 end of text.
+fn second_glyph(font: Font, d: [u8], b: Buf, c: Ctx) -> i64 {
+    if b.flags & PRODUCE_UNSAFE_TO_CONCAT != 0 {
+        return -1
+    }
+    if b.idx + 1 >= b.len {
+        return -2
+    }
+    let x = b.info[b.idx + 1]
+    let s = Skip.new(b, c, b.idx, false)
+    if s.may_skip(font, d, x) != SKIP_NO {
+        return -1
+    }
+    if x.mask & s.mask == 0 || (s.syl != 0 && s.syl != x.syl) {
+        return -2
+    }
+    (x.glyph & 0xFFFF).to_i64()
+}
+
+/// Class definitions of a contextual lookup, or `kind` glyph matching.
+@derive(Copy)
+struct RuleMatch {
+    kind: u32
+    back: u64 = 0
+    input: u64 = 0
+    ahead: u64 = 0
+}
+
+fn apply_rules(font: Font, d: [u8], mut b: Buf, mut c: Ctx, end: u64, set: u64, chain: bool, rm: RuleMatch) -> bool {
+    let second = second_glyph(font, d, b, c)
+    let key = if second >= 0 && rm.kind == M_CLASS { class_of(d, rm.input, second.to_u32()).to_i64() } else { second }
+    for i in 0..be16(d, set).to_u64() {
+        let v = be16(d, set + 2 + i * 2).to_u64()
+        if v == 0 {
+            return false
+        }
+        let r = parse_rule(d, end, set + v, chain) ?? return false
+        if r.n > 0 && key != -1 && be16(d, r.input).to_i64() != key {
+            continue
+        }
+        let ok = if chain { apply_chain(font, d, mut b, mut c, r, rm) } else { apply_context(font, d, mut b, mut c, r, rm) }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+fn apply_context(font: Font, d: [u8], mut b: Buf, mut c: Ctx, r: Rule, rm: RuleMatch) -> bool {
+    let hit = Hit {}
+    if !match_input(font, d, mut b, c, r.n, Matcher { kind: rm.kind, base: rm.input, arr: r.input }, mut hit) {
+        if rm.kind == M_COVERAGE {
+            b.unsafe_to_concat(b.idx, hit.end)
+        }
+        return false
+    }
+    b.unsafe_to_break(b.idx, hit.end)
+    apply_records(font, d, mut b, mut c, r.n + 1, hit.end, r.recs, r.nrecs)
+    true
+}
+
+fn apply_chain(font: Font, d: [u8], mut b: Buf, mut c: Ctx, r: Rule, rm: RuleMatch) -> bool {
+    let hit = Hit {}
+    let end = b.idx
+    let ok = match_input(font, d, mut b, c, r.n, Matcher { kind: rm.kind, base: rm.input, arr: r.input }, mut hit)
+    if ok {
+        end = hit.end
+    }
+    if !(ok && match_lookahead(font, d, b, c, r.nahead, Matcher { kind: rm.kind, base: rm.ahead, arr: r.ahead }, hit.end, mut end)) {
+        b.unsafe_to_concat(b.idx, end)
+        return false
+    }
+    let start = b.out_len
+    if !match_backtrack(font, d, b, c, r.nback, Matcher { kind: rm.kind, base: rm.back, arr: r.back }, mut start) {
+        b.unsafe_to_concat_from_outbuffer(start, end)
+        return false
+    }
+    b.unsafe_to_break_from_outbuffer(start, end)
+    apply_records(font, d, mut b, mut c, r.n + 1, hit.end, r.recs, r.nrecs)
+    true
+}
+
+fn class_off(d: [u8], o: u64, at: u64) -> u64 {
+    let v = be16(d, at).to_u64()
+    if v == 0 { 0 } else { o + v }
+}
+
+fn coverage_rule(d: [u8], o: u64, chain: bool) -> Rule {
+    let r = Rule {}
+    if !chain {
+        r.n = be16(d, o + 2).to_u64() - 1
+        r.nrecs = be16(d, o + 4).to_u64()
+        r.input = o + 8
+        r.recs = r.input + r.n * 2
+        return r
+    }
+    r.nback = be16(d, o + 2).to_u64()
+    r.back = o + 4
+    let p = r.back + r.nback * 2
+    r.n = be16(d, p).to_u64() - 1
+    r.input = p + 4
+    p = r.input + r.n * 2
+    r.nahead = be16(d, p).to_u64()
+    r.ahead = p + 2
+    p = r.ahead + r.nahead * 2
+    r.nrecs = be16(d, p).to_u64()
+    r.recs = p + 2
+    r
+}
+
+/// Applies a (chained) context subtable at the current glyph; the caller checked the coverage.
+pub fn apply_context_sub(font: Font, d: [u8], mut b: Buf, mut c: Ctx, end: u64, s: Sub, index: u32) -> bool {
+    let chain = s.kind == K_CHAIN
+    match s.fmt {
+        1 => {
+            let set = set_at(d, end, s.off, s.off + 4, index)
+            set != 0 && apply_rules(font, d, mut b, mut c, end, set, chain, RuleMatch { kind: M_GLYPH })
+        }
+        2 => {
+            let rm = RuleMatch { kind: M_CLASS }
+            if chain {
+                rm.back = class_off(d, s.off, s.off + 4)
+                rm.input = class_off(d, s.off, s.off + 6)
+                rm.ahead = class_off(d, s.off, s.off + 8)
+            } else {
+                rm.input = s.off + be16(d, s.off + 4).to_u64()
+            }
+            let class = class_of(d, rm.input, b.info[b.idx].glyph & 0xFFFF)
+            let set = set_at(d, end, s.off, s.off + (if chain { 10 } else { 6 }), class)
+            set != 0 && apply_rules(font, d, mut b, mut c, end, set, chain, rm)
+        }
+        _ => {
+            let r = coverage_rule(d, s.off, chain)
+            let rm = RuleMatch { kind: M_COVERAGE, back: s.off, input: s.off, ahead: s.off }
+            if chain { apply_chain(font, d, mut b, mut c, r, rm) } else { apply_context(font, d, mut b, mut c, r, rm) }
+        }
+    }
+}
+
+/// Applies the sequence lookup records of a matched rule (upstream `apply_lookup`).
+fn apply_records(font: Font, d: [u8], mut b: Buf, mut c: Ctx, count0: u64, match_end: u64, recs: u64, nrecs: u64) {
+    let mp = c.nesting.to_u64() * MAX_CONTEXT
+    let count = count0.to_i64()
+    let shift = b.backtrack_len().to_i64() - b.idx.to_i64()
+    for j in 0..count0 {
+        b.mp[mp + j] += shift
+    }
+    let end = match_end.to_i64() + shift
+    for r in 0..nrecs {
+        if !b.successful {
+            break
+        }
+        let i = be16(d, recs + r * 4).to_i64()
+        if i >= count {
+            continue
+        }
+        let old_len = (b.backtrack_len() + b.len - b.idx).to_i64()
+        let at = b.mp[mp + i.to_u64()]
+        if at < 0 || at >= old_len {
+            continue
+        }
+        if !b.move_to(at.to_u64()) {
+            break
+        }
+        if b.max_ops <= 0 {
+            break
+        }
+        if !recurse(font, d, mut b, mut c, be16(d, recs + r * 4 + 2)) {
+            continue
+        }
+        let new_len = (b.backtrack_len() + b.len - b.idx).to_i64()
+        let delta = new_len - old_len
+        if delta == 0 {
+            continue
+        }
+        end += delta
+        if end < at {
+            delta += at - end
+            end = at
+        }
+        let next = i + 1
+        if delta > 0 {
+            if delta + count > MAX_CONTEXT.to_i64() {
+                break
+            }
+        } else {
+            delta = std.num.max(delta, next - count)
+            next -= delta
+        }
+        if delta > 0 {
+            let k = count
+            while k > next {
+                k -= 1
+                b.mp[mp + (k + delta).to_u64()] = b.mp[mp + k.to_u64()]
+            }
+        } else {
+            for k in next..count {
+                b.mp[mp + (k + delta).to_u64()] = b.mp[mp + k.to_u64()]
+            }
+        }
+        next += delta
+        count += delta
+        for j in i + 1..next {
+            b.mp[mp + j.to_u64()] = b.mp[mp + j.to_u64() - 1] + 1
+        }
+        while next < count {
+            b.mp[mp + next.to_u64()] += delta
+            next += 1
+        }
+    }
+    let _ = b.move_to(std.num.max(end, 0).to_u64())
+}
+
+fn recurse(font: Font, d: [u8], mut b: Buf, mut c: Ctx, index: u32) -> bool {
+    if c.nesting == MAX_NESTING {
+        return false
+    }
+    b.max_ops -= 1
+    if b.max_ops < 0 {
+        return false
+    }
+    let saved = c.props
+    c.nesting += 1
+    let i = index.to_u64()
+    let ok = false
+    if c.gpos {
+        if i < font.gpos.lookups.len() {
+            let l = font.gpos.lookups[i]
+            c.props = l.props
+            ok = apply_pos_lookup(font, d, mut b, mut c, l)
+        }
+    } else if i < font.gsub.lookups.len() {
+        let l = font.gsub.lookups[i]
+        c.props = l.props
+        ok = apply_subst_lookup(font, d, mut b, mut c, l)
+    }
+    c.props = saved
+    c.nesting -= 1
+    ok
+}
+
+/// Whether a lookup of the substitution table would apply to exactly these glyphs.
+pub fn would_apply(font: Font, d: [u8], lookup: u32, gs: [u32], zero_context: bool) -> bool {
+    if lookup.to_u64() >= font.gsub.lookups.len() || gs.len() == 0 {
+        return false
+    }
+    let l = font.gsub.lookups[lookup.to_u64()]
+    let g = gs[0]
+    if !l.digest.may_have_glyph(g) {
+        return false
+    }
+    let end = font.gsub.tab.end
+    for i in l.first.to_u64()..(l.first + l.count).to_u64() {
+        let s = font.gsub.subs[i]
+        let hit = match s.kind {
+            4 => {
+                let ci = coverage(d, s.cov, g)
+                ci >= 0 && ligature_would_apply(d, end, set_at(d, end, s.off, s.off + 4, ci.to_u32()), gs)
+            }
+            20 | 21 => context_would_apply(d, end, s, gs, zero_context)
+            _ => gs.len() == 1 && coverage(d, s.cov, g) >= 0
+        }
+        if hit {
+            return true
+        }
+    }
+    false
+}
+
+fn ligature_would_apply(d: [u8], end: u64, set: u64, gs: [u32]) -> bool {
+    if set == 0 {
+        return false
+    }
+    for i in 0..be16(d, set).to_u64() {
+        let v = be16(d, set + 2 + i * 2).to_u64()
+        let o = set + v
+        let n = be16(d, o + 2).to_u64()
+        if v == 0 || n == 0 || !fits(end, o, 4) || !fits(end, o + 4, (n - 1) * 2) {
+            return false
+        }
+        if gs.len() == n {
+            let all = true
+            for k in 1..n {
+                all = all && be16(d, o + 2 + k * 2) == gs[k]
+            }
+            if all {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn context_would_apply(d: [u8], end: u64, s: Sub, gs: [u32], zero_context: bool) -> bool {
+    let chain = s.kind == K_CHAIN
+    let m = Matcher { base: s.off }
+    let set: u64 = 0
+    match s.fmt {
+        1 => {
+            let ci = coverage(d, s.cov, gs[0])
+            if ci < 0 {
+                return false
+            }
+            m.kind = M_GLYPH
+            set = set_at(d, end, s.off, s.off + 4, ci.to_u32())
+        }
+        2 => {
+            m.kind = M_CLASS
+            m.base = if chain { class_off(d, s.off, s.off + 6) } else { s.off + be16(d, s.off + 4).to_u64() }
+            set = set_at(d, end, s.off, s.off + (if chain { 10 } else { 6 }), class_of(d, m.base, gs[0]))
+        }
+        _ => {
+            m.kind = M_COVERAGE
+            return rule_would_apply(d, coverage_rule(d, s.off, chain), m, gs, zero_context)
+        }
+    }
+    if set == 0 {
+        return false
+    }
+    for i in 0..be16(d, set).to_u64() {
+        let v = be16(d, set + 2 + i * 2).to_u64()
+        if v == 0 {
+            return false
+        }
+        let r = parse_rule(d, end, set + v, chain) ?? return false
+        if rule_would_apply(d, r, m, gs, zero_context) {
+            return true
+        }
+    }
+    false
+}
+
+fn rule_would_apply(d: [u8], r: Rule, m0: Matcher, gs: [u32], zero_context: bool) -> bool {
+    if (zero_context && (r.nback != 0 || r.nahead != 0)) || gs.len() != r.n + 1 {
+        return false
+    }
+    let m = m0
+    m.arr = r.input
+    for i in 0..r.n {
+        if !m.test(d, gs[i + 1], i) {
+            return false
+        }
+    }
+    true
+}
+
+// ---- glyph replacement
+
+pub fn set_glyph_class(font: Font, d: [u8], mut b: Buf, mut c: Ctx, g: u32, guess: u32, lig: bool, comp: bool) {
+    c.digest.add(g)
+    let p = b.info[b.idx].gprops.to_u32() | GP_SUBSTITUTED
+    if lig {
+        p = (p | GP_LIGATED) & ~GP_MULTIPLIED
+    }
+    if comp {
+        p |= GP_MULTIPLIED
+    }
+    if font.gdef.classes != 0 {
+        p = (p & GP_PRESERVE) | font.glyph_props(d, g)
+    } else if guess != 0 {
+        p = (p & GP_PRESERVE) | guess
+    }
+    b.info[b.idx].gprops = p.to_u16()
+}
+
+pub fn subst_glyph(font: Font, d: [u8], mut b: Buf, mut c: Ctx, g: u32) {
+    set_glyph_class(font, d, mut b, mut c, g, 0, false, false)
+    b.replace_glyph(g)
+}
+
+/// Sets the ligature component of a mark (or of a multiple substitution output).
+@inline
+fn mark_lig(id: u32, comp: u32) -> u8 {
+    ((id << 5) | (comp & 15)).to_u8()
+}
+
+pub fn try_ligature(font: Font, d: [u8], mut b: Buf, mut c: Ctx, comps: u64, n: u64, lig: u32) -> bool {
+    let hit = Hit {}
+    if !match_input(font, d, mut b, c, n, Matcher { kind: M_GLYPH, arr: comps }, mut hit) {
+        b.unsafe_to_concat(b.idx, hit.end)
+        return false
+    }
+    ligate_input(font, d, mut b, mut c, n + 1, hit, lig)
+    true
+}
+
+fn ligate_input(font: Font, d: [u8], mut b: Buf, mut c: Ctx, count: u64, hit: Hit, lig: u32) {
+    let mp = c.nesting.to_u64() * MAX_CONTEXT
+    b.merge_clusters(b.idx, hit.end)
+    let p0 = b.info[b.mp[mp].to_u64()].gprops.to_u32()
+    let base_lig = p0 & GP_BASE != 0
+    let mark_lig_ = p0 & GP_MARK != 0
+    for i in 1..count {
+        if !b.info[b.mp[mp + i].to_u64()].is_mark_class() {
+            base_lig = false
+            mark_lig_ = false
+        }
+    }
+    let is_lig = !base_lig && !mark_lig_
+    let id = if is_lig { b.allocate_lig_id() } else { 0 }
+    let first = b.info[b.idx]
+    let last_id = first.lig_id()
+    let last_n = first.lig_num_comps()
+    let so_far = last_n
+    if is_lig {
+        b.info[b.idx].lig = ((id << 5) | 0x10 | (hit.comps & 15)).to_u8()
+        if first.gc() == GC_NON_SPACING_MARK {
+            b.info[b.idx].uprops = ((first.uprops.to_u32() & 0xE0) | GC_OTHER_LETTER).to_u16()
+        }
+    }
+    set_glyph_class(font, d, mut b, mut c, lig, if is_lig { GP_LIGATURE } else { 0 }, true, false)
+    b.replace_glyph(lig)
+    for i in 1..count {
+        let target = b.mp[mp + i].to_u64()
+        while b.idx < target && b.successful {
+            if is_lig {
+                let k = b.info[b.idx].lig_comp()
+                if k == 0 {
+                    k = last_n
+                }
+                b.info[b.idx].lig = mark_lig(id, so_far - last_n + std.num.min(k, last_n))
+            }
+            b.next_glyph()
+        }
+        let x = b.info[b.idx]
+        last_id = x.lig_id()
+        last_n = x.lig_num_comps()
+        so_far += last_n
+        b.idx += 1
+    }
+    if !mark_lig_ && last_id != 0 {
+        for i in b.idx..b.len {
+            let x = b.info[i]
+            if x.lig_id() != last_id {
+                break
+            }
+            let k = x.lig_comp()
+            if k == 0 {
+                break
+            }
+            b.info[i].lig = mark_lig(id, so_far - last_n + std.num.min(k, last_n))
+        }
+    }
+}

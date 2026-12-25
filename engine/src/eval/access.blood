@@ -1,0 +1,397 @@
+namespace ty
+
+// Mutable access, assignments and destructuring (typst-eval/src/{access,methods,binding}.rs, the
+// assignment half of ops.rs).
+//
+// A variable owns its array or dictionary while the object's `owner` equals the variable's token.
+// Objects reached through owned ones belong to the same token. A read that lets a handle escape
+// resets the owner of the object (`ev_release`), so that the next mutation copies it; copying resets
+// the owners of the direct children, since they are now shared.
+
+const PINNED: u32 = 4294967295
+
+@inline fn World.ev_release(mut w: World, v: Value) {
+    match v {
+        .Array(a) => { let k = a.i.to_u64(); if w.arrays[k].owner != 0 { w.arrays[k].owner = 0 } },
+        .Dict(d) => { let k = d.i.to_u64(); if w.dicts[k].owner != 0 { w.dicts[k].owner = 0 } },
+        _ => (),
+    }
+}
+fn World.ev_own_array(mut w: World, a: Array, token: u32) -> Array {
+    if w.arrays[a.i.to_u64()].owner == token { return a }
+    for i in 0..w.alen(a) { let v = w.aget(a, i); w.ev_release(v) }
+    w.arr_own(a, token)
+}
+fn World.ev_own_dict(mut w: World, d: Dict, token: u32) -> Dict {
+    if w.dicts[d.i.to_u64()].owner == token { return d }
+    for i in 0..w.dlen(d) { let v = w.dent(d, i).val; w.ev_release(v) }
+    w.dict_own(d, token)
+}
+
+// A mutable location: a variable (`at` = index into vars), an array item (index into World.vals)
+// or a dictionary entry (index into World.ents).
+@derive(Copy, Eq) enum PlaceKind { Var, Item, Entry }
+@derive(Copy) struct Place { kind: PlaceKind, at: u64, token: u32 }
+fn World.place_get(w: World, p: Place) -> Value {
+    match p.kind { .Var => w.x.eval.vars[p.at].val, .Item => w.vals[p.at], .Entry => w.ents[p.at].val }
+}
+fn World.place_set(mut w: World, p: Place, v: Value) {
+    match p.kind { .Var => { w.x.eval.vars[p.at].val = v }, .Item => { w.vals[p.at] = v }, .Entry => { w.ents[p.at].val = v } }
+}
+// The array or dictionary at the place, made mutable.
+fn World.place_array(mut w: World, p: Place, a: Array) -> Array {
+    let own = w.ev_own_array(a, p.token)
+    if own.i != a.i { w.place_set(p, .Array(own)) }
+    own
+}
+fn World.place_dict(mut w: World, p: Place, d: Dict) -> Dict {
+    let own = w.ev_own_dict(d, p.token)
+    if own.i != d.i { w.place_set(p, .Dict(own)) }
+    own
+}
+
+// Access::access
+fn World.ev_access(mut w: World, f: u32, n: u32) -> Place needs { Io } fails { Err } {
+    match w.tk(f, n) {
+        .Ident => {
+            let s = w.ev_sym(f, n)
+            let span = w.ev_span(f, n)
+            let k = w.ev_find(s)
+            let base = w.x.eval.base
+            if k == 0 {
+                if !(w.ev_library(s, false) is .Some(_)) { return w.ev_unknown<Place>(s, span)? }
+                if base == 0 { return w.bail(span, "cannot mutate a constant: ${w.name(s)}")? }
+                return w.ev_read_only(base, span)?
+            }
+            let i = (k - 1).to_u64()
+            let kind = w.x.eval.vars[i].kind
+            if kind != 0 { return w.ev_read_only(kind, span)? }
+            if w.x.eval.vars[i].owner == 0 { let t = w.new_owner(); w.x.eval.vars[i].owner = t }
+            Place { kind: .Var, at: i, token: w.x.eval.vars[i].owner }
+        },
+        .Parenthesized => { let e = syn.first_expr(w.sources[f.to_u64()].tree, n); w.ev_access(f, e)? },
+        .FieldAccess => {
+            let (p, d, name) = w.ev_access_dict(f, n)?
+            if w.dfind(d, name) is .Some(i) { return Place { kind: .Entry, at: i, token: p.token } }
+            let span = w.ev_span(f, n)
+            w.hinted(span, w.ev_missing_key(name), "use `insert` to add or update values")?
+        },
+        .FuncCall => {
+            let (callee, argn) = syn.call_parts(w.sources[f.to_u64()].tree, n)
+            if w.tk(f, callee) is .FieldAccess {
+                let (target, field) = syn.field_access_parts(w.sources[f.to_u64()].tree, callee)
+                let name = w.ev_sym(f, field)
+                if name == K_FIRST || name == K_LAST || name == K_AT {
+                    let span = w.ev_span(f, n)
+                    let a = w.ev_args(f, argn, span, .Unset, NO_SPAN)?
+                    let p = w.ev_access(f, target)?
+                    let mark = w.errs.len()
+                    return try { w.ev_method_access(p, name, a, span)? } catch { Err { .. } => { w.ev_trace_call(mark, .Some(name), span); fail Err { } } }
+                }
+            }
+            w.ev_temporary(f, n)?
+        },
+        _ => w.ev_temporary(f, n)?,
+    }
+}
+@cold fn World.ev_temporary(mut w: World, f: u32, n: u32) -> Place needs { Io } fails { Err } {
+    w.ev(f, n)?
+    let span = w.ev_span(f, n)
+    w.bail(span, "cannot mutate a temporary value")?
+}
+@cold fn World.ev_read_only(mut w: World, kind: u8, span: Span) -> Place fails { Err } {
+    let what = if kind == 1 { "function" } else { "context expression" }
+    w.bail(span, "variables from outside the ${what} are read-only and cannot be modified")?
+}
+@cold pub fn World.ev_missing_key(w: World, name: Sym) -> str { "dictionary does not contain key ${str_repr(w.name(name))}" }
+
+// access_dict: the place, the mutable dictionary there and the field's name.
+fn World.ev_access_dict(mut w: World, f: u32, n: u32) -> (Place, Dict, Sym) needs { Io } fails { Err } {
+    let (target, field) = syn.field_access_parts(w.sources[f.to_u64()].tree, n)
+    let name = w.ev_sym(f, field)
+    let p = w.ev_access(f, target)?
+    let v = w.place_get(p)
+    if v is .Dict(d) { let own = w.place_dict(p, d); return (p, own, name) }
+    let span = w.ev_span(f, target)
+    let ty = w.ty_long(v)
+    match v {
+        .Symbol(_) | .Content(_) | .Module(_) | .Func(_) | .Args(_) => w.bail(span, "cannot mutate fields on ${ty}")?,
+        .Version(_) | .Length(_) | .Relative(_) | .Stroke(_) | .Alignment(_) =>
+            w.hinted(span, "fields on ${ty} are not yet mutable", "try creating a new ${ty} with the updated field value instead")?,
+        _ => w.bail(span, "${ty} does not have accessible fields")?,
+    }
+}
+
+@cold fn World.ev_missing_method<T>(mut w: World, v: Value, name: Sym, span: Span) -> T fails { Err } {
+    w.bail(span, "type ${w.ty_long(v)} has no method `${w.name(name)}`")?
+}
+fn World.ev_index(w: World, a: Array, index: i64, end_ok: bool) -> Option<u64> {
+    let len = w.alen(a).to_i64()
+    let at = if index >= 0 { index } else if index < -len { return .None } else { len + index }
+    if at < len || (end_ok && at == len) { .Some(at.to_u64()) } else { .None }
+}
+@cold fn World.ev_bounds<T>(mut w: World, a: Array, index: i64, span: Span, tail: str) -> T fails { Err } {
+    let len = w.alen(a)
+    w.bail(span, "array index out of bounds (index: ${index}, len: ${len})${tail}")?
+}
+fn World.ev_int_arg(mut w: World, a: Args, what: str) -> i64 fails { Err } { if w.arg_expect(a, what, C_I64)?.val is .Int(i) { i } else { 0 } }
+fn World.ev_key_arg(mut w: World, a: Args) -> Sym fails { Err } { if w.arg_expect(a, "key", C_STR)?.val is .Str(s) { w.sym_of(s) } else { NO_SYM } }
+
+// call_method_access
+fn World.ev_method_access(mut w: World, p: Place, name: Sym, a: Args, span: Span) -> Place fails { Err } {
+    let v = w.place_get(p)
+    let at: Place = match v {
+        .Array(x) => {
+            let arr = w.place_array(p, x)
+            let n = w.alen(arr)
+            let i = if name == K_AT {
+                let index = w.ev_int_arg(a, "index")?
+                let .Some(i) = w.ev_index(arr, index, false) else { return w.ev_bounds(arr, index, span, "")? }
+                i
+            } else {
+                if n == 0 { return w.bail(span, "array is empty")? }
+                if name == K_FIRST { 0 } else { n - 1 }
+            }
+            Place { kind: .Item, at: w.arrays[arr.i.to_u64()].lo.to_u64() + i, token: p.token }
+        },
+        _ => {
+            if v is .Dict(x) {
+                if name == K_AT {
+                    let d = w.place_dict(p, x)
+                    let key = w.ev_key_arg(a)?
+                    let .Some(i) = w.dfind(d, key) else { return w.hinted(span, w.ev_missing_key(key), "use `insert` to add or update values")? }
+                    w.args_finish(a)?
+                    return Place { kind: .Entry, at: i, token: p.token }
+                }
+            }
+            let ty = w.type_of(v)
+            if w.scope_item(TYPES[ty.to_u64()].scope, name) is .Some(_) { return w.bail(span, "cannot mutate a temporary value")? }
+            return w.ev_missing_method(v, name, span)?
+        },
+    }
+    w.args_finish(a)?
+    at
+}
+// call_method_mut
+fn World.ev_method_mut(mut w: World, p: Place, name: Sym, a: Args, span: Span) -> Value fails { Err } {
+    let v = w.place_get(p)
+    let out: Value = .None
+    if v is .Array(x) {
+        let arr = w.place_array(p, x)
+        if name == K_PUSH {
+            let it = w.args_expect(a, "value")?
+            w.arr_push(arr, it.val)
+        } else if name == K_POP {
+            let n = w.alen(arr)
+            if n == 0 { return w.bail(span, "array is empty")? }
+            out = w.aget(arr, n - 1)
+            w.arrays[arr.i.to_u64()].n -= 1
+        } else if name == K_INSERT {
+            let index = w.ev_int_arg(a, "index")?
+            let it = w.args_expect(a, "value")?
+            let .Some(i) = w.ev_index(arr, index, true) else { return w.ev_bounds(arr, index, span, "")? }
+            w.arr_insert(arr, i, it.val)
+        } else {
+            let index = w.ev_int_arg(a, "index")?
+            let default = w.args_named(a, K_DEFAULT)
+            if w.ev_index(arr, index, false) is .Some(i) { out = w.arr_remove(arr, i) }
+            else if default is .Some(d) { out = d.val }
+            else { return w.ev_bounds(arr, index, span, " and no default value was specified")? }
+        }
+    } else if v is .Dict(x) {
+        let d = w.place_dict(p, x)
+        if name == K_INSERT {
+            let key = w.ev_key_arg(a)?
+            let it = w.args_expect(a, "value")?
+            w.dict_put(d, key, it.val)
+        } else {
+            let key = w.ev_key_arg(a)?
+            let default = w.args_named(a, K_DEFAULT)
+            if w.dict_remove(d, key) is .Some(r) { out = r }
+            else if default is .Some(r) { out = r.val }
+            else { return w.bail(span, w.ev_missing_key(key))? }
+        }
+    } else { return w.ev_missing_method(v, name, span)? }
+    w.args_finish(a)?
+    w.ev_release(out)
+    out
+}
+
+// Evaluate for reading only: like `ev`, but arrays and dictionaries stay owned by their variable.
+// The caller must not store the result or anything inside of it without `ev_release`.
+fn World.ev_ref(mut w: World, f: u32, n: u32) -> Value needs { Io } fails { Err } {
+    match w.tk(f, n) {
+        .Ident => {
+            let s = w.ev_sym(f, n)
+            let k = w.ev_find(s)
+            if k != 0 && w.x.eval.vars[(k - 1).to_u64()].dep == 0 { return w.x.eval.vars[(k - 1).to_u64()].val }
+            w.ev(f, n)?
+        },
+        .Parenthesized => { let e = syn.first_expr(w.sources[f.to_u64()].tree, n); w.ev_ref(f, e)? },
+        .FieldAccess => {
+            let (target, field) = syn.field_access_parts(w.sources[f.to_u64()].tree, n)
+            let v = w.ev_ref(f, target)?
+            let name = w.ev_sym(f, field)
+            if v is .Dict(d) { if w.dget(d, name) is .Some(x) { return x } }
+            let r = w.ev_access_field(v, name, w.ev_span(f, field))?
+            w.ev_spanned(r, f, n)
+        },
+        _ => w.ev(f, n)?,
+    }
+}
+// Protect a borrowed object while other expressions are evaluated. A mutation in between copies.
+fn World.ev_pin(mut w: World, v: Value) -> u32 {
+    match v {
+        .Array(a) => { let k = a.i.to_u64(); let o = w.arrays[k].owner; if o != 0 { w.arrays[k].owner = PINNED }; o },
+        .Dict(d) => { let k = d.i.to_u64(); let o = w.dicts[k].owner; if o != 0 { w.dicts[k].owner = PINNED }; o },
+        _ => 0,
+    }
+}
+fn World.ev_unpin(mut w: World, v: Value, owner: u32) {
+    match v {
+        .Array(a) => { if w.arrays[a.i.to_u64()].owner == PINNED { w.arrays[a.i.to_u64()].owner = owner } },
+        .Dict(d) => { if w.dicts[d.i.to_u64()].owner == PINNED { w.dicts[d.i.to_u64()].owner = owner } },
+        _ => (),
+    }
+}
+
+// ------------------------------------------------------------------ assignment
+
+fn World.ev_assign(mut w: World, f: u32, n: u32, op: syn.BinOp) needs { Io } fails { Err } {
+    let (l, r) = syn.binary_operands(w.sources[f.to_u64()].tree, n)
+    let rhs = w.ev(f, r)?
+    if op == .Assign {
+        // An assignment to a dictionary field can create the field instead of just modifying it.
+        if w.tk(f, l) is .FieldAccess {
+            let (_, d, name) = w.ev_access_dict(f, l)?
+            w.dict_put(d, name, rhs)
+            return
+        }
+        let p = w.ev_access(f, l)?
+        w.place_set(p, rhs)
+        return
+    }
+    let p = w.ev_access(f, l)?
+    let lhs = w.place_get(p)
+    if op == .AddAssign {
+        // Extend the variable's own array or dictionary in place.
+        if lhs is .Array(a) && rhs is .Array(b) {
+            let own = w.place_array(p, a)
+            for i in 0..w.alen(b) { let v = w.aget(b, i); w.arr_push(own, v) }
+            return
+        }
+        if lhs is .Dict(a) && rhs is .Dict(b) {
+            let own = w.place_dict(p, a)
+            for i in 0..w.dlen(b) { let e = w.dent(b, i); w.dict_put(own, e.key, e.val) }
+            return
+        }
+        if lhs is .Str(a) && rhs is .Str(b) {
+            if a.off + a.len == b.off && a.len > 0 { w.place_set(p, .Str(Str { off: a.off, len: a.len + b.len })); return }
+        }
+    }
+    w.ev_release(lhs)
+    // The location is empty while the operator runs, and stays so if it fails.
+    w.place_set(p, .None)
+    let mark = w.errs.len()
+    let v = try {
+        match op { .AddAssign => w.op_add(lhs, rhs)?, .SubAssign => w.op_sub(lhs, rhs)?, .MulAssign => w.op_mul(lhs, rhs)?, _ => w.op_div(lhs, rhs)? }
+    } catch { Err { .. } => { let span = w.ev_span(f, n); w.at<Value>(mark, span)? } }
+    w.place_set(p, v)
+}
+
+// ------------------------------------------------------------------ destructuring
+
+// destructure_impl: `assign` selects assignment to existing places instead of new bindings.
+fn World.ev_destructure(mut w: World, f: u32, pattern: u32, value: Value, assign: bool) needs { Io } fails { Err } {
+    match w.tk(f, pattern) {
+        .Underscore => (),
+        .Parenthesized => { let p = syn.first_pattern(w.sources[f.to_u64()].tree, pattern); w.ev_destructure(f, p, value, assign)? },
+        .Destructuring => {
+            if value is .Array(a) { w.ev_destructure_array(f, pattern, a, assign)? }
+            else if value is .Dict(d) { w.ev_destructure_dict(f, pattern, d, assign)? }
+            else { let span = w.ev_span(f, pattern); w.bail<()>(span, "cannot destructure ${w.ty_long(value)}")? }
+        },
+        _ => w.ev_destructure_to(f, pattern, value, assign)?,
+    }
+}
+fn World.ev_destructure_to(mut w: World, f: u32, e: u32, value: Value, assign: bool) needs { Io } fails { Err } {
+    w.ev_release(value)
+    if assign { let p = w.ev_access(f, e)?; w.place_set(p, value); return }
+    if w.tk(f, e) is .Ident { w.ev_define(f, e, value); return }
+    let span = w.ev_span(f, e)
+    w.bail<()>(span, "cannot assign to this expression")?
+}
+fn World.ev_destructure_array(mut w: World, f: u32, n: u32, a: Array, assign: bool) needs { Io } fails { Err } {
+    let (lo, hi) = w.tkids(f, n)
+    let len = w.alen(a)
+    let count: u64 = 0
+    for c in lo..hi { if syn.is_item(w.tk(f, c)) { count += 1 } }
+    let i: u64 = 0
+    for c in lo..hi {
+        let k = w.tk(f, c)
+        if k is .Spread {
+            if 1 + len < count || i + (1 + len - count) > len { return w.ev_wrong_number(f, n, len)? }
+            let size = 1 + len - count
+            if syn.spread_sink_expr(w.sources[f.to_u64()].tree, c) is .Some(e) {
+                let sink = w.sub_array(a, i, i + size)
+                w.ev_destructure_to(f, e, .Array(sink), assign)?
+            }
+            i += size
+        } else if k is .Named {
+            let span = w.ev_span(f, c)
+            return w.bail(span, "cannot destructure named pattern from an array")?
+        } else if syn.is_pattern(k) {
+            if i >= len { return w.ev_wrong_number(f, n, len)? }
+            let v = w.aget(a, i)
+            w.ev_destructure(f, c, v, assign)?
+            i += 1
+        }
+    }
+    if i < len { return w.ev_wrong_number(f, n, len)? }
+}
+fn World.ev_destructure_dict(mut w: World, f: u32, n: u32, d: Dict, assign: bool) needs { Io } fails { Err } {
+    let (lo, hi) = w.tkids(f, n)
+    let sink: Option<u32> = .None
+    let used: Vec<u32> = []
+    for c in lo..hi {
+        let k = w.tk(f, c)
+        if k is .Ident {
+            let name = w.ev_sym(f, c)
+            let .Some(v) = w.dget(d, name) else { let span = w.ev_span(f, c); return w.bail(span, w.ev_missing_key(name))? }
+            w.ev_destructure_to(f, c, v, assign)?
+            used.push(name.i)
+        } else if k is .Named {
+            let ident = syn.first_child(w.sources[f.to_u64()].tree, c, .Ident)
+            let name = w.ev_sym(f, ident)
+            let .Some(v) = w.dget(d, name) else { let span = w.ev_span(f, ident); return w.bail(span, w.ev_missing_key(name))? }
+            let p = syn.last_pattern(w.sources[f.to_u64()].tree, c)
+            w.ev_destructure(f, p, v, assign)?
+            used.push(name.i)
+        } else if k is .Spread {
+            sink = syn.spread_sink_expr(w.sources[f.to_u64()].tree, c)
+        } else if syn.is_pattern(k) {
+            let span = w.ev_span(f, c)
+            return w.bail(span, "cannot destructure unnamed pattern from dictionary")?
+        }
+    }
+    if sink is .Some(e) {
+        let rest: Vec<Entry> = []
+        for i in 0..w.dlen(d) { let x = w.dent(d, i); if !used.contains(x.key.i) { rest.push(x) } }
+        let out = w.dict(rest)
+        w.ev_destructure_to(f, e, .Dict(out), assign)?
+    }
+}
+@cold fn World.ev_wrong_number(mut w: World, f: u32, n: u32, len: u64) fails { Err } {
+    let (lo, hi) = w.tkids(f, n)
+    let count: u64 = 0
+    let spread = false
+    for c in lo..hi {
+        let k = w.tk(f, c)
+        if k is .Spread { spread = true } else if syn.is_pattern(k) { count += 1 }
+    }
+    let quantifier = if len > count { "too many" } else { "not enough" }
+    let expected = if spread { if count == 1 { "at least 1 element" } else { "at least ${count} elements" } }
+        else if count == 0 { "an empty array" } else if count == 1 { "a single element" } else { "${count} elements" }
+    let span = w.ev_span(f, n)
+    w.hinted<()>(span, "${quantifier} elements to destructure", "the provided array has a length of ${len}, but the pattern expects ${expected}")?
+}

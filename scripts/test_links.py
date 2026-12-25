@@ -12,6 +12,8 @@ try:
 except ImportError:
     fitz = None
 
+from oracle import alone, assert_same_pdf
+
 BIN = Path(os.environ.get("TYPRST_BIN", "./typrst")).resolve()
 TYPST = shutil.which(os.environ.get("TYPRST_TYPST", "typst"))
 URL = "https://example.org/a(b)?x=3&y=2"
@@ -42,8 +44,10 @@ class LinkTests(unittest.TestCase):
             cmd = [BIN, "build", self.source, "-o", "-", "--engine", engine, "--timing"]
             if svg:
                 cmd.extend(["--svg", self.preview])
-        result = subprocess.run(cmd, env=self.env, capture_output=True, timeout=20)
+        env = alone(self.env) if engine == "auto" else self.env
+        result = subprocess.run(cmd, env=env, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, status, result.stderr)
+        self.assertNotIn(b"blood trap", result.stderr)
         if status:
             self.assertEqual(result.stdout, b"")
             if engine == "native":
@@ -79,7 +83,7 @@ class LinkTests(unittest.TestCase):
             'A study. @second @first\n\nMore. @resource\n\n'
             '#bibliography("page.bib", title: none, style: "nlm-citation-sequence-superscript")',
             encoding="utf-8")
-        result = self.compile("auto")
+        result = self.compile("native")
         self.assertIn(b"engine=native", result.stderr)
         self.assertEqual(result.stdout.count(b"/Subtype /Link"), 7)
         self.assertIn(b"/URI (https://example.org/)", result.stdout)
@@ -194,7 +198,7 @@ class LinkTests(unittest.TestCase):
 
     def test_escaping_and_preview(self):
         self.source.write_text(f'Link #link("{URL}")[the label] and {URL}.', encoding="utf-8")
-        result = self.compile("auto", svg=True)
+        result = self.compile("native", svg=True)
         self.assertIn(b"engine=native", result.stderr)
         self.assertIn(b"/Annots [", result.stdout)
         # Both clickable rectangles reuse the same PDF action dictionary.
@@ -346,7 +350,7 @@ After. #link("https://example.com/")[One two]""",
         self.source.write_text(
             '#set heading(numbering: "1.")\nSee @part:first.\n#pagebreak()\n'
             '= First <part:first>\n#link(<part:first>)[Back to the top].', encoding="utf-8")
-        result = self.compile("auto", svg=True)
+        result = self.compile("native", svg=True)
         self.assertIn(b"engine=native", result.stderr)
         self.assertEqual(result.stdout.count(b"/Dest [8 0 R /XYZ "), 3)  # two links plus bookmark
         svg = ElementTree.parse(self.preview)
@@ -482,9 +486,9 @@ After. #link("https://example.com/")[One two]""",
                 with self.subTest(body=body, selector=selector):
                     source = selector + "See @key.\n\n" + body + "\n\nAgain @key."
                     self.source.write_text(source, encoding="utf-8")
+                    self.compile("native", 1 if selector else 0)
                     auto = self.compile("auto")
-                    expected = b"typst" if selector else b"native"
-                    self.assertIn(b"engine=" + expected, auto.stderr)
+                    self.assertIn(b"engine=blood", auto.stderr)
                     with (fitz.open(stream=self.compile("reference").stdout, filetype="pdf") as ref,
                           fitz.open(stream=auto.stdout, filetype="pdf") as got):
                         self.assertTrue(any(page.get_links() for page in ref))
@@ -524,7 +528,7 @@ After. #link("https://example.com/")[One two]""",
             self.source.write_text(invalid, encoding="utf-8")
             self.compile("native", 1)
             auto = self.compile("auto", 1)
-            self.assertIn(b"engine=typst", auto.stderr)
+            self.assertIn(b"engine=blood", auto.stderr)
             self.assertIn(b"can only be used when context is known", auto.stderr)
 
     @unittest.skipUnless(TYPST and fitz, "requires Typst and PyMuPDF")
@@ -675,7 +679,7 @@ After. #link("https://example.com/")[One two]""",
                 self.assertFalse(self.preview.exists())
 
     @unittest.skipUnless(TYPST, "requires Typst")
-    def test_complex_links_delegate_whole_document(self):
+    def test_complex_links_need_the_complete_engine(self):
         for source in ['#link("https://x")[a #h(4pt)b]',
                        '#link("https://x")[= Heading]',
                        '#link("https://x")[$x^2$]']:
@@ -683,8 +687,8 @@ After. #link("https://example.com/")[One two]""",
                 self.source.write_text("Prefix " + source + " suffix.", encoding="utf-8")
                 self.compile("native", status=1)
                 auto = self.compile("auto")
-                self.assertIn(b"engine=typst", auto.stderr)
-                self.assertEqual(auto.stdout, self.compile("reference").stdout)
+                self.assertIn(b"engine=blood", auto.stderr)
+                assert_same_pdf(self, auto.stdout, self.compile("reference").stdout)
 
 
 if __name__ == "__main__":

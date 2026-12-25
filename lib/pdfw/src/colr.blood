@@ -1,0 +1,379 @@
+// COLR glyphs. Ports krilla/src/text/glyph/colr.rs and the gradient normalization of
+// skrifa/src/color/traversal.rs, on top of the operation list of `sfnt.Face.paint_color_glyph`.
+namespace pdfw
+
+// Lists are indices into `ColrBuilder.lists`.
+@derive(Copy)
+enum ColrInst {
+    Filled { fill: Fill, first: u64, count: u64 }
+    Layer { mode: sfnt.CompositeMode, list: u64 }
+    Composite { source: u64, mode: sfnt.CompositeMode, backdrop: u64 }
+}
+
+struct ColrBuilder {
+    paths: Vec<Vec<Seg>>
+    /// Clip paths of the current state, bottom first, and the stack height before each push.
+    clips: Vec<u64>
+    marks: Vec<u64>
+    used_clips: Vec<u64>
+    pending: Option<u64>
+    lists: Vec<Vec<ColrInst>>
+    stack: Vec<u64>
+    layers: Vec<sfnt.CompositeMode>
+    ts: Vec<Transform>
+}
+
+fn blend_of(m: sfnt.CompositeMode) -> Option<Blend> {
+    match m {
+        .SourceOver => .Some(.Normal)
+        .Screen => .Some(.Screen)
+        .Overlay => .Some(.Overlay)
+        .Darken => .Some(.Darken)
+        .Lighten => .Some(.Lighten)
+        .ColorDodge => .Some(.ColorDodge)
+        .ColorBurn => .Some(.ColorBurn)
+        .HardLight => .Some(.HardLight)
+        .SoftLight => .Some(.SoftLight)
+        .Difference => .Some(.Difference)
+        .Exclusion => .Some(.Exclusion)
+        .Multiply => .Some(.Multiply)
+        .Hue => .Some(.Hue)
+        .Color => .Some(.Color)
+        .Luminosity => .Some(.Luminosity)
+        .Saturation => .Some(.Saturation)
+        _ => .None
+    }
+}
+
+fn ColrBuilder.cur_ts(b: ColrBuilder) -> Transform { b.ts[b.ts.len() - 1] }
+
+fn ColrBuilder.fill(mut b: ColrBuilder, f: Fill) {
+    let first = b.used_clips.len()
+    for c in b.clips { b.used_clips.push(c) }
+    if b.pending is .Some(p) {
+        b.used_clips.push(p)
+        b.pending = .None
+    }
+    let count = b.used_clips.len() - first
+    // krilla would panic without any clip.
+    if count == 0 { return }
+    b.lists[b.stack[b.stack.len() - 1]].push(.Filled { fill: f, first: first, count: count })
+}
+
+fn ColrBuilder.push_path(mut b: ColrBuilder, move p: Vec<Seg>) -> u64 {
+    b.paths.push(move p)
+    b.paths.len() - 1
+}
+
+struct Stops { v: Vec<Stop>, first: f32, last: f32, range: f32 }
+
+/// Sorted stops moved to 0..1; `None` when nothing is painted.
+fn color_stops(all: [sfnt.ColorStop], g: sfnt.Gradient) -> Vec<Stop> {
+    let v: Vec<Stop> = []
+    for i in g.first.to_u64()..g.first.to_u64() + g.count.to_u64() {
+        let s = all[i]
+        v.push(Stop { offset: s.offset, color: .Rgb(s.color.r, s.color.g, s.color.b), opacity: s.opacity })
+        let j = v.len() - 1
+        while j > 0 && v[j - 1].offset > v[j].offset {
+            let t = v[j]
+            v[j] = v[j - 1]
+            v[j - 1] = t
+            j -= 1
+        }
+    }
+    v
+}
+
+fn stops_valid(v: [Stop]) -> bool {
+    for s in v {
+        if !(s.offset >= 0.0 && s.offset <= 1.0) { return false }
+    }
+    true
+}
+
+fn spread_of(e: sfnt.Extend) -> Spread {
+    match e {
+        .Pad => .Pad
+        .Repeat => .Repeat
+        .Reflect => .Reflect
+    }
+}
+
+fn shift_stops(mut v: Vec<Stop>, start: f32, k: f32) {
+    for i in 0..v.len() { v[i].offset = (v[i].offset - start) * k }
+}
+
+/// Paints a COLR glyph on the current surface; false when the glyph has none or it is malformed.
+fn Doc.draw_colr(mut d: Doc, font: u64, data: [u8], glyph: u16, color: u32) -> bool {
+    if !d.fonts[font].face.is_color_glyph(data, glyph) { return false }
+    let fg = sfnt.Rgba { r: (color >> 16).to_u8(), g: ((color >> 8) & 255).to_u8(), b: (color & 255).to_u8(), a: 255 }
+    if !d.fonts[font].face.paint_color_glyph(data, glyph, 0, fg, mut d.run.paint) { return false }
+    let paint = std.mem.replace(mut d.run.paint, sfnt.ColorPaint {})
+    let b = ColrBuilder {
+        paths: [], clips: [], marks: [], used_clips: [], pending: .None, lists: [[]], stack: [0], layers: [], ts: [Transform {}],
+    }
+    let ok = d.build_colr(font, data, mut b, paint)
+    d.run.paint = move paint
+    if !ok { return false }
+    d.push_transform(Transform.scale(1.0, -1.0))
+    d.run_colr(b, 0)
+    d.pop()
+    true
+}
+
+fn Doc.build_colr(mut d: Doc, font: u64, data: [u8], mut b: ColrBuilder, paint: sfnt.ColorPaint) -> bool {
+    for op in paint.ops {
+        match op {
+            .Outline { glyph } => {
+                if d.draw_outline(font, data, glyph) != .Done { return false }
+                let v: Vec<Seg> = []
+                sfnt_segs(d.run.outline, b.cur_ts(), mut v)
+                let p: Vec<Seg> = []
+                if !path_build(v, mut p) { return false }
+                b.pending = .Some(b.push_path(move p))
+            }
+            .PushClip => {
+                b.marks.push(b.clips.len())
+                if b.pending is .Some(p) { b.clips.push(p) }
+                b.pending = .None
+            }
+            .PushClipBox { bbox } => {
+                let t = b.cur_ts()
+                let box: [Seg; 5] = [
+                    Seg.Move(bbox.x_min, bbox.y_min), Seg.Line(bbox.x_min, bbox.y_max), Seg.Line(bbox.x_max, bbox.y_max),
+                    Seg.Line(bbox.x_max, bbox.y_min), Seg.Close,
+                ]
+                let v: Vec<Seg> = []
+                for s in box { v.push(s.transform(t)) }
+                b.marks.push(b.clips.len())
+                b.clips.push(b.push_path(move v))
+            }
+            .PopClip => {
+                let .Some(n) = b.marks.try_pop() else { return false }
+                b.clips.truncate(n)
+            }
+            .PushTransform { ts } => { b.ts.push(b.cur_ts().concat(Transform.row(ts.a, ts.b, ts.c, ts.d, ts.e, ts.f))) }
+            .PopTransform => {
+                if b.ts.len() < 2 { return false }
+                let _ = b.ts.try_pop()
+            }
+            .PushLayer { mode } => {
+                b.layers.push(mode)
+                b.lists.push([])
+                b.stack.push(b.lists.len() - 1)
+            }
+            .PopLayer => {
+                let .Some(mode) = b.layers.try_pop() else { return false }
+                let .Some(l) = b.stack.try_pop() else { return false }
+                let up = b.stack[b.stack.len() - 1]
+                let n = b.lists[l].len()
+                if mode == .SourceOver && n > 0 {
+                    if b.lists[l][n - 1] is .Layer { mode: m, list: src } {
+                        b.lists[l].truncate(n - 1)
+                        b.lists[up].push(.Composite { source: src, mode: m, backdrop: l })
+                        continue
+                    }
+                }
+                b.lists[up].push(.Layer { mode: mode, list: l })
+            }
+            .Solid { color, opacity } => {
+                b.fill(Fill { paint: .Solid(.Rgb(color.r, color.g, color.b)), opacity: opacity })
+            }
+            .Linear { x0, y0, x1, y1, x2, y2, gradient } => {
+                let v = color_stops(paint.stops, gradient)
+                let n = v.len()
+                if n == 0 { continue }
+                let ax = x1 - x0
+                let ay = y1 - y0
+                let bx = x2 - x0
+                let by = y2 - y0
+                if (ax == 0.0 && ay == 0.0) || (bx == 0.0 && by == 0.0) || ax * by - ay * bx == 0.0 {
+                    b.fill(Fill { paint: .Solid(v[0].color), opacity: v[0].opacity })
+                    continue
+                }
+                let len = std.f32.sqrt(by * by + bx * bx)
+                let m = (ax * by + ay * (0.0 - bx)) / len
+                let p0x = x0
+                let p0y = y0
+                let p3x = x0 + by / len * m
+                let p3y = y0 + (0.0 - bx) / len * m
+                let first = v[0].offset
+                let last = v[n - 1].offset
+                let range = last - first
+                if range == 0.0 {
+                    if gradient.extend != .Pad { continue }
+                    let e = v[n - 1]
+                    e.offset += 1.0
+                    v.push(e)
+                    range = 1.0
+                }
+                if range != 1.0 || first != 0.0 {
+                    let dx = p3x - p0x
+                    let dy = p3y - p0y
+                    p3x = p0x + dx * last
+                    p3y = p0y + dy * last
+                    p0x += dx * first
+                    p0y += dy * first
+                    shift_stops(mut v, first, 1.0 / range)
+                }
+                if !stops_valid(v) { return false }
+                let g = d.gradient(Gradient {
+                    kind: .Linear(p0x, p0y, p3x, p3y), ts: b.cur_ts(), spread: spread_of(gradient.extend), stops: move v,
+                })
+                b.fill(Fill { paint: .Gradient(g) })
+            }
+            .Radial { x0, y0, r0, x1, y1, r1, gradient } => {
+                let v = color_stops(paint.stops, gradient)
+                let n = v.len()
+                if n == 0 { continue }
+                let first = v[0].offset
+                let last = v[n - 1].offset
+                let range = last - first
+                if range == 0.0 {
+                    if gradient.extend != .Pad { continue }
+                    let e = v[n - 1]
+                    e.offset += 1.0
+                    v.push(e)
+                    range = 1.0
+                }
+                let ax = x0
+                let ay = y0
+                let ar = r0
+                let bx = x1
+                let by = y1
+                let br = r1
+                if range != 1.0 || first != 0.0 {
+                    let dx = x1 - x0
+                    let dy = y1 - y0
+                    let dr = r1 - r0
+                    bx = x0 + dx * last
+                    by = y0 + dy * last
+                    ax += dx * first
+                    ay += dy * first
+                    br = r0 + dr * last
+                    ar += dr * first
+                    shift_stops(mut v, first, 1.0 / range)
+                }
+                if !stops_valid(v) { return false }
+                let g = d.gradient(Gradient {
+                    kind: .Radial(ax, ay, ar, bx, by, br), ts: b.cur_ts(), spread: spread_of(gradient.extend), stops: move v,
+                })
+                b.fill(Fill { paint: .Gradient(g) })
+            }
+            .Sweep { center_x, center_y, start_angle, end_angle, gradient } => {
+                let v = color_stops(paint.stops, gradient)
+                let n = v.len()
+                if n == 0 { continue }
+                let start = start_angle * 180.0 + 180.0
+                let sector = (end_angle * 180.0 + 180.0) - start
+                let first = v[0].offset
+                let last = v[n - 1].offset
+                let range = last - first
+                let a0 = start + sector * first
+                let a1 = start + sector * last
+                if range == 0.0 {
+                    if gradient.extend != .Pad { continue }
+                    let e = v[n - 1]
+                    e.offset += 1.0
+                    v.push(e)
+                    range = 1.0
+                }
+                shift_stops(mut v, first, 1.0 / range)
+                a0 = 360.0 - a0
+                a1 = 360.0 - a1
+                if a0 >= a1 {
+                    let t = a0
+                    a0 = a1
+                    a1 = t
+                    let w: Vec<Stop> = []
+                    for i in 0..v.len() {
+                        let s = v[v.len() - 1 - i]
+                        s.offset = 1.0 - s.offset
+                        w.push(s)
+                    }
+                    v = move w
+                }
+                if a0 == a1 && gradient.extend != .Pad { continue }
+                if !stops_valid(v) { return false }
+                let g = d.gradient(Gradient {
+                    kind: .Sweep(center_x, -center_y, a0, a1), ts: b.cur_ts().concat(Transform.scale(1.0, -1.0)),
+                    spread: spread_of(gradient.extend), stops: move v,
+                })
+                b.fill(Fill { paint: .Gradient(g) })
+            }
+        }
+    }
+    true
+}
+
+fn Doc.run_colr(mut d: Doc, b: ColrBuilder, list: u64) {
+    for x in b.lists[list] {
+        match x {
+            .Layer { mode, list: l } => {
+                d.push_blend(blend_of(mode) ?? .Normal)
+                d.push_isolated()
+                d.run_colr(b, l)
+                d.pop()
+                d.pop()
+            }
+            .Composite { source, mode, backdrop } => { d.composite_colr(b, source, mode, backdrop) }
+            .Filled { fill, first, count } => {
+                for i in first..first + count - 1 { d.push_clip(b.paths[b.used_clips[i]], false) }
+                d.draw_path(b.paths[b.used_clips[first + count - 1]], .Some(fill), .None)
+                for _ in 1..count { d.pop() }
+            }
+        }
+    }
+}
+
+fn Doc.composite_colr(mut d: Doc, b: ColrBuilder, source: u64, mode: sfnt.CompositeMode, backdrop: u64) {
+    match mode {
+        .Clear => {}
+        .Source => {
+            d.push_isolated()
+            d.run_colr(b, source)
+            d.pop()
+        }
+        .Destination => {
+            d.push_isolated()
+            d.run_colr(b, backdrop)
+            d.pop()
+        }
+        .DestinationOver => {
+            d.push_isolated()
+            d.run_colr(b, source)
+            d.run_colr(b, backdrop)
+            d.pop()
+        }
+        .SourceIn => { d.masked_colr(b, source, backdrop) }
+        .DestinationIn => { d.masked_colr(b, backdrop, source) }
+        _ => {
+            d.push_isolated()
+            d.run_colr(b, backdrop)
+            if blend_of(mode) is .Some(m) {
+                if m == .Normal {
+                    d.run_colr(b, source)
+                } else {
+                    d.push_blend(m)
+                    d.push_isolated()
+                    d.run_colr(b, source)
+                    d.pop()
+                    d.pop()
+                }
+            } else {
+                d.run_colr(b, source)
+            }
+            d.pop()
+        }
+    }
+}
+
+fn Doc.masked_colr(mut d: Doc, b: ColrBuilder, visible: u64, mask: u64) {
+    d.begin_stream()
+    d.run_colr(b, mask)
+    let s = d.end_stream()
+    let m = d.mask(s, false)
+    d.push_mask(m)
+    d.run_colr(b, visible)
+    d.pop()
+}

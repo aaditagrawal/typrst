@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
+from oracle import alone, assert_same_pdf
+
 BIN = Path(os.environ.get("TYPRST_BIN", "./typrst")).resolve()
 TYPST = shutil.which(os.environ.get("TYPRST_TYPST", "typst"))
 PDFTOTEXT = shutil.which("pdftotext")
@@ -29,7 +31,7 @@ class MarkupFixture(unittest.TestCase):
         if svg:
             args.extend(["--svg", "preview.svg"])
         result = subprocess.run([*args, "main.typ", "-"], capture_output=True, timeout=10,
-                                cwd=self.root, env=self.env)
+                                cwd=self.root, env=alone(self.env) if engine == "auto" else self.env)
         self.assertEqual(result.returncode, status, result.stderr)
         self.assertNotIn(b"blood trap:", result.stderr)
         if status:
@@ -80,15 +82,15 @@ class HighlightTests(MarkupFixture):
                     differences(ref, got, pixels=True)
                     self.assertEqual(colors(ref), colors(got))
 
-    def test_complex_languages_delegate(self):
+    def test_complex_languages_need_the_complete_engine(self):
         for example in ('```rust\n/* two\nlines */\n```', '```html\n<script>foo()</script>\n```',
                         '```typc\nlet body = [*Hi*]\n```', '```c++\nint main() {}\n```', '```python\npass\n```'):
             with self.subTest(example=example):
                 self.src.write_text(example, encoding="utf-8")
                 self.assertIn(b"unsupported by native engine", self.compile("native", 1).stderr)
+                got = self.compile("auto", 0).stdout
                 if TYPST:
-                    self.assertEqual(self.compile("reference", 0).stdout,
-                                     self.compile("auto", 0).stdout)
+                    assert_same_pdf(self, got, self.compile("reference", 0).stdout)
 
 
 class QuoteTests(MarkupFixture):

@@ -1,0 +1,327 @@
+namespace sfnt
+
+// 16.16 arithmetic and the fixed point side of variation tables, as the outline scaler needs
+// them. Ports font-types 0.11 src/fixed.rs and read-fonts 0.39 src/tables/{variations,avar,fvar}.rs.
+// Values are the raw bits of `Fixed`; coordinates are 2.14.
+
+const FX_ONE: i32 = 0x10000
+
+@inline
+@overflow(wrap)
+fn fx_add(a: i32, b: i32) -> i32 { a + b }
+
+@inline
+@overflow(wrap)
+fn fx_sub(a: i32, b: i32) -> i32 { a - b }
+
+@inline
+fn fx_mul(a: i32, b: i32) -> i32 {
+    let ab = a.to_i64() * b.to_i64()
+    ((ab + 0x8000 - (if ab < 0 { 1i64 } else { 0i64 })) >> 16).to_i32()
+}
+
+@inline
+fn abs64(a: i32) -> i64 {
+    let v = a.to_i64()
+    if v < 0 { -v } else { v }
+}
+
+fn fx_div(a: i32, b: i32) -> i32 {
+    let ub = abs64(b)
+    if ub == 0 { return if a < 0 { -0x7fffffffi32 } else { 0x7fffffffi32 } }
+    let q = ((abs64(a) << 16) + (ub >> 1)) / ub
+    if (a < 0) != (b < 0) { (0i64 - q).to_i32() } else { q.to_i32() }
+}
+
+/// `s * a / b`
+fn fx_mul_div(s: i32, a: i32, b: i32) -> i32 {
+    let sign = ((s < 0) != (a < 0)) != (b < 0)
+    let ub = abs64(b)
+    let q: i64 = if ub > 0 { (abs64(s).to_u64() * abs64(a).to_u64() + (ub >> 1).to_u64()) / ub.to_u64() } else { 0x7fffffffu64 }.to_i64()
+    if sign { (0i64 - q).to_i32() } else { q.to_i32() }
+}
+
+@inline
+@overflow(wrap)
+fn fx_from_int(v: i32) -> i32 { v << 16 }
+
+/// Rounds to the nearest integer.
+@inline
+@overflow(wrap)
+fn fx_round(v: i32) -> i32 { (v + 0x8000) >> 16 }
+
+@inline
+fn fx_to_f32(v: i32) -> f32 { v.to_f32() / 65536.0f32 }
+
+fn fx_from_f64(v: f64) -> i32 { (v * 65536.0 + (if v < 0.0 { -0.5 } else { 0.5 })).to_i32() }
+
+fn fx_abs(v: i32) -> i32 { if v < 0 { 0 - v } else { v } }
+
+fn sat_sub(a: i32, b: i32) -> i32 {
+    let d = a.to_i64() - b.to_i64()
+    if d > 0x7fffffff { 0x7fffffffi32 } else if d < -0x80000000 { -0x80000000i32 } else { d.to_i32() }
+}
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+/// Offsets of an ItemVariationStore inside the bytes it is read from.
+@derive(Copy, Eq)
+struct FixedStore {
+    base: u64 = 0
+    count: u64 = 0
+    list: u64 = 0
+    axes: u64 = 0
+    regions: u64 = 0
+}
+
+fn FixedStore.parse(d: [u8], base: u64) -> FixedStore fails { Bad } {
+    let list = base + off32_at(d, base + 2)?
+    let count = off16_at(d, base + 6)?
+    need(d, base + 8, count * 4)?
+    let axes: u64 = 0
+    let regions: u64 = 0
+    if off32_at(d, base + 2)? != 0 {
+        axes = off16_at(d, list)?
+        regions = off16_at(d, list + 2)?
+    }
+    FixedStore { base: base, count: count, list: list + 4, axes: axes, regions: regions }
+}
+
+/// Where ItemVariationData `outer` starts; 0 when there is none.
+fn FixedStore.item_data(s: FixedStore, d: [u8], outer: u64) -> u64 fails { Bad } {
+    if outer >= s.count { return 0 }
+    let off = off32_at(d, s.base + 8 + outer * 4)?
+    if off == 0 { return 0 }
+    s.base + off
+}
+
+fn FixedStore.scalar(s: FixedStore, d: [u8], index: u64, coords: [i16]) -> i32 fails { Bad } {
+    if index >= s.regions { fail Bad {} }
+    let at = s.list + index * s.axes * 6
+    need(d, at, s.axes * 6)?
+    let v = FX_ONE
+    for i in 0..s.axes {
+        let p = at + i * 6
+        let start = std.bytes.load_u16_be(d, p).to_i16().to_i32()
+        let peak = std.bytes.load_u16_be(d, p + 2).to_i16().to_i32()
+        let end = std.bytes.load_u16_be(d, p + 4).to_i16().to_i32()
+        if peak == 0 || start > peak || peak > end || (start < 0 && end > 0) { continue }
+        let c: i32 = if i < coords.len() { coords[i].to_i32() } else { 0 }
+        if c < start || c > end { return 0 }
+        if c == peak { continue }
+        if c < peak {
+            v = fx_mul_div(v, (c - start) * 4, (peak - start) * 4)
+        } else {
+            v = fx_mul_div(v, (end - c) * 4, (end - peak) * 4)
+        }
+    }
+    v
+}
+
+/// The same in floating point, for `avar` version 2.
+fn FixedStore.scalar_float(s: FixedStore, d: [u8], index: u64, coords: [i16]) -> f32 fails { Bad } {
+    if index >= s.regions { fail Bad {} }
+    let at = s.list + index * s.axes * 6
+    need(d, at, s.axes * 6)?
+    let v: f32 = 1.0f32
+    for i in 0..s.axes {
+        let start = f2dot14_at(d, at + i * 6)?
+        let peak = f2dot14_at(d, at + i * 6 + 2)?
+        let end = f2dot14_at(d, at + i * 6 + 4)?
+        if peak == 0.0f32 || start > peak || peak > end || (start < 0.0f32 && end > 0.0f32) { continue }
+        let c: f32 = if i < coords.len() { coords[i].to_f32() / 16384.0f32 } else { 0.0f32 }
+        if c < start || c > end { return 0.0f32 }
+        if c == peak { continue }
+        if c < peak {
+            v = (v * (c - start)) / (peak - start)
+        } else {
+            v = (v * (end - c)) / (end - peak)
+        }
+    }
+    v
+}
+
+/// One row of deltas: calls for region `i` go through `next`.
+@derive(Copy)
+struct DeltaRow {
+    indices: u64
+    count: u64
+    words: u64
+    long: bool
+    p: u64
+}
+
+fn FixedStore.row(s: FixedStore, d: [u8], at: u64, inner: u64) -> DeltaRow fails { Bad } {
+    let raw = off16_at(d, at + 2)?
+    let count = off16_at(d, at + 4)?
+    need(d, at + 6, count * 2)?
+    let long = (raw & 0x8000) != 0
+    let words = raw & 0x7fff
+    let size = words * 2 + (if count > words { count - words } else { 0 })
+    if long { size *= 2 }
+    DeltaRow { indices: at + 6, count: count, words: words, long: long, p: at + 6 + count * 2 + inner * size }
+}
+
+fn DeltaRow.next(mut r: DeltaRow, d: [u8], i: u64) -> i32 fails { Bad } {
+    if i < r.words {
+        if r.long { rd_u32(d, mut r.p)?.to_i32() } else { rd_i16(d, mut r.p)?.to_i32() }
+    } else {
+        if r.long { rd_i16(d, mut r.p)?.to_i32() } else { rd_u8(d, mut r.p)?.to_i8().to_i32() }
+    }
+}
+
+/// The scalars of all regions at `coords`.
+fn FixedStore.scalars(s: FixedStore, d: [u8], coords: [i16]) -> Vec<i32> {
+    let v: Vec<i32> = Vec.with_capacity<i32>(s.regions)
+    for i in 0..s.regions { v.push(s.scalar(d, i, coords) catch { _ => break }) }
+    v
+}
+
+/// The delta of an item in units of its target; rows cut short by the end of the data count as 0.
+fn FixedStore.delta(s: FixedStore, d: [u8], outer: u64, inner: u64, scalars: [i32]) -> i32 fails { Bad } {
+    if outer == 0xffff && inner == 0xffff { return 0 }
+    let at = s.item_data(d, outer)?
+    if at == 0 { return 0 }
+    let row = s.row(d, at, inner)?
+    let sum: i64 = 0
+    for i in 0..row.count {
+        let v = row.next(d, i) catch { _ => break }
+        let ri = std.bytes.load_u16_be(d, row.indices + i * 2).to_u64()
+        if ri >= scalars.len() { fail Bad {} }
+        sum += v.to_i64() * scalars[ri].to_i64()
+    }
+    ((sum + 0x8000) >> 16).to_i32()
+}
+
+fn FixedStore.delta_float(s: FixedStore, d: [u8], outer: u64, inner: u64, coords: [i16]) -> f64 fails { Bad } {
+    let at = s.item_data(d, outer)?
+    if coords.len() == 0 || at == 0 { return 0.0 }
+    let row = s.row(d, at, inner)?
+    let sum: f64 = 0.0
+    for i in 0..row.count {
+        let v = row.next(d, i) catch { _ => break }
+        let scalar = s.scalar_float(d, off16_at(d, row.indices + i * 2)?, coords)?
+        sum = sum + v.to_f64() * scalar.to_f64()
+    }
+    sum
+}
+
+/// DeltaSetIndexMap lookup, including the identity mapping of empty maps. A cut-off map has no entries.
+fn fixed_index_map(d: [u8], at: u64, index: u64) -> (u64, u64) fails { Bad } {
+    let format = u8_at(d, at)?
+    if format > 1 { fail Bad {} }
+    let entry = u8_at(d, at + 1)?.to_u64()
+    let count: u64 = if format == 0 { off16_at(d, at + 2)? } else { off32_at(d, at + 2)? }
+    if count == 0 { return (index >> 16, index & 0xffff) }
+    let size = ((entry >> 4) & 3) + 1
+    let bits = (entry & 15) + 1
+    let i = if index >= count { count - 1 } else { index }
+    let first = at + (if format == 0 { 4u64 } else { 6u64 })
+    need(d, first, count * size)?
+    let p = first + i * size
+    let n: u64 = 0
+    for k in 0..size { n = (n << 8) | d[p + k].to_u64() }
+    ((n >> bits) & 0xffff, n & ((1u64 << bits) - 1))
+}
+
+/// Normalized coordinates for user settings, computed like FreeType and HarfBuzz do; one per axis.
+fn user_to_normalized(fvar: [u8], avar: [u8], settings: [Variation]) -> Vec<i16> {
+    let v: Vec<i32> = fixed_axes(fvar, settings) catch { _ => return Vec.new<i16>() }
+    let version: u32 = u32_at(avar, 0) catch { _ => 0u32 }
+    let p: u64 = 8
+    if version != 0 {
+        for i in 0..v.len() {
+            let n: u64 = off16_at(avar, p) catch { _ => break }
+            if p + 2 + n * 4 > avar.len() { break }
+            v[i] = apply_segments(avar[p + 2..p + 2 + n * 4], n, v[i])
+            p += 2 + n * 4
+        }
+    }
+    let out: Vec<i16> = Vec.with_capacity<i16>(v.len())
+    for i in 0..v.len() { out.push(fx_to_coord(v[i])) }
+    if version != 0 && version != 0x00010000u32 {
+        avar2(avar, p, mut v, out.view_of()) catch { _ => {} }
+        for i in 0..v.len() { out[i] = fx_to_coord(v[i]) }
+    }
+    out
+}
+
+@overflow(wrap)
+fn fx_to_coord(v: i32) -> i16 { ((v + 2) >> 2).to_i16() }
+
+fn fixed_axes(d: [u8], settings: [Variation]) -> Vec<i32> fails { Bad } {
+    let at = off16_at(d, 4)?
+    let count = off16_at(d, 8)?
+    need(d, at, count * 20)?
+    let v: Vec<i32> = Vec.with_capacity<i32>(count)
+    for i in 0..count {
+        let p = at + i * 20
+        let c: i32 = 0
+        for k in 0..settings.len() {
+            if settings[k].tag != u32_at(d, p)? { continue }
+            c = normalize_fixed(fx_from_f64(settings[k].value.to_f64()), i32_at(d, p + 4)?, i32_at(d, p + 8)?, i32_at(d, p + 12)?)
+        }
+        v.push(c)
+    }
+    v
+}
+
+fn normalize_fixed(value: i32, lo: i32, def: i32, top: i32) -> i32 {
+    let hi = if top < lo { lo } else { top }
+    let v = clamp_i32(value, lo, hi)
+    let r: i32 = 0
+    if v < def {
+        r = 0 - fx_div(sat_sub(def, v), sat_sub(def, lo))
+    } else if v > def {
+        r = fx_div(sat_sub(v, def), sat_sub(hi, def))
+    }
+    clamp_i32(r, -FX_ONE, FX_ONE)
+}
+
+/// Piecewise linear `avar` mapping with HarfBuzz's handling of repeated entries.
+fn apply_segments(d: [u8], len: u64, coord: i32) -> i32 {
+    if len == 0 { return coord }
+    if len == 1 { return fx_add(fx_sub(coord, seg_at(d, 0)), seg_at(d, 1)) }
+    let start: u64 = 0
+    let end = len
+    if seg_at(d, 0) == -FX_ONE && seg_at(d, 1) == -FX_ONE && seg_at(d, 2) == -FX_ONE { start = 1 }
+    if seg_at(d, 2 * end - 2) == FX_ONE && seg_at(d, 2 * end - 1) == FX_ONE && seg_at(d, 2 * end - 4) == FX_ONE { end -= 1 }
+    let i = start
+    while i < end && seg_at(d, 2 * i) != coord { i += 1 }
+    if i < end {
+        let j = i
+        while j + 1 < end && seg_at(d, 2 * j + 2) == coord { j += 1 }
+        if i == j { return seg_at(d, 2 * i + 1) }
+        if i + 2 == j { return seg_at(d, 2 * i + 3) }
+        let ti = seg_at(d, 2 * i + 1)
+        let tj = seg_at(d, 2 * j + 1)
+        if coord < 0 { return tj }
+        if coord > 0 { return ti }
+        return if fx_abs(ti) < fx_abs(tj) { ti } else { tj }
+    }
+    let k = start
+    while k < end && coord >= seg_at(d, 2 * k) { k += 1 }
+    if k == 0 { return fx_add(fx_sub(coord, seg_at(d, 0)), seg_at(d, 1)) }
+    if k == end { return fx_add(fx_sub(coord, seg_at(d, 2 * end - 2)), seg_at(d, 2 * end - 1)) }
+    let bf = seg_at(d, 2 * k - 2)
+    let bt = seg_at(d, 2 * k - 1)
+    fx_add(bt, fx_mul_div(fx_sub(seg_at(d, 2 * k + 1), bt), fx_sub(coord, bf), fx_sub(seg_at(d, 2 * k), bf)))
+}
+
+@inline
+fn seg_at(d: [u8], i: u64) -> i32 { std.bytes.load_u16_be(d, i * 2).to_i16().to_i32() * 4 }
+
+/// Adds the deltas of `avar` version 2; `p` is the end of the segment maps.
+fn avar2(d: [u8], p: u64, mut v: Vec<i32>, coords: [i16]) fails { Bad } {
+    let map = off32_at(d, p)?
+    let at = off32_at(d, p + 4)?
+    if at == 0 { return }
+    let store = FixedStore.parse(d, at)?
+    for i in 0..v.len() {
+        let ix: (u64, u64) = if map == 0 { (0u64, i) } else { fixed_index_map(d, map, i) catch { _ => continue } }
+        let delta: f64 = store.delta_float(d, ix.0, ix.1, coords) catch { _ => continue }
+        let bits = delta * 4.0
+        let add: i32 = (if bits >= 0.0 { bits + 0.5 } else { bits - 0.5 }).to_i32()
+        v[i] = clamp_i32(fx_add(v[i], add), -FX_ONE, FX_ONE)
+    }
+}

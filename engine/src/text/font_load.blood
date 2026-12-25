@@ -1,0 +1,286 @@
+namespace ty
+
+// Loaded fonts: Font, FontInstance, FontMetrics, MathConstants and automatic variations
+// (typst-library/src/text/font/{mod,metrics,variations}.rs).
+
+priv fn World.load_font_file(mut w: World, file: u64) -> bool needs { Io } {
+    if w.x.text.files[file].loaded { return true }
+    if w.x.text.files[file].failed { return false }
+    let data: Option<Vec<u8>> = if w.x.text.files[file].origin == .Embedded { w.asset_bytes(w.x.text.files[file].at, w.x.text.files[file].len) }
+        else { try { .Some(std.sys.Fs.read(w.x.text.files[file].path)?) } catch { std.sys.IoError { .. } => .None } }
+    if move data is .Some(d) {
+        w.x.text.files[file].data = move d
+        w.x.text.files[file].loaded = true
+        return true
+    }
+    w.x.text.files[file].failed = true
+    false
+}
+
+// FontVariations::resolve
+priv fn TextState.auto_variations(t: TextState, f: FaceRec, v: FontVariant, size: f64, mut out: Vec<AxisSetting>) {
+    let ital: Option<FontAxis> = .None
+    let slnt: Option<FontAxis> = .None
+    let wght: Option<FontAxis> = .None
+    let wdth: Option<FontAxis> = .None
+    let opsz: Option<FontAxis> = .None
+    for i in f.axes.to_u64()..(f.axes + f.axis_n).to_u64() {
+        let a = t.axes[i]
+        if a.tag == AXIS_ITAL { ital = .Some(a) } else if a.tag == AXIS_SLNT { slnt = .Some(a) } else if a.tag == AXIS_WGHT { wght = .Some(a) }
+        else if a.tag == AXIS_WDTH { wdth = .Some(a) } else if a.tag == AXIS_OPSZ { opsz = .Some(a) }
+    }
+    if v.style != .Normal {
+        let use_ital = ital.is_some() && (v.style == .Italic || slnt.is_none())
+        if use_ital {
+            if ital is .Some(a) { push_axis(a, if a.max < 1.0 { a.max } else { 1.0 }, mut out) }
+        } else if slnt is .Some(a) {
+            // Slant is clockwise, so italics want negative values; positive slant is still better than none.
+            if a.min < 0.0 { push_axis(a, a.min, mut out) } else if a.max > 0.0 { push_axis(a, a.max, mut out) }
+        }
+    }
+    if wdth is .Some(a) { push_axis(a, (v.stretch.to_f64() / 1000.0).to_f32() * 100.0, mut out) }
+    if wght is .Some(a) { push_axis(a, v.weight.to_f32(), mut out) }
+    if opsz is .Some(a) { push_axis(a, size.to_f32(), mut out) }
+}
+priv fn push_axis(a: FontAxis, value: f32, mut out: Vec<AxisSetting>) {
+    out.push(AxisSetting { tag: a.tag, value: if value < a.min { a.min } else if value > a.max { a.max } else { value } })
+}
+// FontVariations::normalized: sorted by tag, later values win.
+fn normalize_variations(items: [AxisSetting]) -> Vec<AxisSetting> {
+    let out: Vec<AxisSetting> = []
+    for it in items {
+        let i = out.len()
+        while i > 0 && out[i - 1].tag > it.tag { i -= 1 }
+        if i > 0 && out[i - 1].tag == it.tag { out[i - 1] = it; continue }
+        out.push(it)
+        let k = out.len() - 1
+        while k > i { out[k] = out[k - 1]; k -= 1 }
+        out[i] = it
+    }
+    out
+}
+
+// Font::instantiate. `variations` is the value of `text.variations` (or .None).
+pub fn World.instantiate(mut w: World, book: u32, v: FontVariant, size: f64, variations: Value) -> Option<u32> needs { Io } {
+    let f = w.x.text.faces[book.to_u64()]
+    let custom = if variations is .Dict(d) { w.dlen(d) > 0 } else { false }
+    let k = if f.axis_n == 0 && !custom { book.to_u64() | 1u64 << 63 } else {
+        // Mixed one by one: `book ^ variant` collides for neighbouring books.
+        let h = mix(mix(mix(1, book.to_u64()), v.key()), size.to_bits())
+        (if custom { mix(h, w.typed_hash(variations)) } else { h }) & 0x7FFFFFFFFFFFFFFF
+    }
+    if w.x.text.instances.lookup(k) is .Some(hit) { return if hit < 0 { .None } else { .Some(hit.to_u32()) } }
+    let all: Vec<AxisSetting> = []
+    w.x.text.auto_variations(f, v, size, mut all)
+    if variations is .Dict(d) {
+        for i in 0..w.dlen(d) {
+            let e = w.dent(d, i)
+            let x: f64 = if e.val is .Float(y) { y } else { 0.0 }
+            all.push(AxisSetting { tag: tag_of(w.name(e.key)), value: x.to_f32() })
+        }
+    }
+    let id = w.instantiate_with(book, normalize_variations(all))
+    w.x.text.instances.insert(k, if id is .Some(i) { i.to_i64() } else { -1 })
+    id
+}
+// The instance with exactly these variations (sorted, unique).
+priv fn World.instantiate_with(mut w: World, book: u32, vars: [AxisSetting]) -> Option<u32> needs { Io } {
+    let known: Vec<u32> = if w.x.text.by_face.lookup(book) is .Some(ids) { ids } else { [] }
+    for id in known {
+        let n = w.x.text.fonts[id.to_u64()].variations.len()
+        let same = n == vars.len()
+        for i in 0..n {
+            if !same { break }
+            let x = w.x.text.fonts[id.to_u64()].variations[i]
+            if x.tag != vars[i].tag || x.value.to_bits() != vars[i].value.to_bits() { same = false }
+        }
+        if same { return .Some(id) }
+    }
+    let f = w.x.text.faces[book.to_u64()]
+    if !w.load_font_file(f.file.to_u64()) { return .None }
+    let made = make_font(w.x.text.files[f.file.to_u64()].data, book, f, vars) catch { _ => return .None }
+    let id = w.x.text.fonts.len().to_u32()
+    w.x.text.fonts.push(move made)
+    known.push(id)
+    w.x.text.by_face.insert(book, move known)
+    .Some(id)
+}
+priv fn make_font(data: [u8], book: u32, f: FaceRec, vars: [AxisSetting]) -> Font fails { shaper.FontError, sfnt.Bad } {
+    let coords: Vec<i16> = []
+    if f.axis_n > 0 && !vars.is_empty() {
+        let face = sfnt.parse(data, f.index)?
+        for v in vars { let _ = face.set_variation(data, v.tag, v.value) }
+        for c in face.coords() { coords.push(c) }
+    }
+    let hb = shaper.Font.new(data, f.index, coords)?
+    let metrics = metrics_of(hb.face, data)
+    let math = math_constants_of(hb.face, data, metrics)
+    Font { book, file: f.file, index: f.index, hb: move hb, variations: vars.to_vec(), metrics, math }
+}
+// select_font and instantiate. `family` in lowercase.
+pub fn World.find_font(mut w: World, family: str, v: FontVariant, size: f64, variations: Value) -> Option<u32> needs { Io } {
+    let .Some(book) = w.select_font(family, v) else { return .None }
+    w.instantiate(book, v, size, variations)
+}
+
+pub fn World.font(w: World, id: u32) -> view Font { w.x.text.fonts[id.to_u64()] }
+pub fn World.font_data(w: World, id: u32) -> [u8] { w.x.text.files[w.x.text.fonts[id.to_u64()].file.to_u64()].data }
+pub fn World.font_metrics(w: World, id: u32) -> FontMetrics { w.x.text.fonts[id.to_u64()].metrics }
+pub fn World.font_math(w: World, id: u32) -> MathConstants { w.x.text.fonts[id.to_u64()].math }
+pub fn World.font_family(w: World, id: u32) -> view str { w.s(w.x.text.faces[w.x.text.fonts[id.to_u64()].book.to_u64()].family) }
+pub fn World.font_x_advance(w: World, id: u32, glyph: u16) -> Option<f64> {
+    let k = id.to_u64()
+    let .Some(a) = w.x.text.fonts[k].hb.face.glyph_hor_advance(w.font_data(id), glyph) else { return .None }
+    .Some(a.to_f64() / w.x.text.fonts[k].metrics.units_per_em)
+}
+pub fn World.font_y_advance(w: World, id: u32, glyph: u16) -> Option<f64> {
+    let k = id.to_u64()
+    let .Some(a) = w.x.text.fonts[k].hb.face.glyph_ver_advance(w.font_data(id), glyph) else { return .None }
+    .Some(a.to_f64() / w.x.text.fonts[k].metrics.units_per_em)
+}
+// The bounding box in font units.
+pub fn World.font_bbox(w: World, id: u32, glyph: u16) -> Option<sfnt.Rect> { w.x.text.fonts[id.to_u64()].hb.face.glyph_bounding_box(w.font_data(id), glyph) }
+pub fn World.font_postscript_name(w: World, id: u32) -> Option<str> {
+    let data = w.font_data(id)
+    let names = w.x.text.fonts[id.to_u64()].hb.face.names(data)
+    font_name(w.x.text.fonts[id.to_u64()].hb.face, data, names, 6)
+}
+
+// FontInstance::edges: the resolved top and bottom edge.
+pub fn World.font_edges(w: World, id: u32, top: Value, bottom: Value, size: f64, bounds: EdgeBounds) -> (f64, f64) {
+    let m = w.x.text.fonts[id.to_u64()].metrics
+    let t: f64 = 0.0
+    let b: f64 = 0.0
+    let glyph: Option<sfnt.Rect> = .None
+    if bounds is .Glyph(g) {
+        // Only measured if an edge asks for it.
+        let wants = (if top is .Str(s) { w.s(s) == "bounds" } else { false }) || (if bottom is .Str(s) { w.s(s) == "bounds" } else { false })
+        if wants { glyph = w.font_bbox(id, g) }
+    }
+    match top {
+        .Length(l) => t = l.at(size),
+        .Str(s) => match w.s(s) {
+            "ascender" => t = abs_mul(size, m.ascender),
+            "cap-height" => t = abs_mul(size, m.cap_height),
+            "x-height" => t = abs_mul(size, m.x_height),
+            "bounds" => match bounds {
+                .Zero => (),
+                .Extent { ascent, descent } => t = ascent,
+                .Glyph(_) => if glyph is .Some(r) { t = abs_mul(size, r.y_max.to_f64() / m.units_per_em) },
+            },
+            _ => (),
+        },
+        _ => (),
+    }
+    match bottom {
+        .Length(l) => b = -l.at(size),
+        .Str(s) => match w.s(s) {
+            "descender" => b = -(abs_mul(size, m.descender)),
+            "bounds" => match bounds {
+                .Zero => (),
+                .Extent { ascent, descent } => b = descent,
+                .Glyph(_) => if glyph is .Some(r) { b = -(abs_mul(size, r.y_min.to_f64() / m.units_per_em)) },
+            },
+            _ => (),
+        },
+        _ => (),
+    }
+    (t, b)
+}
+
+// FontMetrics::from_ttf
+priv fn metrics_of(face: sfnt.Face, data: [u8]) -> FontMetrics {
+    let upem = face.units_per_em().to_f64()
+    let ascender = (face.typographic_ascender(data) ?? face.ascender(data)).to_f64() / upem
+    let descender = (face.typographic_descender(data) ?? face.descender(data)).to_f64() / upem
+    let cap = face.capital_height(data) ?? 0
+    let xh = face.x_height(data) ?? 0
+    let cap_height = if cap > 0 { cap.to_f64() / upem } else { ascender }
+    let x_height = if xh > 0 { xh.to_f64() / upem } else { ascender }
+    let strike = face.strikeout_metrics(data)
+    let under = face.underline_metrics(data)
+    let strikethrough = LineMetrics { position: 0.25, thickness: 0.06 }
+    let underline = LineMetrics { position: -0.2, thickness: 0.06 }
+    if under is .Some(u) {
+        underline = LineMetrics { position: u.position.to_f64() / upem, thickness: u.thickness.to_f64() / upem }
+        strikethrough.thickness = underline.thickness
+    }
+    if strike is .Some(s) {
+        strikethrough = LineMetrics { position: s.position.to_f64() / upem, thickness: s.thickness.to_f64() / upem }
+        if under is .None { underline.thickness = strikethrough.thickness }
+    }
+    FontMetrics {
+        units_per_em: upem, ascender, cap_height, x_height, descender, strikethrough, underline,
+        overline: LineMetrics { position: cap_height + 0.1, thickness: underline.thickness },
+        subscript: if face.subscript_metrics(data) is .Some(s) { .Some(script_metrics_of(s, upem, -1.0)) } else { .None },
+        superscript: if face.superscript_metrics(data) is .Some(s) { .Some(script_metrics_of(s, upem, 1.0)) } else { .None },
+    }
+}
+priv fn script_metrics_of(m: sfnt.ScriptMetrics, upem: f64, sign: f64) -> ScriptMetrics {
+    ScriptMetrics {
+        width: m.x_size.to_f64() / upem, height: m.y_size.to_f64() / upem,
+        horizontal_offset: m.x_offset.to_f64() / upem, vertical_offset: sign * (m.y_offset.to_f64() / upem),
+    }
+}
+
+fn math_em(f: sfnt.Face, d: [u8], u: f64, k: sfnt.MathConstant) -> f64 { f.math_constant(d, k).to_f64() / u }
+// MathConstants::new
+priv fn math_constants_of(f: sfnt.Face, d: [u8], m: FontMetrics) -> MathConstants {
+    let u = m.units_per_em
+    let space_width: f64 = 5.0 / 18.0
+    if f.glyph_index(d, 32) is .Some(g) { if f.glyph_hor_advance(d, g) is .Some(a) { space_width = a.to_f64() / u } }
+    if !f.has_math_constants() { return math_fallback(m, space_width) }
+    // Cambria Math has these two swapped.
+    let names = f.names(d)
+    let cambria = (font_name(f, d, names, 6) ?? "") == "CambriaMath"
+    let display = f.math_constant_u16(d, if cambria { sfnt.MathConstant.DelimitedSubFormulaMinHeight } else { sfnt.MathConstant.DisplayOperatorMinHeight })
+    MathConstants {
+        space_width,
+        script_percent_scale_down: f.math_constant(d, .ScriptPercentScaleDown),
+        script_script_percent_scale_down: f.math_constant(d, .ScriptScriptPercentScaleDown),
+        display_operator_min_height: display.to_f64() / u,
+        axis_height: math_em(f, d, u, .AxisHeight), accent_base_height: math_em(f, d, u, .AccentBaseHeight), flattened_accent_base_height: math_em(f, d, u, .FlattenedAccentBaseHeight),
+        subscript_shift_down: math_em(f, d, u, .SubscriptShiftDown), subscript_top_max: math_em(f, d, u, .SubscriptTopMax), subscript_baseline_drop_min: math_em(f, d, u, .SubscriptBaselineDropMin),
+        superscript_shift_up: math_em(f, d, u, .SuperscriptShiftUp), superscript_shift_up_cramped: math_em(f, d, u, .SuperscriptShiftUpCramped),
+        superscript_bottom_min: math_em(f, d, u, .SuperscriptBottomMin), superscript_baseline_drop_max: math_em(f, d, u, .SuperscriptBaselineDropMax),
+        sub_superscript_gap_min: math_em(f, d, u, .SubSuperscriptGapMin), superscript_bottom_max_with_subscript: math_em(f, d, u, .SuperscriptBottomMaxWithSubscript),
+        space_after_script: math_em(f, d, u, .SpaceAfterScript),
+        upper_limit_gap_min: math_em(f, d, u, .UpperLimitGapMin), upper_limit_baseline_rise_min: math_em(f, d, u, .UpperLimitBaselineRiseMin),
+        lower_limit_gap_min: math_em(f, d, u, .LowerLimitGapMin), lower_limit_baseline_drop_min: math_em(f, d, u, .LowerLimitBaselineDropMin),
+        stack_top_shift_up: math_em(f, d, u, .StackTopShiftUp), stack_top_display_style_shift_up: math_em(f, d, u, .StackTopDisplayStyleShiftUp),
+        stack_bottom_shift_down: math_em(f, d, u, .StackBottomShiftDown), stack_bottom_display_style_shift_down: math_em(f, d, u, .StackBottomDisplayStyleShiftDown),
+        stack_gap_min: math_em(f, d, u, .StackGapMin), stack_display_style_gap_min: math_em(f, d, u, .StackDisplayStyleGapMin),
+        fraction_numerator_shift_up: math_em(f, d, u, .FractionNumeratorShiftUp), fraction_numerator_display_style_shift_up: math_em(f, d, u, .FractionNumeratorDisplayStyleShiftUp),
+        fraction_denominator_shift_down: math_em(f, d, u, .FractionDenominatorShiftDown),
+        fraction_denominator_display_style_shift_down: math_em(f, d, u, .FractionDenominatorDisplayStyleShiftDown),
+        fraction_numerator_gap_min: math_em(f, d, u, .FractionNumeratorGapMin), fraction_num_display_style_gap_min: math_em(f, d, u, .FractionNumDisplayStyleGapMin),
+        fraction_rule_thickness: math_em(f, d, u, .FractionRuleThickness),
+        fraction_denominator_gap_min: math_em(f, d, u, .FractionDenominatorGapMin), fraction_denom_display_style_gap_min: math_em(f, d, u, .FractionDenomDisplayStyleGapMin),
+        skewed_fraction_vertical_gap: math_em(f, d, u, .SkewedFractionVerticalGap), skewed_fraction_horizontal_gap: math_em(f, d, u, .SkewedFractionHorizontalGap),
+        overbar_vertical_gap: math_em(f, d, u, .OverbarVerticalGap), overbar_rule_thickness: math_em(f, d, u, .OverbarRuleThickness), overbar_extra_ascender: math_em(f, d, u, .OverbarExtraAscender),
+        underbar_vertical_gap: math_em(f, d, u, .UnderbarVerticalGap), underbar_rule_thickness: math_em(f, d, u, .UnderbarRuleThickness), underbar_extra_descender: math_em(f, d, u, .UnderbarExtraDescender),
+        radical_vertical_gap: math_em(f, d, u, .RadicalVerticalGap), radical_display_style_vertical_gap: math_em(f, d, u, .RadicalDisplayStyleVerticalGap),
+        radical_rule_thickness: math_em(f, d, u, .RadicalRuleThickness), radical_extra_ascender: math_em(f, d, u, .RadicalExtraAscender),
+        radical_kern_before_degree: math_em(f, d, u, .RadicalKernBeforeDegree), radical_kern_after_degree: math_em(f, d, u, .RadicalKernAfterDegree),
+        radical_degree_bottom_raise_percent: f.math_constant(d, .RadicalDegreeBottomRaisePercent).to_f64() / 100.0,
+    }
+}
+// Fonts without a MATH table: mostly the values of MathML Core.
+priv fn math_fallback(m: FontMetrics, space_width: f64) -> MathConstants {
+    let t = m.underline.thickness
+    let x = m.x_height
+    MathConstants {
+        space_width, axis_height: x / 2.0, accent_base_height: x, flattened_accent_base_height: m.cap_height,
+        subscript_shift_down: if m.subscript is .Some(s) { s.vertical_offset } else { -0.2 },
+        subscript_top_max: 0.8 * x,
+        superscript_shift_up: if m.superscript is .Some(s) { s.vertical_offset } else { 0.5 },
+        superscript_bottom_min: 0.25 * x, sub_superscript_gap_min: 4.0 * t, superscript_bottom_max_with_subscript: 0.8 * x,
+        space_after_script: 1.0 / 24.0, stack_gap_min: 3.0 * t, stack_display_style_gap_min: 7.0 * t,
+        fraction_numerator_gap_min: t, fraction_num_display_style_gap_min: 3.0 * t, fraction_rule_thickness: t,
+        fraction_denominator_gap_min: t, fraction_denom_display_style_gap_min: 3.0 * t, skewed_fraction_horizontal_gap: 0.5,
+        overbar_vertical_gap: 3.0 * t, overbar_rule_thickness: t, overbar_extra_ascender: t,
+        underbar_vertical_gap: 3.0 * t, underbar_rule_thickness: t, underbar_extra_descender: t,
+        radical_vertical_gap: 1.25 * t, radical_display_style_vertical_gap: t + 0.25 * x, radical_rule_thickness: t, radical_extra_ascender: t,
+        radical_kern_before_degree: 5.0 / 18.0, radical_kern_after_degree: -10.0 / 18.0, radical_degree_bottom_raise_percent: 0.6,
+    }
+}

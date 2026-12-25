@@ -1,0 +1,190 @@
+namespace uni.lines
+
+// Line break opportunities (UAX #14). Ports icu_segmenter 2.2 src/line.rs (default options, UTF-8)
+// with the rule data Typst uses: the compiled tables plus LSTM models for general text and
+// typst-assets' icu_cj_segment for Chinese and Japanese (typst-layout/src/inline/linebreak.rs).
+
+// Rule table columns.
+priv const P_AL: u8 = 3
+priv const P_BK: u8 = 10
+priv const P_CM: u8 = 14
+priv const P_CR: u8 = 16
+priv const P_LF: u8 = 32
+priv const P_NL: u8 = 33
+priv const P_SA: u8 = 46
+priv const P_SP: u8 = 47
+priv const P_ZW: u8 = 53
+priv const P_ZWJ: u8 = 54
+priv const LAST_CP: u8 = 54
+priv const EOT: u8 = 67
+priv const COLUMNS: u64 = 68
+
+// BreakState values; below 120 is Index(i), 120..253 is Intermediate(i - 120).
+priv const BREAK: u8 = 253
+priv const NO_MATCH: u8 = 254
+priv const KEEP: u8 = 255
+
+// `LineBreak` values of icu_properties that Typst refers to.
+pub const COMBINING_MARK: u8 = 9
+pub const CARRIAGE_RETURN: u8 = 10
+pub const GLUE: u8 = 12
+pub const LINE_FEED: u8 = 17
+pub const MANDATORY_BREAK: u8 = 6
+pub const NEXT_LINE: u8 = 29
+pub const WORD_JOINER: u8 = 30
+pub const ZWJ: u8 = 42
+
+/// The Line_Break class of a character, numbered as in ICU4C and icu_properties.
+@inline
+pub fn class_of(c: u32) -> u8 {
+    uni.data.LINE_CLASS[uni.trie8(uni.data.LINE_1, uni.data.LINE_2, uni.data.LINE_3, c)]
+}
+
+/// Whether a line must break after this character (BK, CR, LF, NL).
+pub fn is_mandatory(c: u32) -> bool {
+    c == 10 || c == 13 || c == 11 || c == 12 || c == 0x85 || c == 0x2028 || c == 0x2029
+}
+
+@inline
+fn prop(c: u32, cj: bool) -> u8 {
+    if c < 128 { return uni.data.LINE_ASCII[c.to_u64()] }
+    if cj && (c == 0x201C || c == 0x201D) {
+        return uni.data.LINE_PROP_CJ[uni.trie8(uni.data.LINE_1, uni.data.LINE_2, uni.data.LINE_3, c)]
+    }
+    uni.data.LINE_PROP[uni.trie8(uni.data.LINE_1, uni.data.LINE_2, uni.data.LINE_3, c)]
+}
+
+@inline
+@overflow(wrap)
+fn rule(left: u8, right: u8) -> u8 {
+    let k: u64 = left.to_u64() * COLUMNS + right.to_u64()
+    if k < uni.data.LINE_RULES.len() { uni.data.LINE_RULES[k] } else { KEEP }
+}
+
+// LB9 does not apply after these.
+@inline
+fn no_attach(p: u8) -> bool {
+    p == P_BK || p == P_CR || p == P_LF || p == P_NL || p == P_SP || p == P_ZW
+}
+
+// Result of `lookahead`: where the scan stands and whether to break there.
+@derive(Copy) priv struct Step { at: u64, stop: bool }
+
+/// `LineSegmenterBorrowed::segment_str`: appends every break position in order, starting with 0 and
+/// ending with `b.len()`. `cj` selects Typst's Chinese/Japanese segmenter (which has no models for
+/// Thai, Lao, Khmer and Burmese) instead of the general one.
+@overflow(wrap)
+pub fn segment(b: [u8], cj: bool, mut out: Vec<u64>) {
+    let n: u64 = b.len()
+    out.push(0)
+    if n == 0 { return }
+    let i: u64 = 0
+    let ld: uni.Cp = uni.decode(b, 0)
+    let own: u8 = prop(ld.c, cj)
+    let has_lb9: bool = false
+    let lb9_left: u8 = 0
+    let after_mark_zwj: bool = false
+    loop {
+        // `i` is the left character, `ld` and `own` its value, end and property.
+        if own == P_AL && !has_lb9 && ld.c < 128 {
+            // No break between ASCII letters.
+            let k: u64 = i + 1
+            while k < n && b[k] < 128 && uni.ascii_letter(b[k].to_u32()) { k = k + 1 }
+            i = k - 1
+            ld.at = k
+        }
+        let left: u8 = if has_lb9 { lb9_left } else { own }
+        let after_zwj: bool = after_mark_zwj || (!has_lb9 && left == P_ZWJ)
+        let start: u64 = i
+        i = ld.at
+        if i >= n { break }
+        let rd: uni.Cp = uni.decode(b, i)
+        let right: u8 = prop(rd.c, cj)
+        let both_sa: bool = own == P_SA && right == P_SA
+        ld = rd
+        own = right
+        if (right == P_CM || right == P_ZWJ) && !no_attach(left) {
+            has_lb9 = true
+            lb9_left = left
+            after_mark_zwj = right == P_ZWJ
+            continue
+        }
+        has_lb9 = false
+        after_mark_zwj = false
+
+        if both_sa {
+            // line_handle_complex_language: the maximal run of SA characters from `start` on.
+            let z: u64 = rd.at
+            while z < n {
+                let d: uni.Cp = uni.decode(b, z)
+                if prop(d.c, cj) != P_SA { break }
+                z = d.at
+            }
+            uni.lstm.segment(b, start, z, !cj, mut out)
+            i = z
+            if i >= n { return }
+        } else {
+            let r: u8 = rule(left, right)
+            if r == KEEP { continue }
+            if r == BREAK || r == NO_MATCH {
+                if !after_zwj { out.push(i) }
+                continue
+            }
+            let s: Step = lookahead(b, cj, i, rd.at, r, right, after_zwj)
+            i = s.at
+            if i >= n { break }
+            if s.stop { out.push(i) }
+        }
+        ld = uni.decode(b, i)
+        own = prop(ld.c, cj)
+    }
+    out.push(n)
+}
+
+// The inner loop over multi-character rules. `at` is the right character with property `right`,
+// `next` the position after it.
+@overflow(wrap)
+fn lookahead(b: [u8], cj: bool, at: u64, next: u64, first: u8, right: u8, after: bool) -> Step {
+    let n: u64 = b.len()
+    let index: u8 = if first >= 120 { first - 120 } else { first }
+    let prev_at: u64 = at
+    let prev_after: bool = after
+    let pre: u8 = right
+    let no_match: bool = index > LAST_CP
+    let i: u64 = next
+    loop {
+        let after_zwj: bool = pre == P_ZWJ
+        let is_prop: bool = index <= LAST_CP
+        if i >= n {
+            if rule(index, EOT) == NO_MATCH { return Step { at: prev_at, stop: !prev_after } }
+            return Step { at: n, stop: true }
+        }
+        let d: uni.Cp = uni.decode(b, i)
+        let p: u8 = prop(d.c, cj)
+        if (p == P_CM || p == P_ZWJ) && !no_attach(pre) {
+            pre = p
+            i = d.at
+            continue
+        }
+        let r: u8 = rule(index, p)
+        if r == KEEP { return Step { at: i, stop: false } }
+        if r == NO_MATCH {
+            if after_zwj { return Step { at: prev_at, stop: no_match && !prev_after } }
+            return Step { at: prev_at, stop: !prev_after }
+        }
+        if r == BREAK { return Step { at: i, stop: !after_zwj } }
+        if r >= 120 {
+            index = r - 120
+            prev_at = i
+            prev_after = after_zwj
+        } else {
+            index = r
+            if is_prop {
+                prev_at = i
+                prev_after = after_zwj
+            }
+        }
+        pre = p
+        i = d.at
+    }
+}

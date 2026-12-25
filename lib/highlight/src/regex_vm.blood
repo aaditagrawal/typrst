@@ -1,0 +1,419 @@
+// The backtracking matcher. Semantics of fancy-regex 0.16 vm.rs and of the regex crate's
+// leftmost-first matching for the parts that fancy-regex delegates.
+namespace highlight
+
+const FAILED: u32 = 0xffff_ffff
+/// fancy-regex's default backtrack limit.
+const BACKTRACK_LIMIT: u64 = 1000000
+/// Backtracks after which visited states are remembered.
+const MEMO_AFTER: u64 = 400
+
+/// Resume at `pc`, position `ix`.
+const B_JUMP: u8 = 0
+/// Restore slot `pc` to `ix`.
+const B_UNDO: u8 = 1
+/// Remaining switch targets `pc..x` at `ix`.
+const B_LIST: u8 = 2
+/// Greedy class loop: give back one character of `x..ix`, then resume at `pc`.
+const B_BACK: u8 = 3
+/// Lazy class loop at instruction `pc`: take one more character at `ix`; `x` were taken.
+const B_MORE: u8 = 4
+
+@derive(Copy)
+struct Frame { k: u8, pc: u32, ix: u32, x: u32 }
+
+/// The choice points from which a program cannot match, as bits by position. They stay valid for
+/// all starting points in a text until the program matches.
+struct Memo { pc: u32, stale: bool, seen: Vec<u64> }
+
+/// Reusable matcher memory. After a match `slots` holds the group positions.
+struct Work {
+    stack: Vec<Frame>,
+    slots: Vec<u32>,
+    memos: Vec<Memo>,
+    /// Number of `memos` in use for the current text.
+    live: u64,
+    limit: bool,
+}
+
+fn Work.new() -> Work {
+    Work { stack: Vec.new<Frame>(), slots: Vec.new<u32>(), memos: Vec.new<Memo>(), live: 0, limit: false }
+}
+
+@inline
+fn class_has(c: Class, ranges: [u32], cp: u32) -> bool {
+    if cp < 64 { return ((c.lo >> cp.to_u64()) & 1) != 0 }
+    if cp < 128 { return ((c.hi >> (cp - 64).to_u64()) & 1) != 0 }
+    if c.all_wide { return true }
+    wide_has(c, ranges, cp)
+}
+
+@inline(never)
+fn wide_has(c: Class, ranges: [u32], cp: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = c.len.to_u64()
+    let base: u64 = c.start.to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ranges[base + mid * 2 + 1] < cp { lo = mid + 1 } else { hi = mid }
+    }
+    lo < c.len.to_u64() && ranges[base + lo * 2] <= cp
+}
+
+@inline
+fn char_before(s: [u8], i: u64) -> u64 {
+    let k = i - 1
+    while (s[k] & 0xc0) == 0x80 { k = k - 1 }
+    k
+}
+
+/// Whether the character at `i` is in the class; returns its end or 0.
+@inline
+fn step(c: Class, ranges: [u32], s: [u8], i: u64) -> u64 {
+    if i >= s.len() { return 0 }
+    let b = s[i]
+    if b < 0x80 {
+        let v = b.to_u64()
+        let hit = if v < 64 { (c.lo >> v) & 1 } else { (c.hi >> (v - 64)) & 1 }
+        return if hit != 0 { i + 1 } else { 0 }
+    }
+    if c.len == 0 { return 0 }
+    if c.all_wide || wide_has(c, ranges, decode_at(s, i)) { return i + utf8_len(b) }
+    0
+}
+
+fn Vm.is_word_boundary(vm: Vm, s: [u8], i: u64) -> bool {
+    let w = vm.classes[CLASS_WORD.to_u64()]
+    let before = i > 0 && step(w, vm.ranges, s, char_before(s, i)) != 0
+    let after = step(w, vm.ranges, s, i) != 0
+    before != after
+}
+
+@inline
+fn Work.save(mut w: Work, slot: u32, v: u32) {
+    if !w.stack.is_empty() { w.stack.push(Frame { k: B_UNDO, pc: slot, ix: w.slots[slot.to_u64()], x: 0 }) }
+    w.slots[slot.to_u64()] = v
+}
+
+/// Drops the choices above `height` but keeps the slot changes undoable.
+fn Work.cut(mut w: Work, height: u64) {
+    let to = height
+    for i in height..w.stack.len() {
+        let f = w.stack[i]
+        if f.k == B_UNDO && height > 0 {
+            w.stack[to] = f
+            to = to + 1
+        }
+    }
+    w.stack.truncate(to)
+}
+
+/// Matches `p` with its start exactly at `at`; `origin` is where the search began (for `\G`).
+/// Returns the end of the match or `FAILED`.
+fn Vm.run(vm: Vm, mut w: Work, p: Prog, s: [u8], at: u64, origin: u64) -> u32 {
+    let code: [Inst] = vm.code
+    let ranges: [u32] = vm.ranges
+    let len = s.len()
+    w.stack.clear()
+    w.limit = false
+    if w.slots.len() < p.slots.to_u64() { grow(mut w.slots, p.slots.to_u64(), FAILED) }
+    if p.groups > 0 { for i in 0..2 * (p.groups.to_u64() + 1) { w.slots[i] = FAILED } }
+    w.slots[0] = at.to_u32()
+    let pc: u64 = p.pc.to_u64()
+    let ix = at
+    let backtracks: u64 = 0
+    let memo = false
+    let table: u64 = 0
+    if p.always || w.live > 0 {
+        table = w.memo_of(p, len, p.always)
+        memo = table < w.live
+    }
+    let limit: u64 = if p.easy { 50 * BACKTRACK_LIMIT } else { BACKTRACK_LIMIT }
+    loop {
+        let ok = true
+        let i = code[pc]
+        pc = pc + 1
+        match i.op {
+            OP_BYTE => {
+                if ix < len && s[ix].to_u32() == i.a { ix = ix + 1 } else { ok = false }
+            },
+            OP_CLASS => {
+                let e = step(vm.classes[i.a.to_u64()], ranges, s, ix)
+                if e != 0 { ix = e } else { ok = false }
+            },
+            OP_JMP => { pc = i.a.to_u64() },
+            OP_SPLIT => {
+                if memo && i.e != INF && w.visit(table, i.e, len, ix) { ok = false } else {
+                    let b: u32 = if ix < len { s[ix].to_u32() } else { 256 }
+                    let x = vm.sets[i.c.to_u64()].has(b)
+                    let y = vm.sets[i.d.to_u64()].has(b)
+                    if x {
+                        pc = i.a.to_u64()
+                        if y { w.stack.push(Frame { k: B_JUMP, pc: i.b, ix: ix.to_u32(), x: 0 }) }
+                    } else if y { pc = i.b.to_u64() } else { ok = false }
+                }
+            },
+            OP_STAR => {
+                let c = vm.classes[i.a.to_u64()]
+                let start = ix
+                let n: u32 = 0
+                let most = if i.f == 2 { i.b } else { i.c }
+                let floor = ix
+                while n < most {
+                    let e = step(c, ranges, s, ix)
+                    if e == 0 { break }
+                    ix = e
+                    n = n + 1
+                    if n == i.b { floor = ix }
+                }
+                if n < i.b { ok = false } else if i.f == 1 {
+                    if ix > floor { w.stack.push(Frame { k: B_BACK, pc: (pc - 1).to_u32(), ix: ix.to_u32(), x: floor.to_u32() }) }
+                } else if i.f == 2 && n < i.c {
+                    w.stack.push(Frame { k: B_MORE, pc: (pc - 1).to_u32(), ix: ix.to_u32(), x: n })
+                }
+            },
+            OP_SWITCH => {
+                if memo && i.b != INF && w.visit(table, i.b, len, ix) { ok = false } else {
+                    let b: u64 = if ix < len { s[ix].to_u64() } else { 256 }
+                    let l = vm.switches[i.a.to_u64() + b].to_u64()
+                    let n = vm.targets[l].to_u64()
+                    if n == 0 { ok = false } else {
+                        pc = vm.targets[l + 1].to_u64()
+                        if n > 1 { w.stack.push(Frame { k: B_LIST, pc: (l + 2).to_u32(), ix: ix.to_u32(), x: (l + 1 + n).to_u32() }) }
+                    }
+                }
+            },
+            OP_ASSERT => {
+                ok = match i.a {
+                    AT_START => ix == 0,
+                    AT_END => ix == len,
+                    AT_LINE_START => ix == 0 || s[ix - 1] == '\n',
+                    AT_LINE_END => ix == len || s[ix] == '\n',
+                    AT_WORD => vm.is_word_boundary(s, ix),
+                    _ => !vm.is_word_boundary(s, ix),
+                }
+            },
+            OP_MATCH => {
+                w.slots[1] = ix.to_u32()
+                if memo { w.memos[table].stale = true }
+                if w.slots[0] > w.slots[1] { w.slots[0] = w.slots[1] }
+                return ix.to_u32()
+            },
+            OP_SAVE => w.save(i.a, ix.to_u32()),
+            OP_LIT => {
+                let n = i.b.to_u64()
+                let base = i.a.to_u64()
+                if ix + n > len { ok = false } else {
+                    for k in 0..n { if s[ix + k] != vm.lits[base + k] { ok = false; break } }
+                    if ok { ix = ix + n }
+                }
+            },
+            OP_AHEAD => { ok = (step(vm.classes[i.a.to_u64()], ranges, s, ix) != 0) != (i.f == 1) },
+            OP_BEHIND => {
+                let hit = ix > 0 && step(vm.classes[i.a.to_u64()], ranges, s, char_before(s, ix)) != 0
+                ok = hit != (i.f == 1)
+            },
+            OP_ATOMIC => { w.slots[i.a.to_u64()] = w.stack.len().to_u32() },
+            OP_ATOMIC_END => w.cut(w.slots[i.a.to_u64()].to_u64()),
+            OP_LOOK | OP_NOT => {
+                w.slots[i.a.to_u64()] = w.stack.len().to_u32()
+                w.slots[i.a.to_u64() + 1] = ix.to_u32()
+                if i.op == OP_NOT { w.stack.push(Frame { k: B_JUMP, pc: i.c, ix: ix.to_u32(), x: 0 }) }
+                for _ in 0..i.b {
+                    if ix == 0 { ok = false; break }
+                    ix = char_before(s, ix)
+                }
+            },
+            OP_LOOK_END => {
+                if memo { w.forget(table, i, len) }
+                w.cut(w.slots[i.a.to_u64()].to_u64())
+                ix = w.slots[i.a.to_u64() + 1].to_u64()
+            },
+            OP_NOT_END => {
+                if memo { w.forget(table, i, len) }
+                let height = w.slots[i.a.to_u64()].to_u64()
+                while w.stack.len() > height {
+                    let f = w.stack[w.stack.len() - 1]
+                    w.stack.truncate(w.stack.len() - 1)
+                    if f.k == B_UNDO { w.slots[f.pc.to_u64()] = f.ix }
+                }
+                ok = false
+            },
+            OP_COND => {
+                w.slots[i.a.to_u64()] = w.stack.len().to_u32()
+                w.stack.push(Frame { k: B_JUMP, pc: i.c, ix: ix.to_u32(), x: 0 })
+            },
+            OP_SET => w.save(i.a, i.b),
+            OP_COUNT => {
+                let n = w.slots[i.a.to_u64()]
+                if n == i.c { pc = i.d.to_u64() } else {
+                    w.save(i.a, n + 1)
+                    if n >= i.b {
+                        let body = pc.to_u32()
+                        if i.f == 0 { pc = i.d.to_u64() }
+                        w.stack.push(Frame { k: B_JUMP, pc: if i.f == 1 { i.d } else { body }, ix: ix.to_u32(), x: 0 })
+                    }
+                }
+            },
+            OP_EPS => {
+                let n = w.slots[i.a.to_u64()]
+                if n > 0 && w.slots[i.a.to_u64() + 1] == ix.to_u32() { pc = i.d.to_u64() } else {
+                    w.save(i.a, n + 1)
+                    if n >= i.b {
+                        w.save(i.a + 1, ix.to_u32())
+                        let body = pc.to_u32()
+                        if i.f == 0 { pc = i.d.to_u64() }
+                        w.stack.push(Frame { k: B_JUMP, pc: if i.f == 1 { i.d } else { body }, ix: ix.to_u32(), x: 0 })
+                    }
+                }
+            },
+            OP_BACKREF => {
+                let a = w.slots[2 * i.a.to_u64()]
+                let b = w.slots[2 * i.a.to_u64() + 1]
+                if a == FAILED || b == FAILED || b < a { ok = false } else {
+                    let n = (b - a).to_u64()
+                    if ix + n > len { ok = false } else if same_text(s, a.to_u64(), ix, n, i.f == 1) { ix = ix + n } else { ok = false }
+                }
+            },
+            OP_EXISTS => { ok = w.slots[2 * i.a.to_u64()] != FAILED },
+            OP_KEEP => w.save(0, ix.to_u32()),
+            OP_CONT => { ok = ix == origin },
+            _ => { ok = false },
+        }
+        if ok { continue }
+        // Resume the most recent choice.
+        loop {
+            let n = w.stack.len()
+            if n == 0 { return FAILED }
+            let f = w.stack[n - 1]
+            if f.k == B_UNDO {
+                w.slots[f.pc.to_u64()] = f.ix
+                w.stack.truncate(n - 1)
+                continue
+            }
+            backtracks = backtracks + 1
+            if f.k == B_JUMP {
+                w.stack.truncate(n - 1)
+                pc = f.pc.to_u64()
+                ix = f.ix.to_u64()
+                break
+            }
+            if f.k == B_LIST {
+                pc = vm.targets[f.pc.to_u64()].to_u64()
+                ix = f.ix.to_u64()
+                if f.pc + 1 < f.x { w.stack[n - 1].pc = f.pc + 1 } else { w.stack.truncate(n - 1) }
+                break
+            }
+            let st = code[f.pc.to_u64()]
+            let after = vm.sets[st.d.to_u64()]
+            if f.k == B_BACK {
+                // Skip positions where the rest cannot start.
+                let k = f.ix.to_u64()
+                let floor = f.x.to_u64()
+                loop {
+                    k = char_before(s, k)
+                    if k <= floor || after.has(s[k].to_u32()) { break }
+                }
+                if k > floor { w.stack[n - 1].ix = k.to_u32() } else { w.stack.truncate(n - 1) }
+                if !after.has(s[k].to_u32()) { continue }
+                pc = f.pc.to_u64() + 1
+                ix = k
+                break
+            }
+            let c = vm.classes[st.a.to_u64()]
+            let k = f.ix.to_u64()
+            let taken = f.x
+            let found = false
+            loop {
+                if taken == st.c { break }
+                let e = step(c, ranges, s, k)
+                if e == 0 { break }
+                k = e
+                taken = taken + 1
+                if after.has(if k < len { s[k].to_u32() } else { 256 }) { found = true; break }
+            }
+            if !found {
+                w.stack.truncate(n - 1)
+                continue
+            }
+            w.stack[n - 1].ix = k.to_u32()
+            w.stack[n - 1].x = taken
+            pc = f.pc.to_u64() + 1
+            ix = k
+            break
+        }
+        if backtracks > MEMO_AFTER {
+            if !memo && p.memo > 0 {
+                memo = true
+                table = w.memo_of(p, len, true)
+            }
+            if backtracks > limit {
+                w.limit = true
+                return FAILED
+            }
+        }
+    }
+}
+
+/// Marks a choice point as visited at `ix`; true if it already was.
+fn Work.visit(mut w: Work, table: u64, slot: u32, len: u64, ix: u64) -> bool {
+    let k = slot.to_u64() * ((len + 64) / 64) + ix / 64
+    let bit = 1u64 << (ix & 63)
+    let word = w.memos[table].seen[k]
+    if (word & bit) != 0 { return true }
+    w.memos[table].seen[k] = word | bit
+    false
+}
+
+/// Forgets the visits of the look-around body that ends with `i`: it matched, so they say nothing
+/// about the next attempt from another position.
+fn Work.forget(mut w: Work, table: u64, i: Inst, len: u64) {
+    let row = (len + 64) / 64
+    for k in i.b.to_u64() * row..i.c.to_u64() * row { w.memos[table].seen[k] = 0 }
+}
+
+/// The index of the memo for a program, or `w.live` if it has none and `add` is false.
+fn Work.memo_of(mut w: Work, p: Prog, len: u64, add: bool) -> u64 {
+    let at: u64 = 0
+    while at < w.live && w.memos[at].pc != p.pc { at = at + 1 }
+    if at < w.live && !w.memos[at].stale && !p.cont { return at }
+    if at == w.live {
+        if !add { return at }
+        if at == w.memos.len() { w.memos.push(Memo { pc: 0, stale: false, seen: Vec.new<u64>() }) }
+        w.memos[at].pc = p.pc
+        w.live = w.live + 1
+    }
+    let n = p.memo.to_u64() * ((len + 64) / 64)
+    w.memos[at].stale = false
+    w.memos[at].seen.clear()
+    w.memos[at].seen.reserve(n)
+    for _ in 0..n { w.memos[at].seen.push(0) }
+    at
+}
+
+fn same_text(s: [u8], a: u64, b: u64, n: u64, casei: bool) -> bool {
+    let same = true
+    for k in 0..n { if s[a + k] != s[b + k] { same = false; break } }
+    if same || !casei { return same }
+    let i: u64 = 0
+    while i < n {
+        if (s[b + i] & 0xc0) == 0x80 || utf8_len(s[a + i]) != utf8_len(s[b + i]) { return false }
+        if fold_key(decode_at(s, a + i)) != fold_key(decode_at(s, b + i)) { return false }
+        i = i + utf8_len(s[a + i])
+    }
+    true
+}
+
+/// Leftmost match starting at `from` or later.
+fn Vm.search(vm: Vm, mut w: Work, p: Prog, s: [u8], from: u64) -> bool {
+    w.live = 0
+    for at in from..s.len() + 1 {
+        if at < s.len() && (s[at] & 0xc0) == 0x80 { continue }
+        if !p.first.has(if at < s.len() { s[at].to_u32() } else { 256 }) { continue }
+        if vm.run(mut w, p, s, at, from) != FAILED { return true }
+        if w.limit { return false }
+    }
+    false
+}
+
+fn grow(mut v: Vec<u32>, n: u64, x: u32) { while v.len() < n { v.push(x) } }

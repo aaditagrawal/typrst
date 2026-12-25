@@ -1,0 +1,717 @@
+namespace ty
+
+// typst-layout/src/inline/shaping.rs, first part: shaping text with font fallback.
+//
+// Shaping a run is a pure function of (shape style, direction, text), so results are cached for the whole
+// compilation in InlineState.runs and shared by all lines and all layout iterations.
+
+priv const NOT_FOUND: u32 = 4294967295
+
+// ---- character classes
+priv fn inl_is_space(c: u32) -> bool { c == 32 || c == 0xA0 || c == 0x3000 }
+pub fn is_cj_script(c: u32, script: u8) -> bool {
+    script == uni.script.HAN || script == uni.script.HIRAGANA || script == uni.script.KATAKANA || c == 0x30FC
+}
+pub fn is_of_cj_script(c: u32) -> bool { c >= 0x2E80 && is_cj_script(c, uni.script.of(c)) }
+@derive(Copy, Eq) pub enum CjkPunctStyle { Gb, Cns, Jis }
+
+priv fn inl_left_aligned(c: u32, adv: f64, stretch: f64, style: CjkPunctStyle) -> bool {
+    if c < 0x2019 { return false }
+    // CJK quotation marks share codepoints with latin quotation marks, but only the CJK ones have full width.
+    if c == 0x201D || c == 0x2019 { return adv + stretch == 1.0 }
+    match c {
+        // ，。．、：；
+        0xFF0C | 0x3002 | 0xFF0E | 0x3001 | 0xFF1A | 0xFF1B => style != .Cns,
+        // ？！
+        0xFF1F | 0xFF01 => style == .Gb,
+        // 》）』」】〗〕〉］｝
+        0x300B | 0xFF09 | 0x300F | 0x300D | 0x3011 | 0x3017 | 0x3015 | 0x3009 | 0xFF3D | 0xFF5D => true,
+        _ => false,
+    }
+}
+priv fn inl_right_aligned(c: u32, adv: f64) -> bool {
+    if c < 0x2018 { return false }
+    if c == 0x201C || c == 0x2018 { return adv == 1.0 }
+    match c {
+        // 《（『「【〖〔〈［｛
+        0x300A | 0xFF08 | 0x300E | 0x300C | 0x3010 | 0x3016 | 0x3014 | 0x3008 | 0xFF3B | 0xFF5B => true,
+        _ => false,
+    }
+}
+priv fn inl_center_aligned(c: u32, style: CjkPunctStyle) -> bool {
+    if c == 0xB7 || c == 0x30FB { return true }
+    style == .Cns && (c == 0xFF0C || c == 0x3002 || c == 0xFF0E || c == 0x3001 || c == 0xFF1A || c == 0xFF1B)
+}
+priv fn inl_justifiable(c: u32, script: u8, adv: f64) -> bool {
+    if c < 0xA0 { return c == 32 }
+    inl_is_space(c) || is_cj_script(c, script) || inl_left_aligned(c, adv, 0.0, .Gb) || inl_right_aligned(c, adv) || inl_center_aligned(c, .Gb)
+}
+pub fn ShapedGlyph.is_cj(g: ShapedGlyph) -> bool { is_cj_script(g.c, g.script) }
+pub fn ShapedGlyph.is_left_punct(g: ShapedGlyph, style: CjkPunctStyle) -> bool { inl_left_aligned(g.c, g.adv, g.stretch, style) }
+pub fn ShapedGlyph.is_right_punct(g: ShapedGlyph) -> bool { inl_right_aligned(g.c, g.adv) }
+pub fn ShapedGlyph.is_cjk_punct(g: ShapedGlyph) -> bool {
+    g.c >= 0xB7 && (g.is_left_punct(.Gb) || g.is_right_punct() || inl_center_aligned(g.c, .Gb))
+}
+pub fn ShapedGlyph.is_letter_or_number(g: ShapedGlyph) -> bool {
+    let c = g.c
+    if c >= 48 && c <= 57 || c >= 35 && c <= 38 { return true }
+    let s = uni.script.of(c)
+    s == uni.script.LATIN || s == uni.script.GREEK || s == uni.script.CYRILLIC
+}
+fn ShapeStyle.punct(s: ShapeStyle) -> CjkPunctStyle { if s.cns { .Cns } else if s.jis { .Jis } else { .Gb } }
+
+// ---- glyph storage
+// All glyphs, including the trimmed ones.
+pub fn inl_all(w: World, p: Prep, t: ShapedText) -> [ShapedGlyph] {
+    let a = t.g0.to_u64()
+    if t.own { p.glyphs.view_of()[a..a + t.gn.to_u64()] } else { w.x.inline.runs.view_of()[a..a + t.gn.to_u64()] }
+}
+pub fn inl_kept(w: World, p: Prep, t: ShapedText) -> [ShapedGlyph] {
+    let a = (t.g0 + t.k0).to_u64()
+    let b = (t.g0 + t.k1).to_u64()
+    if t.own { p.glyphs.view_of()[a..b] } else { w.x.inline.runs.view_of()[a..b] }
+}
+// Glyphs::to_mut: make the glyphs private to this text. The aggregate metrics are recomputed later.
+// Glyphs below `p.shared` belong to the prepared items; a reshaped slice only borrows them.
+pub fn inl_own(w: World, mut p: Prep, mut t: ShapedText) {
+    t.ready = false
+    if t.own && t.g0 >= p.shared { return }
+    let lo = p.glyphs.len().to_u32()
+    for i in t.g0.to_u64()..(t.g0 + t.gn).to_u64() { p.glyphs.push(if t.own { p.glyphs[i] } else { w.x.inline.runs[i] }) }
+    t.own = true
+    t.g0 = lo
+}
+// The sums of advances, stretch- and shrinkabilities and the number of justifiable glyphs.
+pub fn inl_measure(w: World, p: Prep, mut t: ShapedText) {
+    if t.ready { return }
+    let m = inl_sums(inl_kept(w, p, t))
+    t.width = m.width; t.stretch = m.stretch; t.shrink = m.shrink; t.just = m.just.to_u32()
+    t.ready = true
+}
+priv fn inl_sums(gs: [ShapedGlyph]) -> Estimate {
+    let width: f64 = 0.0
+    let stretch: f64 = 0.0
+    let shrink: f64 = 0.0
+    let just: u64 = 0
+    for g in gs {
+        width += em_at_raw(g.adv, g.size * RAW)
+        stretch += em_at_raw(g.stretch, g.size * RAW)
+        shrink += em_at_raw(g.shl + g.shr, g.size * RAW)
+        if g.justifiable { just += 1 }
+    }
+    Estimate { width: width / RAW, stretch: stretch / RAW, shrink: shrink / RAW, just }
+}
+fn ShapedText.empty(t: ShapedText) -> ShapedText {
+    ShapedText { base: t.base, len: 0, rtl: t.rtl, st: t.st, own: true, g0: 0, gn: 0, k0: 0, k1: 0, gbase: t.base, ready: true }
+}
+
+// ---- grouping into runs
+
+// Group a range of text by BiDi level and script, shape the runs and generate items for them.
+pub fn inl_shape_range(mut w: World, mut p: Prep, lo: u32, hi: u32, st: Chain) needs { Io } {
+    let si = w.inline_style(st)
+    let auto_script = w.x.inline.shapes[w.x.inline.styles[si.to_u64()].shape.to_u64()].auto_script
+    let prev_level: u8 = 0
+    let prev_script: u8 = uni.script.UNKNOWN
+    let cursor = lo
+    let i = lo.to_u64()
+    let end = hi.to_u64()
+    let simple = p.bidi.pure_ltr
+    while i < end {
+        let script: u8 = uni.script.UNKNOWN
+        let at = i
+        // ASCII is Latin or common, neither of which ends a Latin run.
+        if simple && prev_level == 0 && (prev_script == uni.script.LATIN || !auto_script) {
+            let b: [u8] = p.text
+            while i < end && b[i] < 128 { i += 1 }
+            if i > at { continue }
+        }
+        {
+            let b: [u8] = p.text
+            let d = uni.decode(b, i)
+            i = d.at
+            if auto_script { script = uni.script.of(d.c) }
+        }
+        let level: u8 = if simple { 0 } else { p.bidi.levels[at] }
+        if level != prev_level || !(uni.script.is_generic(script) || uni.script.is_generic(prev_script) || script == prev_script) {
+            if cursor.to_u64() < at { inl_push_run(mut w, mut p, cursor, at.to_u32(), prev_level, si) }
+            cursor = at.to_u32()
+            prev_level = level
+            prev_script = script
+        } else if uni.script.is_generic(prev_script) { prev_script = script }
+    }
+    inl_push_run(mut w, mut p, cursor, hi, prev_level, si)
+}
+priv fn inl_push_run(mut w: World, mut p: Prep, lo: u32, hi: u32, level: u8, si: u32) needs { Io } {
+    let t = inl_shape(mut w, mut p, lo, hi, si, level & 1 == 1)
+    p.texts.push(t)
+    p.items.push(PrepItem { lo, hi, item: .Text((p.texts.len() - 1).to_u32()) })
+}
+
+// ---- the run cache
+
+@overflow(wrap)
+fn inl_hash(b: [u8], seed: u64) -> u64 {
+    let h: u64 = seed * 0x9E3779B97F4A7C15 ^ b.len()
+    let n = b.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        h = (h ^ std.bytes.load_u64_le(b, i)) * 0x9E3779B97F4A7C15
+        h = h ^ h >> 32
+        i += 8
+    }
+    while i < n { h = (h ^ b[i].to_u64()) * 1099511628211; i += 1 }
+    h = (h ^ h >> 29) * 0xBF58476D1CE4E5B9
+    h ^ h >> 32
+}
+fn InlineState.find_run(s: InlineState, hash: u64, style: u32, rtl: bool, text: [u8]) -> u32 {
+    if s.table.is_empty() { return NOT_FOUND }
+    let mask = s.table.len() - 1
+    let k = hash & mask
+    while s.table[k] != 0 {
+        let e = s.entries[s.table[k].to_u64() - 1]
+        if e.hash == hash && e.style == style && e.rtl == rtl && e.len.to_u64() == text.len() {
+            let a = e.at.to_u64()
+            if s.run_text.view_of()[a..a + text.len()] == text { return s.table[k] - 1 }
+        }
+        k = k + 1 & mask
+    }
+    NOT_FOUND
+}
+fn InlineState.add_run(mut s: InlineState, e: RunEntry) {
+    s.entries.push(e)
+    if s.entries.len() * 2 > s.table.len() {
+        let n = if s.table.len() == 0 { 1024u64 } else { s.table.len() * 2 }
+        let t = Vec.with_capacity<u32>(n)
+        for _ in 0..n { t.push(0) }
+        for i in 0..s.entries.len() {
+            let k = s.entries[i].hash & n - 1
+            while t[k] != 0 { k = k + 1 & n - 1 }
+            t[k] = i.to_u32() + 1
+        }
+        s.table = move t
+        return
+    }
+    let mask = s.table.len() - 1
+    let k = e.hash & mask
+    while s.table[k] != 0 { k = k + 1 & mask }
+    s.table[k] = s.entries.len().to_u32()
+}
+// Bound the memory of the cache. Only called while no inline layout is active.
+fn InlineState.trim_cache(mut s: InlineState) {
+    if s.runs.len() < 2000000 { return }
+    s.runs = []; s.run_text = []; s.entries = []; s.table = []; s.words = []; s.word_table = []; s.sums = []
+}
+
+// Shape text[lo..hi] of the paragraph.
+pub fn inl_shape(mut w: World, mut p: Prep, lo: u32, hi: u32, si: u32, rtl: bool) -> ShapedText needs { Io } {
+    let out = ShapedText { base: lo, len: hi - lo, rtl, st: si, g0: 0, gn: 0, k0: 0, k1: 0, gbase: lo, ready: true }
+    if lo == hi { return out }
+    let sh = w.x.inline.styles[si.to_u64()].shape
+    let hash = { let b: [u8] = p.text; inl_hash(b[lo.to_u64()..hi.to_u64()], sh.to_u64() * 2 + (if rtl { 1u64 } else { 0u64 })) }
+    let hit = { let b: [u8] = p.text; w.x.inline.find_run(hash, sh, rtl, b[lo.to_u64()..hi.to_u64()]) }
+    if hit == NOT_FOUND {
+        let g0 = w.x.inline.runs.len().to_u32()
+        let at = w.x.inline.run_text.len().to_u32()
+        { let b: [u8] = p.text; w.x.inline.run_text.push_bytes(b[lo.to_u64()..hi.to_u64()]) }
+        if rtl || !inl_shape_words(mut w, mut p, sh, lo, hi, at) {
+            inl_shape_piece(mut w, mut p, sh, rtl, lo, lo, hi, 0)
+            for g in p.shaped { w.x.inline.runs.push(g) }
+        }
+        let n = w.x.inline.runs.len()
+        let m = inl_sums(w.x.inline.runs.view_of()[g0.to_u64()..n])
+        hit = w.x.inline.entries.len().to_u32()
+        w.x.inline.add_run(RunEntry { hash, style: sh, rtl, at, len: hi - lo, g0, gn: n.to_u32() - g0, width: m.width, stretch: m.stretch, shrink: m.shrink, just: m.just.to_u32() })
+    }
+    let e = w.x.inline.entries[hit.to_u64()]
+    out.g0 = e.g0
+    out.gn = e.gn
+    out.k1 = e.gn
+    out.width = e.width
+    out.stretch = e.stretch
+    out.shrink = e.shrink
+    out.just = e.just
+    out
+}
+
+// Shape text[lo..hi] into p.shaped. `script` is the one of the whole run if it is known, else 0.
+priv fn inl_shape_piece(mut w: World, mut p: Prep, sh: u32, rtl: bool, run: u32, lo: u32, hi: u32, script: u32) needs { Io } {
+    p.shaped.clear()
+    p.used.clear()
+    p.infos.clear()
+    inl_shape_segment(mut w, mut p, sh, rtl, run, lo, hi, 0, script)
+    inl_track_and_space(mut w, mut p, sh)
+    inl_adjustability(w, mut p, sh)
+}
+
+// ---- shaping word by word
+//
+// Text consists of the same words over and over. If no lookup of the font looks across a space
+// (Plan.splits_at_spaces) and the space has a glyph in the first font (so that font fallback works on
+// pieces between spaces), then the glyphs of a run are those of its words. A word begins with the space
+// before it and is shaped with the space after it as context, because kerning may depend on both.
+
+fn InlineState.find_word(s: InlineState, hash: u64, style: u32, plan: u32, spaced: bool, text: [u8]) -> u32 {
+    if s.word_table.is_empty() { return NOT_FOUND }
+    let mask = s.word_table.len() - 1
+    let k = hash & mask
+    while s.word_table[k] != 0 {
+        let e = s.words[s.word_table[k].to_u64() - 1]
+        if e.hash == hash && e.style == style && e.plan == plan && e.spaced == spaced && e.len.to_u64() == text.len() {
+            let a = e.at.to_u64()
+            if s.run_text.view_of()[a..a + text.len()] == text { return s.word_table[k] - 1 }
+        }
+        k = k + 1 & mask
+    }
+    NOT_FOUND
+}
+fn InlineState.add_word(mut s: InlineState, e: WordEntry) {
+    s.words.push(e)
+    if s.words.len() * 2 > s.word_table.len() {
+        let n = if s.word_table.len() == 0 { 1024u64 } else { s.word_table.len() * 2 }
+        let t = Vec.with_capacity<u32>(n)
+        for _ in 0..n { t.push(0) }
+        for i in 0..s.words.len() {
+            let k = s.words[i].hash & n - 1
+            while t[k] != 0 { k = k + 1 & n - 1 }
+            t[k] = i.to_u32() + 1
+        }
+        s.word_table = move t
+        return
+    }
+    let mask = s.word_table.len() - 1
+    let k = e.hash & mask
+    while s.word_table[k] != 0 { k = k + 1 & mask }
+    s.word_table[k] = s.words.len().to_u32()
+}
+
+// Whether a text has a space and only characters that keep to themselves between two spaces.
+priv fn inl_only_words(b: [u8]) -> bool {
+    let space = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c >= 32 && c < 127 {
+            if c == 32 { space = true }
+            i += 1
+            continue
+        }
+        let d = uni.decode(b, i)
+        if !shaper.is_word_char(d.c) { return false }
+        i = d.at
+    }
+    space
+}
+
+// Append the glyphs of text[lo..hi] to `runs`. `text_at` is where run_text holds this text. False if it cannot be done.
+priv fn inl_shape_words(mut w: World, mut p: Prep, sh: u32, lo: u32, hi: u32, text_at: u32) -> bool needs { Io } {
+    let k = sh.to_u64()
+    // Whether a font has typographic sub- and superscripts depends on the whole run.
+    if w.x.inline.shapes[k].shift is .Some(_) { return false }
+    if !inl_only_words({ let b: [u8] = p.text; b[lo.to_u64()..hi.to_u64()] }) { return false }
+    let font: i64 = -1
+    for i in 0..w.x.inline.shapes[k].families.len() {
+        font = w.inline_font(sh, i)
+        if font >= 0 {
+            if !(w.x.inline.shapes[k].families[i].covers is .None) { return false }
+            break
+        }
+    }
+    if font < 0 { return false }
+    let script = w.x.inline.shapes[k].script
+    if script == 0 { script = shaper.guess_script(p.text[lo.to_u64()..hi.to_u64()]) }
+    if script == 0 { script = 0x5A7A7A7A }
+    let key = PlanKey { font: font.to_u32(), script, features: w.x.inline.shapes[k].features, language: w.x.inline.shapes[k].language.i, rtl: false }
+    let plan = w.inline_plan(key)
+    if !w.inline_plan_splits(key, plan) { return false }
+
+    let g0 = w.x.inline.runs.len()
+    let end = hi.to_u64()
+    let i = lo.to_u64()
+    let tail = true
+    while i < end {
+        let j = i + 1
+        let hash: u64 = 0
+        let hit = NOT_FOUND
+        {
+            let b: [u8] = p.text
+            while j < end && b[j] != 32 { j += 1 }
+            hash = inl_hash(b[i..j], (sh.to_u64() << 32 | plan.to_u64()) * 2 + (if j < end { 1u64 } else { 0u64 }))
+            hit = w.x.inline.find_word(hash, sh, plan, j < end, b[i..j])
+        }
+        let base = (i - lo.to_u64()).to_u32()
+        let at = w.x.inline.runs.len()
+        if hit == NOT_FOUND {
+            let next = true
+            if !inl_shape_word(mut w, mut p, sh, lo, i.to_u32(), j.to_u32(), j < end, script, mut next) {
+                // The words so far point to glyphs that are dropped now.
+                w.x.inline.words.clear()
+                w.x.inline.word_table.clear()
+                w.x.inline.runs.truncate(g0)
+                w.x.inline.plan_splits[plan.to_u64()] = 2
+                return false
+            }
+            for g in p.shaped { w.x.inline.runs.push(g) }
+            w.x.inline.add_word(WordEntry {
+                hash, style: sh, plan, at: text_at + base, len: (j - i).to_u32(), g0: at.to_u32(), gn: p.shaped.len().to_u32(), base, spaced: j < end, tail: next,
+            })
+            // The space's own flag comes from the word before it.
+            if !tail { w.x.inline.runs[at].safe = false }
+            tail = next
+        } else {
+            let e = w.x.inline.words[hit.to_u64()]
+            w.x.inline.runs.reserve(e.gn.to_u64())
+            for x in e.g0.to_u64()..(e.g0 + e.gn).to_u64() {
+                let g = w.x.inline.runs[x]
+                g.lo = g.lo - e.base + base
+                g.hi = g.hi - e.base + base
+                w.x.inline.runs.push(g)
+            }
+            if i > lo.to_u64() { w.x.inline.runs[at].safe = tail } else if w.x.inline.runs[at].c == 32 { w.x.inline.runs[at].safe = true }
+            tail = e.tail
+        }
+        i = j
+    }
+    true
+}
+
+// Shape text[lo..hi] into p.shaped, with the space after it as context if there is one.
+priv fn inl_shape_word(mut w: World, mut p: Prep, sh: u32, run: u32, lo: u32, hi: u32, spaced: bool, script: u32, mut tail: bool) -> bool needs { Io } {
+    inl_shape_piece(mut w, mut p, sh, false, run, lo, if spaced { hi + 1 } else { hi }, script)
+    if !p.buf.frugal() { return false }
+    if spaced {
+        // The space must have come out as a glyph of its own.
+        let n = p.shaped.len()
+        if n < 2 || p.shaped[n - 1].c != 32 || p.shaped[n - 1].lo != hi - run || p.shaped[n - 2].lo == hi - run { return false }
+        tail = p.shaped[n - 1].safe
+        p.shaped.truncate(n - 1)
+    }
+    if p.shaped.is_empty() { return false }
+    let first = p.shaped[0]
+    let b: [u8] = p.text
+    b[lo.to_u64()] != 32 || first.c == 32 && first.lo == lo - run && first.safe
+}
+
+// ---- shaping proper
+
+// get_font_and_covers: the next font from family `at` on; tofus are left to the caller (font = -1).
+@derive(Copy) priv struct InlPick { font: i64, covers: Option<u32> = Option.None, next: u64 }
+priv fn inl_pick_font(mut w: World, mut p: Prep, sh: u32, from: u64, lo: u32, hi: u32) -> InlPick needs { Io } {
+    let n = w.x.inline.shapes[sh.to_u64()].families.len()
+    let i = from
+    while i < n {
+        let f = w.inline_font(sh, i)
+        if f >= 0 && !p.used.contains(f.to_u32()) {
+            let covers = w.x.inline.shapes[sh.to_u64()].families[i].covers
+            if covers is .None { p.used.push(f.to_u32()) }
+            return InlPick { font: f, covers, next: i + 1 }
+        }
+        i += 1
+    }
+    if w.x.inline.shapes[sh.to_u64()].fallback {
+        let like: Option<u32> = if p.used.is_empty() { .None } else { .Some(p.used[0]) }
+        let f = w.inline_fallback(sh, like, p.text[lo.to_u64()..hi.to_u64()])
+        if f >= 0 && !p.used.contains(f.to_u32()) { p.used.push(f.to_u32()); return InlPick { font: f, next: n } }
+    }
+    InlPick { font: -1, next: n }
+}
+
+// Shape text[lo..hi] with font fallback, starting at family `from`. `run` is the start of the whole run,
+// `known` its script or 0.
+priv fn inl_shape_segment(mut w: World, mut p: Prep, sh: u32, rtl: bool, run: u32, lo: u32, hi: u32, from: u64, known: u32) needs { Io } {
+    // Don't try shaping newlines, tabs, or default ignorables.
+    {
+        let b: [u8] = p.text
+        let i = lo.to_u64()
+        let blank = true
+        while i < hi.to_u64() {
+            let d = uni.decode(b, i)
+            if !(d.c == 10 || d.c == 9 || d.c >= 0xAD && uni.is_default_ignorable(d.c)) { blank = false; break }
+            i = d.at
+        }
+        if blank { return }
+    }
+    let pick = inl_pick_font(mut w, mut p, sh, from, lo, hi)
+    if pick.font < 0 {
+        if !p.used.is_empty() { let f = p.used[0]; inl_tofus(w, mut p, sh, rtl, run, lo, hi, f) }
+        return
+    }
+    let font = pick.font.to_u32()
+    let size = w.x.inline.shapes[sh.to_u64()].size
+    let script = if known != 0 { known } else { w.x.inline.shapes[sh.to_u64()].script }
+    if script == 0 { script = shaper.guess_script(p.text[lo.to_u64()..hi.to_u64()]) }
+    if script == 0 { script = 0x5A7A7A7A }
+
+    // The sub- or superscript transformation, if any.
+    let features = w.x.inline.shapes[sh.to_u64()].features
+    let shift: f64 = 0.0
+    let compensation: f64 = 0.0
+    let scale: f64 = 1.0
+    if w.x.inline.shapes[sh.to_u64()].shift is .Some(s) {
+        let tag = if s.sup { 0x73757073u32 } else { 0x73756273u32 }
+        if s.typographic && w.inline_supports(font, tag, p.text[lo.to_u64()..hi.to_u64()]) {
+            features = w.inline_with_feature(features, tag)
+        } else {
+            let m = w.inline_script_metrics(font, s.sup)
+            shift = if s.has_shift { s.shift } else { m.vertical_offset }
+            compensation = m.horizontal_offset
+            scale = if s.has_size { s.size } else { m.height }
+        }
+    }
+    let glyph_size = em_at(scale, size)
+    let plan = w.inline_plan(PlanKey { font, script, features, language: w.x.inline.shapes[sh.to_u64()].language.i, rtl })
+    let mark = p.infos.len()
+    if mark == 0 { w.inline_run_shaper(font, plan, features, p.text[lo.to_u64()..hi.to_u64()], mut p.buf, mut p.infos) } else {
+        w.inline_run_shaper(font, plan, features, p.text[lo.to_u64()..hi.to_u64()], mut p.buf, mut p.part)
+        for x in p.part { p.infos.push(x) }
+    }
+    let n = p.infos.len() - mark
+    let upem = w.inline_upem(font)
+    let seg = lo - run
+    let len = hi - lo
+    let always = pick.covers is .None
+
+    // Collect the shaped glyphs, doing fallback and shaping parts again with the next font if necessary.
+    let i: u64 = 0
+    while i < n {
+        let info = p.infos[mark + i]
+        if info.id != 0 && (always || w.inline_covered(pick.covers, p.text, (lo + info.cluster).to_u64())) {
+            // Every glyph of a cluster gets the cluster's full text range.
+            let end = seg + len
+            if !rtl {
+                let k = i + 1
+                while k < n && p.infos[mark + k].cluster == info.cluster { k += 1 }
+                if k < n { end = seg + p.infos[mark + k].cluster }
+            } else {
+                let k = i
+                while k > 0 && p.infos[mark + k - 1].cluster == info.cluster { k -= 1 }
+                if k > 0 { end = seg + p.infos[mark + k - 1].cluster }
+            }
+            let c = { let b: [u8] = p.text; uni.decode(b, (lo + info.cluster).to_u64()).c }
+            let sc = uni.script.of(c)
+            let adv = info.x_advance.to_f64() / upem
+            p.shaped.push(ShapedGlyph {
+                font, id: (info.id & 65535).to_u16(), script: sc, safe: !info.unsafe_to_break, justifiable: inl_justifiable(c, sc, adv),
+                c, lo: seg + info.cluster, hi: end, adv,
+                xoff: info.x_offset.to_f64() / upem + compensation, yoff: info.y_offset.to_f64() / upem + shift, size: glyph_size,
+            })
+        } else {
+            // First, search for the end of the tofu sequence.
+            let k = i
+            while i + 1 < n {
+                let next = p.infos[mark + i + 1]
+                if next.id == 0 || !(always || w.inline_covered(pick.covers, p.text, (lo + next.cluster).to_u64())) { i += 1 } else { break }
+            }
+            // Then, determine the start and end text index for the tofu sequence.
+            let start = p.infos[mark + (if rtl { i } else { k })].cluster
+            let end = if !rtl { if i + 1 < n { p.infos[mark + i + 1].cluster } else { len } }
+                else { if k > 0 { p.infos[mark + k - 1].cluster } else { len } }
+            // Trim half-baked cluster.
+            while p.shaped.len() > 0 {
+                let g = p.shaped[p.shaped.len() - 1]
+                if g.lo >= seg + start && g.lo < seg + end { p.shaped.truncate(p.shaped.len() - 1) } else { break }
+            }
+            // Recursively shape the tofu sequence with the next family.
+            inl_shape_segment(mut w, mut p, sh, rtl, run, lo + start, lo + end, pick.next, 0)
+        }
+        i += 1
+    }
+    p.infos.truncate(mark)
+    if p.used.len() > 0 { p.used.truncate(p.used.len() - 1) }
+}
+
+// Shape the text with tofus from the given font.
+priv fn inl_tofus(w: World, mut p: Prep, sh: u32, rtl: bool, run: u32, lo: u32, hi: u32, font: u32) {
+    let adv = w.inline_advance(font, 0) ?? 0.0
+    let size = w.x.inline.shapes[sh.to_u64()].size
+    let first = p.shaped.len()
+    let i = lo.to_u64()
+    while i < hi.to_u64() {
+        let d = { let b: [u8] = p.text; uni.decode(b, i) }
+        let sc = uni.script.of(d.c)
+        p.shaped.push(ShapedGlyph {
+            font, id: 0, script: sc, safe: true, justifiable: inl_justifiable(d.c, sc, adv), c: d.c,
+            lo: i.to_u32() - run, hi: d.at.to_u32() - run, adv, xoff: 0.0, yoff: 0.0, size,
+        })
+        i = d.at
+    }
+    if rtl {
+        let a = first
+        let z = p.shaped.len()
+        while a + 1 < z { z -= 1; p.shaped.swap(a, z); a += 1 }
+    }
+}
+
+// Apply tracking and spacing to the shaped glyphs.
+priv fn inl_track_and_space(mut w: World, mut p: Prep, sh: u32) {
+    let tracking = w.x.inline.shapes[sh.to_u64()].tracking
+    let spacing = w.x.inline.shapes[sh.to_u64()].spacing
+    let plain = tracking == 0.0 && spacing.rel == 1.0 && spacing.abs == 0.0
+    let n = p.shaped.len()
+    for i in 0..n {
+        let c = p.shaped[i].c
+        // Make non-breaking space same width as normal space.
+        if c == 0xA0 {
+            let font = p.shaped[i].font
+            p.shaped[i].adv = p.shaped[i].adv - inl_nbsp_delta(w, font)
+        }
+        if plain { continue }
+        if inl_is_space(c) { p.shaped[i].adv = rel_to(spacing, p.shaped[i].adv) }
+        if i + 1 < n && p.shaped[i].lo != p.shaped[i + 1].lo { p.shaped[i].adv = p.shaped[i].adv + tracking }
+    }
+}
+// Difference between non-breaking and normal space.
+priv fn inl_nbsp_delta(w: World, font: u32) -> f64 {
+    let .Some(space) = w.inline_glyph_index(font, 32) else { return 0.0 }
+    let .Some(nbsp) = w.inline_glyph_index(font, 0xA0) else { return 0.0 }
+    let .Some(a) = w.inline_advance(font, nbsp) else { return 0.0 }
+    let .Some(b) = w.inline_advance(font, space) else { return 0.0 }
+    a - b
+}
+
+// Calculate stretchability and shrinkability of each glyph, and CJK punctuation adjustments according to
+// Chinese Layout Requirements.
+priv fn inl_adjustability(w: World, mut p: Prep, sh: u32) {
+    let style = w.x.inline.shapes[sh.to_u64()].punct()
+    let limits = w.x.inline.shapes[sh.to_u64()].limits
+    let size = w.x.inline.shapes[sh.to_u64()].size
+    // (max - 100%) and (100% - min), with the lengths in em.
+    let max = Rel { rel: limits.spacing_max.rel - 1.0, abs: em_from_length(Length { abs: limits.spacing_max.abs + limits.tracking_max.abs, em: limits.spacing_max.em + limits.tracking_max.em }, size) }
+    let min = Rel { rel: 1.0 - limits.spacing_min.rel, abs: em_from_length(Length { abs: -(limits.spacing_min.abs + limits.tracking_min.abs), em: -(limits.spacing_min.em + limits.tracking_min.em) }, size) }
+    let glyph_max = fmax(em_from_length(limits.tracking_max, size), 0.0)
+    let glyph_min = em_from_length(Length { abs: -limits.tracking_min.abs, em: -limits.tracking_min.em }, size)
+    let tracking = glyph_max != 0.0 || glyph_min != 0.0
+    let n = p.shaped.len()
+    let cjk = false
+    for i in 0..n {
+        let g = p.shaped[i]
+        // Never shrink away more than three quarters of the glyph.
+        if inl_is_space(g.c) {
+            p.shaped[i].stretch = fmax(rel_to(max, g.adv), 0.0)
+            p.shaped[i].shr = fmin(rel_to(min, g.adv), g.adv * 0.75)
+            continue
+        }
+        if g.c >= 0xB7 {
+            cjk = true
+            if g.is_left_punct(style) { p.shaped[i].shr = g.adv / 2.0; continue }
+            if g.is_right_punct() { p.shaped[i].shl = g.adv / 2.0; continue }
+            if inl_center_aligned(g.c, style) { p.shaped[i].shl = g.adv / 4.0; p.shaped[i].shr = g.adv / 4.0; continue }
+        }
+        // Do not apply adjustability to a glyph if there is another one in the same cluster.
+        if i + 1 >= n || g.lo != p.shaped[i + 1].lo {
+            if tracking { p.shaped[i].stretch = glyph_max }
+            p.shaped[i].shr = fmin(glyph_min, g.adv * 0.75)
+        }
+    }
+    // CNS style needs no further adjustment.
+    if !cjk || n < 2 { return }
+    for i in 0..n - 1 {
+        let g = p.shaped[i]
+        if !g.is_cjk_punct() || style == .Cns { continue }
+        // Consecutive punctuation adjustment.
+        let next = p.shaped[i + 1]
+        let delta = g.adv / 2.0
+        if next.is_cjk_punct() && g.shr + next.shl >= delta {
+            let left = fmin(g.shr, delta)
+            p.shaped[i].shrink_right(left)
+            p.shaped[i + 1].shrink_left(delta - left)
+        }
+    }
+}
+pub fn ShapedGlyph.shrink_left(mut g: ShapedGlyph, amount: f64) { g.xoff -= amount; g.adv -= amount; g.shl -= amount }
+pub fn ShapedGlyph.shrink_right(mut g: ShapedGlyph, amount: f64) { g.adv -= amount; g.shr -= amount }
+
+// ---- reshaping
+
+// Reshape a range of the shaped text, reusing information from this shaping process if possible.
+pub fn inl_reshape(mut w: World, mut p: Prep, t: ShapedText, lo: u32, hi: u32) -> ShapedText needs { Io } {
+    let left = inl_safe_to_break(w, p, t, if t.rtl { hi } else { lo })
+    if left != NOT_FOUND {
+        let right = inl_safe_to_break(w, p, t, if t.rtl { lo } else { hi })
+        if right != NOT_FOUND {
+            let n = right - left
+            return ShapedText { base: lo, len: hi - lo, rtl: t.rtl, st: t.st, own: t.own, g0: t.g0 + t.k0 + left, gn: n, k0: 0, k1: n, gbase: t.gbase }
+        }
+    }
+    inl_shape(mut w, mut p, lo, hi, t.st, t.rtl)
+}
+// Find the glyph offset matching the text index that is most towards the start of the text and safe-to-break.
+fn inl_safe_to_break(w: World, p: Prep, t: ShapedText, index: u32) -> u32 {
+    let gs = inl_kept(w, p, t)
+    let len = gs.len().to_u32()
+    // Handle edge cases.
+    if index == t.base { return if t.rtl { len } else { 0 } }
+    if index == t.base + t.len { return if t.rtl { 0 } else { len } }
+    // Find any glyph with the text index.
+    let want = index - t.gbase
+    let lo: u32 = 0
+    let hi = len
+    let found = NOT_FOUND
+    // Most texts have about the same number of bytes per glyph everywhere. Narrow the range down from there: the glyphs are sorted.
+    if len > 32 && !t.rtl && index > t.base && index - t.base < t.len {
+        let guess = ((index - t.base).to_u64() * len.to_u64() / t.len.to_u64()).to_u32()
+        let step: u32 = 4
+        if gs[guess.to_u64()].lo < want {
+            lo = guess + 1
+            while lo + step < len && gs[(lo + step).to_u64()].lo < want { lo += step + 1; step *= 2 }
+            if lo + step < len { hi = lo + step + 1 }
+        } else {
+            hi = guess + 1
+            while hi > step + 1 && gs[(hi - 1 - step).to_u64()].lo > want { hi -= step + 1; step *= 2 }
+            if hi > step + 1 { lo = hi - 1 - step }
+        }
+    }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = gs[mid.to_u64()].lo
+        if at == want { found = mid; break }
+        if (at < want) != t.rtl { lo = mid + 1 } else { hi = mid }
+    }
+    if found == NOT_FOUND {
+        // Breaking before a '\n', which does not have a glyph, is safe.
+        let b: [u8] = p.text
+        return if lo > 0 && gs[lo.to_u64() - 1].hi == want && b[index.to_u64()] == 10 { lo } else { NOT_FOUND }
+    }
+    // Search for the start-most glyph with the text index.
+    if t.rtl { while found + 1 < len && gs[found.to_u64() + 1].lo == want { found += 1 } }
+    else { while found > 0 && gs[found.to_u64() - 1].lo == want { found -= 1 } }
+    // RTL needs offset one because the left side of the range should be exclusive and the right side inclusive.
+    if !gs[found.to_u64()].safe { NOT_FOUND } else if t.rtl { found + 1 } else { found }
+}
+
+// Creates shaped text containing a hyphen. A soft one maps to a soft hyphen in plain text.
+pub fn inl_hyphen(mut w: World, mut p: Prep, base: ShapedText, pos: u32, soft: bool) -> Option<ShapedText> needs { Io } {
+    let sh = w.x.inline.styles[base.st.to_u64()].shape
+    let k = sh.to_u64()
+    let fallback = p.cfg.fallback
+    if w.x.inline.shapes[k].hy_state == 0 || w.x.inline.shapes[k].hy_fallback != fallback {
+        w.x.inline.shapes[k].hy_state = 2
+        w.x.inline.shapes[k].hy_fallback = fallback
+        let n = w.x.inline.shapes[k].families.len()
+        for i in 0..n + 1 {
+            let f: i64 = if i == n { if fallback { w.inline_fallback(sh, .None, "-") } else { -1 } }
+                else if w.inline_covered(w.x.inline.shapes[k].families[i].covers, "-", 0) { w.inline_font(sh, i) }
+                else { -1 }
+            if f < 0 { continue }
+            let .Some(id) = w.inline_glyph_index(f.to_u32(), 45) else { continue }
+            let .Some(adv) = w.inline_advance(f.to_u32(), id) else { continue }
+            w.x.inline.shapes[k].hy_state = 1
+            w.x.inline.shapes[k].hy_font = f.to_u32()
+            w.x.inline.shapes[k].hy_id = id
+            w.x.inline.shapes[k].hy_adv = adv
+            break
+        }
+    }
+    if w.x.inline.shapes[k].hy_state != 1 { return .None }
+    let len: u32 = if soft { 2 } else { 1 }
+    let size = w.x.inline.shapes[k].size
+    let adv = w.x.inline.shapes[k].hy_adv
+    p.glyphs.push(ShapedGlyph {
+        font: w.x.inline.shapes[k].hy_font, id: w.x.inline.shapes[k].hy_id, script: uni.script.COMMON, safe: true, justifiable: false,
+        c: if soft { 0xAD } else { 45 }, lo: 0, hi: len, adv, xoff: 0.0, yoff: 0.0, size,
+    })
+    .Some(ShapedText {
+        base: pos, len, lit: if soft { 1 } else { 2 }, rtl: base.rtl, st: base.st, own: true, g0: (p.glyphs.len() - 1).to_u32(), gn: 1, k0: 0, k1: 1, gbase: pos,
+        ready: true, width: em_at(adv, size),
+    })
+}

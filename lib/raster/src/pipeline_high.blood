@@ -1,0 +1,496 @@
+// Ports tiny-skia 0.12: pipeline/highp.rs (f32x8 stages, matching the aarch64 build).
+namespace raster
+
+struct HighRegs { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>, a: simd<f32, 8>, dr: simd<f32, 8>, dg: simd<f32, 8>, db: simd<f32, 8>, da: simd<f32, 8>, mask: simd<bool, 8> }
+
+const FACTOR: f32 = 1.0 / 255.0
+
+@inline(always)
+fn unpack8(px: simd<u32, 8>) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let m = u8s(255)
+    let k = f8(FACTOR)
+    (
+        std.simd.u32x8.to_f32(px & m) * k, std.simd.u32x8.to_f32((px >> u8s(8)) & m) * k,
+        std.simd.u32x8.to_f32((px >> u8s(16)) & m) * k, std.simd.u32x8.to_f32(px >> u8s(24)) * k,
+    )
+}
+// round(v * 255) for v clamped to 0..=1, ties to even.
+@inline(always)
+fn unnorm(v: simd<f32, 8>) -> simd<u32, 8> {
+    let k = f8(8388608.0)
+    std.simd.f32x8.to_u32((normalize8(v) * f8(255.0) + k) - k)
+}
+@inline(always)
+fn pack8(p: HighRegs) -> simd<u32, 8> {
+    unnorm(p.r) | (unnorm(p.g) << u8s(8)) | (unnorm(p.b) << u8s(16)) | (unnorm(p.a) << u8s(24))
+}
+
+@inline(always)
+fn ulp_sub(v: f32) -> f32 { std.f32.from_bits(v.to_bits() - 1) }
+
+@inline(always)
+fn gather_px(c: PipeCtx, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<u32, 8> {
+    let zf = f8(0.0)
+    let xi = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(std.simd.f32x8.min(std.simd.f32x8.max(x, zf), f8(ulp_sub(c.limit_x)))))
+    let yi = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(std.simd.f32x8.min(std.simd.f32x8.max(y, zf), f8(ulp_sub(c.limit_y)))))
+    let t = [0u32; 8]
+    let w = c.src_w.to_u64()
+    for i in 0..8 { t[i] = std.bytes.load_u32_le(c.src, (yi[i].to_u64() * w + xi[i].to_u64()) * 4) }
+    std.simd.u32x8.from_array(t)
+}
+
+@inline(always)
+fn exclusive_repeat(v: simd<f32, 8>, limit: f32, inv: f32) -> simd<f32, 8> { v - floor8(v * f8(inv)) * f8(limit) }
+@inline(always)
+fn exclusive_reflect(v: simd<f32, 8>, limit: f32, inv: f32) -> simd<f32, 8> {
+    let l = f8(limit)
+    let d = v - l
+    std.simd.f32x8.abs(d - (l + l) * floor8(d * (f8(inv) * f8(0.5))) - l)
+}
+@inline(always)
+fn tile8(v: simd<f32, 8>, mode: SpreadMode, limit: f32, inv: f32) -> simd<f32, 8> {
+    match mode {
+        .Pad => v,
+        .Repeat => exclusive_repeat(v, limit, inv),
+        .Reflect => exclusive_reflect(v, limit, inv),
+    }
+}
+@inline(always)
+fn fract8(v: simd<f32, 8>) -> simd<f32, 8> { v - floor8(v) }
+@inline(always)
+fn bicubic_near(t: simd<f32, 8>) -> simd<f32, 8> { t * (t * (f8(-21.0 / 18.0) * t + f8(27.0 / 18.0)) + f8(9.0 / 18.0)) + f8(1.0 / 18.0) }
+@inline(always)
+fn bicubic_far(t: simd<f32, 8>) -> simd<f32, 8> { (t * t) * (f8(7.0 / 18.0) * t + f8(-6.0 / 18.0)) }
+
+fn sampler(c: PipeCtx, n: u64, wx: [simd<f32, 8>; 4], wy: [simd<f32, 8>; 4], mut p: HighRegs) {
+    let zf = f8(0.0)
+    let one = f8(1.0)
+    let start: f32 = if n == 2 { -0.5 } else { -1.5 }
+    let r = zf
+    let g = zf
+    let b = zf
+    let a = zf
+    let x0 = p.r + f8(start)
+    let y = p.g + f8(start)
+    for j in 0..n {
+        let x = x0
+        let ty = tile8(y, c.spread, c.limit_y, c.inv_y)
+        for i in 0..n {
+            let (sr, sg, sb, sa) = unpack8(gather_px(c, tile8(x, c.spread, c.limit_x, c.inv_x), ty))
+            let w = wx[i] * wy[j]
+            r = w * sr + r
+            g = w * sg + g
+            b = w * sb + b
+            a = w * sa + a
+            x = x + one
+        }
+        y = y + one
+    }
+    p.r = r
+    p.g = g
+    p.b = b
+    p.a = a
+}
+
+fn run_high(stages: StageList, c: PipeCtx, x: u32, y: u32, w: u32, h: u32, cov: Coverage, mut dst: [u8]) {
+    let zf = f8(0.0)
+    let p = HighRegs { r: zf, g: zf, b: zf, a: zf, dr: zf, dg: zf, db: zf, da: zf, mask: zf == zf }
+    let width = w.to_u64()
+    for row in 0..h.to_u64() {
+        let py = y.to_u64() + row
+        let dx: u64 = 0
+        while dx < width {
+            let n = zmin(8, width - dx)
+            let px = x.to_u64() + dx
+            dx += 8
+            if stages.has_mask && is_mask_zero(c.mask, c.mask_base + py * c.mask_stride + px, n) { continue }
+            high_batch(stages.items, c, px, py, n, row, cov, mut p, mut dst)
+        }
+    }
+}
+
+@inline(always)
+fn high_scale(mut p: HighRegs, k: simd<f32, 8>) {
+    p.r = p.r * k
+    p.g = p.g * k
+    p.b = p.b * k
+    p.a = p.a * k
+}
+@inline(always)
+fn high_lerp(mut p: HighRegs, k: simd<f32, 8>) {
+    p.r = (p.r - p.dr) * k + p.dr
+    p.g = (p.g - p.dg) * k + p.dg
+    p.b = (p.b - p.db) * k + p.db
+    p.a = (p.a - p.da) * k + p.da
+}
+@inline(always)
+fn high_source_over(mut p: HighRegs) {
+    let ia = f8(1.0) - p.a
+    p.r = p.dr * ia + p.r
+    p.g = p.dg * ia + p.g
+    p.b = p.db * ia + p.b
+    p.a = p.da * ia + p.a
+}
+// The stages Gather, Scale1Float (unless opaque), LoadDestination, SourceOver and Store for n pixels.
+fn over_row(src: [u8], from: u64, mut dst: [u8], to: u64, n: u64, opacity: f32) {
+    let zf = f8(0.0)
+    let none = u8s(0)
+    let p = HighRegs { r: zf, g: zf, b: zf, a: zf, dr: zf, dg: zf, db: zf, da: zf, mask: zf == zf }
+    let i: u64 = 0
+    while i < n {
+        let k = zmin(8, n - i)
+        let s = load_px(src, from + i, k)
+        let d = load_px(dst, to + i, k)
+        // Nothing over d is d, s over nothing is s, and an opaque s stays s: a byte survives the way to 0..1 and back.
+        if !std.simd.boolx8.all(s == none) {
+            if opacity == 1.0 && (std.simd.boolx8.all(d == none) || std.simd.boolx8.all((s >> u8s(24)) == u8s(255))) {
+                store_px(mut dst, to + i, k, s)
+            } else {
+                let (r, g, b, a) = unpack8(s)
+                p.r = r
+                p.g = g
+                p.b = b
+                p.a = a
+                if opacity != 1.0 { high_scale(mut p, f8(opacity)) }
+                high_load_dst(mut p, d)
+                high_source_over(mut p)
+                store_px(mut dst, to + i, k, pack8(p))
+            }
+        }
+        i += 8
+    }
+}
+@inline(always)
+fn high_load_dst(mut p: HighRegs, px: simd<u32, 8>) {
+    let (r, g, b, a) = unpack8(px)
+    p.dr = r
+    p.dg = g
+    p.db = b
+    p.da = a
+}
+@inline(always)
+fn spot_cov8(cov: Coverage, row: u64) -> simd<f32, 8> {
+    let (a0, a1) = spot_lanes(cov, row)
+    std.simd.f32x8.from_array([a0.to_f32(), a1.to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) / f8(255.0)
+}
+@inline(always)
+fn select0(m: simd<bool, 8>, v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, v, f8(0.0)) }
+
+@inline(always)
+fn high_batch(stages: [Stage], c: PipeCtx, px: u64, py: u64, n: u64, row: u64, cov: Coverage, mut p: HighRegs, mut dst: [u8]) {
+    let at = c.base + py * c.stride + px
+    let one = f8(1.0)
+    for s in stages {
+        match s {
+            .MoveDestinationToSource => {
+                p.r = p.dr
+                p.g = p.dg
+                p.b = p.db
+                p.a = p.da
+            }
+            .Clamp0 => {
+                let z = f8(0.0)
+                p.r = std.simd.f32x8.max(p.r, z)
+                p.g = std.simd.f32x8.max(p.g, z)
+                p.b = std.simd.f32x8.max(p.b, z)
+                p.a = std.simd.f32x8.max(p.a, z)
+            }
+            .ClampA => {
+                p.r = std.simd.f32x8.min(p.r, one)
+                p.g = std.simd.f32x8.min(p.g, one)
+                p.b = std.simd.f32x8.min(p.b, one)
+                p.a = std.simd.f32x8.min(p.a, one)
+            }
+            .Premultiply => {
+                p.r = p.r * p.a
+                p.g = p.g * p.a
+                p.b = p.b * p.a
+            }
+            .UniformColor => {
+                p.r = f8(c.uniform.r)
+                p.g = f8(c.uniform.g)
+                p.b = f8(c.uniform.b)
+                p.a = f8(c.uniform.a)
+            }
+            .SeedShader => {
+                p.r = f8(px.to_f32()) + std.simd.f32x8.from_array(IOTA_LO)
+                p.g = f8(py.to_f32() + 0.5)
+                p.b = one
+                p.a = f8(0.0)
+            }
+            .LoadDestination => { high_load_dst(mut p, load_px(dst, at, n)) }
+            .Store => { store_px(mut dst, at, n, pack8(p)) }
+            .Gather => {
+                let (r, g, b, a) = unpack8(gather_px(c, p.r, p.g))
+                p.r = r
+                p.g = g
+                p.b = b
+                p.a = a
+            }
+            .MaskU8 => { high_scale(mut p, std.simd.u32x8.to_f32(load_mask(c.mask, c.mask_base + py * c.mask_stride + px, n)) / f8(255.0)) }
+            .ScaleU8 => { high_scale(mut p, spot_cov8(cov, row)) }
+            .LerpU8 => { high_lerp(mut p, spot_cov8(cov, row)) }
+            .Scale1Float => { high_scale(mut p, f8(cov.value)) }
+            .Lerp1Float => { high_lerp(mut p, f8(cov.value)) }
+            .Blend(m) => { high_blend(m, mut p) }
+            .SourceOverRgba => {
+                high_load_dst(mut p, load_px(dst, at, n))
+                high_source_over(mut p)
+                store_px(mut dst, at, n, pack8(p))
+            }
+            .Transform => {
+                let t = c.transform
+                let nx = p.r * f8(t.sx) + (p.g * f8(t.kx) + f8(t.tx))
+                p.g = p.r * f8(t.ky) + (p.g * f8(t.sy) + f8(t.ty))
+                p.r = nx
+            }
+            .Reflect => {
+                p.r = exclusive_reflect(p.r, c.limit_x, c.inv_x)
+                p.g = exclusive_reflect(p.g, c.limit_y, c.inv_y)
+            }
+            .Repeat => {
+                p.r = exclusive_repeat(p.r, c.limit_x, c.inv_x)
+                p.g = exclusive_repeat(p.g, c.limit_y, c.inv_y)
+            }
+            .Bilinear => {
+                let fx = fract8(p.r + f8(0.5))
+                let fy = fract8(p.g + f8(0.5))
+                sampler(c, 2, [one - fx, fx, fx, fx], [one - fy, fy, fy, fy], mut p)
+            }
+            .Bicubic => {
+                let fx = fract8(p.r + f8(0.5))
+                let fy = fract8(p.g + f8(0.5))
+                let wx = [bicubic_far(one - fx), bicubic_near(one - fx), bicubic_near(fx), bicubic_far(fx)]
+                let wy = [bicubic_far(one - fy), bicubic_near(one - fy), bicubic_near(fy), bicubic_far(fy)]
+                sampler(c, 4, wx, wy, mut p)
+            }
+            .PadX1 => { p.r = normalize8(p.r) }
+            .ReflectX1 => {
+                let v = p.r - one
+                let q = floor8(v * f8(0.5))
+                p.r = normalize8(std.simd.f32x8.abs(v - (q + q) - one))
+            }
+            .RepeatX1 => { p.r = normalize8(p.r - floor8(p.r)) }
+            .Gradient => {
+                let (r, g, b, a) = gradient_colors(p.r, c)
+                p.r = r
+                p.g = g
+                p.b = b
+                p.a = a
+            }
+            .EvenlySpaced2StopGradient => {
+                let t = p.r
+                p.r = t * f8(c.f0.r) + f8(c.b0.r)
+                p.g = t * f8(c.f0.g) + f8(c.b0.g)
+                p.b = t * f8(c.f0.b) + f8(c.b0.b)
+                p.a = t * f8(c.f0.a) + f8(c.b0.a)
+            }
+            .XYToUnitAngle => { p.r = unit_angle(p.r, p.g) }
+            .XYToRadius => { p.r = std.simd.f32x8.sqrt(p.r * p.r + p.g * p.g) }
+            .ConicalFocalOnCircle => { p.r = p.r + p.g * p.g / p.r }
+            .ConicalWellBehaved => { p.r = std.simd.f32x8.sqrt(p.r * p.r + p.g * p.g) - p.r * f8(c.p0) }
+            .ConicalGreater => { p.r = std.simd.f32x8.sqrt(p.r * p.r - p.g * p.g) - p.r * f8(c.p0) }
+            .ConicalSmaller => { p.r = -std.simd.f32x8.sqrt(p.r * p.r - p.g * p.g) - p.r * f8(c.p0) }
+            .ConicalStrip => { p.r = p.r + std.simd.f32x8.sqrt(f8(c.p0) - p.g * p.g) }
+            .MaskConicalNan => {
+                p.mask = p.r == p.r
+                p.r = select0(p.mask, p.r)
+            }
+            .MaskConicalDegenerates => {
+                p.mask = p.r > f8(0.0)
+                p.r = select0(p.mask, p.r)
+            }
+            .ApplyVectorMask => {
+                p.r = select0(p.mask, p.r)
+                p.g = select0(p.mask, p.g)
+                p.b = select0(p.mask, p.b)
+                p.a = select0(p.mask, p.a)
+            }
+            .ConicalCompensateFocal => { p.r = p.r + f8(c.p1) }
+            .ConicalUnswap => { p.r = one - p.r }
+            .NegateX => { p.r = -p.r }
+            .ApplyConcentricScaleBias => { p.r = p.r * f8(c.p0) + f8(c.p1) }
+        }
+    }
+}
+
+@inline(always)
+fn unit_angle(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let xa = std.simd.f32x8.abs(x)
+    let ya = std.simd.f32x8.abs(y)
+    let slope = std.simd.f32x8.min(xa, ya) / std.simd.f32x8.max(xa, ya)
+    let s = slope * slope
+    let phi = slope * (f8(0.15912117063999176025390625) + s * (f8(-5.185396969318389892578125e-2) + s * (f8(2.476101927459239959716796875e-2) + s * f8(-7.0547382347285747528076171875e-3))))
+    let z = f8(0.0)
+    phi = std.simd.f32x8.select(xa < ya, f8(0.25) - phi, phi)
+    phi = std.simd.f32x8.select(x < z, f8(0.5) - phi, phi)
+    phi = std.simd.f32x8.select(y < z, f8(1.0) - phi, phi)
+    std.simd.f32x8.select(phi == phi, phi, z)
+}
+
+@inline(always)
+fn inv1(v: simd<f32, 8>) -> simd<f32, 8> { f8(1.0) - v }
+
+// NEON vrecpe with one Newton step, as used by f32x8::recip_fast.
+@inline(never)
+fn recip_fast(v: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(v)
+    let out = [0.0f32; 8]
+    for i in 0..8 { out[i] = recip_neon(a[i]) }
+    std.simd.f32x8.from_array(out)
+}
+fn recip_neon(v: f32) -> f32 {
+    let bits = v.to_bits()
+    let exp = (bits >> 23) & 255
+    let frac = bits & 8388607
+    let sign = bits & 2147483648
+    if exp == 255 { return if frac != 0 { v } else { std.f32.from_bits(sign) } }
+    if exp == 0 { return std.f32.from_bits(sign | 2139095040) }
+    // Inputs above 2^126 give a denormal estimate, which flush-free NEON keeps; colours never get there.
+    let a = (frac >> 15) + 256
+    let e = (524288 / (a * 2 + 1) + 1) / 2
+    let est = std.f32.from_bits(sign | ((253 - exp) << 23) | ((e & 255) << 15))
+    // vrecps fuses, so do the product in f64 and round once.
+    let step = (2.0 - v.to_f64() * est.to_f64()).to_f32()
+    est * step
+}
+
+fn high_sep(m: BlendMode, s: simd<f32, 8>, d: simd<f32, 8>, sa: simd<f32, 8>, da: simd<f32, 8>) -> simd<f32, 8> {
+    let z = f8(0.0)
+    match m {
+        .Clear => z,
+        .SourceAtop => s * da + d * inv1(sa),
+        .DestinationAtop => d * sa + s * inv1(da),
+        .SourceIn => s * da,
+        .DestinationIn => d * sa,
+        .SourceOut => s * inv1(da),
+        .DestinationOut => d * inv1(sa),
+        .DestinationOver => s * inv1(da) + d,
+        .Modulate => s * d,
+        .Multiply => s * inv1(da) + d * inv1(sa) + s * d,
+        .Screen => s + d - s * d,
+        .Xor => s * inv1(da) + d * inv1(sa),
+        .Plus => std.simd.f32x8.min(s + d, f8(1.0)),
+        .Darken => s + d - std.simd.f32x8.max(s * da, d * sa),
+        .Lighten => s + d - std.simd.f32x8.min(s * da, d * sa),
+        .Difference => {
+            let t = std.simd.f32x8.min(s * da, d * sa)
+            s + d - (t + t)
+        }
+        .Exclusion => {
+            let t = s * d
+            s + d - (t + t)
+        }
+        .ColorBurn => {
+            let burn = sa * (da - std.simd.f32x8.min(da, (da - d) * sa * recip_fast(s))) + s * inv1(da) + d * inv1(sa)
+            std.simd.f32x8.select(d == da, d + s * inv1(da), std.simd.f32x8.select(s == z, d * inv1(sa), burn))
+        }
+        .ColorDodge => {
+            let dodge = sa * std.simd.f32x8.min(da, (d * sa) * recip_fast(sa - s)) + s * inv1(da) + d * inv1(sa)
+            std.simd.f32x8.select(d == z, s * inv1(da), std.simd.f32x8.select(s == sa, s + d * inv1(sa), dodge))
+        }
+        .HardLight => {
+            let t = s * d
+            let q = (da - d) * (sa - s)
+            s * inv1(da) + d * inv1(sa) + std.simd.f32x8.select(s + s <= sa, t + t, sa * da - (q + q))
+        }
+        .Overlay => {
+            let t = s * d
+            let q = (da - d) * (sa - s)
+            s * inv1(da) + d * inv1(sa) + std.simd.f32x8.select(d + d <= da, t + t, sa * da - (q + q))
+        }
+        .SoftLight => {
+            let k = std.simd.f32x8.select(da > z, d / da, z)
+            let s2 = s + s
+            let k2 = k + k
+            let m4 = k2 + k2
+            let dark_src = d * (sa + (s2 - sa) * (f8(1.0) - k))
+            let dark_dst = (m4 * m4 + m4) * (k - f8(1.0)) + f8(7.0) * k
+            let lite_dst = std.simd.f32x8.sqrt(k) - k
+            let d2 = d + d
+            let lite_src = d * sa + da * (s2 - sa) * std.simd.f32x8.select(d2 + d2 <= da, dark_dst, lite_dst)
+            s * inv1(da) + d * inv1(sa) + std.simd.f32x8.select(s2 <= sa, dark_src, lite_src)
+        }
+        _ => s,
+    }
+}
+
+@inline(never)
+fn high_blend(m: BlendMode, mut p: HighRegs) {
+    match m {
+        .SourceOver => {
+            high_source_over(mut p)
+            return
+        }
+        .Hue => { high_blend3(m, mut p); return }
+        .Saturation => { high_blend3(m, mut p); return }
+        .Color => { high_blend3(m, mut p); return }
+        .Luminosity => { high_blend3(m, mut p); return }
+        _ => {}
+    }
+    let sa = p.a
+    let da = p.da
+    p.r = high_sep(m, p.r, p.dr, sa, da)
+    p.g = high_sep(m, p.g, p.dg, sa, da)
+    p.b = high_sep(m, p.b, p.db, sa, da)
+    p.a = if is_blend2(m) { da * inv1(sa) + sa } else { high_sep(m, sa, da, sa, da) }
+}
+
+@derive(Copy)
+struct Rgb8 { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8> }
+@inline(always)
+fn min3x(c: Rgb8) -> simd<f32, 8> { std.simd.f32x8.min(c.r, std.simd.f32x8.min(c.g, c.b)) }
+@inline(always)
+fn max3x(c: Rgb8) -> simd<f32, 8> { std.simd.f32x8.max(c.r, std.simd.f32x8.max(c.g, c.b)) }
+@inline(always)
+fn sat3(c: Rgb8) -> simd<f32, 8> { max3x(c) - min3x(c) }
+@inline(always)
+fn lum3(c: Rgb8) -> simd<f32, 8> { c.r * f8(0.30) + c.g * f8(0.59) + c.b * f8(0.11) }
+@inline(always)
+fn mul3(c: Rgb8, k: simd<f32, 8>) -> Rgb8 { Rgb8 { r: c.r * k, g: c.g * k, b: c.b * k } }
+
+fn set_sat(c: Rgb8, s: simd<f32, 8>) -> Rgb8 {
+    let mn = min3x(c)
+    let sat = max3x(c) - mn
+    let is_flat = sat == f8(0.0)
+    let z = f8(0.0)
+    Rgb8 {
+        r: std.simd.f32x8.select(is_flat, z, (c.r - mn) * s / sat),
+        g: std.simd.f32x8.select(is_flat, z, (c.g - mn) * s / sat),
+        b: std.simd.f32x8.select(is_flat, z, (c.b - mn) * s / sat),
+    }
+}
+fn set_lum(c: Rgb8, l: simd<f32, 8>) -> Rgb8 {
+    let d = l - lum3(c)
+    Rgb8 { r: c.r + d, g: c.g + d, b: c.b + d }
+}
+fn clip_color(c: Rgb8, a: simd<f32, 8>) -> Rgb8 {
+    let mn = min3x(c)
+    let mx = max3x(c)
+    let l = lum3(c)
+    Rgb8 { r: clip1(c.r, mn, mx, l, a), g: clip1(c.g, mn, mx, l, a), b: clip1(c.b, mn, mx, l, a) }
+}
+fn clip1(v: simd<f32, 8>, mn: simd<f32, 8>, mx: simd<f32, 8>, l: simd<f32, 8>, a: simd<f32, 8>) -> simd<f32, 8> {
+    // Upstream tests mx, not mn, here.
+    let c = std.simd.f32x8.select(mx >= f8(0.0), v, l + (v - l) * l / (l - mn))
+    c = std.simd.f32x8.select(mx > a, l + (c - l) * (a - l) / (mx - l), c)
+    std.simd.f32x8.max(c, f8(0.0))
+}
+
+fn high_blend3(m: BlendMode, mut p: HighRegs) {
+    let s = Rgb8 { r: p.r, g: p.g, b: p.b }
+    let d = Rgb8 { r: p.dr, g: p.dg, b: p.db }
+    let a = p.a
+    let da = p.da
+    let k = match m {
+        .Hue => set_lum(set_sat(mul3(s, a), sat3(d) * a), lum3(d) * a),
+        .Saturation => set_lum(set_sat(mul3(d, a), sat3(s) * da), lum3(d) * a),
+        .Color => set_lum(mul3(s, da), lum3(d) * a),
+        _ => set_lum(mul3(d, a), lum3(s) * da),
+    }
+    k = clip_color(k, a * da)
+    p.r = s.r * inv1(da) + d.r * inv1(a) + k.r
+    p.g = s.g * inv1(da) + d.g * inv1(a) + k.g
+    p.b = s.b * inv1(da) + d.b * inv1(a) + k.b
+    p.a = a + da - a * da
+}

@@ -1,0 +1,262 @@
+namespace ty
+
+// typst-layout/src/inline/collect.rs and prepare.rs
+
+priv fn inl_push_text(mut w: World, mut p: Prep, len: u64, st: Chain) {
+    let n = p.segments.len()
+    if n > 0 && p.segments[n - 1].text && w.same_link(p.segments[n - 1].st.i, st.i) {
+        p.segments[n - 1].len += len.to_u32()
+        return
+    }
+    p.segments.push(InlSegment { len: len.to_u32(), text: true, st, item: .Skip(0) })
+}
+priv fn inl_push_item(mut p: Prep, item: InlItem) {
+    let n = p.segments.len()
+    if item is .Absolute { v, weak: true } && n > 0 && !p.segments[n - 1].text && p.segments[n - 1].item is .Absolute { v: prev, weak: true } {
+        p.segments[n - 1].item = .Absolute { v: fmax(prev, v), weak: true }
+        return
+    }
+    let len: u32 = match item {
+        .Absolute { .. } | .Fractional(_) => { p.text.push(" "); 1 },
+        .Frame(_) => { p.text.push("\u{FFFC}"); 3 },
+        .Skip(k) => k.to_u32(),
+        _ => 0,
+    }
+    p.segments.push(InlSegment { len, text: false, st: Chain { }, item })
+}
+priv fn inl_push_skip(mut p: Prep, s: str) { p.text.push(s); inl_push_item(mut p, .Skip(s.len().to_u8())) }
+priv fn inl_push_span(mut p: Prep, len: u32, span: Span) {
+    if len > 0 { p.spans.push(SpanAt { lo: p.span_total, len, span }) }
+    p.span_total += len
+}
+// Determine the span at the given byte offset. Returns a detached span if the offset is out of bounds. Lookups
+// mostly go forward, so remember the last position.
+pub fn inl_span_at(mut p: Prep, offset: u32) -> (Span, u16) {
+    let n = p.spans.len()
+    if n == 0 || offset >= p.span_total { return (NO_SPAN, 0) }
+    let i = if p.span_hint < n { p.span_hint } else { 0 }
+    if p.spans[i].lo > offset || i + 8 < n && p.spans[i + 8].lo <= offset {
+        let lo: u64 = 0
+        let hi = n
+        while lo + 1 < hi { let mid = (lo + hi) / 2; if p.spans[mid].lo <= offset { lo = mid } else { hi = mid } }
+        i = lo
+    }
+    while i + 1 < n && p.spans[i + 1].lo <= offset { i += 1 }
+    p.span_hint = i
+    let d = offset - p.spans[i].lo
+    (p.spans[i].span, if d > 65535 { 0u16 } else { d.to_u16() })
+}
+
+// Collects all text of the paragraph into one string and a collection of segments that correspond to pieces of that
+// string. This also performs string-level preprocessing like case transformations.
+fn inl_collect(mut w: World, mut p: Prep, children: [Pair], mut loc: SplitLocator, reg: Point) needs { Io } fails { Err } {
+    let quoter = SmartQuoter { }
+    let dir = p.cfg.dir
+    if p.cfg.first_line_indent != 0.0 {
+        inl_push_item(mut p, .Absolute { v: p.cfg.first_line_indent, weak: false })
+        inl_push_span(mut p, 1, NO_SPAN)
+    }
+    if p.cfg.hanging_indent != 0.0 {
+        inl_push_item(mut p, .Absolute { v: -p.cfg.hanging_indent, weak: false })
+        inl_push_span(mut p, 1, NO_SPAN)
+    }
+    let dir_chain = Chain { i: 4294967295 }
+    let dir_here = dir
+    for q in children {
+        let prev = p.text.len()
+        let c = q.c
+        let st = q.st
+        match w.node(c).elem {
+            E_TEXT => {
+                if st != dir_chain { dir_chain = st; dir_here = w.inline_dir(st) }
+                if dir_here != dir { p.text.push(if dir_here == .Ltr { "\u{202A}" } else { "\u{202B}" }) }
+                let .Str(s) = w.get(c, TEXT_TEXT) else { continue }
+                let case = w.prop(st, TEXT_CASE)
+                if case is .None { p.text.push(w.s(s)) }
+                else if w.kw(case) == K_UPPER { p.text.push(uni.case.to_upper(w.s(s))) }
+                else { p.text.push(uni.case.to_lower(w.s(s))) }
+                if dir_here != dir { p.text.push("\u{202C}") }
+                let len = p.text.len() - prev
+                inl_push_text(mut w, mut p, len, st)
+            },
+            E_SPACE => { p.text.push(" "); inl_push_text(mut w, mut p, 1, st) },
+            E_H => {
+                let amount = w.get(c, H_AMOUNT)
+                if amount is .Fraction(fr) {
+                    if fr == 0.0 { continue }
+                    p.fracs.push(InlFrac { fr, elem: .None, loc: Locator { }, st })
+                    let k = (p.fracs.len() - 1).to_u32()
+                    inl_push_item(mut p, .Fractional(k))
+                } else {
+                    if to_rel(amount).is_zero() { continue }
+                    let v = w.res_rel(amount, st, reg.x)
+                    let weak = w.bool_field(c, H_WEAK, st)
+                    inl_push_item(mut p, .Absolute { v, weak })
+                }
+            },
+            E_LINEBREAK => {
+                p.text.push(if w.bool_field(c, LINEBREAK_JUSTIFY, st) { "\u{2028}" } else { "\n" })
+                let len = p.text.len() - prev
+                inl_push_text(mut w, mut p, len, st)
+            },
+            E_SMART_QUOTE => {
+                let double = w.bool_field(c, SMART_QUOTE_DOUBLE, st)
+                if w.bool_field(c, SMART_QUOTE_ENABLED, st) {
+                    let alternative = w.bool_field(c, SMART_QUOTE_ALTERNATIVE, st)
+                    let custom = w.field(c, SMART_QUOTE_QUOTES, st)
+                    let country = if w.prop(st, TEXT_REGION) is .Str(s) { w.sym_of(s) } else { NO_SYM }
+                    let lang = w.inline_lang(st)
+                    let quotes = w.smart_quotes(custom, lang, country, alternative)
+                    let before = inl_last_visible(p.text)
+                    p.text.push(quoter.quote(before, quotes, double))
+                } else { p.text.push(if double { "\"" } else { "'" }) }
+                let len = p.text.len() - prev
+                inl_push_text(mut w, mut p, len, st)
+            },
+            E_INLINE => {
+                inl_push_skip(mut p, "\u{2066}")
+                let at = loc.next(w.span_of(c).v)
+                let elem = c
+                if w.get(c, INLINE_BODY) is .Opaque(k) && w.quad_at(k).c is .Content(e) { elem = e }
+                for item in layout_equation_inline(mut w, elem, at, st, reg)? {
+                    match item {
+                        .Space { amount, weak } => inl_push_item(mut p, .Absolute { v: amount, weak }),
+                        .Frame(frame) => {
+                            let m = w.frame_modifiers(st)
+                            w.modify_frame(frame, m)
+                            w.apply_shift(frame, st)
+                            inl_push_item(mut p, .Frame(frame))
+                        },
+                    }
+                }
+                inl_push_skip(mut p, "\u{2069}")
+            },
+            E_BOX => {
+                let at = loc.next(w.span_of(c).v)
+                if w.field(c, BOX_WIDTH, st) is .Fraction(fr) {
+                    p.fracs.push(InlFrac { fr, elem: .Some(c), loc: at, st })
+                    let k = (p.fracs.len() - 1).to_u32()
+                    inl_push_item(mut p, .Fractional(k))
+                } else {
+                    let frame = inl_box(mut w, c, at, st, reg)?
+                    inl_push_item(mut p, .Frame(frame))
+                }
+            },
+            E_TAG => inl_push_item(mut p, .Tag(c)),
+            e => {
+                let name = elem_name(e)
+                w.warn(w.span_of(c), "${name} may not occur inside of a paragraph and was ignored")
+            },
+        }
+        let len = (p.text.len() - prev).to_u32()
+        inl_push_span(mut p, len, w.span_of(c))
+    }
+}
+// The last character that is not default ignorable, or a space.
+priv fn inl_last_visible(text: str) -> u32 {
+    let b: [u8] = text
+    let i = b.len()
+    while i > 0 {
+        i = uni.prev_start(b, i)
+        let c = uni.decode(b, i).c
+        if !uni.is_default_ignorable(c) { return c }
+    }
+    32
+}
+// layout_and_modify(layout_box) and apply_shift.
+fn inl_box(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Point) -> FrameId needs { Io } fails { Err } {
+    let m = w.frame_modifiers(st)
+    let frame = layout_box(mut w, elem, loc, w.unlinked(st, m), reg)?
+    w.modify_frame(frame, m)
+    w.apply_shift(frame, st)
+    frame
+}
+
+// Apply the current baseline shift and italic compensation to a frame.
+pub fn World.apply_shift(mut w: World, frame: FrameId, st: Chain) needs { Io } {
+    let base = w.prop(st, TEXT_BASELINE)
+    let baseline = w.res_len(base, st)
+    let compensation = 0.0
+    if w.prop(st, TEXT_SHIFT_SETTINGS) is .Int(i) {
+        let s = w.x.inline.shifts[i.to_u64()]
+        let size = w.font_size(st)
+        let si = w.inline_style(st)
+        let f = w.inline_first_font(w.x.inline.styles[si.to_u64()].shape)
+        let m = if f < 0 { inl_default_script(s.sup) } else { w.inline_script_metrics(f.to_u32(), s.sup) }
+        baseline -= em_at(if s.has_shift { s.shift } else { m.vertical_offset }, size)
+        compensation += em_at(m.horizontal_offset, size)
+    }
+    w.ftranslate(frame, Point { x: compensation, y: baseline })
+}
+
+// Performs BiDi analysis and then prepares further layout by shaping the whole text.
+fn inl_prepare(mut w: World, mut p: Prep) needs { Io } {
+    let base: u8 = if p.cfg.dir == .Rtl { 1 } else { 0 }
+    { let b: [u8] = p.text; p.bidi = uni.bidi.Info.new(b, .Some(base)) }
+    p.has_bidi = p.bidi.differs_from(base)
+    let cursor: u32 = 0
+    for i in 0..p.segments.len() {
+        let s = p.segments[i]
+        let end = cursor + s.len
+        if s.text { inl_shape_range(mut w, mut p, cursor, end, s.st) }
+        else { p.items.push(PrepItem { lo: cursor, hi: end, item: s.item }) }
+        cursor = end
+    }
+    if p.cfg.cjk_latin_spacing { inl_cjk_latin_spacing(w, mut p) }
+    p.shared = p.glyphs.len().to_u32()
+}
+
+// Add some spacing between Han characters and western characters. See Requirements for Chinese Text Layout,
+// Section 3.2.2 Mixed Text Composition in Horizontal Writing Mode.
+priv fn inl_cjk_latin_spacing(w: World, mut p: Prep) {
+    // CJ characters start at U+2E80.
+    let any = false
+    { let b: [u8] = p.text; for x in b { if x >= 0xE2 { any = true; break } } }
+    if !any { return }
+    any = false
+    for it in p.items {
+        if it.item is .Text(t) { for g in inl_kept(w, p, p.texts[t.to_u64()]) { if g.is_cj() { any = true; break } } }
+        if any { break }
+    }
+    if !any { return }
+    // The shift is ignored on purpose: Glyphs are only spaced if they are shifted the same way.
+    let has_prev = false
+    let prev: u64 = 0
+    let prev_shift: u8 = 0
+    for i in 0..p.items.len() {
+        match p.items[i].item {
+            .Tag(_) => (),
+            .Text(t) => {
+                let x = p.texts[t.to_u64()]
+                inl_own(w, mut p, mut x)
+                p.texts[t.to_u64()] = x
+                let shift = inl_shift_kind(w, x.st)
+                for k in x.g0.to_u64()..(x.g0 + x.gn).to_u64() {
+                    if has_prev && prev_shift == shift {
+                        // Case 1: CJ followed by a Latin character.
+                        if p.glyphs[prev].is_cj() && p.glyphs[k].is_letter_or_number() {
+                            // The spacing is defined as 1/4 em wide, it can be shrunk to 1/8 em.
+                            p.glyphs[prev].adv += 0.25
+                            p.glyphs[prev].shr += 0.125
+                        }
+                        // Case 2: Latin followed by a CJ character.
+                        if p.glyphs[k].is_cj() && p.glyphs[prev].is_letter_or_number() {
+                            p.glyphs[k].adv += 0.25
+                            p.glyphs[k].xoff += 0.25
+                            p.glyphs[k].shl += 0.125
+                            p.glyphs[prev].justifiable = true
+                        }
+                    }
+                    has_prev = true
+                    prev = k
+                    prev_shift = shift
+                }
+            },
+            _ => { has_prev = false },
+        }
+    }
+    for i in 0..p.texts.len() { let x = p.texts[i]; inl_measure(w, p, mut x); p.texts[i] = x }
+}
+priv fn inl_shift_kind(w: World, si: u32) -> u8 {
+    match w.x.inline.styles[si.to_u64()].shift { .Some(s) => if s.sup { 2 } else { 1 }, .None => 0 }
+}

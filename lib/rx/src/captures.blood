@@ -1,0 +1,144 @@
+/// Group positions of a match whose span is already known: a backtracker that visits every
+/// (instruction, position) pair once, and a Pike VM for windows too big for its visited set.
+namespace rx
+
+/// Bits of visited set the backtracker may use.
+const VISITED_LIMIT: u64 = 2097152
+
+@derive(Copy)
+struct Job { pc: u32, at: u64, slot: u32 }
+
+struct Backtrack { visited: Vec<u64>, jobs: Vec<Job> }
+
+fn Backtrack.new() -> Backtrack { Backtrack { visited: [], jobs: [] } }
+
+/// Fills `slots` (all `NO_SLOT` before) for the match `m` of `re` in `text`.
+fn Regex.captures(re: Regex, mut c: Cache, text: str, m: Match, mut slots: Vec<u64>) {
+    let n: u64 = re.fwd.insts.len()
+    let width: u64 = m.end - m.start + 1
+    if n * width > VISITED_LIMIT {
+        re.pike(text, m, mut slots)
+        return
+    }
+    let d: [u8] = text
+    let words: u64 = (n * width + 63) / 64
+    c.bt.visited.clear()
+    for _ in 0..words { c.bt.visited.push(0) }
+    c.bt.jobs.clear()
+    c.bt.jobs.push(Job { pc: re.fwd.start, at: m.start, slot: NO_MAX })
+    while c.bt.jobs.try_pop() is .Some(j) {
+        if j.slot != NO_MAX {
+            slots[j.slot.to_u64()] = j.at
+            continue
+        }
+        let pc: u64 = j.pc.to_u64()
+        let at: u64 = j.at
+        while true {
+            let bit: u64 = pc * width + (at - m.start)
+            if ((c.bt.visited[bit / 64] >> (bit % 64)) & 1) == 1 { break }
+            c.bt.visited[bit / 64] = c.bt.visited[bit / 64] | (1u64 << (bit % 64))
+            let i: Inst = re.fwd.insts[pc]
+            match i.op {
+                .Set => {
+                    if at >= m.end { break }
+                    let sc: Scalar = scalar_at(d, at)
+                    if !re.alphabet.has(i.a, re.alphabet.classify(sc.c)) { break }
+                    at += sc.w
+                    pc = i.b.to_u64()
+                }
+                .Any | .Fail => break
+                .Split => {
+                    c.bt.jobs.push(Job { pc: i.b, at, slot: NO_MAX })
+                    pc = i.a.to_u64()
+                }
+                .Look => {
+                    if !look_ok(i.a, re.facts_before(d, at), re.facts_after(d, at)) { break }
+                    pc = i.b.to_u64()
+                }
+                .Save => {
+                    c.bt.jobs.push(Job { pc: 0, at: slots[i.a.to_u64()], slot: i.a })
+                    slots[i.a.to_u64()] = at
+                    pc = i.b.to_u64()
+                }
+                .Match => return
+            }
+        }
+    }
+}
+
+struct Threads { pcs: Vec<u32>, slots: Vec<u64>, seen: Vec<bool> }
+
+/// Follows the epsilon closure of `pc0`, leaving a thread per consuming instruction in `t`.
+fn Regex.add_thread(re: Regex, d: [u8], mut t: Threads, mut jobs: Vec<Job>, pc0: u32, at: u64, mut cur: Vec<u64>) {
+    jobs.push(Job { pc: pc0, at, slot: NO_MAX })
+    let bf: u32 = re.facts_before(d, at)
+    let af: u32 = re.facts_after(d, at)
+    while jobs.try_pop() is .Some(j) {
+        if j.slot != NO_MAX {
+            cur[j.slot.to_u64()] = j.at
+            continue
+        }
+        let pc: u32 = j.pc
+        while !t.seen[pc.to_u64()] {
+            t.seen[pc.to_u64()] = true
+            let i: Inst = re.fwd.insts[pc.to_u64()]
+            match i.op {
+                .Split => {
+                    jobs.push(Job { pc: i.b, at, slot: NO_MAX })
+                    pc = i.a
+                }
+                .Look => {
+                    if !look_ok(i.a, bf, af) { break }
+                    pc = i.b
+                }
+                .Save => {
+                    jobs.push(Job { pc: 0, at: cur[i.a.to_u64()], slot: i.a })
+                    cur[i.a.to_u64()] = at
+                    pc = i.b
+                }
+                .Set | .Match => {
+                    t.pcs.push(pc)
+                    for x in cur { t.slots.push(x) }
+                }
+                .Any | .Fail => {}
+            }
+        }
+    }
+}
+
+fn Regex.pike(re: Regex, text: str, m: Match, mut slots: Vec<u64>) {
+    let d: [u8] = text
+    let n: u64 = re.fwd.insts.len()
+    let k: u64 = slots.len()
+    let now: Threads = Threads { pcs: [], slots: [], seen: Vec.filled(n, false) }
+    let next: Threads = Threads { pcs: [], slots: [], seen: Vec.filled(n, false) }
+    let jobs: Vec<Job> = []
+    let cur: Vec<u64> = Vec.filled(k, NO_SLOT)
+    re.add_thread(d, mut now, mut jobs, re.fwd.start, m.start, mut cur)
+    let at: u64 = m.start
+    while now.pcs.len() > 0 {
+        let sc: Scalar = Scalar { c: 0, w: 0 }
+        let atom: u64 = 0
+        if at < m.end {
+            sc = scalar_at(d, at)
+            atom = re.alphabet.classify(sc.c)
+        }
+        for t in 0..now.pcs.len() {
+            let i: Inst = re.fwd.insts[now.pcs[t].to_u64()]
+            if i.op == Op.Match {
+                for x in 0..k { slots[x] = now.slots[t * k + x] }
+                break
+            }
+            if sc.w > 0 && re.alphabet.has(i.a, atom) {
+                for x in 0..k { cur[x] = now.slots[t * k + x] }
+                re.add_thread(d, mut next, mut jobs, i.b, at + sc.w, mut cur)
+            }
+        }
+        if sc.w == 0 { break }
+        at += sc.w
+        std.mem.swap(mut now, mut next)
+        next.pcs.clear()
+        next.slots.clear()
+        for x in 0..n { next.seen[x] = false }
+    }
+}

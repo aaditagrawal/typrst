@@ -1,0 +1,522 @@
+/// TOML documents as toml 0.8.19 / toml_edit 0.22.23 read them (`parser/{document,state,table,key,
+/// inline_table,array,value,trivia,error}.rs`, `de/*.rs`); scalars are in `toml_value.blood`. The
+/// parser combinators are written out; each failure carries the text winnow would collect there and
+/// whether it is a cut, since lists swallow the others.
+namespace data.toml
+
+/// A failure at `Parser.i`.
+struct Fail { msg: str, cut: bool }
+
+@derive(Copy, Eq)
+enum Kind { Value, Table, Tables }
+@derive(Copy)
+struct Item { key: u32, hash: u64, kind: Kind, id: u32 }
+
+struct Table { items: Vec<Item>, index: Vec<u32>, implicit: bool, dotted: bool }
+
+/// `tables` is an arena of tables under construction, `lists` of arrays of tables.
+struct Parser {
+    b: Vec<u8>, i: u64, tree: data.Tree, depth: u32, stack: Vec<u32>, path: Vec<u32>,
+    tables: Vec<Table>, lists: Vec<Vec<u32>>, root: u32, current: u32, current_is_array: bool, current_path: Vec<u32>,
+}
+
+const NOT_FOUND: u64 = 0xffff_ffff_ffff_ffff
+const LIMIT: u32 = 80
+
+/// Datetimes typst cannot hold (those with an offset) stay maps with this key: node 0, text 0.
+const DATE_KEY: str = "$$__toml_private_datetime"
+
+/// Reads a document. A failure has a byte range unless only the end of the file revealed it.
+pub fn decode(text: str) -> data.Tree fails { data.DataError } {
+    let p: Parser = Parser {
+        b: std.bytes.of_str(text), i: 0, tree: data.Tree.new(), depth: 0, stack: [], path: [], tables: [], lists: [],
+        root: 0, current: 1, current_is_array: false, current_path: [],
+    }
+    let _ = p.tree.add_str(DATE_KEY)
+    let _ = p.new_table(false, false)
+    let _ = p.new_table(false, false)
+    let r: Result<(), Fail> = try { p.document()? }
+    if r is .Err(e) {
+        let at: u64 = p.i
+        while at > 0 && at < p.b.len() && p.b[at] & 0xc0 == 0x80 { at -= 1 }
+        let end: u64 = at
+        if end < p.b.len() { end += data.scalar_at(p.b, at).n }
+        fail data.DataError { msg: e.msg, has_offset: true, offset: at, end }
+    }
+    let last: Result<(), Fail> = try { p.finalize_table()? }
+    if last is .Err(e) { fail data.DataError { msg: e.msg } }
+    p.tree.root = p.table_node(p.root)
+    move p.tree
+}
+
+fn cut(msg: str) -> Fail { Fail { msg: msg.clone(), cut: true } }
+fn back(msg: str) -> Fail { Fail { msg: msg.clone(), cut: false } }
+
+/// The byte here, 0 at the end. No rule accepts a NUL.
+fn Parser.peek(p: Parser) -> u8 { if p.i < p.b.len() { p.b[p.i] } else { 0 } }
+fn Parser.at(p: Parser, k: u64) -> u8 { if p.i + k < p.b.len() { p.b[p.i + k] } else { 0 } }
+
+// Trivia.
+
+fn Parser.ws(mut p: Parser) { while p.i < p.b.len() && (p.b[p.i] == ' ' || p.b[p.i] == '\t') { p.i += 1 } }
+
+fn Parser.comment(mut p: Parser) {
+    p.i += 1
+    while p.i < p.b.len() {
+        let c: u8 = p.b[p.i]
+        if c != '\t' && (c < 0x20 || c == 0x7f) { break }
+        p.i += 1
+    }
+}
+
+/// Takes `\n` or `\r\n` if it is there.
+fn Parser.newline(mut p: Parser) -> bool {
+    if p.peek() == '\n' {
+        p.i += 1
+        return true
+    }
+    if p.peek() == '\r' && p.at(1) == '\n' {
+        p.i += 2
+        return true
+    }
+    false
+}
+
+/// As above, failing where winnow's `any` then `one_of` stop.
+fn Parser.need_newline(mut p: Parser) -> () fails { Fail } {
+    if !p.newline() {
+        if p.i < p.b.len() { p.i += 1 }
+        fail back("")
+    }
+}
+
+fn Parser.ws_comment_newline(mut p: Parser) -> () fails { Fail } {
+    loop {
+        p.ws()
+        let c: u8 = p.peek()
+        if c == '#' { p.comment() } else if c != '\n' && c != '\r' { break }
+        p.need_newline()?
+    }
+}
+
+fn Parser.line_trailing(mut p: Parser, msg: str) -> () fails { Fail } {
+    p.ws()
+    if p.peek() == '#' { p.comment() }
+    if !p.newline() && p.i < p.b.len() { fail cut(msg) }
+}
+
+// Document.
+
+fn Parser.document(mut p: Parser) -> () fails { Fail } {
+    if p.b.len() >= 3 && p.b[0] == 0xef && p.b[1] == 0xbb && p.b[2] == 0xbf { p.i = 3 }
+    p.ws()
+    while p.i < p.b.len() {
+        let c: u8 = p.b[p.i]
+        if c == '#' { p.line_trailing("")? } else if c == '[' { p.header()? } else if c == '\n' || c == '\r' {
+            if !p.newline() { fail cut("") }
+        } else { p.document_keyval()? }
+        p.ws()
+    }
+}
+
+fn Parser.document_keyval(mut p: Parser) -> () fails { Fail } {
+    let start: u64 = p.i
+    let base: u64 = p.path.len()
+    p.key()?
+    let value: u32 = p.keyval_value()?
+    p.line_trailing("expected newline, `#`")?
+    let r: Result<(), Fail> = try { p.on_keyval(base, value)? }
+    if r is .Err(e) {
+        p.i = start
+        fail e
+    }
+    p.path.truncate(base)
+}
+
+fn Parser.keyval_value(mut p: Parser) -> u32 fails { Fail } {
+    if p.peek() != '=' { fail cut("expected `.`, `=`") }
+    p.i += 1
+    p.ws()
+    p.value()?
+}
+
+fn Parser.header(mut p: Parser) -> () fails { Fail } {
+    let start: u64 = p.i
+    if p.i + 1 >= p.b.len() { fail cut("invalid table header") }
+    let is_array: bool = p.b[p.i + 1] == '['
+    p.i += if is_array { 2 } else { 1 }
+    p.path.clear()
+    let k: Result<(), Fail> = try { p.key()? }
+    if k is .Err(e) { fail cut(if e.msg.starts_with("recursion") { "invalid table header\n${e.msg}" } else { e.msg }) }
+    if p.peek() != ']' || (is_array && p.at(1) != ']') {
+        fail cut(if is_array { "invalid table header\nexpected `.`, `]]`" } else { "invalid table header\nexpected `.`, `]`" })
+    }
+    p.i += if is_array { 2 } else { 1 }
+    p.line_trailing("invalid table header\nexpected newline, `#`")?
+    let r: Result<(), Fail> = try {
+        p.finalize_table()?
+        p.start_table(is_array)?
+    }
+    if r is .Err(e) {
+        p.i = start
+        fail cut("invalid table header\n${e.msg}")
+    }
+    p.path.clear()
+}
+
+// Keys.
+
+/// Reads a dotted key, pushing its parts on `path`.
+fn Parser.key(mut p: Parser) -> () fails { Fail } {
+    let start: u64 = p.i
+    let base: u64 = p.path.len()
+    loop {
+        let dot: u64 = p.i
+        if p.path.len() > base {
+            if p.peek() != '.' { break }
+            p.i += 1
+        }
+        p.ws()
+        let c: u8 = p.peek()
+        if c == '"' { p.path.push(p.basic_string()?) } else if c == '\'' { p.path.push(p.literal_string()?) } else {
+            let at: u64 = p.i
+            while p.i < p.b.len() && is_bare(p.b[p.i]) { p.i += 1 }
+            if p.i == at {
+                if p.path.len() == base { fail back("invalid key") }
+                p.i = dot
+                break
+            }
+            p.path.push(p.tree.add_text(p.b[at..p.i]))
+        }
+        p.ws()
+    }
+    if p.path.len() - base >= LIMIT.to_u64() {
+        p.i = start
+        fail back("recursion limit exceeded")
+    }
+}
+
+fn is_bare(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' }
+
+// Values.
+
+fn Parser.value(mut p: Parser) -> u32 fails { Fail } {
+    if p.i >= p.b.len() { fail back("") }
+    let c: u8 = p.peek()
+    if c == '"' { return if p.at(1) == '"' && p.at(2) == '"' { p.multiline_basic_string()? } else { p.basic_string()? } }
+    if c == '\'' { return if p.at(1) == '\'' && p.at(2) == '\'' { p.multiline_literal_string()? } else { p.literal_string()? } }
+    if c == '[' || c == '{' {
+        p.depth += 1
+        if p.depth >= LIMIT { fail cut("recursion limit exceeded") }
+        p.i += 1
+        let id: u32 = if c == '[' { p.array()? } else { p.inline_table()? }
+        p.depth -= 1
+        return id
+    }
+    p.scalar(c)?
+}
+
+fn Parser.array(mut p: Parser) -> u32 fails { Fail } {
+    let base: u64 = p.stack.len()
+    if p.peek() != ']' {
+        loop {
+            let start: u64 = p.i
+            if p.stack.len() > base {
+                if p.peek() != ',' { break }
+                p.i += 1
+            }
+            let r: Result<u32, Fail> = try { p.array_value()? }
+            match r {
+                .Ok(v) => p.stack.push(v)
+                .Err(e) => {
+                    if e.cut { fail e }
+                    p.i = start
+                    break
+                }
+            }
+        }
+        if p.stack.len() > base && p.peek() == ',' { p.i += 1 }
+        let r: Result<(), Fail> = try { p.ws_comment_newline()? }
+        if r is .Err(e) { fail cut(e.msg) }
+    }
+    if p.peek() != ']' { fail cut("invalid array\nexpected `]`") }
+    p.i += 1
+    let id: u32 = p.tree.add_array(p.stack[base..p.stack.len()])
+    p.stack.truncate(base)
+    id
+}
+
+fn Parser.array_value(mut p: Parser) -> u32 fails { Fail } {
+    p.ws_comment_newline()?
+    let v: u32 = p.value()?
+    p.ws_comment_newline()?
+    v
+}
+
+fn Parser.inline_table(mut p: Parser) -> u32 fails { Fail } {
+    let start: u64 = p.i
+    let table: u32 = p.new_table(false, false)
+    let base: u64 = p.path.len()
+    // Pairs join the table once all of them are read, so errors in later ones come first.
+    let first: u64 = p.stack.len()
+    let counts: Vec<u64> = []
+    loop {
+        let sep: u64 = p.i
+        if counts.len() > 0 {
+            if p.peek() != ',' { break }
+            p.i += 1
+        }
+        let from: u64 = p.path.len()
+        let r: Result<(), Fail> = try { p.key()? }
+        if r is .Err(e) {
+            if e.cut { fail e }
+            p.path.truncate(from)
+            p.i = sep
+            break
+        }
+        let v: Result<u32, Fail> = try { p.keyval_value()? }
+        match v {
+            .Ok(id) => p.stack.push(id)
+            .Err(e) => fail cut(e.msg)
+        }
+        p.ws()
+        counts.push(p.path.len())
+    }
+    p.ws()
+    let from: u64 = base
+    for k in 0..counts.len() {
+        let r: Result<(), Fail> = try { p.add_inline(table, from, counts[k], p.stack[first + k])? }
+        if r is .Err(e) {
+            p.i = start
+            fail cut(e.msg)
+        }
+        from = counts[k]
+    }
+    p.path.truncate(base)
+    p.stack.truncate(first)
+    if p.peek() != '}' { fail cut("invalid inline table\nexpected `}`") }
+    p.i += 1
+    p.table_node(table)
+}
+
+fn duplicate(key: str) -> Fail { cut("duplicate key `${key}`") }
+
+/// Puts `value` at the keys `path[from..to]` of an inline table.
+fn Parser.add_inline(mut p: Parser, table: u32, from: u64, to: u64, value: u32) -> () fails { Fail } {
+    let at: u32 = table
+    for k in from..to - 1 {
+        let key: u32 = p.path[k]
+        let found: u64 = p.find(at, key)
+        if found == NOT_FOUND {
+            let next: u32 = p.new_table(true, true)
+            p.insert(at, key, .Table, next)
+            at = next
+            continue
+        }
+        let it: Item = p.tables[at.to_u64()].items[found]
+        if it.kind == .Value {
+            if p.type_name(it.id) == "inline table" { fail duplicate(p.tree.str_of(key)) }
+            fail p.wrong_type(from, k, it.id)
+        }
+        at = it.id
+    }
+    let key: u32 = p.path[to - 1]
+    if p.tables[at.to_u64()].dotted == (to - from == 1) { fail duplicate(p.tree.str_of(key)) }
+    if p.find(at, key) != NOT_FOUND { fail duplicate(p.tree.str_of(key)) }
+    p.insert(at, key, .Value, value)
+}
+
+// Tables under construction: `ParseState`.
+
+fn Parser.new_table(mut p: Parser, implicit: bool, dotted: bool) -> u32 {
+    p.tables.push(Table { items: [], index: [], implicit, dotted })
+    (p.tables.len() - 1).to_u32()
+}
+
+fn Parser.find(p: Parser, table: u32, key: u32) -> u64 {
+    let t: u64 = table.to_u64()
+    let hash: u64 = p.tree.hash_text(key)
+    let n: u64 = p.tables[t].index.len()
+    if n == 0 {
+        for k in 0..p.tables[t].items.len() {
+            if p.tables[t].items[k].hash == hash && p.tree.same_text(p.tables[t].items[k].key, key) { return k }
+        }
+        return NOT_FOUND
+    }
+    let h: u64 = hash % n
+    while p.tables[t].index[h] != 0 {
+        let k: u64 = p.tables[t].index[h].to_u64() - 1
+        if p.tables[t].items[k].hash == hash && p.tree.same_text(p.tables[t].items[k].key, key) { return k }
+        h = if h + 1 == n { 0 } else { h + 1 }
+    }
+    NOT_FOUND
+}
+
+fn Parser.insert(mut p: Parser, table: u32, key: u32, kind: Kind, id: u32) {
+    let t: u64 = table.to_u64()
+    p.tables[t].items.push(Item { key, hash: p.tree.hash_text(key), kind, id })
+    let count: u64 = p.tables[t].items.len()
+    if count <= 16 { return }
+    if p.tables[t].index.len() < 2 * count { p.reindex(t) } else { p.index_item(t, count - 1) }
+}
+
+fn Parser.index_item(mut p: Parser, t: u64, k: u64) {
+    let n: u64 = p.tables[t].index.len()
+    let h: u64 = p.tables[t].items[k].hash % n
+    while p.tables[t].index[h] != 0 { h = if h + 1 == n { 0 } else { h + 1 } }
+    p.tables[t].index[h] = (k + 1).to_u32()
+}
+
+fn Parser.reindex(mut p: Parser, t: u64) {
+    let count: u64 = p.tables[t].items.len()
+    p.tables[t].index = []
+    if count <= 16 { return }
+    for _ in 0..4 * count + 1 { p.tables[t].index.push(0) }
+    for k in 0..count { p.index_item(t, k) }
+}
+
+fn Parser.type_name(p: Parser, id: u32) -> str {
+    match p.tree.node(id) {
+        .Str { .. } => "string"
+        .Int(_) => "integer"
+        .Float(_) => "float"
+        .Bool(_) => "boolean"
+        .Array { .. } => "array"
+        .Datetime(_) => "datetime"
+        .Map { first, n } => if n == 1 && p.tree.kid(first) == 0 { "datetime" } else { "inline table" }
+        _ => "none"
+    }
+}
+
+fn Parser.join(p: Parser, keys: [u32]) -> str {
+    let o: str = ""
+    for k in 0..keys.len() {
+        if k > 0 { o.push(".") }
+        o.push(p.tree.str_of(keys[k]))
+    }
+    o
+}
+
+fn Parser.wrong_type(p: Parser, from: u64, k: u64, id: u32) -> Fail {
+    let path: str = p.join(p.path[from..k + 1])
+    cut("dotted key `${path}` attempted to extend non-table type (${p.type_name(id)})")
+}
+
+/// The table at `path[from..to]` below `table`, made on the way.
+fn Parser.descend(mut p: Parser, table: u32, path: [u32], dotted: bool) -> u32 fails { Fail } {
+    let at: u32 = table
+    for k in 0..path.len() {
+        let found: u64 = p.find(at, path[k])
+        if found == NOT_FOUND {
+            let next: u32 = p.new_table(true, dotted)
+            p.insert(at, path[k], .Table, next)
+            at = next
+            continue
+        }
+        let it: Item = p.tables[at.to_u64()].items[found]
+        match it.kind {
+            .Value => {
+                let shown: str = p.join(path[0..k + 1])
+                fail cut("dotted key `${shown}` attempted to extend non-table type (${p.type_name(it.id)})")
+            }
+            .Tables => { at = p.lists[it.id.to_u64()][p.lists[it.id.to_u64()].len() - 1] }
+            .Table => {
+                if dotted && !p.tables[it.id.to_u64()].implicit { fail duplicate(p.tree.str_of(path[k])) }
+                at = it.id
+            }
+        }
+    }
+    at
+}
+
+fn Parser.in_table(p: Parser, key: str, path: [u32]) -> Fail {
+    if path.len() == 0 { return cut("duplicate key `${key}` in document root") }
+    cut("duplicate key `${key}` in table `${p.join(path)}`")
+}
+
+fn Parser.on_keyval(mut p: Parser, base: u64, value: u32) -> () fails { Fail } {
+    let path: Vec<u32> = p.path[base..p.path.len() - 1].to_vec()
+    let key: u32 = p.path[p.path.len() - 1]
+    let at: u32 = p.descend(p.current, path, true)?
+    if p.tables[at.to_u64()].dotted == (path.len() == 0) { fail duplicate(p.tree.str_of(key)) }
+    if p.find(at, key) != NOT_FOUND { fail p.in_table(p.tree.str_of(key), p.current_path) }
+    p.insert(at, key, .Value, value)
+}
+
+/// `duplicate_key`: the key shown as it would be written.
+fn Parser.taken(p: Parser, path: [u32]) -> Fail {
+    let shown: str = ""
+    push_key(mut shown, p.tree.str_of(path[path.len() - 1]))
+    p.in_table(shown, path[0..path.len() - 1])
+}
+
+fn Parser.start_table(mut p: Parser, is_array: bool) -> () fails { Fail } {
+    let path: Vec<u32> = p.path.clone()
+    let key: u32 = path[path.len() - 1]
+    let up: u32 = p.descend(p.root, path[0..path.len() - 1], false)?
+    let found: u64 = p.find(up, key)
+    if is_array {
+        if found == NOT_FOUND {
+            p.lists.push([])
+            p.insert(up, key, .Tables, (p.lists.len() - 1).to_u32())
+        } else if p.tables[up.to_u64()].items[found].kind != .Tables { fail p.taken(path) }
+        p.current = p.new_table(false, false)
+    } else {
+        p.current = p.root
+        if found != NOT_FOUND {
+            let it: Item = p.tables[up.to_u64()].items[found]
+            if it.kind != .Table || !p.tables[it.id.to_u64()].implicit || p.tables[it.id.to_u64()].dotted { fail p.taken(path) }
+            let _ = p.tables[up.to_u64()].items.remove(found) ?? it
+            p.reindex(up.to_u64())
+            p.current = it.id
+            p.tables[it.id.to_u64()].implicit = false
+        } else { p.current = p.new_table(false, false) }
+    }
+    p.current_is_array = is_array
+    p.current_path = move path
+}
+
+fn Parser.finalize_table(mut p: Parser) -> () fails { Fail } {
+    let path: Vec<u32> = p.current_path.clone()
+    if path.len() == 0 {
+        p.root = p.current
+        return
+    }
+    let key: u32 = path[path.len() - 1]
+    let up: u32 = p.descend(p.root, path[0..path.len() - 1], false)?
+    let found: u64 = p.find(up, key)
+    if p.current_is_array {
+        if found == NOT_FOUND {
+            p.lists.push([])
+            p.insert(up, key, .Tables, (p.lists.len() - 1).to_u32())
+            found = p.tables[up.to_u64()].items.len() - 1
+        }
+        let it: Item = p.tables[up.to_u64()].items[found]
+        if it.kind != .Tables { fail p.taken(path) }
+        p.lists[it.id.to_u64()].push(p.current)
+    } else if found == NOT_FOUND { p.insert(up, key, .Table, p.current) } else {
+        let it: Item = p.tables[up.to_u64()].items[found]
+        if it.kind != .Table || !p.tables[it.id.to_u64()].implicit { fail p.taken(path) }
+        p.tables[up.to_u64()].items[found].id = p.current
+    }
+}
+
+/// The finished table as a tree node.
+fn Parser.table_node(mut p: Parser, table: u32) -> u32 {
+    let ids: Vec<u32> = []
+    for k in 0..p.tables[table.to_u64()].items.len() {
+        let it: Item = p.tables[table.to_u64()].items[k]
+        ids.push(it.key)
+        match it.kind {
+            .Value => ids.push(it.id)
+            .Table => ids.push(p.table_node(it.id))
+            .Tables => {
+                let rows: Vec<u32> = []
+                for r in 0..p.lists[it.id.to_u64()].len() { rows.push(p.table_node(p.lists[it.id.to_u64()][r])) }
+                ids.push(p.tree.add_array(rows))
+            }
+        }
+    }
+    p.tables[table.to_u64()].items = []
+    p.tree.finish_map(ids)
+}

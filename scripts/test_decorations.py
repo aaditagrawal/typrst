@@ -12,6 +12,8 @@ try:
 except ImportError:
     fitz = None
 
+from oracle import alone, assert_same_pdf
+
 BIN = Path(os.environ.get("TYPRST_BIN", "./typrst")).resolve()
 TYPST = shutil.which(os.environ.get("TYPRST_TYPST", "typst"))
 
@@ -44,7 +46,8 @@ class DecorationTests(unittest.TestCase):
         args = [TYPST, "compile"] if engine == "reference" else [BIN, "compile", "--engine", engine]
         if svg:
             args.extend(["--svg", self.preview])
-        p = subprocess.run([*args, self.source, "-"], env=self.env, capture_output=True, timeout=10)
+        env = alone(self.env) if engine == "auto" else self.env
+        p = subprocess.run([*args, self.source, "-"], env=env, capture_output=True, timeout=10)
         self.assertEqual(p.returncode, status, p.stderr)
         self.assertNotIn(b"blood trap:", p.stderr)
         if status:
@@ -136,7 +139,7 @@ class DecorationTests(unittest.TestCase):
                             for x, y in zip(p, q, strict=True):
                                 self.assertAlmostEqual(x, y, delta=0.01)
 
-    def test_delegation(self):
+    def test_native_refuses_and_complete_engine_matches_typst(self):
         for text, status in (
             ("#underline(stroke:none)[X]", 1), ("#strike(evade:true)[X]", 1),
             ("#highlight(radius:(top-left:4pt))[X]", 0), ("#underline(offset:0pt)[g]", 0),
@@ -146,8 +149,11 @@ class DecorationTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.source.write_text(text, encoding="utf-8")
                 self.compile("native", 1)
+                got = self.compile("auto", status)
                 if TYPST:
-                    self.assertEqual(self.compile("auto", status), self.compile("reference", status))
+                    want = self.compile("reference", status)
+                    if not status:
+                        assert_same_pdf(self, got, want)
 
 
 if __name__ == "__main__":

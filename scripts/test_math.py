@@ -1,4 +1,4 @@
-"""Regression tests for native equations and whole-document fallback."""
+"""Regression tests for native equations and the complete engine."""
 import os
 from pathlib import Path
 import shutil
@@ -11,6 +11,8 @@ try:
     from check_math import differences, fitz
 except ImportError:
     fitz = None
+
+from oracle import alone, assert_same_pdf
 
 BIN = Path(os.environ.get("TYPRST_BIN", "./typrst")).resolve()
 TYPST = shutil.which(os.environ.get("TYPRST_TYPST", "typst"))
@@ -33,7 +35,8 @@ class MathTests(unittest.TestCase):
                [BIN, "build", self.source, "--engine", engine, "-o", "-", "--timing"])
         if preview:
             cmd.extend(["--svg", self.preview])
-        result = subprocess.run(cmd, capture_output=True, env=self.env, timeout=15)
+        env = alone(self.env) if engine == "auto" else self.env
+        result = subprocess.run(cmd, capture_output=True, env=env, timeout=15)
         self.assertEqual(result.returncode, status, result.stderr)
         self.assertNotIn(b"blood trap", result.stderr)
         if status:
@@ -86,8 +89,7 @@ class MathTests(unittest.TestCase):
                 # Start with a cacheable equation to exercise reuse too.
                 self.source.write_text(body + "\n" + rule.format("Absent Math") + body, encoding="utf-8")
                 self.render("native", 1)
-                if TYPST:
-                    self.assertIn(b"engine=typst", self.render("auto").stderr)
+                self.assertIn(b"engine=blood", self.render("auto").stderr)
         for family in ("Libertinus Serif", "DejaVu Sans Mono", "New Computer Modern"):
             self.source.write_text(rule.format(family) + equation, encoding="utf-8")
             self.render("native", 1)
@@ -99,7 +101,7 @@ class MathTests(unittest.TestCase):
 
     def test_searchable_equations_and_preview(self):
         self.source.write_text("Bounds $0 < x < 1$ and $x_i^2 > 0$.\n$ alpha/beta = 1 $", encoding="utf-8")
-        result = self.render("auto", preview=True)
+        result = self.render("native", preview=True)
         self.assertIn(b"engine=native", result.stderr)
         self.assertEqual(result.stdout, self.render("native").stdout)
         for face in (b"TyprstMath-Text", b"TyprstMath-Script"):
@@ -268,8 +270,9 @@ class MathTests(unittest.TestCase):
         self.source.write_text("$alpha + beta$ $alpha + beta$\n#let alpha = 3\n$alpha + beta$",
                                encoding="utf-8")
         self.assertIn(b"shadowed math identifier", self.render("native", 1).stderr)
+        got = self.render("auto").stdout
         if TYPST:
-            self.assertEqual(self.render("auto").stdout, self.render("reference").stdout)
+            assert_same_pdf(self, got, self.render("reference").stdout)
 
     @unittest.skipUnless(TYPST and fitz, "requires Typst and PyMuPDF")
     def test_sizes_and_operators(self):
@@ -493,10 +496,12 @@ class MathTests(unittest.TestCase):
             with self.subTest(source=body):
                 self.source.write_text(body, encoding="utf-8")
                 self.render("native", 1)
+                code = 0 if "#let t" in body else 1
+                got = self.render("auto", code).stdout
                 if TYPST:
-                    code = 0 if "#let t" in body else 1
-                    self.assertEqual(self.render("auto", code).stdout,
-                                     self.render("reference", code).stdout)
+                    want = self.render("reference", code).stdout
+                    if not code:
+                        assert_same_pdf(self, got, want)
 
     def test_decline_malformed_math_before_writing(self):
         for body in ["$x", "$frac(1,2,3)$", "$y^$", "$αβ$", "$foo + bar$", "$x + )$",
@@ -525,15 +530,15 @@ class MathTests(unittest.TestCase):
                 self.assertIn(b"unsupported by native", self.render("native", 1).stderr)
 
     @unittest.skipUnless(TYPST, "requires Typst")
-    def test_delegate_complete_document(self):
+    def test_complete_engine_where_native_refuses(self):
         for body in ["$ cancel(x, angle: #(a => a)) $", "$ mat(augment: #1, 1, 2; 3, 4) $",
                      "$ overbrace(x+y, #text(red)[3]) $", '$ class("relation", x) $']:
             with self.subTest(source=body):
                 self.source.write_text("A $x^2$ and\n" + body + "\nB", encoding="utf-8")
                 self.render("native", 1)
                 result = self.render("auto")
-                self.assertIn(b"engine=typst", result.stderr)
-                self.assertEqual(result.stdout, self.render("reference").stdout)
+                self.assertIn(b"engine=blood", result.stderr)
+                assert_same_pdf(self, result.stdout, self.render("reference").stdout)
 
 
 if __name__ == "__main__":

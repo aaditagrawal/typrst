@@ -1,0 +1,275 @@
+// Ports tiny-skia 0.12: pipeline/blitter.rs, with direct kernels for solid colours.
+namespace raster
+
+@derive(Copy, Eq)
+enum Kernel { Pipeline, Lerp, Over, MaskedOver, Mask8 }
+
+// Owns the destination while drawing; the painter moves the pixels in and out.
+struct Blitter {
+    dst: Vec<u8>, ctx: PipeCtx, kernel: Kernel, is_memset: bool, color: u32, color4: [u32; 4],
+    anti: StageList, rect: StageList, spot: StageList, is_low: bool, is_rect_low: bool,
+    aa: SuperRuns, is_super: bool, width: u32, height: u32,
+}
+
+// `none` stands in for the pattern and mask bytes until they are known.
+fn PipeCtx.new(none: [u8], width: u32) -> PipeCtx from { none } {
+    PipeCtx {
+        uniform: TRANSPARENT, uniform16: [0, 0, 0, 0], transform: Transform.identity(),
+        limit_x: 1.0, limit_y: 1.0, inv_x: 1.0, inv_y: 1.0, spread: SpreadMode.Pad, pattern_coverage: 0.0,
+        p0: 0.0, p1: 0.0, f0: TRANSPARENT, b0: TRANSPARENT, factors: Vec.new(), biases: Vec.new(), t_values: Vec.new(),
+        src: none, src_w: 1, src_h: 1, mask: none, mask_base: 0, mask_stride: 0, has_mask: false,
+        stride: width.to_u64(), base: 0,
+    }
+}
+
+fn new_blitter(none: [u8], width: u32, height: u32) -> Blitter from { none } {
+    Blitter {
+        dst: Vec.new(), ctx: PipeCtx.new(none, width), kernel: Kernel.Pipeline, is_memset: false, color: 0, color4: [0, 0, 0, 0],
+        anti: StageList.new(), rect: StageList.new(), spot: StageList.new(), is_low: false, is_rect_low: false,
+        aa: SuperRuns.new(), is_super: false, width, height,
+    }
+}
+
+fn Blitter.new_mask(move data: Vec<u8>, none: [u8], width: u32, height: u32) -> Blitter from { none } {
+    let b = new_blitter(none, width, height)
+    b.dst = move data
+    b.kernel = Kernel.Mask8
+    b
+}
+
+fn Blitter.take_dst(mut b: Blitter) -> Vec<u8> { std.mem.take(mut b.dst) }
+fn Blitter.needs_tiles(b: Blitter) -> bool { b.width > MAX_TILE || b.height > MAX_TILE }
+
+// Draws nothing when `.None`. `ts` replaces the shader's own transform; `opacity` is the hairline coverage.
+fn Blitter.new(paint: Paint, ts: Transform, opacity: f32, mask: Option<view Mask>, none: [u8], width: u32, height: u32) -> Option<Blitter> from { paint, mask, none } {
+    let b = new_blitter(none, width, height)
+    if mask is .Some(m) {
+        if m.width != width || m.height != height { return .None }
+        b.ctx.has_mask = true
+        b.ctx.mask = m.data
+        b.ctx.mask_stride = width.to_u64()
+    }
+    let has_mask = b.ctx.has_mask
+    let is_opaque = opacity == 1.0 && paint.shader.is_opaque()
+    let mode = paint.blend_mode
+    let solid: Option<Color> = .None
+    if paint.shader is .Solid(c) {
+        let k = c
+        if opacity != 1.0 { k.apply_opacity(opacity) }
+        solid = .Some(k.premultiply())
+    }
+    if mode == BlendMode.Destination { return .None }
+    if mode == BlendMode.DestinationIn && is_opaque && solid is .Some(_) { return .None }
+    if is_opaque && mode == BlendMode.SourceOver && !has_mask { mode = BlendMode.Source }
+    if solid is .Some(k) {
+        b.ctx.set_uniform(k)
+        b.color = pack_rgba(k.to_rgba8())
+        b.color4 = b.ctx.uniform16
+        if mode == BlendMode.Source && !has_mask { b.is_memset = true }
+    }
+    if mode == BlendMode.Clear && !paint.anti_alias && !has_mask {
+        mode = BlendMode.Source
+        b.is_memset = true
+        b.color = 0
+    }
+    if solid is .Some(_) && !paint.force_hq {
+        if mode == BlendMode.Source && b.is_memset && !(paint.blend_mode == BlendMode.Clear) {
+            b.kernel = Kernel.Lerp
+            return .Some(move b)
+        }
+        if mode == BlendMode.SourceOver {
+            b.kernel = if has_mask { Kernel.MaskedOver } else { Kernel.Over }
+            return .Some(move b)
+        }
+    }
+    if paint.shader is .Pattern(p) {
+        b.ctx.src = p.pixmap.data
+        b.ctx.src_w = p.pixmap.width
+        b.ctx.src_h = p.pixmap.height
+    }
+    let head = StageList.new()
+    if !push_shader_stages(paint.shader, ts, opacity, mut head, mut b.ctx) { return .None }
+    if has_mask {
+        head.push(Stage.MaskU8)
+        head.has_mask = true
+    }
+    b.anti = coverage_stages(head, mode, Stage.Scale1Float, Stage.Lerp1Float)
+    b.spot = coverage_stages(head, mode, Stage.ScaleU8, Stage.LerpU8)
+    let r = StageList { items: head.items.clone(), has_mask }
+    if mode == BlendMode.SourceOver && !has_mask {
+        r.push(Stage.SourceOverRgba)
+    } else {
+        if mode != BlendMode.Source {
+            r.push(Stage.LoadDestination)
+            r.push(Stage.Blend(mode))
+        }
+        r.push(Stage.Store)
+    }
+    b.is_low = !paint.force_hq && b.anti.is_lowp()
+    b.is_rect_low = !paint.force_hq && r.is_lowp()
+    b.rect = move r
+    .Some(move b)
+}
+
+fn coverage_stages(head: StageList, mode: BlendMode, scale: Stage, lerp: Stage) -> StageList {
+    let l = StageList { items: head.items.clone(), has_mask: head.has_mask }
+    let is_scaled = mode.should_pre_scale_coverage()
+    if is_scaled { l.push(scale) }
+    l.push(Stage.LoadDestination)
+    if mode != BlendMode.Source { l.push(Stage.Blend(mode)) }
+    if !is_scaled { l.push(lerp) }
+    l.push(Stage.Store)
+    l
+}
+
+@inline(always)
+fn cdiv255(v: u32) -> u32 { (v + 255) >> 8 }
+
+@inline(always)
+fn scale_packed(c: [u32; 4], cov: u32) -> u32 {
+    cdiv255(c[0] * cov) | (cdiv255(c[1] * cov) << 8) | (cdiv255(c[2] * cov) << 16) | (cdiv255(c[3] * cov) << 24)
+}
+
+const LANES: u32 = 16711935
+
+// d = ((d * mul + add) >> 8) + post per channel, two channels per 32-bit word.
+@inline(always) @overflow(wrap)
+fn blend_run(mut d: [u8], at: u64, n: u64, mul: u32, add_rb: u32, add_ag: u32, post: u32) {
+    let i = at * 4
+    let end = (at + n) * 4
+    if n >= 8 {
+        let k = u8s(LANES)
+        let m = u8s(mul)
+        let arb = u8s(add_rb)
+        let aag = u8s(add_ag)
+        let p = u8s(post)
+        let e = u8s(8)
+        while i + 32 <= end {
+            let v = std.simd.u32x8.load(d, i)
+            let rb = (((v & k) * m + arb) >> e) & k
+            let ag = (((v >> e) & k) * m + aag) & (k << e)
+            std.simd.u32x8.store((rb | ag) + p, mut d, i)
+            i += 32
+        }
+    }
+    while i < end {
+        let v = std.bytes.load_u32_le(d, i)
+        let rb = (((v & LANES) * mul + add_rb) >> 8) & LANES
+        let ag = (((v >> 8) & LANES) * mul + add_ag) & 4278255360
+        std.bytes.store_u32_le_slice(mut d, i, (rb | ag) + post)
+        i += 4
+    }
+}
+
+fn Blitter.solid_run(mut b: Blitter, x: u32, y: u32, w: u32, alpha: u8) {
+    let at = b.ctx.base + y.to_u64() * b.ctx.stride + x.to_u64()
+    let n = w.to_u64()
+    let cov = alpha.to_u32()
+    match b.kernel {
+        .Lerp => {
+            let rb = (b.color & LANES) * cov + LANES
+            let ag = ((b.color >> 8) & LANES) * cov + LANES
+            blend_run(mut b.dst, at, n, 255 - cov, rb, ag, 0)
+        }
+        .Over => {
+            let s = if alpha == 255 { b.color } else { scale_packed(b.color4, cov) }
+            blend_run(mut b.dst, at, n, 255 - (s >> 24), LANES, LANES, s)
+        }
+        .MaskedOver => {
+            let m = b.ctx.mask_base + y.to_u64() * b.ctx.mask_stride + x.to_u64()
+            let i: u64 = 0
+            while i < n {
+                // Runs of equal mask values share one source colour.
+                let v = b.ctx.mask[m + i]
+                let e = i + 1
+                while e < n && b.ctx.mask[m + e] == v { e += 1 }
+                if v != 0 {
+                    let s = if v == 255 { b.color } else { scale_packed(b.color4, v.to_u32()) }
+                    if alpha != 255 { s = scale_packed([s & 255, (s >> 8) & 255, (s >> 16) & 255, s >> 24], cov) }
+                    if s >> 24 == 255 { fill_u32(mut b.dst, at + i, e - i, s) } else { blend_run(mut b.dst, at + i, e - i, 255 - (s >> 24), LANES, LANES, s) }
+                }
+                i = e
+            }
+        }
+        _ => {
+            for i in at..at + n { b.dst[i] = ((b.dst[i].to_u32() * (255 - cov) + 255 * cov + 255) >> 8).to_u8() }
+        }
+    }
+}
+
+fn Blitter.run_stages(mut b: Blitter, kind: u8, x: u32, y: u32, w: u32, h: u32, cov: Coverage) {
+    let is_low = if kind == 1 { b.is_rect_low } else { b.is_low }
+    if kind == 0 {
+        if is_low { run_low(b.anti, b.ctx, x, y, w, h, cov, mut b.dst) } else { run_high(b.anti, b.ctx, x, y, w, h, cov, mut b.dst) }
+    } else if kind == 1 {
+        if is_low { run_low(b.rect, b.ctx, x, y, w, h, cov, mut b.dst) } else { run_high(b.rect, b.ctx, x, y, w, h, cov, mut b.dst) }
+    } else {
+        if is_low { run_low(b.spot, b.ctx, x, y, w, h, cov, mut b.dst) } else { run_high(b.spot, b.ctx, x, y, w, h, cov, mut b.dst) }
+    }
+}
+
+@inline
+fn Blitter.blit_h(mut b: Blitter, x: u32, y: u32, w: u32) {
+    if b.is_super { b.super_h(x, y, w) } else { b.blit_rect(x, y, w, 1) }
+}
+
+fn Blitter.blit_rect(mut b: Blitter, x: u32, y: u32, w: u32, h: u32) {
+    if b.kernel == Kernel.Mask8 {
+        for row in y..y + h {
+            let at = b.ctx.base + row.to_u64() * b.ctx.stride + x.to_u64()
+            let line = b.dst.slice_mut(at, at + w.to_u64())
+            line.fill(255u8)
+        }
+        return
+    }
+    if b.is_memset {
+        for row in y..y + h { fill_u32(mut b.dst, b.ctx.base + row.to_u64() * b.ctx.stride + x.to_u64(), w.to_u64(), b.color) }
+        return
+    }
+    if b.kernel != Kernel.Pipeline {
+        for row in y..y + h { b.solid_run(x, row, w, 255) }
+        return
+    }
+    let c = b.ctx.pattern_coverage
+    b.run_stages(1, x, y, w, h, Coverage { value: c, a0: 0, a1: 0, is_rows: false })
+}
+
+// One run of blit_anti_h; `alpha` is non-zero.
+fn Blitter.blit_run(mut b: Blitter, x: u32, y: u32, w: u32, alpha: u8) {
+    if alpha == 255 {
+        b.blit_rect(x, y, w, 1)
+        return
+    }
+    if b.kernel != Kernel.Pipeline {
+        b.solid_run(x, y, w, alpha)
+        return
+    }
+    b.run_stages(0, x, y, w, 1, Coverage { value: alpha.to_f32() * FACTOR, a0: 0, a1: 0, is_rows: false })
+}
+
+fn Blitter.blit_v(mut b: Blitter, x: u32, y: u32, h: u32, alpha: u8) {
+    if b.kernel != Kernel.Pipeline {
+        if alpha != 0 { for row in y..y + h { b.solid_run(x, row, 1, alpha) } }
+        return
+    }
+    let c = b.ctx.pattern_coverage
+    b.run_stages(2, x, y, 1, h, Coverage { value: c, a0: alpha, a1: alpha, is_rows: false })
+}
+fn Blitter.blit_h2(mut b: Blitter, x: u32, y: u32, a0: u8, a1: u8) {
+    if b.kernel != Kernel.Pipeline {
+        if a0 != 0 { b.solid_run(x, y, 1, a0) }
+        if a1 != 0 { b.solid_run(x + 1, y, 1, a1) }
+        return
+    }
+    let c = b.ctx.pattern_coverage
+    b.run_stages(2, x, y, 2, 1, Coverage { value: c, a0, a1, is_rows: false })
+}
+fn Blitter.blit_v2(mut b: Blitter, x: u32, y: u32, a0: u8, a1: u8) {
+    if b.kernel != Kernel.Pipeline {
+        if a0 != 0 { b.solid_run(x, y, 1, a0) }
+        if a1 != 0 { b.solid_run(x, y + 1, 1, a1) }
+        return
+    }
+    let c = b.ctx.pattern_coverage
+    b.run_stages(2, x, y, 1, 2, Coverage { value: c, a0, a1, is_rows: true })
+}

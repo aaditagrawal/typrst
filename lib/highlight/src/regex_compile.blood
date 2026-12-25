@@ -1,0 +1,837 @@
+// Compiles a regex tree into a backtracking program. Plays the role of fancy-regex analyze.rs and
+// compile.rs, with byte lookahead sets that make most choice points deterministic.
+namespace highlight
+
+const OP_MATCH: u8 = 0
+/// a: byte
+const OP_BYTE: u8 = 1
+/// a: start in `lits`, b: length
+const OP_LIT: u8 = 2
+/// a: class
+const OP_CLASS: u8 = 3
+const OP_JMP: u8 = 4
+/// a: preferred target, b: other target, c/d: byte sets of the two, e: memo slot or INF
+const OP_SPLIT: u8 = 5
+/// a: slot
+const OP_SAVE: u8 = 6
+/// a: assertion
+const OP_ASSERT: u8 = 7
+/// f: 0 possessive, 1 greedy, 2 lazy; a: class, b: minimum, c: maximum, d: byte set after the loop
+const OP_STAR: u8 = 8
+/// Starts an atomic group; a: slot for the stack height
+const OP_ATOMIC: u8 = 9
+const OP_ATOMIC_END: u8 = 10
+/// a: slot for height and position, b: characters to step back
+const OP_LOOK: u8 = 11
+/// a: slot, b and c: range of memo slots in the body
+const OP_LOOK_END: u8 = 12
+/// a: slot, b: characters to step back, c: continuation
+const OP_NOT: u8 = 13
+/// Like `OP_LOOK_END`
+const OP_NOT_END: u8 = 14
+/// f: negated, a: class; one-character lookahead
+const OP_AHEAD: u8 = 15
+const OP_BEHIND: u8 = 16
+/// a: switch table start, b: memo slot or INF
+const OP_SWITCH: u8 = 17
+/// a: slot, b: value
+const OP_SET: u8 = 18
+/// f: greedy, a: slot, b: minimum, c: maximum, d: exit
+const OP_COUNT: u8 = 19
+/// f: greedy, a: slot (count, then position), b: minimum, d: exit
+const OP_EPS: u8 = 20
+/// f: case-insensitive, a: group
+const OP_BACKREF: u8 = 21
+const OP_EXISTS: u8 = 22
+const OP_KEEP: u8 = 23
+const OP_CONT: u8 = 24
+/// a: slot, c: false branch
+const OP_COND: u8 = 25
+const OP_FAIL: u8 = 26
+
+@derive(Copy)
+struct Inst {
+    op: u8,
+    f: u8 = 0,
+    a: u32 = 0,
+    b: u32 = 0,
+    c: u32 = 0,
+    d: u32 = 0,
+    e: u32 = 0,
+}
+
+/// A set of next bytes, plus the end of the text.
+@derive(Copy, Eq, Hash)
+struct ByteSet { w0: u64, w1: u64, w2: u64, w3: u64, end: bool }
+
+const ALL: ByteSet = ByteSet { w0: 0xffff_ffff_ffff_ffff, w1: 0xffff_ffff_ffff_ffff, w2: 0xffff_ffff_ffff_ffff, w3: 0xffff_ffff_ffff_ffff, end: true }
+const NONE: ByteSet = ByteSet { w0: 0, w1: 0, w2: 0, w3: 0, end: false }
+
+/// Symbol 256 stands for the end of the text.
+@inline
+fn ByteSet.has(s: ByteSet, b: u32) -> bool {
+    if b < 64 { return ((s.w0 >> b.to_u64()) & 1) != 0 }
+    if b < 128 { return ((s.w1 >> (b - 64).to_u64()) & 1) != 0 }
+    if b < 192 { return ((s.w2 >> (b - 128).to_u64()) & 1) != 0 }
+    if b < 256 { return ((s.w3 >> (b - 192).to_u64()) & 1) != 0 }
+    s.end
+}
+
+fn ByteSet.with(s: ByteSet, b: u32) -> ByteSet {
+    let r = s
+    if b < 64 { r.w0 = r.w0 | (1u64 << b.to_u64()) }
+    else if b < 128 { r.w1 = r.w1 | (1u64 << (b - 64).to_u64()) }
+    else if b < 192 { r.w2 = r.w2 | (1u64 << (b - 128).to_u64()) }
+    else if b < 256 { r.w3 = r.w3 | (1u64 << (b - 192).to_u64()) }
+    else { r.end = true }
+    r
+}
+
+fn ByteSet.or(s: ByteSet, o: ByteSet) -> ByteSet {
+    ByteSet { w0: s.w0 | o.w0, w1: s.w1 | o.w1, w2: s.w2 | o.w2, w3: s.w3 | o.w3, end: s.end || o.end }
+}
+
+fn ByteSet.and(s: ByteSet, o: ByteSet) -> ByteSet {
+    ByteSet { w0: s.w0 & o.w0, w1: s.w1 & o.w1, w2: s.w2 & o.w2, w3: s.w3 & o.w3, end: s.end && o.end }
+}
+
+/// The first member at or after `b`, or 257.
+@inline
+fn ByteSet.next(s: ByteSet, b: u32) -> u32 {
+    let k = b >> 6
+    let low = b & 63
+    while k < 4 {
+        let w = if k == 0 { s.w0 } else if k == 1 { s.w1 } else if k == 2 { s.w2 } else { s.w3 }
+        w = (w >> low.to_u64()) << low.to_u64()
+        if w != 0 { return k * 64 + w.trailing_zeros().to_u32() }
+        k = k + 1
+        low = 0
+    }
+    if s.end && b <= 256 { 256 } else { 257 }
+}
+
+fn ByteSet.disjoint(s: ByteSet, o: ByteSet) -> bool {
+    ((s.w0 & o.w0) | (s.w1 & o.w1) | (s.w2 & o.w2) | (s.w3 & o.w3)) == 0 && !(s.end && o.end)
+}
+
+/// A character class: ASCII members as bits, the rest as ranges in `Vm.ranges`.
+@derive(Copy)
+struct Class { lo: u64, hi: u64, start: u32, len: u32, lead: ByteSet, all_wide: bool }
+
+/// A compiled regex. `first` is the set of bytes at which a match can begin.
+@derive(Copy)
+struct Prog {
+    pc: u32,
+    slots: u32,
+    groups: u32,
+    first: ByteSet,
+    memo: u32,
+    always: bool,
+    easy: bool,
+    cont: bool,
+    refs: bool,
+}
+
+/// All compiled programs with their shared tables.
+struct Vm {
+    code: Vec<Inst>,
+    lits: Vec<u8>,
+    classes: Vec<Class>,
+    ranges: Vec<u32>,
+    class_ids: Map<str, u32>,
+    char_ids: Map<u32, u32>,
+    sets: Vec<ByteSet>,
+    set_ids: Map<ByteSet, u32>,
+    /// Per switch 257 entries, each the start of a list in `targets`.
+    switches: Vec<u32>,
+    /// Lists of targets, each preceded by its length. List 0 is empty.
+    targets: Vec<u32>,
+}
+
+const CLASS_ANY: u32 = 0
+const CLASS_ANY_NO_NL: u32 = 1
+const CLASS_WORD: u32 = 2
+
+fn Vm.new() -> Vm {
+    let vm = Vm {
+        code: Vec.new<Inst>(), lits: Vec.new<u8>(), classes: Vec.new<Class>(), ranges: Vec.new<u32>(),
+        class_ids: Map.new<str, u32>(), char_ids: Map.new<u32, u32>(), sets: Vec.new<ByteSet>(), set_ids: Map.new<ByteSet, u32>(),
+        switches: Vec.new<u32>(), targets: [0u32],
+    }
+    let r = Ranges.new()
+    r.push(0, CP_MAX)
+    vm.add_class(r)
+    let s = Ranges.new()
+    s.push(0, 9)
+    s.push(11, CP_MAX)
+    vm.add_class(s)
+    let w = Ranges.new()
+    w.add_table(uni_table("w") ?? 0)
+    vm.add_class(w)
+    vm
+}
+
+/// The first bytes of the case variants of a character.
+fn fold_leads(c: u32) -> ByteSet {
+    if c < 128 && c != 'k' && c != 'K' && c != 's' && c != 'S' {
+        let r = NONE.with(c)
+        let l = c | 32
+        if l >= 'a' && l <= 'z' { r = r.with(c ^ 32) }
+        return r
+    }
+    let v = Ranges.new()
+    v.push(c, c)
+    v.case_fold()
+    let r = NONE
+    let i: u64 = 0
+    while i < v.v.len() {
+        for x in v.v[i]..v.v[i + 1] + 1 { r = r.with(lead_byte(x)) }
+        i = i + 2
+    }
+    r
+}
+
+fn lead_byte(c: u32) -> u32 {
+    if c < 0x80 { c } else if c < 0x800 { 0xc0 | (c >> 6) } else if c < 0x10000 { 0xe0 | (c >> 12) } else { 0xf0 | (c >> 18) }
+}
+
+fn Vm.add_class(mut vm: Vm, r: Ranges) -> u32 {
+    let c = Class { lo: 0, hi: 0, start: vm.ranges.len().to_u32(), len: 0, lead: NONE, all_wide: false }
+    let i: u64 = 0
+    while i < r.v.len() {
+        let a = r.v[i]
+        let b = r.v[i + 1]
+        let k = a
+        while k <= b && k < 128 {
+            if k < 64 { c.lo = c.lo | (1u64 << k.to_u64()) } else { c.hi = c.hi | (1u64 << (k - 64).to_u64()) }
+            k = k + 1
+        }
+        if b >= 128 {
+            let from = std.num.max(a, 128u32)
+            vm.ranges.push(from)
+            vm.ranges.push(b)
+            c.len = c.len + 1
+            if from == 128 && b == CP_MAX { c.all_wide = true }
+            for l in lead_byte(from)..lead_byte(b) + 1 { c.lead = c.lead.with(l) }
+        }
+        i = i + 2
+    }
+    c.lead.w0 = c.lo
+    c.lead.w1 = c.hi
+    vm.classes.push(c)
+    (vm.classes.len() - 1).to_u32()
+}
+
+fn Vm.class_of(mut vm: Vm, text: str, casei: bool) -> u32 fails { BadClass } {
+    let key = if casei { "i$text" } else { " $text" }
+    if vm.class_ids.lookup(key) is .Some(id) { return id }
+    let r = parse_class_text(text, casei)?
+    let id = vm.add_class(r)
+    vm.class_ids.insert(key, id)
+    id
+}
+
+/// The class of one character and its case variants.
+fn Vm.class_of_char(mut vm: Vm, c: u32, casei: bool) -> u32 {
+    let key = c * 2 + (if casei { 1 } else { 0 })
+    if vm.char_ids.lookup(key) is .Some(id) { return id }
+    let r = Ranges.new()
+    r.push(c, c)
+    if casei { r.case_fold() }
+    let id = vm.add_class(r)
+    vm.char_ids.insert(key, id)
+    id
+}
+
+fn Vm.set_id(mut vm: Vm, s: ByteSet) -> u32 {
+    if vm.set_ids.lookup(s) is .Some(id) { return id }
+    vm.sets.push(s)
+    let id = (vm.sets.len() - 1).to_u32()
+    vm.set_ids.insert(s, id)
+    id
+}
+
+/// What the first byte says about a node: a match of the node followed by something that starts
+/// in `next` begins in `own | (pass & next)`.
+@derive(Copy)
+struct Lead { own: ByteSet, pass: ByteSet }
+
+@inline
+fn Lead.before(l: Lead, next: ByteSet) -> ByteSet { l.own.or(l.pass.and(next)) }
+
+fn Vm.lead(vm: Vm, a: Ast, facts: Vec<Lead>, x: Node) -> Lead {
+    let empty = Lead { own: NONE, pass: ALL }
+    match x.k {
+        K_LIT => Lead { own: if x.g { fold_leads(x.a) } else { NONE.with(lead_byte(x.a)) }, pass: NONE },
+        K_ANY => Lead { own: vm.classes[(if x.g { CLASS_ANY } else { CLASS_ANY_NO_NL }).to_u64()].lead, pass: NONE },
+        K_CLASS => Lead { own: vm.classes[x.a.to_u64()].lead, pass: NONE },
+        K_ASSERT => {
+            if x.a == AT_END { return Lead { own: NONE, pass: NONE.with(256) } }
+            if x.a == AT_LINE_END { return Lead { own: NONE, pass: NONE.with(256).with(10) } }
+            empty
+        },
+        K_CONCAT => {
+            let r = empty
+            let i = x.b
+            while i > 0 {
+                i = i - 1
+                let l = facts[a.kids[(x.a + i).to_u64()].to_u64()]
+                r = Lead { own: l.before(r.own), pass: l.pass.and(r.pass) }
+            }
+            r
+        },
+        K_ALT => {
+            let r = Lead { own: NONE, pass: NONE }
+            for i in 0..x.b {
+                let l = facts[a.kids[(x.a + i).to_u64()].to_u64()]
+                r = Lead { own: r.own.or(l.own), pass: r.pass.or(l.pass) }
+            }
+            r
+        },
+        K_GROUP | K_ATOMIC => facts[x.a.to_u64()],
+        K_LOOK => {
+            let l = facts[x.a.to_u64()].before(ALL)
+            if x.b == 0 { return Lead { own: NONE, pass: l } }
+            if x.b == 1 {
+                let c = a.nodes[x.a.to_u64()]
+                if c.k == K_ASSERT && c.a == AT_END { return Lead { own: NONE, pass: ByteSet { end: false, ..ALL } } }
+                if (c.k == K_LIT && c.a < 128) || c.k == K_CLASS {
+                    return Lead { own: NONE, pass: ByteSet { w0: l.w0 ^ ALL.w0, w1: l.w1 ^ ALL.w1, ..ALL } }
+                }
+            }
+            empty
+        },
+        K_REPEAT => {
+            if x.c == 0 { return empty }
+            let l = facts[x.a.to_u64()]
+            if x.b == 0 { Lead { own: l.own, pass: ALL } } else { l }
+        },
+        K_COND => {
+            let c = facts[x.a.to_u64()]
+            let y = facts[x.b.to_u64()]
+            let n = facts[x.c.to_u64()]
+            Lead { own: c.before(y.own).or(n.own), pass: c.pass.and(y.pass).or(n.pass) }
+        },
+        K_BACKREF => Lead { own: ALL, pass: ALL },
+        _ => empty,
+    }
+}
+
+/// Fills in the minimum length in characters and whether the length is constant.
+fn Ast.measure(mut a: Ast, n: u32) {
+    let x = a.nodes[n.to_u64()]
+    let min: u32 = 0
+    let fixed = true
+    match x.k {
+        K_LIT | K_ANY | K_CLASS => { min = 1 },
+        K_CONCAT => {
+            for i in 0..x.b {
+                let c = a.kids[(x.a + i).to_u64()]
+                a.measure(c)
+                min = min.saturating_add(a.nodes[c.to_u64()].min)
+                fixed = fixed && a.nodes[c.to_u64()].fixed
+            }
+        },
+        K_ALT => {
+            for i in 0..x.b {
+                let c = a.kids[(x.a + i).to_u64()]
+                a.measure(c)
+                let m = a.nodes[c.to_u64()]
+                if i == 0 { min = m.min }
+                fixed = fixed && m.fixed && m.min == min
+                if m.min < min { min = m.min }
+            }
+        },
+        K_GROUP | K_ATOMIC => {
+            a.measure(x.a)
+            min = a.nodes[x.a.to_u64()].min
+            fixed = a.nodes[x.a.to_u64()].fixed
+        },
+        K_LOOK => a.measure(x.a),
+        K_REPEAT => {
+            a.measure(x.a)
+            min = a.nodes[x.a.to_u64()].min.saturating_mul(x.b)
+            fixed = a.nodes[x.a.to_u64()].fixed && x.b == x.c
+        },
+        K_BACKREF => {
+            fixed = false
+            for m in a.nodes {
+                if m.k == K_GROUP && m.b == x.a {
+                    min = m.min
+                    fixed = m.fixed
+                }
+            }
+        },
+        K_COND => {
+            a.measure(x.a)
+            a.measure(x.b)
+            a.measure(x.c)
+            let c = a.nodes[x.a.to_u64()]
+            let y = a.nodes[x.b.to_u64()]
+            let z = a.nodes[x.c.to_u64()]
+            min = c.min.saturating_add(std.num.min(y.min, z.min))
+            fixed = c.fixed && y.fixed && z.fixed && c.min + y.min == z.min
+        },
+        _ => {},
+    }
+    a.nodes[n.to_u64()].min = min
+    a.nodes[n.to_u64()].fixed = fixed
+}
+
+struct Compiler {
+    ast: Ast,
+    facts: Vec<Lead>,
+    captures: bool,
+    easy: bool,
+    /// Whether visited choice points must be remembered from the start.
+    always: bool,
+    slots: u32,
+    memo: u32,
+    /// Above zero where the position alone does not determine how a match continues.
+    no_memo: u32,
+}
+
+/// Compiles `src`. With `captures`, group positions are recorded.
+fn Vm.compile(mut vm: Vm, src: [u8], captures: bool) -> Prog fails { RegexError } {
+    let ast = parse_regex(src, mut vm)?
+    let root = (ast.nodes.len() - 1).to_u32()
+    let easy = true
+    let cont = false
+    let refs = !ast.backrefs.is_empty()
+    for n in ast.nodes {
+        if n.k == K_SUBROUTINE { fail compile_error("Regex uses currently unimplemented feature: Subroutine Call") }
+        if n.k == K_UNRESOLVED {
+            let name = ast.names[n.a.to_u64()].clone()
+            fail compile_error("Subroutine call target not found at position ${n.b}: $name")
+        }
+        if n.k == K_LEVEL { fail compile_error("Regex uses currently unimplemented feature: Backref at recursion level") }
+        if n.k == K_CONT { cont = true }
+        if n.k == K_EXISTS { refs = true }
+        if n.k >= K_BACKREF || n.k == K_LOOK || (n.k == K_ASSERT && n.a >= AT_WORD) { easy = false }
+    }
+    let bad: u32 = 0
+    for g in ast.backrefs {
+        if g == 0 { fail compile_error("Invalid back reference to group 0") }
+        if g > ast.groups && g > bad { bad = g }
+    }
+    if bad > 0 { fail compile_error("Invalid back reference to group $bad") }
+    ast.measure(root)
+    if ast.bad_class { fail compile_error("Regex error: error parsing pattern 0") }
+    let groups = ast.groups
+    let facts = Vec.with_capacity<Lead>(ast.nodes.len())
+    // Children come before their parents.
+    for n in ast.nodes { facts.push(vm.lead(ast, facts, n)) }
+    let c = Compiler { ast: move ast, facts: move facts, captures, easy, always: false, slots: 2 * (groups + 1), memo: 0, no_memo: if refs { 1 } else { 0 } }
+    let first = c.facts[root.to_u64()].before(ALL)
+    let pc = vm.code.len().to_u32()
+    c.emit(mut vm, root, ALL, true)?
+    vm.code.push(Inst { op: OP_MATCH })
+    Prog { pc, slots: c.slots, groups, first, memo: c.memo, always: c.always, easy, cont, refs }
+}
+
+fn Compiler.memo_slot(mut c: Compiler) -> u32 {
+    if c.no_memo > 0 { return INF }
+    c.memo = c.memo + 1
+    c.memo - 1
+}
+
+fn Vm.pc(vm: Vm) -> u32 { vm.code.len().to_u32() }
+
+/// The class matched by a node that always consumes exactly one character.
+fn Compiler.single(c: Compiler, mut vm: Vm, n: u32) -> Option<u32> {
+    let x = c.ast.nodes[n.to_u64()]
+    match x.k {
+        K_CLASS => .Some(x.a),
+        K_ANY => .Some(if x.g { CLASS_ANY } else { CLASS_ANY_NO_NL }),
+        K_LIT => .Some(vm.class_of_char(x.a, x.g)),
+        _ => .None,
+    }
+}
+
+fn Compiler.has_group(c: Compiler, n: u32) -> bool {
+    if !c.captures && c.ast.backrefs.is_empty() { return false }
+    let x = c.ast.nodes[n.to_u64()]
+    match x.k {
+        K_GROUP => true,
+        K_CONCAT | K_ALT => {
+            for i in 0..x.b { if c.has_group(c.ast.kids[(x.a + i).to_u64()]) { return true } }
+            false
+        },
+        K_REPEAT | K_ATOMIC | K_LOOK => c.has_group(x.a),
+        K_COND => c.has_group(x.a) || c.has_group(x.b) || c.has_group(x.c),
+        _ => false,
+    }
+}
+
+/// Emits `n`. `next` holds the bytes that can follow; `tail` means that nothing can fail afterwards.
+fn Compiler.emit(mut c: Compiler, mut vm: Vm, n: u32, next: ByteSet, tail: bool) fails { RegexError } {
+    let x = c.ast.nodes[n.to_u64()]
+    match x.k {
+        K_LIT => c.literal(mut vm, x),
+        K_ANY => vm.code.push(Inst { op: OP_CLASS, a: if x.g { CLASS_ANY } else { CLASS_ANY_NO_NL } }),
+        K_CLASS => vm.code.push(Inst { op: OP_CLASS, a: x.a }),
+        K_ASSERT => vm.code.push(Inst { op: OP_ASSERT, a: x.a }),
+        K_CONCAT => {
+            let sets = Vec.with_capacity<ByteSet>(x.b.to_u64())
+            let r = next
+            let i = x.b
+            while i > 0 {
+                sets.push(r)
+                i = i - 1
+                r = c.facts[c.ast.kids[(x.a + i).to_u64()].to_u64()].before(r)
+            }
+            for k in 0..x.b {
+                c.emit(mut vm, c.ast.kids[(x.a + k).to_u64()], sets[(x.b - 1 - k).to_u64()], tail && k + 1 == x.b)?
+            }
+        },
+        K_ALT => c.alternation(mut vm, x, next, tail)?,
+        K_GROUP => {
+            let keep = c.captures || c.ast.backrefs.contains(x.b)
+            if keep { vm.code.push(Inst { op: OP_SAVE, a: 2 * x.b }) }
+            c.emit(mut vm, x.a, next, tail)?
+            if keep { vm.code.push(Inst { op: OP_SAVE, a: 2 * x.b + 1 }) }
+        },
+        K_REPEAT => c.repeat(mut vm, x, next, tail)?,
+        K_LOOK => c.look(mut vm, x)?,
+        K_ATOMIC => {
+            let slot = c.new_slots(1)
+            vm.code.push(Inst { op: OP_ATOMIC, a: slot })
+            c.emit(mut vm, x.a, ALL, true)?
+            vm.code.push(Inst { op: OP_ATOMIC_END, a: slot })
+        },
+        K_BACKREF => vm.code.push(Inst { op: OP_BACKREF, a: x.a, f: if x.g { 1 } else { 0 } }),
+        K_EXISTS => vm.code.push(Inst { op: OP_EXISTS, a: x.a }),
+        K_KEEP => vm.code.push(Inst { op: OP_KEEP }),
+        K_CONT => vm.code.push(Inst { op: OP_CONT }),
+        K_COND => {
+            let slot = c.new_slots(1)
+            let at = vm.pc()
+            vm.code.push(Inst { op: OP_COND, a: slot })
+            c.emit(mut vm, x.a, ALL, true)?
+            vm.code.push(Inst { op: OP_ATOMIC_END, a: slot })
+            c.emit(mut vm, x.b, next, tail)?
+            let jump = vm.pc()
+            vm.code.push(Inst { op: OP_JMP })
+            vm.code[at.to_u64()].c = vm.pc()
+            c.emit(mut vm, x.c, next, tail)?
+            vm.code[jump.to_u64()].a = vm.pc()
+        },
+        _ => {},
+    }
+}
+
+fn Compiler.new_slots(mut c: Compiler, n: u32) -> u32 {
+    c.slots = c.slots + n
+    c.slots - n
+}
+
+fn Compiler.literal(mut c: Compiler, mut vm: Vm, x: Node) {
+    if x.g {
+        let id = vm.class_of_char(x.a, true)
+        let k = vm.classes[id.to_u64()]
+        // Characters without case variants stay literal.
+        if k.len > 0 || (k.lo.popcount() + k.hi.popcount()) > 1 {
+            vm.code.push(Inst { op: OP_CLASS, a: id })
+            return
+        }
+    }
+    if x.a < 128 {
+        vm.code.push(Inst { op: OP_BYTE, a: x.a })
+        return
+    }
+    let s = ""
+    std.text.push_scalar(mut s, x.a)
+    let b: [u8] = s
+    let start = vm.lits.len().to_u32()
+    for y in b { vm.lits.push(y) }
+    vm.code.push(Inst { op: OP_LIT, a: start, b: b.len().to_u32() })
+}
+
+fn Compiler.add(mut c: Compiler, vm: Vm, x: Node) {
+    c.facts.push(vm.lead(c.ast, c.facts, x))
+    c.ast.nodes.push(x)
+}
+
+/// The leading literal of an alternative as `(fold key, case-insensitive)`.
+fn Compiler.leading(c: Compiler, n: u32) -> Option<(u32, bool)> {
+    let x = c.ast.nodes[n.to_u64()]
+    if x.k == K_LIT { return .Some((if x.g { fold_key(x.a) } else { x.a }, x.g)) }
+    if x.k == K_CONCAT {
+        let f = c.ast.nodes[c.ast.kids[x.a.to_u64()].to_u64()]
+        if f.k == K_LIT { return .Some((if f.g { fold_key(f.a) } else { f.a }, f.g)) }
+    }
+    .None
+}
+
+/// Shares common leading literals between alternatives, which preserves the order of preference:
+/// alternatives that start with different characters exclude each other.
+fn Compiler.factor(mut c: Compiler, vm: Vm, alts: Vec<u32>) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(alts.len())
+    let i: u64 = 0
+    while i < alts.len() {
+        let .Some(lead) = c.leading(alts[i]) else {
+            out.push(alts[i])
+            i = i + 1
+            continue
+        }
+        // Collect a run of alternatives that all start with a literal of the same case mode.
+        let keys = Vec.new<u32>()
+        let groups = Vec.new<Vec<u32>>()
+        while i < alts.len() {
+            let .Some(l) = c.leading(alts[i]) else { break }
+            if l.1 != lead.1 { break }
+            let at: u64 = keys.len()
+            for k in 0..keys.len() { if keys[k] == l.0 { at = k } }
+            if at == keys.len() {
+                keys.push(l.0)
+                groups.push(Vec.new<u32>())
+            }
+            groups[at].push(alts[i])
+            i = i + 1
+        }
+        for g in groups {
+            if g.len() == 1 {
+                out.push(g[0])
+                continue
+            }
+            let rests = Vec.with_capacity<u32>(g.len())
+            let head: u32 = 0
+            for m in g {
+                let x = c.ast.nodes[m.to_u64()]
+                if x.k == K_LIT {
+                    head = m
+                    c.add(vm, Node { k: K_EMPTY, fixed: true })
+                } else {
+                    head = c.ast.kids[x.a.to_u64()]
+                    if x.b == 2 {
+                        rests.push(c.ast.kids[x.a.to_u64() + 1])
+                        continue
+                    }
+                    c.add(vm, Node { k: K_CONCAT, a: x.a + 1, b: x.b - 1, min: x.min.saturating_sub(1), fixed: x.fixed })
+                }
+                rests.push((c.ast.nodes.len() - 1).to_u32())
+            }
+            let shared = c.factor(vm, rests)
+            let tail_node = shared[0]
+            if shared.len() > 1 {
+                let at = c.ast.kids.len().to_u32()
+                let min = INF
+                for s in shared {
+                    c.ast.kids.push(s)
+                    min = std.num.min(min, c.ast.nodes[s.to_u64()].min)
+                }
+                c.add(vm, Node { k: K_ALT, a: at, b: shared.len().to_u32(), min })
+                tail_node = (c.ast.nodes.len() - 1).to_u32()
+            }
+            let at = c.ast.kids.len().to_u32()
+            c.ast.kids.push(head)
+            c.ast.kids.push(tail_node)
+            c.add(vm, Node { k: K_CONCAT, a: at, b: 2, min: c.ast.nodes[tail_node.to_u64()].min + 1 })
+            out.push((c.ast.nodes.len() - 1).to_u32())
+        }
+    }
+    out
+}
+
+fn Compiler.alternation(mut c: Compiler, mut vm: Vm, x: Node, next: ByteSet, tail: bool) fails { RegexError } {
+    let alts = Vec.with_capacity<u32>(x.b.to_u64())
+    for i in 0..x.b { alts.push(c.ast.kids[(x.a + i).to_u64()]) }
+    if alts.len() > 2 { alts = c.factor(vm, alts) }
+    let n = alts.len()
+    if n == 1 {
+        c.emit(mut vm, alts[0], next, tail)?
+        return
+    }
+    let sets = Vec.with_capacity<ByteSet>(n)
+    for k in alts { sets.push(c.facts[k.to_u64()].before(next)) }
+    let jumps = Vec.new<u32>()
+    if n < 4 {
+        let i: u64 = 0
+        while i + 1 < n {
+            let rest = NONE
+            for k in i + 1..n { rest = rest.or(sets[k]) }
+            let at = vm.pc()
+            let e = c.memo_slot()
+            let s1 = vm.set_id(sets[i])
+            let s2 = vm.set_id(rest)
+            vm.code.push(Inst { op: OP_SPLIT, a: at + 1, b: 0, c: s1, d: s2, e })
+            c.emit(mut vm, alts[i], next, tail)?
+            jumps.push(vm.pc())
+            vm.code.push(Inst { op: OP_JMP })
+            vm.code[at.to_u64()].b = vm.pc()
+            i = i + 1
+        }
+        c.emit(mut vm, alts[n - 1], next, tail)?
+    } else {
+        let e = c.memo_slot()
+        let table = vm.switches.len().to_u32()
+        vm.code.push(Inst { op: OP_SWITCH, a: table, b: e })
+        for _ in 0..257 { vm.switches.push(0) }
+        let starts = Vec.with_capacity<u32>(n)
+        for i in 0..n {
+            starts.push(vm.pc())
+            c.emit(mut vm, alts[i], next, tail)?
+            if i + 1 < n {
+                jumps.push(vm.pc())
+                vm.code.push(Inst { op: OP_JMP })
+            }
+        }
+        // Symbols with the same candidates share one list.
+        let all = NONE
+        for x in sets { all = all.or(x) }
+        let lists = Vec.new<u32>()
+        let b = all.next(0)
+        while b < 257 {
+            let from = vm.targets.len()
+            vm.targets.push(0)
+            for i in 0..n { if sets[i].has(b) { vm.targets.push(starts[i]) } }
+            let count = vm.targets.len() - from - 1
+            vm.targets[from] = count.to_u32()
+            let found: u32 = INF
+            for l in lists {
+                if vm.targets[l.to_u64()] != count.to_u32() || vm.targets[l.to_u64() + 1] != vm.targets[from + 1] { continue }
+                let same = true
+                for k in 2..count + 1 { if vm.targets[l.to_u64() + k] != vm.targets[from + k] { same = false; break } }
+                if same { found = l; break }
+            }
+            if found == INF {
+                lists.push(from.to_u32())
+                found = from.to_u32()
+            } else {
+                vm.targets.truncate(from)
+            }
+            vm.switches[(table + b).to_u64()] = found
+            b = all.next(b + 1)
+        }
+    }
+    for j in jumps { vm.code[j.to_u64()].a = vm.pc() }
+}
+
+fn Compiler.repeat(mut c: Compiler, mut vm: Vm, x: Node, next: ByteSet, tail: bool) fails { RegexError } {
+    if x.c == 0 { return }
+    if c.single(mut vm, x.a) is .Some(id) {
+        if x.b == 1 && x.c == 1 {
+            vm.code.push(Inst { op: OP_CLASS, a: id })
+            return
+        }
+        let certain = vm.classes[id.to_u64()].lead.disjoint(next)
+        let mode: u8 = if certain || (tail && x.g) || x.b == x.c { 0 } else if x.g { 1 } else { 2 }
+        let d = vm.set_id(next)
+        vm.code.push(Inst { op: OP_STAR, f: mode, a: id, b: x.b, c: x.c, d })
+        return
+    }
+    let child = c.ast.nodes[x.a.to_u64()]
+    let fact = c.facts[x.a.to_u64()]
+    let own = fact.before(if child.min == 0 { ALL } else { next })
+    let loop_next = own.or(next)
+    if x.b == 0 && x.c == 1 {
+        let body = fact.before(next)
+        let at = c.split(mut vm, x.g, body, next)
+        c.emit(mut vm, x.a, next, tail)?
+        c.patch(mut vm, at, x.g)
+        return
+    }
+    if x.c == INF && child.min == 0 && x.b <= 1 && c.easy && c.no_memo == 0 {
+        // As in the regex crate: `x*` is `(x+)?`, and a state is entered once per position.
+        c.always = true
+        let skip: u32 = INF
+        if x.b == 0 { skip = c.split(mut vm, x.g, own.or(next), next) }
+        let start = vm.pc()
+        c.emit(mut vm, x.a, ALL, false)?
+        let at = c.split(mut vm, x.g, own.or(next), next)
+        if x.g { vm.code[at.to_u64()].a = start } else { vm.code[at.to_u64()].b = start }
+        c.patch(mut vm, at, x.g)
+        if skip != INF { c.patch(mut vm, skip, x.g) }
+        return
+    }
+    if x.c == INF && child.min == 0 {
+        let slot = c.new_slots(2)
+        vm.code.push(Inst { op: OP_SET, a: slot, b: 0 })
+        let at = vm.pc()
+        vm.code.push(Inst { op: OP_EPS, f: if x.g { 1 } else { 0 }, a: slot, b: x.b })
+        c.no_memo = c.no_memo + 1
+        c.emit(mut vm, x.a, ALL, false)?
+        c.no_memo = c.no_memo - 1
+        vm.code.push(Inst { op: OP_JMP, a: at })
+        vm.code[at.to_u64()].d = vm.pc()
+        return
+    }
+    if x.c == INF && x.b == 1 {
+        let start = vm.pc()
+        c.emit(mut vm, x.a, loop_next, false)?
+        let at = c.split(mut vm, x.g, own, next)
+        if x.g { vm.code[at.to_u64()].a = start } else { vm.code[at.to_u64()].b = start }
+        c.patch(mut vm, at, x.g)
+        return
+    }
+    if x.c == INF && x.b == 0 {
+        let at = c.split(mut vm, x.g, own, next)
+        c.emit(mut vm, x.a, loop_next, false)?
+        vm.code.push(Inst { op: OP_JMP, a: at })
+        c.patch(mut vm, at, x.g)
+        return
+    }
+    let slot = c.new_slots(1)
+    vm.code.push(Inst { op: OP_SET, a: slot, b: 0 })
+    let at = vm.pc()
+    vm.code.push(Inst { op: OP_COUNT, f: if x.g { 1 } else { 0 }, a: slot, b: x.b, c: x.c })
+    c.no_memo = c.no_memo + 1
+    c.emit(mut vm, x.a, loop_next, false)?
+    c.no_memo = c.no_memo - 1
+    vm.code.push(Inst { op: OP_JMP, a: at })
+    vm.code[at.to_u64()].d = vm.pc()
+}
+
+/// Emits a choice between the following code and an exit that `patch` fills in.
+fn Compiler.split(mut c: Compiler, mut vm: Vm, greedy: bool, body: ByteSet, next: ByteSet) -> u32 {
+    let at = vm.pc()
+    let e = c.memo_slot()
+    let s1 = vm.set_id(if greedy { body } else { next })
+    let s2 = vm.set_id(if greedy { next } else { body })
+    vm.code.push(Inst { op: OP_SPLIT, a: at + 1, b: at + 1, c: s1, d: s2, e })
+    at
+}
+
+fn Compiler.patch(mut c: Compiler, mut vm: Vm, at: u32, greedy: bool) {
+    if greedy { vm.code[at.to_u64()].b = vm.pc() } else { vm.code[at.to_u64()].a = vm.pc() }
+}
+
+fn Compiler.look(mut c: Compiler, mut vm: Vm, x: Node) fails { RegexError } {
+    let inner = c.ast.nodes[x.a.to_u64()]
+    if x.b >= 2 && !inner.fixed && inner.k == K_ALT {
+        // `(?<=a|bb)` tries `(?<=a)` and `(?<=bb)`; `(?<!a|bb)` requires both `(?<!a)` and `(?<!bb)`.
+        let jumps = Vec.new<u32>()
+        for i in 0..inner.b {
+            let kid = c.ast.kids[(inner.a + i).to_u64()]
+            let last = i + 1 == inner.b
+            let at = vm.pc()
+            if x.b == 2 && !last {
+                let e = c.memo_slot()
+                let s = vm.set_id(ALL)
+                vm.code.push(Inst { op: OP_SPLIT, a: at + 1, b: 0, c: s, d: s, e })
+            }
+            c.look(mut vm, Node { a: kid, ..x })?
+            if x.b == 2 && !last {
+                jumps.push(vm.pc())
+                vm.code.push(Inst { op: OP_JMP })
+                vm.code[at.to_u64()].b = vm.pc()
+            }
+        }
+        for j in jumps { vm.code[j.to_u64()].a = vm.pc() }
+        return
+    }
+    if x.b >= 2 && !inner.fixed { fail compile_error("Look-behind assertion without constant size") }
+    let negated: u8 = if x.b == 1 || x.b == 3 { 1 } else { 0 }
+    if c.single(mut vm, x.a) is .Some(id) {
+        vm.code.push(Inst { op: if x.b < 2 { OP_AHEAD } else { OP_BEHIND }, f: negated, a: id })
+        return
+    }
+    let back = if x.b >= 2 { inner.min } else { 0 }
+    let slot = c.new_slots(2)
+    let memo = c.memo
+    let at = vm.pc()
+    vm.code.push(Inst { op: if negated == 1 { OP_NOT } else { OP_LOOK }, a: slot, b: back })
+    c.emit(mut vm, x.a, ALL, true)?
+    vm.code.push(Inst { op: if negated == 1 { OP_NOT_END } else { OP_LOOK_END }, a: slot, b: memo, c: c.memo })
+    vm.code[at.to_u64()].c = vm.pc()
+}

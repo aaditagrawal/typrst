@@ -1,0 +1,155 @@
+namespace ty
+
+// Line segments between cells: typst-layout/src/grid/lines.rs
+
+// Which source a segment's stroke has: the grid's global stroke, a cell's stroke override, or a user's explicit line.
+const PRIO_GRID: u8 = 0
+const PRIO_CELL: u8 = 1
+const PRIO_EXPLICIT: u8 = 2
+
+// `stroke` is an index into w.x.strokes_partial, `offset` starts at the beginning of the line's axis in this region.
+@derive(Copy) struct GlSegment { stroke: u32, offset: f64, length: f64, priority: u8 }
+@derive(Copy) struct GlStroke { stroke: u32, priority: u8 }
+// Option<Option<Stroke>>: whether a user-specified line exists here, and its stroke.
+@derive(Copy) struct GlLineStroke { given: bool = false, stroke: Option<u32> = Option.None }
+// A cell's stroke at one side and whether it was overridden.
+@derive(Copy) struct GlSide { stroke: Option<u32> = Option.None, prioritized: bool = false }
+
+// What hline_stroke_at_column needs to know besides the position.
+@derive(Copy) struct GlHline { has_top: bool = false, local_top_y: u64 = 0, has_header_end: bool = false, header_end_above: u64 = 0, in_last_region: bool = true }
+
+// Generates the segments of lines that should be drawn before column (or row, with `hline`) `index`, going through the
+// given tracks. `lines` are the user-specified lines with that index. Contiguous segments with the same stroke and
+// priority are joined; positions at which the line would cross a merged cell interrupt it.
+fn generate_line_segments(mut w: World, g: u32, tracks: [RowPiece], index: u64, lines: [GridLine], rows: [RowPiece], hline: Option<GlHline>, mut out: Vec<GlSegment>) {
+    let has_gutter = w.grid(g).has_gutter
+    // How much to multiply line indices by to account for gutter.
+    let factor: u64 = if has_gutter { 2 } else { 1 }
+    let drawing = false
+    let current = GlSegment { stroke: 0, offset: 0.0, length: 0.0, priority: 0 }
+    // How far from the start (before the first track) have we gone so far.
+    let offset = 0.0f64
+    for t in tracks {
+        // Fold the strokes of each user-specified line, with priority to the line specified last.
+        let line = GlLineStroke { }
+        for l in lines {
+            if t.y < factor * l.start { continue }
+            // Subtract 1 from the end index so we stop at the last cell before it (don't cross one extra gutter).
+            if l.end != 0 && t.y >= (if has_gutter { 2 * l.end - 1 } else { l.end }) { continue }
+            line = GlLineStroke { given: true, stroke: if line.given { gl_fold(mut w, l.stroke, line.stroke) } else { l.stroke } }
+        }
+        let found = if hline is .Some(h) { hline_stroke_at_column(mut w, g, rows, h, index, t.y, line) } else { vline_stroke_at_row(mut w, g, index, t.y, line) }
+        if found is .Some(s) {
+            if drawing && current.priority == s.priority && w.grid_stroke_same(current.stroke, s.stroke) {
+                current.length = abs_add(current.length, t.height)
+            } else {
+                if drawing { out.push(current) }
+                current = GlSegment { stroke: s.stroke, offset, length: t.height, priority: s.priority }
+                drawing = true
+            }
+        } else if drawing {
+            out.push(current)
+            drawing = false
+        }
+        offset = abs_add(offset, t.height)
+    }
+    if drawing { out.push(current) }
+}
+
+// Fold for Option<Stroke>: an explicit `none` is respected.
+fn gl_fold(mut w: World, inner: Option<u32>, outer: Option<u32>) -> Option<u32> {
+    if inner is .Some(i) { if outer is .Some(o) { return .Some(w.grid_fold_stroke(i, o)) } }
+    inner
+}
+// AlternativeFold for Option<Stroke>: if either is `none`, the other one is used.
+fn gl_fold_or(mut w: World, inner: Option<u32>, outer: Option<u32>) -> Option<u32> {
+    if inner is .Some(_) { gl_fold(mut w, inner, outer) } else { outer }
+}
+
+fn gl_cell_side(w: World, g: u32, x: u64, y: u64, side: Side) -> GlSide {
+    let grid = w.grid(g)
+    let .Some(p) = grid.effective_parent_cell_position(x, y) else { return GlSide { } }
+    let .Some(c) = grid.cell(p.x, p.y) else { return GlSide { } }
+    match side {
+        .Left => GlSide { stroke: c.stroke.left, prioritized: c.stroke_overridden.left },
+        .Top => GlSide { stroke: c.stroke.top, prioritized: c.stroke_overridden.top },
+        .Right => GlSide { stroke: c.stroke.right, prioritized: c.stroke_overridden.right },
+        .Bottom => GlSide { stroke: c.stroke.bottom, prioritized: c.stroke_overridden.bottom },
+    }
+}
+
+fn gl_final_stroke(mut w: World, line: GlLineStroke, first: GlSide, second: GlSide) -> Option<GlStroke> {
+    // When both cells specify a stroke for this line segment, fold both strokes. But when one of them doesn't specify
+    // a stroke, the other cell's stroke should be used instead, regardless of priority.
+    let cell = gl_fold_or(mut w, first.stroke, second.stroke)
+    // Give priority to the explicit line stroke.
+    let stroke = if line.given { gl_fold(mut w, line.stroke, cell) } else { cell }
+    let priority = if line.given { PRIO_EXPLICIT } else if first.prioritized || second.prioritized { PRIO_CELL } else { PRIO_GRID }
+    if stroke is .Some(s) { .Some(GlStroke { stroke: s, priority }) } else { .None }
+}
+
+// The stroke with which to draw a vline right before column `x` when going through row `y`. None if the vline would go
+// through a colspan.
+fn vline_stroke_at_row(mut w: World, g: u32, x: u64, y: u64, line: GlLineStroke) -> Option<GlStroke> {
+    let ncols = w.grid(g).cols.len()
+    if x != 0 && x != ncols {
+        // If the cell right after this vline is merged with a cell before it, they overlap.
+        if w.grid(g).effective_parent_cell_position(x, y) is .Some(p) { if p.x < x { return .None } }
+    }
+    let left = if x > 0 { gl_cell_side(w, g, x - 1, y, .Right) } else { GlSide { } }
+    let right = if x < ncols { gl_cell_side(w, g, x, y, .Left) } else { GlSide { } }
+    // When both cells' strokes have the same priority, we default to prioritizing the right cell's left stroke.
+    if left.prioritized && !right.prioritized { gl_final_stroke(mut w, line, left, right) } else { gl_final_stroke(mut w, line, right, left) }
+}
+
+// The first index in `rows` (sorted by y) with a row >= y.
+fn gl_first_row(rows: [RowPiece], y: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if rows[mid].y < y { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// The stroke with which to draw an hline on top of row `y` when going through column `x`. None if the hline would go
+// through a rowspan. `rows` are the rows present in the current region; `h.local_top_y` is the row above the hline.
+fn hline_stroke_at_column(mut w: World, g: u32, rows: [RowPiece], h: GlHline, y: u64, x: u64, line: GlLineStroke) -> Option<GlStroke> {
+    let nrows = w.grid(g).rows.len()
+    if y != 0 && y != nrows {
+        if w.grid(g).effective_parent_cell_position(x, y) is .Some(p) {
+            if p.y < y {
+                // The first 'y' spanned by the possible rowspan in this region. Rows above could be missing from this
+                // region, and then there is no overlap.
+                let i = gl_first_row(rows, p.y)
+                if i < rows.len() && rows[i].y < y { return .None }
+            }
+        }
+    }
+
+    // When the hline is at the top of the region and this isn't the first region, fold with the top stroke of the
+    // topmost cell at this column, that is, the top border.
+    let use_top_border = !h.has_top && y != 0
+    let top = if use_top_border { gl_cell_side(w, g, x, 0, .Top) } else if h.has_top { gl_cell_side(w, g, x, h.local_top_y, .Bottom) } else { GlSide { } }
+
+    // Use the bottom border stroke with priority if we're not in the last region, we have the last index, and (as a
+    // failsafe) we don't have the last row of cells above us.
+    let use_bottom_border = !h.in_last_region && (!h.has_top || h.local_top_y + 1 != nrows) && y == nrows
+    let bottom_y = if use_bottom_border && nrows > 0 { nrows - 1 } else { y }
+    let bottom = if bottom_y < nrows { gl_cell_side(w, g, x, bottom_y, if use_bottom_border { Side.Bottom } else { Side.Top }) } else { GlSide { } }
+
+    // Top border stroke and header stroke are generally prioritized. `y == header_end` is impossible for a strictly
+    // repeated header.
+    let from_header = h.has_header_end && h.has_top && h.local_top_y < h.header_end_above && y > h.header_end_above
+    // Prioritize the footer's top stroke as well where applicable.
+    let from_footer = false
+    if w.grid(g).footer is .Some(f) { from_footer = f.repeated && (if h.has_top { h.local_top_y } else { 0 }) + 1 < f.start && y >= f.start }
+
+    if !use_bottom_border && !from_footer && (use_top_border || from_header || top.prioritized && !bottom.prioritized) {
+        gl_final_stroke(mut w, line, top, bottom)
+    } else {
+        // When both cells' strokes have the same priority, we default to prioritizing the bottom cell's top stroke.
+        gl_final_stroke(mut w, line, bottom, top)
+    }
+}

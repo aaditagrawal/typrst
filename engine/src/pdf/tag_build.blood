@@ -1,0 +1,405 @@
+namespace ty
+
+// typst-pdf/src/tags/tree/build.rs: building the logical tree.
+//
+// The frames, split up into pages, don't necessarily represent the logical structure of the document. That is defined
+// by the start and end tags and by frames with a parent (Frame::set_parent), which become groups of kind LogicalChild.
+// It is resolved in a pre-pass, so that the complete logical tree is available when the content is converted.
+// Every tag and every group with a parent appends a progression, which is used to find the place in the tree later.
+
+pub fn World.tg_build(mut w: World, mut t: PdfTags) fails { Err } {
+    for i in 0..w.doc.pages.len() {
+        let f = w.doc.pages[i].frame
+        w.tg_visit_frame(mut t, f)?
+    }
+    if !t.stack.is_empty() {
+        let span = t.list[t.stack[t.stack.len() - 1].id.to_u64()].span
+        w.tg_internal(span, "tags weren't properly closed")?
+    }
+    if t.unfinished_stacks.len() > 0 || t.progressions[0] != t.progressions[t.progressions.len() - 1] {
+        w.tg_internal(NO_SPAN, "tags weren't properly closed")?
+    }
+
+    // Insert logical children into the tree.
+    for i in 0..t.logical_order.len() {
+        let loc = t.logical_order[i]
+        let .Some(located) = t.locations.lookup(loc) else { return w.tg_internal(NO_SPAN, "parent group")? }
+        if t.ua && located.multiple_parents {
+            let span = t.list[located.id.to_u64()].span
+            return w.hinted(span, "PDF/UA-1 error: ambiguous logical parent", "please report this as a bug")?
+        }
+        let children = t.logical_children.lookup(loc) ?? []
+        for child in children {
+            let c = child.to_u64()
+            if t.list[c].kind is .LogicalChild { inherit, .. } {
+                t.list[c].kind = .LogicalChild { inherit, parent: located.id }
+                // Move the child into its logical parent, so artifact, bbox, and text attributes are inherited.
+                if inherit { t.list[c].parent = located.id }
+            }
+        }
+    }
+}
+pub fn World.tg_internal(mut w: World, span: Span, msg: str) fails { Err } {
+    return w.hinted(span, "internal error: $msg", "please report this as a bug")?
+}
+
+fn World.tg_visit_frame(mut w: World, mut t: PdfTags, f: FrameId) fails { Err } {
+    for i in 0..w.fitems(f) {
+        match w.fitem(f, i).item {
+            .Group(g) => w.tg_visit_group(mut t, g)?,
+            .Tag(tag) => {
+                if tag.tagged {
+                    let id = if tag.start { w.tg_start(mut t, tag.content) } else { w.tg_end(mut t, tag.loc)? }
+                    t.progressions.push(id)
+                }
+            },
+            _ => (),
+        }
+    }
+}
+// Handles children frames logically belonging to another element: placed elements, footnote entries, broken table/grid cells.
+fn World.tg_visit_group(mut w: World, mut t: PdfTags, g: Group) fails { Err } {
+    if g.parent.is_none() { return w.tg_visit_frame(mut t, g.frame)? }
+    let prev = t.build_current()
+    let stack_idx = t.stack.len()
+
+    // Push the logical child.
+    let id = t.new_virtual(if g.parent_inherit { TG_INVALID } else { prev }, NO_SPAN, .LogicalChild { inherit: g.parent_inherit, parent: TG_INVALID })
+    let loc = g.parent.v
+    let children = t.logical_children.remove(loc) ?? []
+    if children.is_empty() { t.logical_order.push(loc) }
+    children.push(id)
+    t.logical_children.insert(loc, move children)
+    t.push_entry(Loc { }, id)
+    if t.unfinished_stacks.remove(loc) is .Some(rest) { for e in rest { t.stack.push(e) } }
+    // The top of the stack, including the unfinished stack.
+    let top = t.stack[t.stack.len() - 1].id
+    t.progressions.push(top)
+
+    w.tg_visit_frame(mut t, g.frame)?
+
+    // Pop the logical child.
+    if stack_idx + 1 < t.stack.len() {
+        let rest: Vec<TgEntry> = []
+        for i in stack_idx + 1..t.stack.len() { let e = t.stack[i]; rest.push(e) }
+        t.stack.truncate(stack_idx + 1)
+        t.unfinished_stacks.insert(loc, move rest)
+        t.unfinished.push(TgUnfinished { prog_idx: t.progressions.len().to_u32(), group: t.stack[stack_idx].id })
+    }
+    t.stack.truncate(t.stack.len() - 1)
+    t.progressions.push(prev)
+}
+
+// The last group in the progression.
+fn PdfTags.build_current(t: PdfTags) -> u32 { t.progressions[t.progressions.len() - 1] }
+// The last group on the stack or the root document.
+fn PdfTags.build_parent(t: PdfTags) -> u32 { let n = t.stack.len(); if n > 0 { t.stack[n - 1].id } else { TG_ROOT } }
+fn PdfTags.push_entry(mut t: PdfTags, loc: Loc, id: u32) { t.stack.push(TgEntry { loc, id, prog_idx: t.progressions.len().to_u32() }) }
+fn PdfTags.new_bbox(mut t: PdfTags) -> u32 { t.bboxes.push(TgBBox { }); (t.bboxes.len() - 1).to_u32() }
+fn PdfTags.new_list(mut t: PdfTags) -> u32 { t.lists.push(TG_INVALID); (t.lists.len() - 1).to_u32() }
+
+fn World.tg_push(mut w: World, mut t: PdfTags, elem: Content, kind: TgKind) -> u32 { w.tg_push_lang(mut t, elem, kind, TgLocale { }) }
+fn World.tg_push_lang(mut w: World, mut t: PdfTags, elem: Content, kind: TgKind, lang: TgLocale) -> u32 {
+    let n = w.node(elem)
+    let id = t.new_virtual(t.build_current(), n.span, kind)
+    t.list[id.to_u64()].lang = lang
+    t.push_entry(n.loc, id)
+    id
+}
+fn World.tg_push_located(mut w: World, mut t: PdfTags, elem: Content, kind: TgKind) -> u32 {
+    let n = w.node(elem)
+    let id = t.new_located(n.loc, t.build_current(), n.span, kind)
+    t.push_entry(n.loc, id)
+    id
+}
+fn World.tg_push_tag(mut w: World, mut t: PdfTags, elem: Content, move tag: pdfw.Tag) -> u32 {
+    let id = t.store_tag(move tag)
+    w.tg_push(mut t, elem, .Standard(id))
+}
+fn World.tg_push_attr(mut w: World, mut t: PdfTags, elem: Content, kind: TgAttrKind) -> u32 { w.tg_push(mut t, elem, .TextAttr(TgAttr { kind, elem })) }
+fn World.tg_push_list(mut w: World, mut t: PdfTags, elem: Content, numbering: pdfw.ListNumbering) -> u32 {
+    let id = t.new_list()
+    w.tg_push(mut t, elem, .List { id, numbering })
+}
+fn World.tg_true(mut w: World, elem: Content, f: Fld) -> bool { w.field(elem, f, Chain { }) is .Bool(true) }
+// A synthesized Locale field: (lang, region or none).
+fn World.tg_locale(mut w: World, elem: Content, f: Fld) -> TgLocale {
+    let .Array(a) = w.get(elem, f) else { return TgLocale { } }
+    let lang = if w.aget(a, 0) is .Str(s) { w.sym_of(s) } else { NO_SYM }
+    let country = if w.aget(a, 1) is .Str(s) { w.sym_of(s) } else { NO_SYM }
+    TgLocale { lang, country }
+}
+fn World.tg_artifact_kind(mut w: World, elem: Content) -> pdfw.ArtifactKind {
+    let .Str(s) = w.field(elem, ARTIFACT_KIND, Chain { }) else { return .Other }
+    let k: view str = w.s(s)
+    if k == "header" { .Header }
+    else if k == "footer" { .Footer }
+    else if k == "watermark" { .Watermark }
+    else if k == "page-number" { .PageNumber }
+    else if k == "line-number" { .LineNumber }
+    else if k == "redaction" { .Redaction }
+    else if k == "bates" { .Bates }
+    else if k == "page" { .Page }
+    else if k == "pagination-other" { .PaginationOther }
+    else if k == "layout" { .Layout }
+    else if k == "background" { .Background }
+    else { .Other }
+}
+
+// progress_tree_start
+fn World.tg_start(mut w: World, mut t: PdfTags, elem: Content) -> u32 {
+    match w.node(elem).elem {
+        // Artifacts
+        E_HIDE => w.tg_push(mut t, elem, .Artifact(.Other)),
+        E_ARTIFACT => { let k = w.tg_artifact_kind(elem); w.tg_push(mut t, elem, .Artifact(k)) },
+        E_REPEAT => w.tg_push(mut t, elem, .Artifact(.Layout)),
+
+        // Elements
+        E_PDF_MARKER_TAG => {
+            let kind = if w.get(elem, PDF_MARKER_TAG_KIND) is .Int(k) { k } else { MARKER_LABEL }
+            match kind {
+                MARKER_OUTLINE_BODY => {
+                    t.outlines.push(TgOutline { stack: [] })
+                    let id = (t.outlines.len() - 1).to_u32()
+                    w.tg_push(mut t, elem, .Outline(id))
+                },
+                MARKER_BIBLIOGRAPHY => w.tg_push_list(mut t, elem, .None),
+                MARKER_BIBLIOGRAPHY_NUMBERED => w.tg_push_list(mut t, elem, .Decimal),
+                MARKER_BIB_ENTRY => w.tg_push(mut t, elem, .BibEntry),
+                MARKER_LIST_ITEM_LABEL => w.tg_push(mut t, elem, .ListItemLabel),
+                MARKER_LIST_ITEM_BODY => w.tg_push(mut t, elem, .ListItemBody),
+                MARKER_TERMS_ITEM_LABEL => w.tg_push(mut t, elem, .TermsItemLabel),
+                MARKER_TERMS_ITEM_BODY => w.tg_push(mut t, elem, .TermsItemBody(TG_INVALID)),
+                _ => w.tg_push_tag(mut t, elem, tg_tag(.Lbl)),
+            }
+        },
+        E_LINK_MARKER => w.tg_push(mut t, elem, .Link(elem)),
+        E_TITLE => w.tg_push_tag(mut t, elem, tg_tag(.Title)),
+        E_OUTLINE_ENTRY => w.tg_push(mut t, elem, .OutlineEntry(elem)),
+        E_LIST => w.tg_push_list(mut t, elem, .Circle),
+        E_ENUM => w.tg_push_list(mut t, elem, .Decimal),
+        E_TERMS => w.tg_push_list(mut t, elem, .None),
+        E_FIGURE => {
+            let lang = w.tg_locale(elem, FIGURE_LOCALE)
+            let bbox = t.new_bbox()
+            t.figures.push(TgFigure { group: t.next_group(), elem, captions: [] })
+            let id = (t.figures.len() - 1).to_u32()
+            w.tg_push_lang(mut t, elem, .Figure { id, bbox }, lang)
+        },
+        E_FIGURE_CAPTION => { let bbox = t.new_bbox(); w.tg_push(mut t, elem, .FigureCaption(bbox)) },
+        E_IMAGE => {
+            let lang = w.tg_locale(elem, IMAGE_LOCALE)
+            let bbox = t.new_bbox()
+            w.tg_push_lang(mut t, elem, .Image { elem, bbox }, lang)
+        },
+        E_EQUATION => {
+            let lang = w.tg_locale(elem, EQUATION_LOCALE)
+            let bbox = t.new_bbox()
+            w.tg_push_lang(mut t, elem, .Formula { elem, bbox }, lang)
+        },
+        E_TABLE => {
+            let id = w.tg_new_table(mut t, t.next_group(), elem)
+            let bbox = t.new_bbox()
+            w.tg_push(mut t, elem, .Table { id, bbox })
+        },
+        E_TABLE_CELL => {
+            // Only repeated table header and footer cells are laid out multiple times. Mark duplicates as artifacts,
+            // since they have no semantic meaning in the tag tree.
+            if w.tg_true(elem, TABLE_CELL_IS_REPEATED) { w.tg_push_located(mut t, elem, .Artifact(.PaginationOther)) }
+            else { let tag = t.store_tag(tg_tag(.TD)); w.tg_push_located(mut t, elem, .TableCell { cell: elem, tag }) }
+        },
+        E_GRID => {
+            let id = w.tg_new_grid(mut t, t.next_group(), elem)
+            w.tg_push(mut t, elem, .Grid(id))
+        },
+        E_GRID_CELL => {
+            // The cells are collected into a grid to ensure proper reading order even when using rowspans.
+            // If there is no grid parent, a grid layouter is used internally.
+            let kind = if !(t.kind(t.build_parent()) is .Grid(_)) { TgKind.Transparent }
+                else if w.tg_true(elem, GRID_CELL_IS_REPEATED) { TgKind.Artifact(.PaginationOther) }
+                else { TgKind.GridCell(elem) }
+            w.tg_push_located(mut t, elem, kind)
+        },
+        E_HEADING => w.tg_start_heading(mut t, elem),
+        E_FOOTNOTE => w.tg_push_located(mut t, elem, .LogicalParent(elem)),
+        E_FOOTNOTE_ENTRY => w.tg_push_tag(mut t, elem, tg_tag(.Note)),
+        E_QUOTE => { let block = w.tg_true(elem, QUOTE_BLOCK); w.tg_push_tag(mut t, elem, tg_tag(if block { .BlockQuote } else { .InlineQuote })) },
+        E_RAW => if w.tg_true(elem, RAW_BLOCK) { w.tg_push(mut t, elem, .CodeBlock) } else { w.tg_push_tag(mut t, elem, tg_tag(.Code)) },
+        // If the raw element is inline, the content can be inserted directly.
+        E_RAW_LINE => if t.kind(t.build_parent()) is .CodeBlock { w.tg_push(mut t, elem, .CodeBlockLine) } else { t.build_current() },
+        E_PLACE => if w.tg_true(elem, PLACE_FLOAT) { w.tg_push_located(mut t, elem, .LogicalParent(elem)) } else { t.build_current() },
+        E_PAR => {
+            let n = w.node(elem)
+            let id = t.new_weak(t.build_current(), n.span, .Par)
+            t.push_entry(n.loc, id)
+            id
+        },
+
+        // Text attributes
+        E_STRONG => w.tg_push_attr(mut t, elem, .Strong),
+        E_EMPH => w.tg_push_attr(mut t, elem, .Emph),
+        E_SUB => w.tg_push_attr(mut t, elem, .Sub),
+        E_SUPER => w.tg_push_attr(mut t, elem, .Super),
+        E_HIGHLIGHT => w.tg_push_attr(mut t, elem, .Highlight),
+        E_UNDERLINE => w.tg_push_attr(mut t, elem, .Underline),
+        E_OVERLINE => w.tg_push_attr(mut t, elem, .Overline),
+        E_STRIKE => w.tg_push_attr(mut t, elem, .Strike),
+        _ => t.build_current(),
+    }
+}
+fn World.tg_start_heading(mut w: World, mut t: PdfTags, elem: Content) -> u32 {
+    let level = w.heading_level(elem, Chain { })
+    let body = w.body(elem, HEADING_BODY)
+    let title = w.plain_text(body)
+    if title.is_empty() && t.ua {
+        let span = w.span_of(elem)
+        if w.tg_has_context(.Content(body)) {
+            t.error(span, "PDF/UA-1 error: heading title could not be determined",
+                ["this seems to be caused by a context expression within the heading", "consider wrapping the entire heading in a context expression instead"])
+        } else { t.error(span, "PDF/UA-1 error: heading title is empty", []) }
+    }
+    w.tg_push_tag(mut t, elem, tg_tag1(.Hn(if level > 65535 { 65535 } else { level.to_u32() }), .Title(move title)))
+}
+fn World.tg_has_context(w: World, v: Value) -> bool {
+    match v {
+        .Content(c) => {
+            let n = w.node(c)
+            if n.elem == E_CONTEXT { return true }
+            for i in n.lo.to_u64()..n.lo.to_u64() + n.n.to_u64() { if w.tg_has_context(w.fields[i].val) { return true } }
+            false
+        },
+        .Array(a) => { for x in w.items(a) { if w.tg_has_context(x) { return true } }; false },
+        .Opaque(q) => w.tg_has_context(w.quad_at(q).a),
+        _ => false,
+    }
+}
+pub fn PdfTags.error(mut t: PdfTags, span: Span, msg: str, hints: [str]) {
+    let hs: Vec<Hint> = []
+    for h in hints { hs.push(Hint { msg: h.clone() }) }
+    t.errors.push(Diag { severity: .Error, span, msg: msg.clone(), hints: move hs, trace: [] })
+}
+// "{validators.to_comma_list()}"
+pub fn tg_validators(v: pdfw.Validators) -> str {
+    let out = ""
+    if v.a is .Some(a) { out.push(a.as_str()) }
+    if v.ua is .Some(u) { if !out.is_empty() { out.push(", ") }; out.push(u.as_str()) }
+    out
+}
+
+// progress_tree_end
+fn World.tg_end(mut w: World, mut t: PdfTags, loc: Loc) -> u32 fails { Err } {
+    let len = t.stack.len()
+    if len > 0 && t.stack[len - 1].loc == loc {
+        // The tag nesting was properly closed.
+        t.stack.truncate(len - 1)
+        return t.build_parent()
+    }
+    // Search for an improperly nested starting tag, that is being closed.
+    let k = len
+    while k > 0 && t.stack[k - 1].loc != loc { k -= 1 }
+    // The start tag isn't in the tag stack, just ignore the end tag.
+    if k == 0 { return t.build_current() }
+    let stack_idx = k - 1
+    let outer = t.stack[stack_idx].id.to_u64()
+
+    // There are overlapping tags in the tag tree. Figure out whether breaking up the current tag stack is semantically ok.
+    let inner_priority = TG_BREAK_MAX.to_i32()
+    let inner_span = NO_SPAN
+    let inner_ua = false
+    for i in stack_idx + 1..len {
+        let g = t.stack[i].id.to_u64()
+        let b = t.breakable(t.list[g].kind)
+        let p = b.get(t.ua)
+        if p < 0 {
+            if inner_span.is_detached() { inner_span = t.list[g].span }
+            if b.when == .NoPdfUa { inner_ua = true }
+            inner_priority = -1
+        } else if inner_priority >= 0 && p < inner_priority { inner_priority = p }
+    }
+    let outer_break = t.breakable(t.list[outer].kind)
+    let outer_priority = outer_break.get(t.ua)
+    let parent = t.list[outer].parent
+    if outer_priority < 0 && inner_priority < 0 {
+        let span = inner_span.or(t.list[outer].span)
+        if inner_ua || outer_break.when == .NoPdfUa {
+            let mark = w.errs.len()
+            try {
+                return w.hinted(span, "${tg_validators(t.validators)} error: invalid document structure, this element's PDF tag would be split up",
+                    "this is probably caused by paragraph grouping")?
+            } catch { Err { .. } => { w.hint(mark, "maybe you've used a `parbreak`, `colbreak`, or `pagebreak`"); fail Err { } } }
+        }
+        return w.hinted(span, "invalid document structure, this element's PDF tag would be split up", "please report this as a bug")?
+    }
+    // Prefer splitting up the inner groups.
+    if inner_priority >= 0 && (outer_priority < 0 || inner_priority >= outer_priority) { t.split_inner_groups(parent, stack_idx) }
+    else { t.split_outer_group(parent, stack_idx) }
+}
+
+// start a, start b, start c, end a, end c, end b
+// splits the inner groups: a > b > c, and next to it b > c
+fn PdfTags.split_inner_groups(mut t: PdfTags, into: u32, stack_idx: u64) -> u32 {
+    let parent = into
+    // The broken groups won't be visited again in any future progression, so they need to be closed with this one.
+    let num_closed = (t.stack.len() - stack_idx).to_u32()
+    let prog_idx = t.progressions.len().to_u32()
+    t.breaks.push(TgBreak { prog_idx, num_closed, num_opened: num_closed - 1 })
+
+    // Remove the closed entry and duplicate all broken entries.
+    let n = t.stack.len() - 1
+    for i in stack_idx..n {
+        let e = t.stack[i + 1]
+        let id = t.break_group(e.id, parent)
+        t.stack[i] = TgEntry { loc: e.loc, id, prog_idx }
+        parent = id
+    }
+    t.stack.truncate(n)
+    // We're now in a new duplicated group.
+    t.build_parent()
+}
+
+// start a, start b, start c, end a, end c, end b
+// splits the outer group: a, and next to it b > (a, c > a)
+fn PdfTags.split_outer_group(mut t: PdfTags, parent: u32, stack_idx: u64) -> u32 {
+    // Remove the closed entry.
+    let outer = t.stack[stack_idx].id
+    let n = t.stack.len() - 1
+    for i in stack_idx..n { let e = t.stack[i + 1]; t.stack[i] = e }
+    t.stack.truncate(n)
+
+    // Move the nested group out of the outer entry.
+    t.set_parent(t.stack[stack_idx].id, parent)
+
+    for i in stack_idx..n {
+        let entry = t.stack[i]
+        let next = if i + 1 < n { t.stack[i + 1].id } else { TG_INVALID }
+        let nested = t.break_group(outer, entry.id)
+
+        // Move all children of the stack entry into the nested group. They were created after the outer group.
+        for id in outer + 1..t.list.len().to_u32() {
+            let k = id.to_u64()
+            if t.list[k].parent == entry.id && id != nested && id != next { t.list[k].parent = nested }
+        }
+
+        // Update progressions to jump into the inner entry instead.
+        let from = entry.prog_idx.to_u64()
+        let prev = t.progressions[from]
+        for p in from..t.progressions.len() { if t.progressions[p] == prev { t.progressions[p] = nested } }
+
+        // Either update an existing break, or insert a new one.
+        let at = t.breaks.len()
+        while at > 0 && t.breaks[at - 1].prog_idx > entry.prog_idx { at -= 1 }
+        if at > 0 && t.breaks[at - 1].prog_idx == entry.prog_idx {
+            t.breaks[at - 1].num_closed += 1
+            t.breaks[at - 1].num_opened += 1
+        } else {
+            // A break to close the previous broken group, and enter the new group.
+            let brk = TgBreak { prog_idx: entry.prog_idx, num_closed: 1, num_opened: 2 }
+            t.breaks.push(brk)
+            let k = t.breaks.len() - 1
+            // Rust only moves past later breaks when an earlier one exists; otherwise the new break goes to the end.
+            if at > 0 { while k > at { let b = t.breaks[k - 1]; t.breaks[k] = b; k -= 1 }; t.breaks[at] = brk }
+        }
+    }
+    // We're still in the same group, but the outer group has been split up.
+    t.build_parent()
+}

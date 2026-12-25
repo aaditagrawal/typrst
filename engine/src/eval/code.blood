@@ -1,0 +1,593 @@
+namespace ty
+
+// Evaluation of expressions (typst-eval/src/{code,flow,ops}.rs). `f` is the file, `n` the syntax node.
+
+const MAX_ITERATIONS: u64 = 10000
+
+pub fn World.ev(mut w: World, f: u32, n: u32) -> Value needs { Io } fails { Err } {
+    match w.tk(f, n) {
+        .Ident => w.ev_ident(f, n)?,
+        .Text | .Space | .Linebreak | .Parbreak | .Escape | .Shorthand | .SmartQuote | .Raw | .Link | .Label |
+        .MathText | .MathShorthand | .MathAlignPoint | .MathPrimes | .Str | .Numeric | .Float => {
+            let i = w.sources[f.to_u64()].syms[n.to_u64()]
+            if i != 0 { w.x.eval.consts[i.to_u64()] } else { w.ev_const(f, n)? }
+        },
+        .Int => .Int(syn.int_value(w.sources[f.to_u64()].tree, n)),
+        .None => .None,
+        .Auto => .Auto,
+        .Bool => .Bool(syn.bool_value(w.sources[f.to_u64()].tree, n)),
+        .FuncCall => { let v = w.ev_call(f, n)?; w.ev_spanned(v, f, n) },
+        .FieldAccess => w.ev_field_access(f, n)?,
+        .Binary => w.ev_binary(f, n)?,
+        .Unary => w.ev_unary(f, n)?,
+        .CodeBlock => {
+            let old = w.ev_enter()
+            let body = syn.body(w.sources[f.to_u64()].tree, n)
+            let v = w.ev_code(f, body)?
+            w.ev_exit(old)
+            w.ev_spanned(v, f, n)
+        },
+        .ContentBlock => .Content(w.ev_content_block(f, n)?),
+        .Parenthesized => { let e = syn.first_expr(w.sources[f.to_u64()].tree, n); let v = w.ev(f, e)?; w.ev_spanned(v, f, n) },
+        .Array => w.ev_array(f, n)?,
+        .Dict => w.ev_dict(f, n)?,
+        .Closure => w.ev_closure(f, n)?,
+        .LetBinding => { w.ev_let(f, n)?; .None },
+        .DestructAssignment => {
+            let (pattern, value) = syn.destruct_parts(w.sources[f.to_u64()].tree, n)
+            let v = w.ev(f, value)?
+            w.ev_destructure(f, pattern, v, true)?
+            .None
+        },
+        .Conditional => { let v = w.ev_conditional(f, n)?; w.ev_spanned(v, f, n) },
+        .WhileLoop => { let v = w.ev_while(f, n)?; w.ev_spanned(v, f, n) },
+        .ForLoop => { let v = w.ev_for(f, n)?; w.ev_spanned(v, f, n) },
+        .LoopBreak => { let span = w.ev_span(f, n); w.ev_event(.Break, span, .None, false); .None },
+        .LoopContinue => { let span = w.ev_span(f, n); w.ev_event(.Continue, span, .None, false); .None },
+        .FuncReturn => {
+            let span = w.ev_span(f, n)
+            if syn.return_body(w.sources[f.to_u64()].tree, n) is .Some(e) { let v = w.ev(f, e)?; w.ev_event(.Return, span, v, true) } else { w.ev_event(.Return, span, .None, false) }
+            .None
+        },
+        .Contextual => .Content(w.ev_contextual(f, n)),
+        .SetRule => { let span = w.ev_span(f, n); w.bail(span, "set is only allowed directly in code and content blocks")? },
+        .ShowRule => { let span = w.ev_span(f, n); w.bail(span, "show is only allowed directly in code and content blocks")? },
+        .ModuleImport => { w.ev_import(f, n)?; .None },
+        .ModuleInclude => { let c = w.ev_include(f, n)?; let span = w.ev_span(f, n); .Content(w.spanned(c, span)) },
+        .MathIdent => w.ev_math_ident(f, n)?,
+        .MathCall => { let v = w.ev_math_call(f, n)?; w.ev_spanned(v, f, n) },
+        .MathFieldAccess => w.ev_math_field_access(f, n)?,
+        _ => .Content(w.ev_element(f, n)?),
+    }
+}
+
+// Value::spanned
+@inline fn World.ev_spanned(mut w: World, v: Value, f: u32, n: u32) -> Value {
+    match v {
+        .Content(c) => if w.span_of(c).v != 0 { v } else { let s = w.ev_span(f, n); .Content(w.spanned(c, s)) },
+        .Func(x) => if x.span.v != 0 { v } else { let y = x; y.span = w.ev_span(f, n); .Func(y) },
+        _ => v,
+    }
+}
+fn World.ev_event(mut w: World, kind: FlowKind, span: Span, val: Value, has_val: bool) {
+    if w.x.eval.flow.kind == .None { w.x.eval.flow = EvFlow { kind, span, val, has_val } }
+}
+@cold fn World.ev_forbidden<T>(mut w: World, flow: EvFlow) -> T fails { Err } {
+    let msg = match flow.kind { .Break => "cannot break outside of loop", .Continue => "cannot continue outside of loop", _ => "cannot return outside of function" }
+    w.bail(flow.span, msg)?
+}
+@inline fn World.ev_flowing(w: World) -> bool { w.x.eval.flow.kind != .None }
+
+fn World.ev_ident(mut w: World, f: u32, n: u32) -> Value needs { Io } fails { Err } {
+    let s = w.ev_sym(f, n)
+    let k = w.ev_find(s)
+    let v: Value = if k != 0 {
+        let x = w.x.eval.vars[(k - 1).to_u64()].val
+        let dep = w.x.eval.vars[(k - 1).to_u64()].dep
+        if dep != 0 { let span = w.ev_span(f, n); w.warn_deprecated(dep, span) }
+        w.ev_release(x)
+        x
+    } else {
+        let span = w.ev_span(f, n)
+        let .Some(r) = w.ev_library(s, false) else { return w.ev_unknown(s, span)? }
+        w.warn_deprecated(r.1, span)
+        r.0
+    }
+    w.ev_spanned(v, f, n)
+}
+
+// Values that are the same each time the node is evaluated.
+@cold fn World.ev_const(mut w: World, f: u32, n: u32) -> Value fails { Err } {
+    let span = w.ev_span(f, n)
+    let v: Value = match w.tk(f, n) {
+        .Str => { let s = syn.str_value(w.sources[f.to_u64()].tree, n); w.sv(s) },
+        .Float => .Float(syn.float_value(w.sources[f.to_u64()].tree, n)),
+        .Numeric => {
+            let (x, unit) = syn.numeric_value(w.sources[f.to_u64()].tree, n)
+            match unit {
+                .Pt => .Length(Length { abs: x }),
+                .Mm => .Length(Length { abs: x * 360.0 / 127.0 }),
+                .Cm => .Length(Length { abs: x * 3600.0 / 127.0 }),
+                .In => .Length(Length { abs: x * 72.0 }),
+                .Em => .Length(Length { em: x }),
+                .Rad => .Angle(x),
+                .Deg => .Angle(x * (3.141592653589793 / 180.0)),
+                .Fr => .Fraction(x),
+                .Percent => .Ratio(x / 100.0),
+            }
+        },
+        .Text => { let s = w.ev_text(f, n); let t = w.sv(s); .Content(w.elem(E_TEXT, span, [fv(TEXT_TEXT, t)])) },
+        .Space => .Content(w.elem(E_SPACE, span, [])),
+        .Linebreak => .Content(w.elem(E_LINEBREAK, span, [])),
+        .Parbreak => .Content(w.elem(E_PARBREAK, span, [])),
+        .Escape => w.ev_symbol(syn.escape_char(w.sources[f.to_u64()].tree, n)),
+        .Shorthand => w.ev_symbol(syn.shorthand_char(w.sources[f.to_u64()].tree, n)),
+        .MathShorthand => w.ev_symbol(syn.math_shorthand_char(w.sources[f.to_u64()].tree, n)),
+        .SmartQuote => { let d = syn.smart_quote_double(w.sources[f.to_u64()].tree, n); .Content(w.elem(E_SMART_QUOTE, span, [fv(SMART_QUOTE_DOUBLE, .Bool(d))])) },
+        .Label => { let s = syn.label_name(w.sources[f.to_u64()].tree, n).to_owned(); .Label(w.sym(s)) },
+        .MathText => {
+            let s = w.ev_text(f, n)
+            let number = syn.math_text_is_number(w.sources[f.to_u64()].tree, n)
+            let t = w.sv(s)
+            if number { .Content(w.elem(E_TEXT, span, [fv(TEXT_TEXT, t)])) } else { .Content(w.elem(E_SYMBOL, span, [fv(SYMBOL_TEXT, t)])) }
+        },
+        .MathAlignPoint => .Content(w.elem(E_ALIGN_POINT, span, [])),
+        .MathPrimes => { let k = syn.primes_count(w.sources[f.to_u64()].tree, n); .Content(w.elem(E_PRIMES, span, [fv(PRIMES_COUNT, .Int(k.to_i64()))])) },
+        .Link => .Content(w.ev_link(f, n, span)?),
+        _ => w.ev_raw(f, n, span),
+    }
+    w.x.eval.consts.push(v)
+    w.sources[f.to_u64()].syms[n.to_u64()] = (w.x.eval.consts.len() - 1).to_u32()
+    v
+}
+// Symbol::runtime_char
+fn World.ev_symbol(mut w: World, c: u32) -> Value {
+    let s = ""
+    std.text.push_scalar(mut s, c)
+    .Symbol(w.char_symbol(s))
+}
+
+// ------------------------------------------------------------------ blocks
+
+fn World.ev_code(mut w: World, f: u32, n: u32) -> Value needs { Io } fails { Err } {
+    if n == syn.MISSING { return .None }
+    let (lo, hi) = w.tkids(f, n)
+    w.ev_code_from(f, lo, hi)?
+}
+// eval_code: the expressions among the siblings lo .. hi.
+fn World.ev_code_from(mut w: World, f: u32, lo: u32, hi: u32) -> Value needs { Io } fails { Err } {
+    let outer = w.x.eval.flow
+    w.x.eval.flow = EvFlow { }
+    let j = JoinAcc { }
+    let c = lo
+    while c < hi {
+        let i = c
+        c += 1
+        let k = w.tk(f, i)
+        if !syn.is_expr(k) { continue }
+        let v: Value = if k is .SetRule {
+            let styles = w.ev_set_rule(f, i)?
+            if w.ev_flowing() { break }
+            let tail = w.ev_code_from(f, c, hi)?
+            c = hi
+            let body = w.ev_display(tail)
+            .Content(w.styled(body, styles))
+        } else if k is .ShowRule {
+            let recipe = w.ev_show_rule(f, i)?
+            if w.ev_flowing() { break }
+            let tail = w.ev_code_from(f, c, hi)?
+            c = hi
+            let body = w.ev_display(tail)
+            let cx = w.x.eval.cx
+            .Content(w.styled_with_recipe(body, cx, recipe)?)
+        } else { w.ev(f, i)? }
+        w.join_add(mut j, v, f, i)?
+        if w.ev_flowing() {
+            let event = w.x.eval.flow
+            if event.kind == .Return && event.has_val && !event.cond {
+                let out = w.join_finish(mut j)
+                if out is .Content(t) { w.ev_warn_discarded(event.span, t) }
+                if outer.kind != .None { w.x.eval.flow = outer }
+                return out
+            }
+            break
+        }
+    }
+    if outer.kind != .None { w.x.eval.flow = outer }
+    w.join_finish(mut j)
+}
+@inline fn World.ev_display(mut w: World, v: Value) -> Content { if v is .Content(c) { c } else { w.display(v) } }
+
+// warn_for_discarded_content
+@cold fn World.ev_warn_discarded(mut w: World, span: Span, tree: Content) {
+    w.warn_hint(span, "this return unconditionally discards the content before it", "try omitting the `return` to automatically join all values")
+    let n = w.warnings.len()
+    if n > 0 && w.warnings[n - 1].span == span && w.warnings[n - 1].hints.len() == 1 && w.ev_has_updates(tree) {
+        w.warnings[n - 1].hints.push(Hint { msg: "state/counter updates are content that must end up in the document to have an effect" })
+    }
+}
+// Content::query_first_naive for state and counter updates.
+fn World.ev_has_updates(w: World, c: Content) -> bool {
+    let n = w.node(c)
+    if n.elem == E_STATE_UPDATE || n.elem == E_COUNTER_UPDATE { return true }
+    for i in n.lo.to_u64()..n.lo.to_u64() + n.n.to_u64() { if w.ev_value_has_updates(w.fields[i].val) { return true } }
+    false
+}
+fn World.ev_value_has_updates(w: World, v: Value) -> bool {
+    match v {
+        .Content(c) => w.ev_has_updates(c),
+        .Array(a) => { for i in 0..w.alen(a) { if w.ev_value_has_updates(w.aget(a, i)) { return true } }; false },
+        _ => false,
+    }
+}
+
+fn World.ev_content_block(mut w: World, f: u32, n: u32) -> Content needs { Io } fails { Err } {
+    let old = w.ev_enter()
+    let body = syn.body(w.sources[f.to_u64()].tree, n)
+    let c = w.ev_markup(f, body)?
+    w.ev_exit(old)
+    if w.span_of(c).v != 0 { return c }
+    let span = w.ev_span(f, n)
+    w.spanned(c, span)
+}
+
+// ------------------------------------------------------------------ collections
+
+fn World.ev_array(mut w: World, f: u32, n: u32) -> Value needs { Io } fails { Err } {
+    let (lo, hi) = w.tkids(f, n)
+    let base = w.x.eval.out.len()
+    // If all items are spreads of dictionaries, the user probably wanted a dictionary.
+    let all_dict_spreads = true
+    for c in lo..hi {
+        let k = w.tk(f, c)
+        if k is .Spread {
+            let e = syn.first_expr(w.sources[f.to_u64()].tree, c)
+            let v = w.ev(f, e)?
+            match v {
+                .None => (),
+                .Array(a) => {
+                    all_dict_spreads = false
+                    for i in 0..w.alen(a) { let x = w.aget(a, i); w.x.eval.out.push(x) }
+                },
+                _ => {
+                    let msg = "cannot spread ${w.ty_long(v)} into array"
+                    let span = w.ev_span(f, c)
+                    if v is .Dict(_) && all_dict_spreads && w.ev_only_dict_spreads(f, c + 1, hi) {
+                        let text = w.ev_text(f, n)
+                        let fixed = if text.starts_with("(") { "(: ${text[1..text.len()]}" } else { text.clone() }
+                        return w.hinted(span, msg, "add a colon to create a dictionary instead: `${fixed}`")?
+                    }
+                    return w.bail(span, msg)?
+                },
+            }
+        } else if syn.is_expr(k) {
+            all_dict_spreads = false
+            let v = w.ev(f, c)?
+            w.x.eval.out.push(v)
+        }
+    }
+    .Array(w.ev_out_array(base))
+}
+@cold fn World.ev_only_dict_spreads(mut w: World, f: u32, lo: u32, hi: u32) -> bool needs { Io } {
+    let mark = w.errs.len()
+    for c in lo..hi {
+        let k = w.tk(f, c)
+        if k is .Spread {
+            let e = syn.first_expr(w.sources[f.to_u64()].tree, c)
+            let v = try { w.ev(f, e)? } catch { Err { .. } => Value.None }
+            w.errs.truncate(mark)
+            if !(v is .Dict(_)) { return false }
+        } else if syn.is_expr(k) { return false }
+    }
+    true
+}
+fn World.ev_dict(mut w: World, f: u32, n: u32) -> Value needs { Io } fails { Err } {
+    let (lo, hi) = w.tkids(f, n)
+    let entries: Vec<Entry> = []
+    let mark = w.errs.len()
+    // Errors about keys give way to the error of a later item.
+    let invalid: Vec<Diag> = []
+    for c in lo..hi {
+        let k = w.tk(f, c)
+        if k is .Named {
+            let ident = syn.first_child(w.sources[f.to_u64()].tree, c, .Ident)
+            let key = w.ev_sym(f, ident)
+            let e = syn.last_expr(w.sources[f.to_u64()].tree, c)
+            let val = w.ev(f, e)?
+            entries.push(Entry { key, val })
+        } else if k is .Keyed {
+            let raw = syn.first_expr(w.sources[f.to_u64()].tree, c)
+            let e = syn.last_expr(w.sources[f.to_u64()].tree, c)
+            let kv = w.ev(f, raw)?
+            let span = w.ev_span(f, raw)
+            let key = try { if w.cast_at(kv, C_STR, span)? is .Str(s) { w.sym_of(s) } else { NO_SYM } } catch { Err { .. } => {
+                while w.errs.len() > mark { if w.errs.try_pop() is .Some(d) { invalid.push(move d) } }
+                NO_SYM
+            } }
+            let val = w.ev(f, e)?
+            entries.push(Entry { key, val })
+        } else if k is .Spread {
+            let e = syn.first_expr(w.sources[f.to_u64()].tree, c)
+            let v = w.ev(f, e)?
+            match v {
+                .None => (),
+                .Dict(d) => for i in 0..w.dlen(d) { let x = w.dent(d, i); entries.push(x) },
+                _ => { let span = w.ev_span(f, c); return w.bail(span, "cannot spread ${w.ty_long(v)} into dictionary")? },
+            }
+        }
+    }
+    if !invalid.is_empty() {
+        for x in invalid { w.errs.push(x.clone()) }
+        fail Err { }
+    }
+    .Dict(w.dict(entries))
+}
+
+// ------------------------------------------------------------------ fields
+
+fn World.ev_field_access(mut w: World, f: u32, n: u32) -> Value needs { Io } fails { Err } {
+    let (target, field) = syn.field_access_parts(w.sources[f.to_u64()].tree, n)
+    let v = w.ev_ref(f, target)?
+    let name = w.ev_sym(f, field)
+    if v is .Dict(d) { if w.dget(d, name) is .Some(x) { w.ev_release(x); return w.ev_spanned(x, f, n) } }
+    let r = w.ev_access_field(v, name, w.ev_span(f, field))?
+    w.ev_spanned(r, f, n)
+}
+// access_field
+fn World.ev_access_field(mut w: World, target: Value, name: Sym, span: Span) -> Value fails { Err } {
+    let mark = w.errs.len()
+    try { return w.value_field(target, name, span)? } catch { Err { .. } => () }
+    // Check whether this is a get rule field access.
+    if target is .Func(func) && func.kind == .Element {
+        if style_field(func.id.to_u16(), name) is .Some(fld) {
+            let cx = w.x.eval.cx
+            w.errs.truncate(mark)
+            let st = try { w.cx_styles(cx)? } catch { Err { .. } => w.at<Chain>(mark, span)? }
+            let v = w.prop(st, fld)
+            return w.expose(v)
+        }
+    }
+    w.at(mark, span)?
+}
+// The field of an element that can be read from the style chain.
+fn style_field(e: u16, name: Sym) -> Option<Fld> {
+    let d = ELEMS[e.to_u64()]
+    for i in 0..d.n {
+        let x = FIELDS[(d.slot + i).to_u64()]
+        if x.name == name.i && x.flags & (REQUIRED | SYNTHESIZED | VARIADIC) == 0 { return .Some(Fld { e, i: i.to_u8() }) }
+    }
+    .None
+}
+
+// Value::field. `span` is only for deprecation warnings, errors have no span.
+pub fn World.value_field(mut w: World, v: Value, name: Sym, span: Span) -> Value fails { Err } {
+    match v {
+        .Symbol(s) => { let m = w.name(name).to_owned(); .Symbol(w.symbol_modified(s, m, span)?) },
+        .Dict(d) => { if w.dget(d, name) is .Some(x) { return x }; w.err(w.ev_missing_key(name))? },
+        .Content(c) => w.get_field(c, name)?,
+        .Module(m) => {
+            if w.module_get(m, name) is .Some(b) { w.warn_deprecated(b.deprecated, span); return b.val }
+            let own = w.modules[m.i.to_u64()].name
+            if own.i == 0 { return w.err("module does not contain `${w.name(name)}`")? }
+            w.err("module `${w.name(own)}` does not contain `${w.name(name)}`")?
+        },
+        .Func(x) => {
+            let .Some(scope) = w.func_scope(x) else { return w.err("cannot access fields on user-defined functions")? }
+            if w.scope_get(scope, name) is .Some(r) { w.warn_deprecated(r.1, span); return r.0 }
+            let .Some(own) = w.func_name(x) else { return w.err("function does not contain field `${w.name(name)}`")? }
+            w.err("function `${w.name(own)}` does not contain field `${w.name(name)}`")?
+        },
+        .Type(t) => {
+            if w.scope_get(TYPES[t.to_u64()].scope, name) is .Some(r) { w.warn_deprecated(r.1, span); return r.0 }
+            w.err("type ${type_long(t)} does not contain field `${w.name(name)}`")?
+        },
+        .Args(a) => {
+            if w.args_last(a, name) is .Some(x) { return x }
+            w.err("no named argument ${str_repr(w.name(name))}")?
+        },
+        .Version(i) => {
+            let k: u64 = if name == K_MAJOR { 0 } else if name == K_MINOR { 1 } else if name == K_PATCH { 2 } else { 3 }
+            if k < 3 && k < w.x.versions[i.to_u64()].len() { return .Int(w.x.versions[i.to_u64()][k].to_i64()) }
+            w.err("unknown version component")?
+        },
+        .Length(l) => if name == K_EM { .Float(l.em) } else if name == K_ABS { .Length(Length { abs: l.abs }) } else { w.ev_missing_field(v, name)? },
+        .Relative(r) => if name == K_RATIO { .Ratio(r.rel) } else if name == K_LENGTH { .Length(Length { abs: r.abs, em: r.em }) } else { w.ev_missing_field(v, name)? },
+        .Alignment(a) => {
+            if name == K_X { if a.has_x { .Alignment(Alignment { x: a.x, has_x: true }) } else { .None } }
+            else if name == K_Y { if a.has_y { .Alignment(Alignment { y: a.y, has_y: true }) } else { .None } }
+            else { w.ev_missing_field(v, name)? }
+        },
+        .Stroke(i) => {
+            let s = w.x.strokes_partial[i.to_u64()]
+            let x: Value = if name == K_PAINT { s.paint } else if name == K_THICKNESS { s.thickness } else if name == K_CAP { s.cap } else if name == K_JOIN { s.join }
+                else if name == K_DASH { s.dash } else if name == K_MITER_LIMIT { s.miter } else { w.ev_missing_field(v, name)? }
+            w.expose(x)
+        },
+        _ => w.err("cannot access fields on type ${w.ty_long(v)}")?,
+    }
+}
+@cold fn World.ev_missing_field(mut w: World, v: Value, name: Sym) -> Value fails { Err } {
+    w.err("${w.ty_long(v)} does not contain field \"${w.name(name)}\"")?
+}
+
+// ------------------------------------------------------------------ operators
+
+fn World.ev_unary(mut w: World, f: u32, n: u32) -> Value needs { Io } fails { Err } {
+    let e = syn.first_expr(w.sources[f.to_u64()].tree, n)
+    let op = syn.unary_op(w.sources[f.to_u64()].tree, n)
+    let v = w.ev(f, e)?
+    if op == .Not && v is .Bool(b) { return .Bool(!b) }
+    if op == .Neg { if v is .Int(i) { if i > -9223372036854775807 { return .Int(-i) } }; if v is .Float(x) { return .Float(-x) } }
+    let mark = w.errs.len()
+    let r = try { match op { .Pos => w.op_pos(v)?, .Neg => w.op_neg(v)?, .Not => w.op_not(v)? } } catch { Err { .. } => { let span = w.ev_span(f, n); w.at<Value>(mark, span)? } }
+    w.ev_spanned(r, f, n)
+}
+fn World.ev_binary(mut w: World, f: u32, n: u32) -> Value needs { Io } fails { Err } {
+    let op = syn.binary_op(w.sources[f.to_u64()].tree, n)
+    if op.is_assign() { w.ev_assign(f, n, op)?; return .None }
+    let (l, r) = syn.binary_operands(w.sources[f.to_u64()].tree, n)
+    let a = w.ev(f, l)?
+    // Short-circuit boolean operations.
+    if (op == .And && a is .Bool(false)) || (op == .Or && a is .Bool(true)) { return a }
+    let reads = match op { .Eq | .Neq | .Lt | .Leq | .Gt | .Geq | .In | .NotIn => true, _ => false }
+    let b = if reads { w.ev_ref(f, r)? } else { w.ev(f, r)? }
+    if a is .Int(x) {
+        if b is .Int(y) {
+            let small = x < 2147483648 && x > -2147483648 && y < 2147483648 && y > -2147483648
+            match op {
+                .Add => if small { return .Int(x + y) },
+                .Sub => if small { return .Int(x - y) },
+                .Mul => if small { return .Int(x * y) },
+                .Eq => return .Bool(x == y),
+                .Neq => return .Bool(x != y),
+                .Lt => return .Bool(x < y),
+                .Leq => return .Bool(x <= y),
+                .Gt => return .Bool(x > y),
+                .Geq => return .Bool(x >= y),
+                _ => (),
+            }
+        }
+    }
+    let mark = w.errs.len()
+    let v = try { w.ev_binary_op(op, a, b)? } catch { Err { .. } => { let span = w.ev_span(f, n); w.at<Value>(mark, span)? } }
+    w.ev_spanned(v, f, n)
+}
+fn World.ev_binary_op(mut w: World, op: syn.BinOp, a: Value, b: Value) -> Value fails { Err } {
+    match op {
+        .Add => w.op_add(a, b)?,
+        .Sub => w.op_sub(a, b)?,
+        .Mul => w.op_mul(a, b)?,
+        .Div => w.op_div(a, b)?,
+        .And => if a is .Bool(x) && b is .Bool(y) { .Bool(x && y) } else { w.err("cannot apply 'and' to ${w.ty_long(a)} and ${w.ty_long(b)}")? },
+        .Or => if a is .Bool(x) && b is .Bool(y) { .Bool(x || y) } else { w.err("cannot apply 'or' to ${w.ty_long(a)} and ${w.ty_long(b)}")? },
+        .Eq => .Bool(w.equal(a, b)),
+        .Neq => .Bool(!w.equal(a, b)),
+        .Lt => .Bool(w.compare(a, b)? == .Less),
+        .Leq => .Bool(w.compare(a, b)? != .Greater),
+        .Gt => .Bool(w.compare(a, b)? == .Greater),
+        .Geq => .Bool(w.compare(a, b)? != .Less),
+        .In => w.op_in(a, b)?,
+        _ => w.op_not_in(a, b)?,
+    }
+}
+
+// ------------------------------------------------------------------ control flow
+
+fn World.ev_let(mut w: World, f: u32, n: u32) needs { Io } fails { Err } {
+    let v: Value = if syn.let_init(w.sources[f.to_u64()].tree, n) is .Some(e) { w.ev(f, e)? } else { .None }
+    if w.ev_flowing() { return }
+    match syn.let_kind(w.sources[f.to_u64()].tree, n) {
+        .Normal(p) => w.ev_destructure(f, p, v, false)?,
+        .Closure(i) => w.ev_define(f, i, v),
+    }
+}
+fn World.ev_condition(mut w: World, f: u32, e: u32) -> bool needs { Io } fails { Err } {
+    let v = w.ev(f, e)?
+    if v is .Bool(b) { return b }
+    let span = w.ev_span(f, e)
+    w.cast_at(v, C_BOOL, span)? is .Bool(true)
+}
+fn World.ev_conditional(mut w: World, f: u32, n: u32) -> Value needs { Io } fails { Err } {
+    let (cond, yes, no) = syn.conditional_parts(w.sources[f.to_u64()].tree, n)
+    let v: Value = if w.ev_condition(f, cond)? { w.ev(f, yes)? } else if no is .Some(e) { w.ev(f, e)? } else { .None }
+    // Mark the return as conditional.
+    if w.x.eval.flow.kind == .Return { w.x.eval.flow.cond = true }
+    v
+}
+// Whether the loop goes on after an iteration.
+@inline fn World.ev_next(mut w: World) -> bool {
+    match w.x.eval.flow.kind {
+        .None => true,
+        .Break => { w.x.eval.flow = EvFlow { }; false },
+        .Continue => { w.x.eval.flow = EvFlow { }; true },
+        .Return => false,
+    }
+}
+fn World.ev_while(mut w: World, f: u32, n: u32) -> Value needs { Io } fails { Err } {
+    let outer = w.x.eval.flow
+    w.x.eval.flow = EvFlow { }
+    let (cond, body) = syn.while_parts(w.sources[f.to_u64()].tree, n)
+    let j = JoinAcc { }
+    let i: u64 = 0
+    while w.ev_condition(f, cond)? {
+        if i == 0 && w.ev_invariant(f, cond) && !w.ev_can_diverge(f, body) { let span = w.ev_span(f, cond); return w.bail(span, "condition is always true")? }
+        if i >= MAX_ITERATIONS { let span = w.ev_span(f, n); return w.bail(span, "loop seems to be infinite")? }
+        w.x.memo.steps += 1
+        let v = w.ev(f, body)?
+        w.join_add(mut j, v, f, body)?
+        if !w.ev_next() { break }
+        i += 1
+    }
+    if outer.kind != .None { w.x.eval.flow = outer }
+    if w.x.eval.flow.kind == .Return { w.x.eval.flow.cond = true }
+    w.join_finish(mut j)
+}
+fn World.ev_for(mut w: World, f: u32, n: u32) -> Value needs { Io } fails { Err } {
+    let outer = w.x.eval.flow
+    w.x.eval.flow = EvFlow { }
+    let (pattern, iterable, body) = syn.for_parts(w.sources[f.to_u64()].tree, n)
+    let it = w.ev(f, iterable)?
+    let j = JoinAcc { }
+    let pk = w.tk(f, pattern)
+    let old = w.ev_enter()
+    let go = true
+    match it {
+        .Array(a) => {
+            let k: u64 = 0
+            while go && k < w.alen(a) { let v = w.aget(a, k); go = w.ev_iteration(f, pattern, body, v, mut j)?; k += 1 }
+        },
+        .Dict(d) => {
+            let k: u64 = 0
+            while go && k < w.dlen(d) {
+                let e = w.dent(d, k)
+                let key = w.sym_str(e.key)
+                let pair = w.arr([.Str(key), e.val])
+                go = w.ev_iteration(f, pattern, body, pair, mut j)?
+                k += 1
+            }
+        },
+        .Str(s) if !(pk is .Destructuring | .Parenthesized) => {
+            let at: u64 = 0
+            while go && at < s.len.to_u64() {
+                let end = uni.seg.next_grapheme(w.s(s), at)
+                go = w.ev_iteration(f, pattern, body, .Str(Str { off: s.off + at.to_u32(), len: (end - at).to_u32() }), mut j)?
+                at = end
+            }
+        },
+        .Bytes(b) if !(pk is .Destructuring | .Parenthesized) => {
+            let k: u64 = 0
+            while go && k < w.bytes(b).len { let x = w.bytes(b)[k].to_i64(); go = w.ev_iteration(f, pattern, body, .Int(x), mut j)?; k += 1 }
+        },
+        _ => {
+            let ty = w.ty_long(it)
+            if pk is .Destructuring && (it is .Str(_) | .Bytes(_)) { let span = w.ev_span(f, pattern); return w.bail(span, "cannot destructure values of ${ty}")? }
+            let span = w.ev_span(f, iterable)
+            return w.bail(span, "cannot loop over ${ty}")?
+        },
+    }
+    w.ev_exit(old)
+    if outer.kind != .None { w.x.eval.flow = outer }
+    if w.x.eval.flow.kind == .Return { w.x.eval.flow.cond = true }
+    w.join_finish(mut j)
+}
+fn World.ev_iteration(mut w: World, f: u32, pattern: u32, body: u32, v: Value, mut j: JoinAcc) -> bool needs { Io } fails { Err } {
+    if w.tk(f, pattern) is .Ident { w.ev_release(v); w.ev_define(f, pattern, v) } else { w.ev_destructure(f, pattern, v, false)? }
+    w.x.memo.steps += 1
+    let r = w.ev(f, body)?
+    w.join_add(mut j, r, f, body)?
+    w.ev_next()
+}
+fn World.ev_invariant(w: World, f: u32, n: u32) -> bool {
+    match w.tk(f, n) {
+        .Ident | .MathIdent => false,
+        .FieldAccess => w.ev_invariant(f, syn.first_expr(w.sources[f.to_u64()].tree, n)),
+        .FuncCall => { let (callee, args) = syn.call_parts(w.sources[f.to_u64()].tree, n); w.ev_invariant(f, callee) && w.ev_invariant(f, args) },
+        _ => { let (lo, hi) = w.tkids(f, n); for c in lo..hi { if !w.ev_invariant(f, c) { return false } }; true },
+    }
+}
+fn World.ev_can_diverge(w: World, f: u32, n: u32) -> bool {
+    if w.tk(f, n) is .Break | .Return { return true }
+    let (lo, hi) = w.tkids(f, n)
+    for c in lo..hi { if w.ev_can_diverge(f, c) { return true } }
+    false
+}

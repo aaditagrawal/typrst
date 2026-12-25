@@ -1,0 +1,304 @@
+namespace sfnt
+
+// Item variation stores, delta set maps, HVAR/VVAR/MVAR, fvar and avar.
+// Ports ttf-parser 0.25 src/{var_store,delta_set}.rs and src/tables/{hvar,vvar,mvar,fvar,avar}.rs.
+
+/// A parsed ItemVariationStore; `span` runs from the store to the end of its table.
+@derive(Copy)
+pub struct VarStore {
+    pub span: Span
+    pub outer_count: u32
+    pub axis_count: u32
+    /// Offset of the region records inside `span`.
+    pub regions: u64
+    /// Total number of axis records.
+    pub region_records: u64
+}
+
+/// Parses the store at `at` inside `table`.
+pub fn VarStore.parse(data: [u8], table: Span, at: u64) -> VarStore fails { Bad } {
+    let d = tail(table.of(data), at)?
+    if u16_at(d, 0)? != 1 { fail Bad {} }
+    let list = off32_at(d, 2)?
+    let count = u16_at(d, 6)?.to_u32()
+    need(d, 8, count.to_u64() * 4)?
+    let axis_count = u16_at(d, list)?.to_u32()
+    let region_count = u16_at(d, list + 2)?.to_u64()
+    let total = region_count * axis_count.to_u64()
+    if total > 65535 { fail Bad {} }
+    need(d, list + 4, total * 6)?
+    VarStore {
+        span: Span { off: table.off + at, len: table.len - at }
+        outer_count: count
+        axis_count: axis_count
+        regions: list + 4
+        region_records: total
+    }
+}
+
+fn axis_factor(start: i32, peak: i32, end: i32, coord: i32) -> f32 {
+    if start > peak || peak > end { return 1.0f32 }
+    if start < 0 && end > 0 && peak != 0 { return 1.0f32 }
+    if peak == 0 || coord == peak { return 1.0f32 }
+    if coord <= start || end <= coord { return 0.0f32 }
+    if coord < peak {
+        (coord - start).to_f32() / (peak - start).to_f32()
+    } else {
+        (end - coord).to_f32() / (end - peak).to_f32()
+    }
+}
+
+/// The scalar of region `index` at `coords`.
+fn VarStore.region_scalar(s: VarStore, d: [u8], index: u64, coords: [i16]) -> f32 {
+    let v: f32 = 1.0f32
+    let rec = index * s.axis_count.to_u64()
+    for i in 0..coords.len() {
+        if rec + i >= s.region_records { return 0.0f32 }
+        let p = s.regions + (rec + i) * 6
+        let f = axis_factor(
+            std.bytes.load_u16_be(d, p).to_i16().to_i32(),
+            std.bytes.load_u16_be(d, p + 2).to_i16().to_i32(),
+            std.bytes.load_u16_be(d, p + 4).to_i16().to_i32(),
+            coords[i].to_i32(),
+        )
+        if f == 0.0f32 { return 0.0f32 }
+        v = v * f
+    }
+    v
+}
+
+fn VarStore.delta_in(s: VarStore, data: [u8], outer: u32, inner: u32, coords: [i16]) -> f32 fails { Bad } {
+    let d = s.span.of(data)
+    if outer >= s.outer_count { fail Bad {} }
+    let at = off32_at(d, 8 + outer.to_u64() * 4)?
+    let items = u16_at(d, at)?.to_u32()
+    let words_raw = u16_at(d, at + 2)?.to_u64()
+    let regions = off16_at(d, at + 4)?
+    need(d, at + 6, regions * 2)?
+    if inner >= items { fail Bad {} }
+    let long = (words_raw & 0x8000u64) != 0
+    let words = words_raw & 0x7fffu64
+    let row = words + regions
+    if long { row = row * 2 }
+    let p = at + 6 + regions * 2 + inner.to_u64() * row
+    let delta: f32 = 0.0f32
+    for i in 0..words {
+        if i >= regions { fail Bad {} }
+        let idx = std.bytes.load_u16_be(d, at + 6 + i * 2).to_u64()
+        let num: f32 = if long { rd_u32(d, mut p)?.to_i32().to_f32() } else { rd_i16(d, mut p)?.to_f32() }
+        delta = delta + num * s.region_scalar(d, idx, coords)
+    }
+    for i in words..regions {
+        let idx = std.bytes.load_u16_be(d, at + 6 + i * 2).to_u64()
+        let num: f32 = if long { rd_i16(d, mut p)?.to_f32() } else { rd_u8(d, mut p)?.to_i8().to_f32() }
+        delta = delta + num * s.region_scalar(d, idx, coords)
+    }
+    delta
+}
+
+/// The interpolated delta of an item, or `None` when it does not exist.
+pub fn VarStore.delta(s: VarStore, data: [u8], outer: u32, inner: u32, coords: [i16]) -> Option<f32> {
+    let v = s.delta_in(data, outer, inner, coords) catch { _ => return .None }
+    .Some(v)
+}
+
+/// Maps `index` through a DeltaSetIndexMap that starts at `d[0]`: `(outer, inner)`.
+fn delta_set_map(d: [u8], index: u32) -> (u32, u32) fails { Bad } {
+    let p: u64 = 0
+    let format = rd_u8(d, mut p)?
+    let entry = rd_u8(d, mut p)?.to_u32()
+    let count: u32 = if format == 0 { rd_u16(d, mut p)?.to_u32() } else { rd_u32(d, mut p)? }
+    if count == 0 { fail Bad {} }
+    let i: u32 = if index >= count { count - 1 } else { index }
+    let size = ((entry >> 4) & 3u32) + 1
+    let bits = (entry & 0xfu32) + 1
+    p += size.to_u64() * i.to_u64()
+    need(d, p, size.to_u64())?
+    let n: u32 = 0
+    for k in 0..size.to_u64() { n = (n << 8) | d[p + k].to_u32() }
+    let outer = n >> bits
+    if outer > 0xffffu32 { fail Bad {} }
+    (outer, n & ((1u32 << bits) - 1))
+}
+
+/// HVAR or VVAR: a store plus delta set maps (offset 0 means absent).
+@derive(Copy)
+struct MetricVar {
+    table: Span
+    store: VarStore
+    advance: u64
+    first_bearing: u64
+    second_bearing: u64
+    origin: u64
+}
+
+fn MetricVar.parse(data: [u8], table: Span, vertical: bool) -> MetricVar fails { Bad } {
+    let d = table.of(data)
+    if u32_at(d, 0)? != 0x00010000u32 { fail Bad {} }
+    let store = VarStore.parse(data, table, off32_at(d, 4)?)?
+    MetricVar {
+        table: table
+        store: store
+        advance: off32_at(d, 8)?
+        first_bearing: off32_at(d, 12)?
+        second_bearing: off32_at(d, 16)?
+        origin: if vertical { off32_at(d, 20)? } else { 0 }
+    }
+}
+
+fn MetricVar.advance_offset(m: MetricVar, data: [u8], glyph: u16, coords: [i16]) -> f32 fails { Bad } {
+    if m.advance == 0 { return m.store.delta_in(data, 0, glyph.to_u32(), coords)? }
+    m.mapped(data, m.advance, glyph, coords)?
+}
+
+fn MetricVar.mapped(m: MetricVar, data: [u8], map: u64, glyph: u16, coords: [i16]) -> f32 fails { Bad } {
+    if map == 0 { fail Bad {} }
+    let ix = delta_set_map(tail(m.table.of(data), map)?, glyph.to_u32())?
+    m.store.delta_in(data, ix.0, ix.1, coords)?
+}
+
+@derive(Copy)
+struct Mvar {
+    table: Span
+    store: VarStore
+    count: u64
+}
+
+fn Mvar.parse(data: [u8], table: Span) -> Mvar fails { Bad } {
+    let d = table.of(data)
+    if u32_at(d, 0)? != 0x00010000u32 { fail Bad {} }
+    if u16_at(d, 6)? != 8 { fail Bad {} }
+    let count = off16_at(d, 8)?
+    if count == 0 { fail Bad {} }
+    let at = off16_at(d, 10)?
+    if at == 0 { fail Bad {} }
+    need(d, 12, count * 8)?
+    Mvar { table: table, store: VarStore.parse(data, table, at)?, count: count }
+}
+
+fn Mvar.offset(m: Mvar, data: [u8], tag: u32, coords: [i16]) -> f32 fails { Bad } {
+    let d = m.table.of(data)
+    let i = search_u32(d, 12, 8, m.count, tag)?
+    let p = 12 + i * 8
+    m.store.delta_in(data, u16_at(d, p + 4)?.to_u32(), u16_at(d, p + 6)?.to_u32(), coords)?
+}
+
+/// LazyArray::binary_search_by over records of `stride` bytes that start with a u32 key.
+fn search_u32(d: [u8], at: u64, stride: u64, count: u64, key: u32) -> u64 fails { Bad } {
+    if count == 0 { fail Bad {} }
+    let size = count
+    let base: u64 = 0
+    while size > 1 {
+        let half = size / 2
+        let mid = base + half
+        if u32_at(d, at + mid * stride)? <= key { base = mid }
+        size -= half
+    }
+    if u32_at(d, at + base * stride)? != key { fail Bad {} }
+    base
+}
+
+/// The same for records that start with a u16 key.
+fn search_u16(d: [u8], at: u64, stride: u64, count: u64, key: u16) -> u64 fails { Bad } {
+    if count == 0 { fail Bad {} }
+    let size = count
+    let base: u64 = 0
+    while size > 1 {
+        let half = size / 2
+        let mid = base + half
+        if u16_at(d, at + mid * stride)? <= key { base = mid }
+        size -= half
+    }
+    if u16_at(d, at + base * stride)? != key { fail Bad {} }
+    base
+}
+
+/// A variation axis from `fvar`.
+@derive(Copy)
+pub struct Axis {
+    pub tag: u32
+    pub min_value: f32
+    pub def_value: f32
+    pub max_value: f32
+    pub name_id: u16
+    pub hidden: bool
+}
+
+fn f32_min(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+fn f32_max(a: f32, b: f32) -> f32 { if b > a { b } else { a } }
+
+/// The normalized 2.14 coordinate of a user value, before `avar`.
+pub fn Axis.normalize(a: Axis, value: f32) -> i16 {
+    let v = f32_max(a.min_value, f32_min(value, a.max_value))
+    if v == a.def_value {
+        v = 0.0f32
+    } else if v < a.def_value {
+        v = (v - a.def_value) / (a.def_value - a.min_value)
+    } else {
+        v = (v - a.def_value) / (a.max_value - a.def_value)
+    }
+    coord_from_f32(v)
+}
+
+fn parse_axes(d: [u8]) -> Vec<Axis> fails { Bad } {
+    if u32_at(d, 0)? != 0x00010000u32 { fail Bad {} }
+    let at = off16_at(d, 4)?
+    let count = off16_at(d, 8)?
+    if count == 0 { fail Bad {} }
+    need(d, at, count * 20)?
+    let out: Vec<Axis> = Vec.with_capacity<Axis>(count)
+    for i in 0..count {
+        let p = at + i * 20
+        let def = fixed_at(d, p + 8)?
+        out.push(Axis {
+            tag: u32_at(d, p)?
+            min_value: f32_min(def, fixed_at(d, p + 4)?)
+            def_value: def
+            max_value: f32_max(def, fixed_at(d, p + 12)?)
+            name_id: u16_at(d, p + 18)?
+            hidden: ((u16_at(d, p + 16)? >> 3) & 1u16) == 1
+        })
+    }
+    out
+}
+
+/// Maps `coords[index]` through `avar`.
+fn avar_map(d: [u8], coords: [i16], index: u64) -> i16 fails { Bad } {
+    if u32_at(d, 0)? != 0x00010000u32 { fail Bad {} }
+    if off16_at(d, 6)? != coords.len() { return coords[index] }
+    let p: u64 = 8
+    for _ in 0..index { p += 2 + off16_at(d, p)? * 4 }
+    let n = off16_at(d, p)?
+    p += 2
+    need(d, p, n * 4)?
+    let v = coords[index].to_i32()
+    let from: i32 = 0
+    let to: i32 = 0
+    if n == 0 { return coords[index] }
+    from = i16_at(d, p)?.to_i32()
+    to = i16_at(d, p + 2)?.to_i32()
+    if n == 1 || v <= from { return (v - from + to).to_i16() }
+    let i: u64 = 1
+    while i < n && v > i16_at(d, p + i * 4)?.to_i32() { i += 1 }
+    if i == n { i -= 1 }
+    from = i16_at(d, p + i * 4)?.to_i32()
+    to = i16_at(d, p + i * 4 + 2)?.to_i32()
+    if v >= from { return (v - from + to).to_i16() }
+    let pf = i16_at(d, p + i * 4 - 4)?.to_i32()
+    let pt = i16_at(d, p + i * 4 - 2)?.to_i32()
+    if pf == from { return pt.to_i16() }
+    let denom = from - pf
+    let k = (to - pt) * (v - pf) + denom / 2
+    let r = pt + k / denom
+    if r < -32768 || r > 32767 { fail Bad {} }
+    r.to_i16()
+}
+
+fn coord_from_f32(v: f32) -> i16 {
+    let c: f32 = if v > 1.0f32 { 1.0f32 } else if v < -1.0f32 { -1.0f32 } else { v }
+    (c * 16384.0f32).to_i16()
+}
+
+fn coord_bound(v: i16) -> i16 {
+    if v > 16384i16 { 16384i16 } else if v < -16384i16 { -16384i16 } else { v }
+}

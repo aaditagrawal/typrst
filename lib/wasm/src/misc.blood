@@ -1,0 +1,202 @@
+/// The rare instructions the interpreter loop hands to its driver: tail calls, calls through other tables,
+/// table instructions, memory growth, and everything on 64-bit or secondary memories.
+/// Semantics follow wasmi_core 1.0.9 `table/mod.rs` and `memory/mod.rs`.
+namespace wasm
+
+/// Executes the MISC instruction before `st.pc`. Returns a trap code or 0.
+@overflow(wrap)
+pub fn Instance.misc(mut s: Instance, m: Module, mut code: Code, mut st: Frame) -> u64 fails { WasmError } {
+    let w: u64 = code.words[st.pc - 1]
+    let imm: u64 = code.words[st.pc]
+    let at: u64 = st.fp + ((w >> 16) & 0xFFFF)
+    let sub: u64 = (w >> 32) & 0xFFFF
+    let c: u64 = w >> 48
+    // Segment or destination first, then table, memory or source.
+    let i: u64 = imm & 0xFFFF_FFFF
+    let j: u64 = imm >> 32
+    if sub == M_MEMORY { return s.other_memory(mut code, mut st, c) }
+    st.pc += 1
+    match sub {
+        M_UNREACHABLE => T_UNREACHABLE,
+        M_CALL_INDIRECT => {
+            let f: u64 = 0
+            let t: u64 = s.resolve(code, j, code.regs[code.seg].r[st.fp + c], i, mut f)
+            if t != 0 { return t }
+            st.base = at - st.fp
+            st.fp = at
+            s.enter(m, mut code, mut st, f)?
+        }
+        M_TAIL_CALL => s.tail_call(m, mut code, mut st, imm, at, c)?,
+        M_TAIL_CALL_INDIRECT => {
+            let f: u64 = 0
+            let t: u64 = s.resolve(code, j, code.regs[code.seg].r[st.fp + code.words[st.pc]], i, mut f)
+            if t != 0 { return t }
+            s.tail_call(m, mut code, mut st, f, at, c)?
+        }
+        M_MEMORY_SIZE => {
+            code.regs[code.seg].r[at] = s.memories[i].data.len() >> 16
+            0
+        }
+        M_MEMORY_GROW => {
+            let old: u64 = s.memories[i].data.len() >> 16
+            let ok: bool = s.grow_memory(i, code.regs[code.seg].r[at])
+            code.regs[code.seg].r[at] = if ok { old } else if s.memories[i].ty.is64 { 0xFFFF_FFFF_FFFF_FFFF } else { 0xFFFF_FFFF }
+            0
+        }
+        M_DATA_DROP => {
+            s.dropped_datas[i] = true
+            0
+        }
+        M_ELEM_DROP => {
+            s.dropped_elems[i] = true
+            0
+        }
+        M_TABLE_SIZE => {
+            code.regs[code.seg].r[at] = s.tables[i].elems.len()
+            0
+        }
+        M_TABLE_GET => {
+            let k: u64 = code.regs[code.seg].r[at]
+            if k >= s.tables[i].elems.len() { return T_TABLE }
+            code.regs[code.seg].r[at] = s.tables[i].elems[k]
+            0
+        }
+        M_TABLE_SET => {
+            let k: u64 = code.regs[code.seg].r[at]
+            if k >= s.tables[i].elems.len() { return T_TABLE }
+            s.tables[i].elems[k] = code.regs[code.seg].r[at + 1]
+            0
+        }
+        M_TABLE_GROW => {
+            let ty: TableType = s.tables[i].ty
+            let old: u64 = s.tables[i].elems.len()
+            let v: u64 = code.regs[code.seg].r[at]
+            let n: u64 = code.regs[code.seg].r[at + 1]
+            let limit: u64 = if ty.has_max { min64(ty.max, MAX_TABLE) } else { MAX_TABLE }
+            if n > limit || old > limit - n { code.regs[code.seg].r[at] = if ty.is64 { 0xFFFF_FFFF_FFFF_FFFF } else { 0xFFFF_FFFF } } else {
+                s.tables[i].elems.reserve(n)
+                for k in 0..n { s.tables[i].elems.push(v) }
+                code.regs[code.seg].r[at] = old
+            }
+            0
+        }
+        _ => s.bulk(m, code, sub, i, j, code.regs[code.seg].r[at], code.regs[code.seg].r[at + 1], code.regs[code.seg].r[at + 2]),
+    }
+}
+
+/// Finds the function behind element `k` of table `t` and checks it against signature `sig`.
+priv fn Instance.resolve(s: Instance, code: Code, t: u64, k: u64, sig: u64, mut f: u64) -> u64 {
+    if k >= s.tables[t].elems.len() { return T_TABLE }
+    let e: u64 = s.tables[t].elems[k]
+    if e == 0 { return T_NULL }
+    f = e - 1
+    if code.info[f] >> 32 != sig { return T_SIG }
+    0
+}
+
+/// Replaces the current frame, whose header is at slot `hdr`, by one for `f` with its arguments from `at`.
+priv fn Instance.tail_call(mut s: Instance, m: Module, mut code: Code, mut st: Frame, f: u64, at: u64, hdr: u64) -> u64 fails { WasmError } {
+    let back: u64 = code.regs[code.seg].r[st.fp + hdr]
+    let n: u64 = m.types[m.funcs[f].to_u64()].sp.to_u64()
+    for k in 0..n { code.regs[code.seg].r[st.fp + k] = code.regs[code.seg].r[at + k] }
+    st.depth -= 1
+    if f < m.imported_funcs.to_u64() {
+        st.pc = back >> 32
+        st.base = back & 0xFFFF_FFFF
+        return s.enter(m, mut code, mut st, f)?
+    }
+    s.start(m, mut code, mut st, f, n, back)?
+}
+
+pub fn Instance.grow_memory(mut s: Instance, i: u64, delta: u64) -> bool {
+    let ty: MemoryType = s.memories[i].ty
+    let old: u64 = s.memories[i].data.len() >> 16
+    let limit: u64 = if ty.has_max { min64(ty.max, MAX_PAGES) } else { MAX_PAGES }
+    if delta > limit || old > limit - delta { return false }
+    if delta > 0 { s.memories[i].data.resize_u8((old + delta) << 16, 0) }
+    true
+}
+
+@inline
+priv fn outside(at: u64, n: u64, len: u64) -> bool { at > len || n > len - at }
+
+priv fn Instance.bulk(mut s: Instance, m: Module, code: Code, sub: u64, i: u64, j: u64, x: u64, y: u64, n: u64) -> u64 {
+    match sub {
+        M_MEMORY_INIT => {
+            let g: Data = m.datas[i]
+            let size: u64 = if s.dropped_datas[i] { 0 } else { g.end - g.at }
+            if outside(y, n, size) || outside(x, n, s.memories[j].data.len()) { return T_OOB }
+            s.memories[j].data.copy_from_slice(x, m.bytes, g.at + y, n)
+        }
+        M_MEMORY_COPY => {
+            if outside(y, n, s.memories[j].data.len()) || outside(x, n, s.memories[i].data.len()) { return T_OOB }
+            if i == j { s.memories[i].data.copy_within(x, y, n) } else {
+                let from: Vec<u8> = s.memories[j].data[y..y + n].to_vec()
+                s.memories[i].data.copy_from_slice(x, from, 0, n)
+            }
+        }
+        M_MEMORY_FILL => {
+            if outside(x, n, s.memories[i].data.len()) { return T_OOB }
+            std.slice.fill(mut s.memories[i].data[x..x + n], y.to_u8())
+        }
+        M_TABLE_INIT => {
+            let e: Elem = m.elems[i]
+            let size: u64 = if s.dropped_elems[i] { 0 } else { e.to - e.from }
+            if outside(y, n, size) || outside(x, n, s.tables[j].elems.len()) { return T_INIT }
+            s.fill_table(m, j, e, x, y, n)
+        }
+        M_TABLE_COPY => {
+            if outside(y, n, s.tables[j].elems.len()) || outside(x, n, s.tables[i].elems.len()) { return T_COPY }
+            if i == j { s.tables[i].elems.copy_within(x, y, n) } else {
+                for k in 0..n { s.tables[i].elems[x + k] = s.tables[j].elems[y + k] }
+            }
+        }
+        _ => {
+            // table.fill takes index, value, count.
+            if outside(x, n, s.tables[i].elems.len()) { return T_FILL }
+            for k in x..x + n { s.tables[i].elems[k] = y }
+        }
+    }
+    0
+}
+
+/// Runs the wide memory instruction at `st.pc` on memory `i`, with a full 64-bit bounds check.
+@overflow(wrap)
+priv fn Instance.other_memory(mut s: Instance, mut code: Code, mut st: Frame, i: u64) -> u64 {
+    let w: u64 = code.words[st.pc]
+    let op: u64 = w & 0xFFFF
+    if op == OP_SIMD {
+        let next: u64 = simd_exec(code.words, st.pc + 1, w, mut code.regs[code.seg].r, st.fp, mut s.memories[i].data)
+        if next >> 32 != 0 { return T_OOB }
+        st.pc = next
+        return 0
+    }
+    let offset: u64 = code.words[st.pc + 1]
+    st.pc += 2
+    let a: u64 = st.fp + ((w >> 16) & 0xFFFF)
+    let b: u64 = st.fp + ((w >> 32) & 0xFFFF)
+    let store: bool = op >= OP_STORE32W
+    let base: u64 = code.regs[code.seg].r[if store { a } else { b }]
+    let ea: u64 = base + offset
+    let size: u64 = match op {
+        OP_LOAD8W | OP_LOAD8S32W | OP_LOAD8S64W | OP_STORE8W => 1,
+        OP_LOAD16W | OP_LOAD16S32W | OP_LOAD16S64W | OP_STORE16W => 2,
+        OP_LOAD64W | OP_STORE64W => 8,
+        _ => 4,
+    }
+    if ea < base || outside(ea, size, s.memories[i].data.len()) { return T_OOB }
+    if store {
+        let v: u64 = code.regs[code.seg].r[b]
+        for k in 0..size { s.memories[i].data[ea + k] = (v >> (k * 8)).to_u8() }
+        return 0
+    }
+    let v: u64 = 0
+    for k in 0..size { v = v | (s.memories[i].data[ea + k].to_u64() << (k * 8)) }
+    let bits: i64 = (64 - size * 8).to_i64()
+    code.regs[code.seg].r[a] = match op {
+        OP_LOAD8S32W | OP_LOAD16S32W => ((v.to_i64() << bits) >> bits).to_u64() & 0xFFFF_FFFF,
+        OP_LOAD8S64W | OP_LOAD16S64W | OP_LOAD32S64W => ((v.to_i64() << bits) >> bits).to_u64(),
+        _ => v,
+    }
+    0
+}

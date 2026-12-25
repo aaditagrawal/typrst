@@ -1,0 +1,480 @@
+// Shared serialization state: ref cache, color spaces, graphics states, validation errors.
+// Ports krilla/src/serialize.rs (register_*), graphics/{icc,color,separation,graphics_state}.rs, resource.rs.
+namespace pdfw
+
+@derive(Copy, Eq)
+pub enum Color {
+    Luma(u8),
+    Rgb(u8, u8, u8),
+    Cmyk(u8, u8, u8, u8),
+    /// Spot color: id from `Doc.spot`, tint.
+    Spot(u32, u8),
+}
+
+/// Separation colorant plus the process color shown when the ink is missing.
+pub struct Spot { name: str, fallback: Color }
+
+@derive(Copy, Eq, Hash)
+struct Key { a: u64, b: u64 }
+
+@derive(Copy, Eq)
+pub enum Blend {
+    Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight,
+    Difference, Exclusion, Hue, Saturation, Color, Luminosity,
+}
+
+fn Blend.name(b: Blend) -> str {
+    match b {
+        .Normal => "Normal"
+        .Multiply => "Multiply"
+        .Screen => "Screen"
+        .Overlay => "Overlay"
+        .Darken => "Darken"
+        .Lighten => "Lighten"
+        .ColorDodge => "ColorDodge"
+        .ColorBurn => "ColorBurn"
+        .HardLight => "HardLight"
+        .SoftLight => "SoftLight"
+        .Difference => "Difference"
+        .Exclusion => "Exclusion"
+        .Hue => "Hue"
+        .Saturation => "Saturation"
+        .Color => "Color"
+        .Luminosity => "Luminosity"
+    }
+}
+
+/// Unset members are negative / `.None` / 0.
+@derive(Copy, Eq)
+struct ExtG { nsa: f32 = -1.0, sa: f32 = -1.0, bm: Option<Blend> = .None, mask: u32 = 0 }
+
+fn ExtG.is_empty(g: ExtG) -> bool { g.nsa < 0.0 && g.sa < 0.0 && g.mask == 0 && g.bm.is_none() }
+
+pub struct Sc {
+    w: Writer,
+    set: Settings,
+    cache: Map<Key, u32>,
+    kb: std.bytes.Bytes,
+    errs: Vec<ValidationError>,
+    loc: u64,
+    lim: Limits,
+    spots: Vec<Spot>,
+    grads: Vec<Gradient>,
+    pats: Vec<PatternDef>,
+    dashes: Vec<Dash>,
+    streams: Vec<Stream>,
+    srgb: u32,
+    grey: u32,
+    cmyk: u32,
+    last_g: ExtG,
+    last_g_ref: u32,
+}
+
+fn Sc.new(move s: Settings) -> Sc {
+    let v = s.config.validators
+    if v.has_a() { s.no_device_cs = true }
+    if v.requires_tagging() { s.tagging = true }
+    if !v.is_empty() { s.xmp = true }
+    let pretty = s.pretty
+    Sc {
+        w: Writer.new(pretty),
+        set: move s,
+        cache: Map.new(),
+        kb: std.bytes.Bytes.new(),
+        errs: [],
+        loc: 0,
+        lim: Limits {},
+        spots: [],
+        grads: [],
+        pats: [],
+        dashes: [Dash { array: [], offset: 0.0 }],
+        streams: [],
+        srgb: 0,
+        grey: 0,
+        cmyk: 0,
+        last_g: ExtG {},
+        last_g_ref: 0,
+    }
+}
+
+fn Sc.version(sc: Sc) -> Version { sc.set.config.version }
+fn Sc.validators(sc: Sc) -> Validators { sc.set.config.validators }
+
+fn Sc.error(mut sc: Sc, k: ErrKind) {
+    let loc = sc.loc
+    sc.error_at(k, loc)
+}
+fn Sc.error_at(mut sc: Sc, k: ErrKind, loc: u64) { sc.report(ValidationError { kind: k, loc: loc }) }
+fn Sc.report(mut sc: Sc, move e: ValidationError) {
+    if sc.set.config.validators.prohibits(e.kind) is .Some(v) {
+        e.validators = v
+        sc.errs.push(move e)
+    }
+}
+
+// ---- cache keys: `key(tag)`, then push fields into `kb`, then `hit` ----
+
+fn Sc.key(mut sc: Sc, tag: u8) {
+    sc.kb.clear()
+    sc.kb.push_byte(tag)
+}
+fn Sc.kf(mut sc: Sc, v: f32) { sc.kb.push_u32_le(v.to_bits()) }
+fn Sc.ku(mut sc: Sc, v: u32) { sc.kb.push_u32_le(v) }
+fn Sc.kt(mut sc: Sc, t: Transform) {
+    sc.kf(t.sx)
+    sc.kf(t.ky)
+    sc.kf(t.kx)
+    sc.kf(t.sy)
+    sc.kf(t.tx)
+    sc.kf(t.ty)
+}
+fn Sc.kcolor(mut sc: Sc, c: Color) {
+    match c {
+        .Luma(l) => {
+            sc.kb.push_byte(1)
+            sc.kb.push_byte(l)
+        }
+        .Rgb(r, g, b) => {
+            sc.kb.push_byte(2)
+            sc.kb.push_byte(r)
+            sc.kb.push_byte(g)
+            sc.kb.push_byte(b)
+        }
+        .Cmyk(c, m, y, k) => {
+            sc.kb.push_byte(3)
+            sc.kb.push_byte(c)
+            sc.kb.push_byte(m)
+            sc.kb.push_byte(y)
+            sc.kb.push_byte(k)
+        }
+        .Spot(id, t) => {
+            sc.kb.push_byte(4)
+            sc.kb.push_byte(t)
+            sc.kb.push_u32_le(id)
+        }
+    }
+}
+
+fn hash_key(d: [u8]) -> Key {
+    let (a, b) = sip128(d)
+    Key { a: a, b: b }
+}
+
+/// Ref cached for the current key, or a new ref with `fresh` set (the caller then writes the object).
+fn Sc.hit(mut sc: Sc, mut fresh: bool) -> u32 {
+    let k = hash_key(sc.kb.view_of())
+    if sc.cache.lookup(k) is .Some(r) {
+        fresh = false
+        return r
+    }
+    let r = sc.w.new_ref()
+    sc.cache.insert(k, r)
+    fresh = true
+    r
+}
+
+// ---- color spaces ----
+
+fn icc_components(d: [u8]) -> u64 {
+    if d.len() < 20 { return 0 }
+    let t = (d[16].to_u32() << 24) | (d[17].to_u32() << 16) | (d[18].to_u32() << 8) | d[19].to_u32()
+    match t {
+        // GRAY 1CLR
+        0x47524159 | 0x31434c52 => 1
+        // XYZ Lab Luv YCbr Yxy LMS RGB HSV HLS CMY 3CLR
+        0x58595a20 | 0x4c616220 | 0x4c757620 | 0x59436272 | 0x59787920 | 0x4c4d5320 | 0x52474220
+            | 0x48535620 | 0x484c5320 | 0x434d5920 | 0x33434c52 => 3
+        // CMYK 4CLR
+        0x434d594b | 0x34434c52 => 4
+        _ => 0
+    }
+}
+fn icc_major(d: [u8]) -> u8 { d[8] }
+fn icc_minor(d: [u8]) -> u8 { d[9] >> 4 }
+
+/// Registers an ICC profile stream.
+fn Sc.icc_stream(mut sc: Sc, d: [u8], n: u64) -> u32 {
+    sc.key(1)
+    sc.kb.push_bytes(d)
+    let fresh = false
+    let r = sc.hit(mut fresh)
+    if fresh {
+        sc.w.stream(r, CAT_S_ICC, d.to_vec(), .Flate)
+        sc.w.kint("N", n.to_i64())
+        sc.w.key("Range")
+        sc.w.arr()
+        for _ in 0..n {
+            sc.w.int(0)
+            sc.w.int(1)
+        }
+        sc.w.end_arr()
+        sc.w.filter_here()
+        sc.w.end_stream()
+    }
+    r
+}
+
+/// [/ICCBased ref]
+fn Sc.icc_cs(mut sc: Sc, d: [u8], n: u64) -> u32 {
+    let s = sc.icc_stream(d, n)
+    sc.key(2)
+    sc.ku(s)
+    let fresh = false
+    let r = sc.hit(mut fresh)
+    if fresh {
+        sc.w.obj(r, CAT_COLOR_SPACES)
+        sc.w.arr()
+        sc.w.name("ICCBased")
+        sc.w.rf(s)
+        sc.w.end_arr()
+        sc.w.end()
+    }
+    r
+}
+
+fn Sc.srgb_profile(mut sc: Sc) -> u32 {
+    if sc.version().at_least(.V17) { sc.icc_stream(ICC_SRGB_V4, 3) } else { sc.icc_stream(ICC_SRGB_V2, 3) }
+}
+
+/// Color space ref for the family of `c`; 0 = matching device space.
+fn Sc.color_cs(mut sc: Sc, c: Color) -> u32 {
+    let dev = !sc.set.no_device_cs
+    match c {
+        .Rgb(_, _, _) => {
+            if dev { return 0 }
+            if sc.srgb == 0 {
+                sc.srgb = if sc.version().at_least(.V17) { sc.icc_cs(ICC_SRGB_V4, 3) } else { sc.icc_cs(ICC_SRGB_V2, 3) }
+            }
+            sc.srgb
+        }
+        .Luma(_) => {
+            if dev { return 0 }
+            if sc.grey == 0 {
+                sc.grey = if sc.version().at_least(.V17) { sc.icc_cs(ICC_SGREY_V4, 1) } else { sc.icc_cs(ICC_SGREY_V2, 1) }
+            }
+            sc.grey
+        }
+        .Cmyk(_, _, _, _) => {
+            if dev { return 0 }
+            if sc.set.cmyk_profile.len() == 0 {
+                sc.error(.MissingCMYKProfile)
+                return 0
+            }
+            if sc.cmyk == 0 {
+                let d = std.mem.take(mut sc.set.cmyk_profile)
+                sc.cmyk = sc.icc_cs(d, 4)
+                sc.set.cmyk_profile = move d
+            }
+            sc.cmyk
+        }
+        .Spot(id, _) => sc.separation(id)
+    }
+}
+
+fn device_name(c: Color) -> str {
+    match c {
+        .Rgb(_, _, _) => "DeviceRGB"
+        .Luma(_) => "DeviceGray"
+        .Cmyk(_, _, _, _) => "DeviceCMYK"
+        .Spot(_, _) => ""
+    }
+}
+
+/// Writes a color space value: a ref or a device name.
+fn Sc.cs_value(mut sc: Sc, cs: u32, c: Color) { if cs == 0 { sc.w.name(device_name(c)) } else { sc.w.rf(cs) } }
+
+fn comps(c: Color, mut out: [f32; 4]) -> u64 {
+    match c {
+        .Luma(l) => {
+            out[0] = l.to_f32() / 255.0
+            1
+        }
+        .Rgb(r, g, b) => {
+            out[0] = r.to_f32() / 255.0
+            out[1] = g.to_f32() / 255.0
+            out[2] = b.to_f32() / 255.0
+            3
+        }
+        .Cmyk(c, m, y, k) => {
+            out[0] = c.to_f32() / 255.0
+            out[1] = m.to_f32() / 255.0
+            out[2] = y.to_f32() / 255.0
+            out[3] = k.to_f32() / 255.0
+            4
+        }
+        .Spot(_, t) => {
+            out[0] = t.to_f32() / 255.0
+            1
+        }
+    }
+}
+
+fn Sc.separation(mut sc: Sc, id: u32) -> u32 {
+    let fb = sc.spots[id.to_u64()].fallback
+    let name = sc.spots[id.to_u64()].name.clone()
+    sc.key(3)
+    sc.kcolor(fb)
+    sc.kb.push_str(name)
+    let fresh = false
+    let r = sc.hit(mut fresh)
+    if !fresh { return r }
+    let cs = sc.color_cs(fb)
+    // The first fallback registered for a colorant is authoritative.
+    let consistent = true
+    for i in 0..id.to_u64() {
+        if sc.spots[i].name == name {
+            consistent = sc.spots[i].fallback == fb
+            break
+        }
+    }
+    if !consistent {
+        let loc = sc.loc
+        sc.report(ValidationError { kind: .InconsistentSeparationFallback, loc: loc, text: name.clone() })
+    }
+    let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let n = comps(fb, mut v)
+    let c0: i64 = if n == 4 { 0 } else { 1 }
+    sc.w.obj(r, CAT_COLOR_SPACES)
+    sc.w.arr()
+    sc.w.name("Separation")
+    sc.w.name(name)
+    sc.cs_value(cs, fb)
+    sc.w.dict()
+    sc.w.kint("FunctionType", 2)
+    sc.w.kreals("Domain", [0.0, 1.0])
+    sc.w.range01(n)
+    sc.w.key("C0")
+    sc.w.arr()
+    for _ in 0..n { sc.w.int(c0) }
+    sc.w.end_arr()
+    sc.w.kreals("C1", v[0..n])
+    sc.w.kint("N", 1)
+    sc.w.end_dict()
+    sc.w.end_arr()
+    sc.w.end()
+    r
+}
+
+fn Writer.range01(mut w: Writer, n: u64) {
+    w.key("Range")
+    w.arr()
+    for _ in 0..n {
+        w.int(0)
+        w.int(1)
+    }
+    w.end_arr()
+}
+
+// ---- graphics state dictionaries ----
+
+fn Sc.ext_g(mut sc: Sc, g: ExtG) -> u32 {
+    if sc.last_g_ref != 0 && sc.last_g == g { return sc.last_g_ref }
+    sc.key(4)
+    sc.kf(g.nsa)
+    sc.kf(g.sa)
+    if g.bm is .Some(b) { sc.kb.push_str(b.name()) }
+    sc.ku(g.mask)
+    let fresh = false
+    let r = sc.hit(mut fresh)
+    if fresh {
+        let bad = (g.nsa >= 0.0 && g.nsa != 1.0) || (g.sa >= 0.0 && g.sa != 1.0) || g.mask != 0
+        if bad { sc.error(.Transparency) }
+        sc.w.obj(r, CAT_EXT_G_STATES)
+        sc.w.dict()
+        sc.w.kname("Type", "ExtGState")
+        if g.nsa >= 0.0 { sc.w.kreal("ca", g.nsa) }
+        if g.sa >= 0.0 { sc.w.kreal("CA", g.sa) }
+        if g.bm is .Some(b) {
+            if b != .Normal { sc.error(.Transparency) }
+            sc.w.kname("BM", b.name())
+        }
+        if g.mask != 0 { sc.w.kref("SMask", g.mask) }
+        sc.w.end_dict()
+        sc.w.end()
+    }
+    sc.last_g = g
+    sc.last_g_ref = r
+    r
+}
+
+// ---- resource dictionaries ----
+
+pub struct RefSet { items: Vec<u32>, idx: Map<u32, u32> }
+
+fn RefSet.new() -> RefSet { RefSet { items: [], idx: Map.new() } }
+
+/// Index of `r` in the set, adding it when missing.
+fn RefSet.reg(mut s: RefSet, r: u32) -> u32 {
+    let n = s.items.len()
+    if n <= 12 {
+        for i in 0..n {
+            if s.items[i] == r { return i.to_u32() }
+        }
+    } else {
+        if s.items[n - 1] == r { return (n - 1).to_u32() }
+        if s.idx.len() == 0 {
+            for i in 0..n { s.idx.insert(s.items[i], i.to_u32()) }
+        }
+        if s.idx.lookup(r) is .Some(i) { return i }
+        s.idx.insert(r, n.to_u32())
+    }
+    s.items.push(r)
+    n.to_u32()
+}
+
+pub struct Res { cs: RefSet, gs: RefSet, pat: RefSet, xo: RefSet, sh: RefSet, font: RefSet }
+
+fn Res.new() -> Res {
+    Res { cs: RefSet.new(), gs: RefSet.new(), pat: RefSet.new(), xo: RefSet.new(), sh: RefSet.new(), font: RefSet.new() }
+}
+fn Res.is_empty(r: Res) -> bool {
+    r.cs.items.len() + r.gs.items.len() + r.pat.items.len() + r.xo.items.len() + r.sh.items.len() + r.font.items.len() == 0
+}
+
+fn Writer.res_kind(mut w: Writer, k: str, prefix: str, s: RefSet) {
+    if s.items.len() == 0 { return }
+    w.key(k)
+    w.dict()
+    for i in 0..s.items.len() {
+        w.kref("$prefix$i", s.items[i])
+    }
+    w.end_dict()
+}
+
+/// Writes the dictionary object; 0 means the owner gets an inline empty dictionary.
+fn Sc.res_object(mut sc: Sc, r: Res) -> u32 {
+    let proc_sets = !sc.version().at_least(.V20)
+    if !proc_sets && r.is_empty() { return 0 }
+    let id = sc.w.new_ref()
+    sc.w.obj(id, CAT_RESOURCES)
+    sc.w.dict()
+    if proc_sets {
+        sc.w.key("ProcSet")
+        sc.w.arr()
+        sc.w.name("PDF")
+        sc.w.name("Text")
+        sc.w.name("ImageC")
+        sc.w.name("ImageB")
+        sc.w.end_arr()
+    }
+    sc.w.res_kind("ColorSpace", "c", r.cs)
+    sc.w.res_kind("ExtGState", "g", r.gs)
+    sc.w.res_kind("Pattern", "p", r.pat)
+    sc.w.res_kind("XObject", "x", r.xo)
+    sc.w.res_kind("Shading", "s", r.sh)
+    sc.w.res_kind("Font", "f", r.font)
+    sc.w.end_dict()
+    sc.w.end()
+    id
+}
+
+/// /Resources entry of the currently open dictionary.
+fn Writer.kres(mut w: Writer, id: u32) {
+    w.key("Resources")
+    if id == 0 {
+        w.dict()
+        w.end_dict()
+    } else {
+        w.rf(id)
+    }
+}

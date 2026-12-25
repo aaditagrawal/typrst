@@ -1,0 +1,335 @@
+// Character classification and UTF-8 scanning helpers. Ports the free functions of
+// crates/typst-syntax/src/lexer.rs, the parts of unscanny the lexer needs, and forward
+// grapheme segmentation from unicode-segmentation (grapheme.rs).
+namespace syn
+
+/// Properties of a code point, see tables.blood.
+@inline(always)
+priv fn props(c: u32) -> u8 { prop_of(c) }
+
+const P_START: u8 = 1
+const P_CONT: u8 = 2
+const P_WS: u8 = 4
+const P_NUM: u8 = 8
+const P_ALPHA: u8 = 16
+const P_CJK: u8 = 32
+
+/// A decoded scalar and its byte length; `n == 0` means end of input.
+@derive(Copy) priv struct Ch { c: u32, n: u64 }
+
+/// Decodes the scalar at `i` of valid UTF-8.
+@inline @overflow(wrap)
+fn ch_at(b: [u8], i: u64) -> Ch {
+    if i >= b.len { return Ch { c: 0, n: 0 } }
+    let x: u32 = b[i].to_u32()
+    if x < 0x80 { return Ch { c: x, n: 1 } }
+    ch_multi(b, i, x)
+}
+
+@overflow(wrap)
+fn ch_multi(b: [u8], i: u64, x: u32) -> Ch {
+    let c1: u32 = b[i + 1].to_u32() & 63
+    if x < 0xE0 { return Ch { c: ((x & 31) << 6) | c1, n: 2 } }
+    let c2: u32 = b[i + 2].to_u32() & 63
+    if x < 0xF0 { return Ch { c: ((x & 15) << 12) | (c1 << 6) | c2, n: 3 } }
+    let c3: u32 = b[i + 3].to_u32() & 63
+    Ch { c: ((x & 7) << 18) | (c1 << 12) | (c2 << 6) | c3, n: 4 }
+}
+
+/// Decodes the scalar that ends at `i`.
+@overflow(wrap)
+fn ch_before(b: [u8], i: u64) -> Ch {
+    if i == 0 { return Ch { c: 0, n: 0 } }
+    let k: u64 = i - 1
+    while k > 0 && b[k] & 0xC0 == 0x80 { k -= 1 }
+    ch_at(b, k)
+}
+
+/// The byte at `i`, or 0 past the end.
+@inline(always)
+fn at(b: [u8], i: u64) -> u8 { if i < b.len { b[i] } else { 0 } }
+
+/// Whether a character is interpreted as a newline by Typst.
+@inline(always)
+pub fn is_newline(c: u32) -> bool {
+    (c >= 0x0A && c <= 0x0D) || c == 0x85 || c == 0x2028 || c == 0x2029
+}
+
+/// Whether a character can start an identifier.
+@inline
+pub fn is_id_start(c: u32) -> bool { props(c) & P_START != 0 || c == '_' }
+
+/// Whether a character can continue an identifier.
+@inline
+pub fn is_id_continue(c: u32) -> bool { props(c) & P_CONT != 0 || c == '_' || c == '-' }
+
+/// `char::is_whitespace`.
+@inline
+pub fn is_whitespace(c: u32) -> bool { props(c) & P_WS != 0 }
+
+/// `char::is_numeric`.
+@inline
+pub fn is_numeric(c: u32) -> bool { props(c) & P_NUM != 0 }
+
+/// `char::is_alphabetic`.
+@inline
+pub fn is_alphabetic(c: u32) -> bool { props(c) & P_ALPHA != 0 }
+
+/// `char::is_alphanumeric`.
+@inline
+pub fn is_alphanumeric(c: u32) -> bool { props(c) & (P_ALPHA | P_NUM) != 0 }
+
+/// The end of the run of characters with any property in `mask` that starts at `i`.
+@inline
+fn skip_props(b: [u8], i: u64, mask: u8) -> u64 {
+    let k: u64 = i
+    while true {
+        let c: Ch = ch_at(b, k)
+        if c.n == 0 || props(c.c) & mask == 0 { break }
+        k += c.n
+    }
+    k
+}
+
+// Byte classes: 1 id continue, 2 ascii digit, 4 ascii letter, 8 label literal (`:` `.` extra),
+// 16 stops markup text, 32 may start non-ASCII whitespace, 64 id start.
+priv fn byte_class_table() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for i in 0..256 {
+        let v: u8 = 0
+        let digit: bool = i >= 48 && i <= 57
+        let alpha: bool = (i >= 65 && i <= 90) || (i >= 97 && i <= 122)
+        if digit || alpha || i == 95 || i == 45 { v = v | 9 }
+        if digit { v = v | 2 }
+        if alpha { v = v | 4 }
+        if alpha || i == 95 { v = v | 64 }
+        if i == 58 || i == 46 { v = v | 8 }
+        // Space, \t \n \x0b \x0c \r, `\`, `/`, brackets, `~-.'"*_:h`, backtick, `$<>@#`.
+        if i == 32 || (i >= 9 && i <= 13) || i == 92 || i == 47 || i == 91 || i == 93
+            || i == 126 || i == 45 || i == 46 || i == 39 || i == 34 || i == 42 || i == 95
+            || i == 58 || i == 104 || i == 96 || i == 36 || i == 60 || i == 62 || i == 64 || i == 35
+        {
+            v = v | 16
+        }
+        // Lead bytes of U+0085, U+00A0, U+1680, U+2000.., U+3000.
+        if i == 0xC2 || i == 0xE1 || i == 0xE2 || i == 0xE3 { v = v | 32 }
+        t[i] = v
+    }
+    t
+}
+
+const BCLASS: [u8; 256] = byte_class_table()
+
+/// The end of the identifier-continue run at `i`.
+@inline
+fn skip_id(b: [u8], i: u64) -> u64 {
+    let k: u64 = i
+    while k < b.len {
+        let x: u8 = b[k]
+        if x < 0x80 {
+            if BCLASS[x.to_u64()] & 1 == 0 { break }
+            k += 1
+        } else {
+            let c: Ch = ch_at(b, k)
+            if props(c.c) & P_CONT == 0 { break }
+            k += c.n
+        }
+    }
+    k
+}
+
+/// The end of the run of characters valid in a label literal at `i`.
+fn skip_label(b: [u8], i: u64) -> u64 {
+    let k: u64 = i
+    while k < b.len {
+        let x: u8 = b[k]
+        if x < 0x80 {
+            if BCLASS[x.to_u64()] & 8 == 0 { break }
+            k += 1
+        } else {
+            let c: Ch = ch_at(b, k)
+            if props(c.c) & P_CONT == 0 { break }
+            k += c.n
+        }
+    }
+    k
+}
+
+/// Whether an identifier can continue at `i`.
+@inline
+fn id_continue_at(b: [u8], i: u64) -> bool {
+    let c: Ch = ch_at(b, i)
+    c.n != 0 && is_id_continue(c.c)
+}
+
+/// The byte length of the identifier-start character at `i`, or 0.
+@inline
+fn id_start_at(b: [u8], i: u64) -> u64 {
+    let c: Ch = ch_at(b, i)
+    if c.n != 0 && is_id_start(c.c) { c.n } else { 0 }
+}
+
+/// The end of the math identifier-continue run at `i` (no `_`, no `-`).
+fn skip_math_id(b: [u8], i: u64) -> u64 {
+    let k: u64 = i
+    while true {
+        let c: Ch = ch_at(b, k)
+        if c.n == 0 || c.c == '_' || props(c.c) & P_CONT == 0 { break }
+        k += c.n
+    }
+    k
+}
+
+@inline
+fn skip_digits(b: [u8], i: u64) -> u64 {
+    let k: u64 = i
+    while k < b.len && b[k] >= '0' && b[k] <= '9' { k += 1 }
+    k
+}
+
+@inline
+fn skip_alnum(b: [u8], i: u64) -> u64 {
+    let k: u64 = i
+    while k < b.len && BCLASS[b[k].to_u64()] & 6 != 0 { k += 1 }
+    k
+}
+
+/// The byte length of the newline sequence at `i` (`\r\n` counts as one), or 0.
+@inline
+fn newline_at(b: [u8], i: u64) -> u64 {
+    let x: u8 = at(b, i)
+    if x >= 0x0A && x <= 0x0D { return if x == 0x0D && at(b, i + 1) == 0x0A { 2 } else { 1 } }
+    if x == 0xC2 && at(b, i + 1) == 0x85 { return 2 }
+    if x == 0xE2 && at(b, i + 1) == 0x80 && (at(b, i + 2) == 0xA8 || at(b, i + 2) == 0xA9) { return 3 }
+    0
+}
+
+/// The start of the next newline at or after `i`, or `end`.
+@inline
+fn find_newline(b: [u8], i: u64, end: u64) -> u64 {
+    let k: u64 = i
+    while k < end {
+        let x: u8 = b[k]
+        if x < 0x0E || x == 0xC2 || x == 0xE2 {
+            if newline_at(b, k) != 0 { break }
+        }
+        k += 1
+    }
+    k
+}
+
+/// Whether a string is a valid Typst identifier.
+pub fn is_ident(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = id_start_at(b, 0)
+    n != 0 && skip_id(b, n) == b.len
+}
+
+/// Whether a string is valid in a label literal.
+pub fn is_valid_label_literal_id(s: str) -> bool {
+    let b: [u8] = s
+    b.len != 0 && skip_label(b, 0) == b.len
+}
+
+/// The length of the prefix of `s` that is a link, and whether its brackets were balanced.
+pub fn link_prefix(s: str) -> (u64, bool) { link_prefix_at(s, 0) }
+
+fn link_prefix_at(b: [u8], from: u64) -> (u64, bool) {
+    let stack: Vec<u8> = []
+    let k: u64 = from
+    while k < b.len {
+        let c: u8 = b[k]
+        if BCLASS[c.to_u64()] & 6 != 0 { k += 1; continue }
+        match c {
+            '!' | '#' | '$' | '%' | '&' | '*' | '+' | ',' | '-' | '.' | '/' | ':' | ';' | '='
+            | '?' | '@' | '_' | '~' | '\'' => {}
+            '[' | '(' => { stack.push(c) }
+            ']' => { if (stack.try_pop() ?? 0) != '[' { break } }
+            ')' => { if (stack.try_pop() ?? 0) != '(' { break } }
+            _ => { break }
+        }
+        k += 1
+    }
+    // Don't include the trailing characters likely to be part of text.
+    while k > from {
+        match b[k - 1] {
+            '!' | ',' | '.' | ':' | ';' | '?' | '\'' => { k -= 1 }
+            _ => { break }
+        }
+    }
+    (k - from, stack.len() == 0)
+}
+
+/// Splits text at newlines, returning the byte range of each line without its newline.
+pub fn split_newlines(s: str) -> Vec<(u32, u32)> {
+    let b: [u8] = s
+    let out: Vec<(u32, u32)> = []
+    let start: u64 = 0
+    while true {
+        let end: u64 = find_newline(b, start, b.len)
+        out.push((start.to_u32(), end.to_u32()))
+        if end >= b.len { break }
+        start = end + newline_at(b, end)
+    }
+    out
+}
+
+// Grapheme categories in the order of unicode-segmentation's `GraphemeCat`.
+const G_ANY: u8 = 0
+const G_CR: u8 = 1
+const G_CONTROL: u8 = 2
+const G_EXTEND: u8 = 3
+const G_PICT: u8 = 4
+const G_CONSONANT: u8 = 5
+const G_L: u8 = 6
+const G_LF: u8 = 7
+const G_LV: u8 = 8
+const G_LVT: u8 = 9
+const G_PREPEND: u8 = 10
+const G_RI: u8 = 11
+const G_SPACING: u8 = 12
+const G_T: u8 = 13
+const G_V: u8 = 14
+const G_ZWJ: u8 = 15
+
+/// The end of the extended grapheme cluster that starts at `i`, treating `i` as the start of
+/// text. Returns `i` at the end of input.
+pub fn grapheme_end(b: [u8], i: u64) -> u64 {
+    let c: Ch = ch_at(b, i)
+    if c.n == 0 { return i }
+    let k: u64 = i + c.n
+    let g: u8 = graph_of(c.c)
+    let before: u8 = g & 15
+    let ris: u64 = 0
+    // 1 after a pictograph (and extends), 2 after a further ZWJ.
+    let emoji: u8 = 0
+    // 1 after an InCB consonant, 2 once a linker followed.
+    let incb: u8 = 0
+    while true {
+        if before == G_RI { ris += 1 } else { ris = 0 }
+        emoji = if before == G_PICT { 1 } else if before == G_EXTEND && emoji == 1 { 1 } else if before == G_ZWJ && emoji == 1 { 2 } else { 0 }
+        if before == G_CONSONANT { incb = 1 } else if g & 16 != 0 { if incb != 0 { incb = 2 } } else if g & 32 == 0 { incb = 0 }
+        let d: Ch = ch_at(b, k)
+        if d.n == 0 { break }
+        g = graph_of(d.c)
+        let after: u8 = g & 15
+        if grapheme_break(before, after, ris, emoji, incb) { break }
+        k += d.n
+        before = after
+    }
+    k
+}
+
+fn grapheme_break(before: u8, after: u8, ris: u64, emoji: u8, incb: u8) -> bool {
+    if before == G_CR && after == G_LF { return false }
+    if before == G_CONTROL || before == G_CR || before == G_LF { return true }
+    if after == G_CONTROL || after == G_CR || after == G_LF { return true }
+    if before == G_L && (after == G_L || after == G_V || after == G_LV || after == G_LVT) { return false }
+    if (before == G_LV || before == G_V) && (after == G_V || after == G_T) { return false }
+    if (before == G_LVT || before == G_T) && after == G_T { return false }
+    if after == G_EXTEND || after == G_ZWJ || after == G_SPACING || before == G_PREPEND { return false }
+    if after == G_CONSONANT { return incb != 2 }
+    if before == G_ZWJ && after == G_PICT { return emoji != 2 }
+    if before == G_RI && after == G_RI { return ris % 2 == 0 }
+    true
+}

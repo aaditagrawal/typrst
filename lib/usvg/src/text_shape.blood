@@ -1,0 +1,270 @@
+// Ports process_chunk, shape_text and form_glyph_clusters of usvg 0.47 text/layout.rs.
+namespace usvg
+
+@derive(Copy)
+struct RawGlyph {
+    id: u32
+    // Byte offset into the chunk's text.
+    at: u64
+    cluster_len: u64
+    dx: i32
+    dy: i32
+    width: i32
+    // Index into `Shaping.fonts`.
+    font: u64
+}
+
+@derive(Copy)
+struct Cluster {
+    at: u64
+    ch: u32
+    width: f32
+    advance: f32
+    ascent: f32
+    descent: f32
+    shifted: bool = false
+    visible: bool = true
+    transform: Transform = Transform {}
+    path_ts: Transform = Transform {}
+    // Range of `Shaping.placed`.
+    a: u64
+    b: u64
+    font: u64
+    size: f32
+}
+
+fn Cluster.ts(c: Cluster) -> Transform { c.path_ts.post_concat(c.transform) }
+
+@derive(Copy)
+struct Placed { id: u32, ts: Transform, font: u64, len: u64, at: u64 }
+
+// A font opened for shaping with some variations applied.
+struct Opened { font: u64, vars: Vec<Variation>, shaper: shaper.Font }
+
+struct Shaped { font: u64, vars: Vec<Variation>, small_caps: bool, kerning: bool, glyphs: Vec<RawGlyph> }
+
+// Working memory of one text element.
+struct Shaping {
+    fonts: Vec<FontMetrics> = []
+    opened: Vec<Opened> = []
+    scratch: shaper.Scratch
+    out: Vec<shaper.Glyph> = []
+    placed: Vec<Placed> = []
+}
+
+fn Shaping.add_font(mut s: Shaping, m: FontMetrics) -> u64 {
+    for i in 0..s.fonts.len() { if s.fonts[i].id == m.id { return i } }
+    s.fonts.push(m)
+    s.fonts.len() - 1
+}
+
+// The variations to apply, including the automatic optical size.
+fn effective_vars(vars: Vec<Variation>, m: FontMetrics, optical: bool, size: f32) -> Vec<Variation> {
+    let out: Vec<Variation> = vars.clone()
+    if !optical || !m.has_opsz { return move out }
+    for v in vars { if v.tag == sfnt.tag("opsz") { return move out } }
+    out.push(Variation { tag: sfnt.tag("opsz"), value: size })
+    move out
+}
+
+fn Shaping.open(mut s: Shaping, f: FontSet, font: u64, vars: Vec<Variation>) -> Option<u64> {
+    for i in 0..s.opened.len() { if s.opened[i].font == font && same_vars(s.opened[i].vars, vars) { return .Some(i) } }
+    let ff: view FontFace = f.faces[s.fonts[font].id.to_u64()]
+    let coords: Vec<i16> = []
+    if vars.len() > 0 {
+        let p = (try sfnt.parse(ff.data, ff.index)).ok()?
+        for v in vars { let _ = p.set_variation(ff.data, v.tag, v.value) }
+        for x in p.coords() { coords.push(x) }
+    }
+    let sf = (try shaper.Font.new(ff.data, ff.index, coords)).ok()?
+    s.opened.push(Opened { font: font, vars: vars.clone(), shaper: sf })
+    .Some(s.opened.len() - 1)
+}
+
+fn paragraph_end(text: view str) -> u64 {
+    let p: u64 = 0
+    while p < text.len() {
+        let d = std.text.decode_char(text, p)
+        p += d.len
+        if (d.c < 32 || d.c > 126) && uni.bidi.class_of(d.c) == uni.bidi.B { return p }
+    }
+    p
+}
+
+fn guess_script(text: view str) -> u32 {
+    let p: u64 = 0
+    while p < text.len() {
+        let d = std.text.decode_char(text, p)
+        let k = uni.script.of(d.c)
+        if !uni.script.is_generic(k) { return uni.script.iso_tag(k) }
+        p += d.len
+    }
+    0
+}
+
+// shape_text_with_font.
+fn Shaping.run(mut s: Shaping, f: FontSet, text: view str, font: u64, vars: Vec<Variation>, small_caps: bool, kerning: bool) -> Vec<RawGlyph> {
+    let glyphs: Vec<RawGlyph> = []
+    let .Some(oi) = s.open(f, font, vars) else { return move glyphs }
+    let data: [u8] = f.faces[s.fonts[font].id.to_u64()].data
+    let info = uni.bidi.Info.new(text, .Some(0))
+    // Only the first paragraph is laid out.
+    let end = if info.pure_ltr { paragraph_end(text) } else { info.paras[0].end }
+    let levels: Vec<u8> = []
+    let runs: Vec<uni.bidi.Run> = []
+    info.visual_runs(text, 0, end, mut levels, mut runs)
+    let feats: Vec<shaper.Feature> = []
+    if small_caps { feats.push(shaper.Feature { tag: sfnt.tag("smcp") }) }
+    if !kerning { feats.push(shaper.Feature { tag: sfnt.tag("kern"), value: 0 }) }
+    for r in runs {
+        if r.start == r.end { continue }
+        let sub: view str = text[r.start..r.end]
+        let sub_own = sub.to_owned()
+        let rtl = r.is_rtl()
+        let sf: view shaper.Font = s.opened[oi].shaper
+        let plan = shaper.Plan.new(sf, data, if rtl { .Rtl } else { .Ltr }, guess_script(sub), "", feats)
+        s.scratch.set_flags(0)
+        shaper.shape(plan, sf, data, sub_own, mut s.scratch, feats, mut s.out)
+        let n = s.out.len()
+        for i in 0..n {
+            let g = s.out[i]
+            let start = g.cluster.to_u64()
+            let stop = sub.len()
+            if rtl {
+                if i > 0 { stop = s.out[i - 1].cluster.to_u64() }
+            } else if i + 1 < n {
+                stop = s.out[i + 1].cluster.to_u64()
+            }
+            glyphs.push(RawGlyph {
+                id: g.id & 0xffff, at: r.start + start, cluster_len: if stop > start { stop - start } else { 0 }
+                dx: g.x_offset, dy: g.y_offset, width: g.x_advance, font: font
+            })
+        }
+    }
+    move glyphs
+}
+
+fn Shaping.shape(mut s: Shaping, f: FontSet, mut c: Cx, text: view str, font: u64, sp: SpanIn, vars: Vec<Variation>) -> Vec<RawGlyph> {
+    let ev = effective_vars(vars, s.fonts[font], sp.optical, sp.size)
+    let glyphs = s.run(f, text, font, ev, sp.small_caps, sp.kerning)
+    let used: Vec<u32> = [s.fonts[font].id]
+    while true {
+        let miss: u64 = 0
+        while miss < glyphs.len() && glyphs[miss].id != 0 { miss += 1 }
+        if miss == glyphs.len() { break }
+        let ch = std.text.decode_char(text, glyphs[miss].at).c
+        let .Some(m) = f.select_fallback(mut c, ch, used) else { break }
+        let k = s.add_font(m)
+        let v2 = effective_vars(vars, m, sp.optical, sp.size)
+        let other = s.run(f, text, k, v2, sp.small_caps, sp.kerning)
+        let all = true
+        for g in other { if g.id == 0 { all = false } }
+        if all {
+            glyphs = other
+            break
+        }
+        if glyphs.len() != other.len() { break }
+        for i in 0..glyphs.len() { if glyphs[i].id == 0 && other[i].id != 0 { glyphs[i] = other[i] } }
+        used.push(m.id)
+    }
+    move glyphs
+}
+
+fn SpanIn.has(s: SpanIn, at: u64) -> bool { at >= s.start && at < s.end }
+
+fn TextIn.span_at(t: TextIn, ch: Chunk, at: u64) -> Option<u64> {
+    for i in ch.span_a..ch.span_b { if t.spans[i].has(at) { return .Some(i) } }
+    .None
+}
+
+fn vec_remove(mut v: Vec<RawGlyph>, i: u64) { if i < v.len() { let _ = try v.remove(i) } }
+
+fn merge_span(mut glyphs: Vec<RawGlyph>, news: Vec<RawGlyph>, sp: SpanIn) {
+    let done: Set<u64> = Set.new()
+    // First glyph of every byte offset; rebuilt after a change of the glyph count.
+    let first: Map<u64, u64> = Map.new()
+    let stale = true
+    let k: u64 = 0
+    while k < news.len() {
+        let g = news[k]
+        k += 1
+        if !sp.has(g.at) { continue }
+        if stale {
+            first = Map.new()
+            for i in 0..glyphs.len() { if !first.contains(glyphs[i].at) { let _ = first.insert(glyphs[i].at, i) } }
+            stale = false
+        }
+        let .Some(idx) = first.lookup(g.at) else { continue }
+        if done.contains(idx) { continue }
+        let _ = done.insert(idx)
+        let prev = glyphs[idx].cluster_len
+        if prev < g.cluster_len {
+            for _ in 1..g.cluster_len { vec_remove(mut glyphs, idx + 1) }
+            stale = true
+        } else if prev > g.cluster_len {
+            for j in 1..prev {
+                if k < news.len() {
+                    let _ = try glyphs.insert(idx + j, news[k])
+                    k += 1
+                }
+            }
+            stale = true
+        }
+        glyphs[idx] = g
+    }
+}
+
+fn Shaping.chunk(mut s: Shaping, f: FontSet, mut c: Cx, t: TextIn, ch: Chunk) -> Vec<Cluster> {
+    let text: view str = t.text[ch.text_a..ch.text_b]
+    let glyphs: Vec<RawGlyph> = []
+    let cache: Vec<Shaped> = []
+    for i in ch.span_a..ch.span_b {
+        let sp = t.spans[i]
+        let .Some(m) = t.fonts[sp.font].metrics else { continue }
+        let font = s.add_font(m)
+        let vars: view Vec<Variation> = t.fonts[sp.font].vars
+        let key = effective_vars(vars, m, sp.optical, sp.size)
+        // Spans that differ only in paint share the shaping result.
+        let hit = cache.len()
+        for j in 0..cache.len() {
+            let q: view Shaped = cache[j]
+            if q.font == font && q.small_caps == sp.small_caps && q.kerning == sp.kerning && same_vars(q.vars, key) { hit = j }
+        }
+        if hit == cache.len() {
+            let g = s.shape(f, mut c, text, font, sp, vars)
+            cache.push(Shaped { font: font, vars: key, small_caps: sp.small_caps, kerning: sp.kerning, glyphs: g })
+        }
+        if glyphs.len() == 0 { glyphs = cache[hit].glyphs.clone() } else { merge_span(mut glyphs, cache[hit].glyphs, sp) }
+    }
+    let out: Vec<Cluster> = Vec.with_capacity(glyphs.len())
+    let a: u64 = 0
+    while a < glyphs.len() {
+        let b = a + 1
+        while b < glyphs.len() && glyphs[b].at == glyphs[a].at { b += 1 }
+        if t.span_at(ch, glyphs[a].at) is .Some(k) { out.push(s.form_cluster(glyphs, a, b, text, t.spans[k].size)) }
+        a = b
+    }
+    move out
+}
+
+fn Shaping.form_cluster(mut s: Shaping, glyphs: Vec<RawGlyph>, a: u64, b: u64, text: view str, size: f32) -> Cluster {
+    let width: f32 = 0.0
+    let x: f32 = 0.0
+    let first = s.placed.len()
+    for i in a..b {
+        let g = glyphs[i]
+        let sx = s.fonts[g.font].scale(size)
+        s.placed.push(Placed {
+            id: g.id, ts: Transform.from_translate(x + g.dx.to_f32(), -(g.dy.to_f32())), font: g.font, len: g.cluster_len, at: g.at
+        })
+        x += g.width.to_f32()
+        let w = g.width.to_f32() * sx
+        if w > width { width = w }
+    }
+    let m = s.fonts[glyphs[a].font]
+    let at = glyphs[a].at
+    Cluster {
+        at: at, ch: std.text.decode_char(text, at).c, width: width, advance: width, ascent: m.asc(size), descent: m.desc(size)
+        a: first, b: s.placed.len(), font: glyphs[a].font, size: size
+    }
+}

@@ -1,0 +1,139 @@
+namespace ty
+
+// Ports link.rs, introspect.rs and css/resolve.rs of typst-html: passes over the finished DOM.
+
+// ------------------------------------------------------------ introspection
+
+fn html_discover(w: World, mut b: IntroBuilder, nodes: [HNode]) {
+    for n in nodes {
+        match n {
+            .Tag(t) => b.add_tag(t, 0, Point { }),
+            .Text(_, _) => (),
+            .Elem(i) => {
+                let parent = w.x.html.elems[i.to_u64()].parent
+                if parent.is_none() { html_discover(w, mut b, w.x.html.elems[i.to_u64()].children) } else {
+                    b.start_insertion()
+                    html_discover(w, mut b, w.x.html.elems[i.to_u64()].children)
+                    b.end_insertion(parent)
+                }
+            },
+            .Frame(i) => intro_discover_frame(w, mut b, w.x.html.frames[i.to_u64()].inner, Transform { }, 0),
+        }
+    }
+}
+
+// ------------------------------------------------------------ link anchors
+
+@derive(Copy) struct HTarget { loc: Loc, label: Sym }
+struct HAnchors { targets: Map<u64, bool>, gen: AnchorGenerator, queue: Vec<HTarget>, ids: Vec<(Loc, Str)> }
+
+// create_link_anchors: give the elements that links point to an id. Works on the current introspector.
+fn World.html_link_anchors(mut w: World, doc: u32, targets: [Loc]) -> Vec<(Loc, Str)> {
+    if targets.is_empty() { return [] }
+    let k = HAnchors { targets: Map.new(), gen: AnchorGenerator.new(), queue: [], ids: [] }
+    for t in targets { k.targets.insert(t.v, true) }
+    let d = doc.to_u64()
+    let root = w.x.html.docs[d].nodes[w.x.html.docs[d].root]
+    if root is .Elem(i) { w.html_anchor_children(mut k, i) }
+    std.mem.take(mut k.ids)
+}
+priv fn World.html_anchor_children(mut w: World, mut k: HAnchors, elem: u32) {
+    let at = elem.to_u64()
+    let old = std.mem.take(mut w.x.html.elems[at].children)
+    let nodes: Vec<HNode> = []
+    for n in old {
+        nodes.push(n)
+        match n {
+            // An element that needs an id passes it to the first node after its start tag.
+            .Tag(t) if t.start => {
+                let node = w.node(t.content)
+                if k.targets.contains(node.loc.v) { k.queue.push(HTarget { loc: node.loc, label: node.label }) }
+            },
+            // The element produced no nodes, so insert an empty span.
+            .Tag(t) => {
+                for i in 0..k.queue.len() {
+                    if k.queue[i].loc != t.loc { continue }
+                    let label = k.queue[i].label
+                    let _ = k.queue.remove(i) ?? k.queue[i]
+                    let span = w.html_add(w.html_new("span", NO_SPAN))
+                    if span is .Elem(e) { let id = w.html_assign(mut k, e, label); k.ids.push((t.loc, id)) }
+                    nodes.push(span)
+                    // The traversal comes to the inserted span next, so it also stands for whatever else is in the queue.
+                    if span is .Elem(e) && !k.queue.is_empty() { let id = w.html_assign(mut k, e, k.queue[0].label); html_drain(mut k, id) }
+                    break
+                }
+            },
+            .Elem(e) => {
+                if !k.queue.is_empty() { let id = w.html_assign(mut k, e, k.queue[0].label); html_drain(mut k, id) }
+                w.html_anchor_children(mut k, e)
+            },
+            .Text(_, _) => {
+                if k.queue.is_empty() { continue }
+                let span = w.html_new("span", NO_SPAN)
+                span.children.push(n)
+                let node = w.html_add(move span)
+                if node is .Elem(e) { let id = w.html_assign(mut k, e, k.queue[0].label); html_drain(mut k, id) }
+                nodes[nodes.len() - 1] = node
+            },
+            .Frame(f) => {
+                let i = f.to_u64()
+                if !k.queue.is_empty() {
+                    if w.x.html.frames[i].id.len == 0 { let id = k.gen.identify(mut w, k.queue[0].label); w.x.html.frames[i].id = w.str(id) }
+                    html_drain(mut k, w.x.html.frames[i].id)
+                }
+                let anchors: Vec<(Point, Str)> = []
+                w.html_anchor_frame(mut k, w.x.html.frames[i].inner, mut anchors)
+                for a in anchors { w.x.html.frames[i].anchors.push(a) }
+            },
+        }
+    }
+    w.x.html.elems[at].children = move nodes
+}
+priv fn html_drain(mut k: HAnchors, id: Str) { for t in k.queue { k.ids.push((t.loc, id)) }; k.queue.clear() }
+priv fn World.html_assign(mut w: World, mut k: HAnchors, elem: u32, label: Sym) -> Str {
+    let name = w.sym("id")
+    if html_find(w.x.html.elems[elem.to_u64()].attrs, name) is .Some(s) { return s }
+    let id = k.gen.identify(mut w, label)
+    let val = w.str(id)
+    w.x.html.elems[elem.to_u64()].attrs.insert(0, HAttr { name, val }) ?? ()
+    val
+}
+priv fn World.html_anchor_frame(mut w: World, mut k: HAnchors, frame: FrameId, mut anchors: Vec<(Point, Str)>) {
+    for i in 0..w.fitems(frame) {
+        match w.fitem(frame, i).item {
+            .Tag(t) if t.start => {
+                let node = w.node(t.content)
+                if !k.targets.contains(node.loc.v) || w.query_loc(node.loc) is .None { continue }
+                let id = k.gen.identify(mut w, node.label)
+                let s = w.str(id)
+                k.ids.push((node.loc, s))
+                anchors.push((w.position(node.loc).1, s))
+            },
+            .Group(g) => w.html_anchor_frame(mut k, g.frame, mut anchors),
+            _ => (),
+        }
+    }
+}
+
+// ------------------------------------------------------------ inline styles
+
+// resolve_inline_styles: turn CSS properties into style attributes.
+fn World.html_resolve_styles(mut w: World, elem: u32) {
+    let k = elem.to_u64()
+    if !w.x.html.elems[k].css.is_empty() {
+        let css = w.html_css_inline(w.x.html.elems[k].css)
+        let name = w.sym("style")
+        let old: Option<u64> = Option.None
+        for i in 0..w.x.html.elems[k].attrs.len() { if w.x.html.elems[k].attrs[i].name == name { old = .Some(i); break } }
+        if old is .Some(i) {
+            let style = w.x.html.elems[k].attrs[i].val
+            if style.len > 0 { css.push("; ") }
+            css.push(w.s(style))
+            w.x.html.elems[k].attrs[i].val = w.str(css)
+        } else {
+            let val = w.str(css)
+            w.x.html.elems[k].attrs.push(HAttr { name, val })
+        }
+    }
+    for i in 0..w.x.html.elems[k].children.len() { if w.x.html.elems[k].children[i] is .Elem(e) { w.html_resolve_styles(e) } }
+}

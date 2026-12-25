@@ -1,0 +1,176 @@
+// Ports image 0.25: imageops/sample.rs (resize with Nearest, CatmullRom and Lanczos3)
+// and the raster branch of build_texture in typst-render's image.rs.
+namespace raster
+
+@derive(Copy, Eq, Show)
+pub enum ResizeFilter { Nearest, CatmullRom, Lanczos3 }
+
+fn ResizeFilter.support(f: ResizeFilter) -> f32 {
+    match f { .Nearest => 0.0, .CatmullRom => 2.0, .Lanczos3 => 3.0 }
+}
+
+const PI32: f32 = 3.14159274
+
+fn sinc(t: f32) -> f32 {
+    let a = t * PI32
+    // A correctly rounded sine, like the platform's sinf nearly always is.
+    if t == 0.0 { 1.0 } else { std.f64.sin(a.to_f64()).to_f32() / a }
+}
+
+fn ResizeFilter.weight(f: ResizeFilter, x: f32) -> f32 {
+    match f {
+        .Nearest => 1.0,
+        .Lanczos3 => if x.abs() < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 },
+        .CatmullRom => {
+            let a = x.abs()
+            let k: f32 = if a < 1.0 {
+                9.0 * (a * (a * a)) + -15.0 * (a * a) + 6.0
+            } else if a < 2.0 {
+                -3.0 * (a * (a * a)) + 15.0 * (a * a) + -24.0 * a + 12.0
+            } else {
+                0.0
+            }
+            k / 6.0
+        }
+    }
+}
+
+// Normalized weights per output position: input `starts[i]..` with `weights[offs[i]..offs[i + 1]]`.
+struct ResizeKernel { starts: Vec<u64>, offs: Vec<u64>, weights: Vec<f32>, widest: u64 }
+
+fn resize_kernel(src: u32, dst: u32, f: ResizeFilter) -> ResizeKernel {
+    let k = ResizeKernel { starts: Vec.with_capacity(dst.to_u64()), offs: Vec.with_capacity(dst.to_u64() + 1), weights: Vec.new(), widest: 0 }
+    k.offs.push(0)
+    let ratio = src.to_f32() / dst.to_f32()
+    let sratio: f32 = if ratio < 1.0 { 1.0 } else { ratio }
+    let support = f.support() * sratio
+    let n = src.to_i64()
+    for o in 0..dst {
+        let input = (o.to_f32() + 0.5) * ratio
+        let left = (input - support).floor().to_i64()
+        left = if left < 0 { 0 } else if left > n - 1 { n - 1 } else { left }
+        let right = (input + support).ceil().to_i64()
+        right = if right < left + 1 { left + 1 } else if right > n { n } else { right }
+        input = input - 0.5
+        let at = k.weights.len()
+        let sum: f32 = 0.0
+        for i in left..right {
+            let w = f.weight((i.to_f32() - input) / sratio)
+            k.weights.push(w)
+            sum += w
+        }
+        for i in at..k.weights.len() { k.weights[i] = k.weights[i] / sum }
+        k.starts.push(left.to_u64())
+        k.offs.push(k.weights.len())
+        let count = (right - left).to_u64()
+        if count > k.widest { k.widest = count }
+    }
+    k
+}
+
+// Loads one source row as f32, padded to a multiple of 8 lanes.
+fn load_row(src: codec.Pixels, at: u64, n: u64, mut dst: [f32]) {
+    let i: u64 = 0
+    if src.color.is_wide() {
+        while i < n { dst[i] = src.wide[at + i].to_f32(); i += 1 }
+        return
+    }
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(image.expand8(src.data, at + i)), mut dst, i)
+        i += 8
+    }
+    while i < n { dst[i] = src.data[at + i].to_f32(); i += 1 }
+}
+
+// acc += row * w over whole 8-lane blocks.
+@inline
+fn add_scaled(mut acc: [f32], row: [f32], at: u64, w: f32) {
+    let ww = std.simd.f32x8.splat(w)
+    let i: u64 = 0
+    while i + 8 <= acc.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(acc, i) + std.simd.f32x8.load_slice(row, at + i) * ww, mut acc, i)
+        i += 8
+    }
+}
+
+/// Resizes to exactly `width` x `height`, equal to the image crate's `resize_exact`.
+pub fn resize(src: codec.Pixels, width: u32, height: u32, filter: ResizeFilter) -> codec.Pixels {
+    let ch = src.color.channels()
+    let is_wide = src.color.is_wide()
+    let sw = src.width.to_u64()
+    let dw = width.to_u64()
+    let dh = height.to_u64()
+    let total = dw * dh * ch
+    let out = codec.Pixels {
+        width, height, color: src.color,
+        data: if is_wide { Vec.new() } else { Vec.zeroed_u8(total) }, wide: if is_wide { Vec.filled(total, 0u16) } else { Vec.new() },
+    }
+    if total == 0 || sw == 0 || src.height == 0 { return out }
+    if width == src.width && height == src.height {
+        out.data = src.data.clone()
+        out.wide = src.wide.clone()
+        return out
+    }
+    let kv = resize_kernel(src.height, height, filter)
+    let kh = resize_kernel(src.width, width, filter)
+    let samples = sw * ch
+    let stride = (samples + 7) / 8 * 8
+    let slots = kv.widest + 1
+    let ring: Vec<f32> = Vec.filled(slots * stride, 0.0f32)
+    let held: Vec<u64> = Vec.filled(slots, 18446744073709551615u64)
+    // Four spare lanes let the last pixel load a whole vector.
+    let acc: Vec<f32> = Vec.filled(stride + 8, 0.0f32)
+    let max: f32 = if is_wide { 65535.0 } else { 255.0 }
+    for y in 0..dh {
+        for i in 0..stride { acc[i] = 0.0 }
+        let first = kv.starts[y]
+        for i in kv.offs[y]..kv.offs[y + 1] {
+            let row = first + i - kv.offs[y]
+            let slot = row % slots
+            if held[slot] != row {
+                load_row(src, row * samples, samples, mut ring.slice_mut(slot * stride, (slot + 1) * stride))
+                held[slot] = row
+            }
+            add_scaled(mut acc.slice_mut(0, stride), ring, slot * stride, kv.weights[i])
+        }
+        for x in 0..dw {
+            let t = std.simd.f32x4.splat(0.0)
+            let at = kh.starts[x] * ch
+            for i in kh.offs[x]..kh.offs[x + 1] {
+                t = t + std.simd.f32x4.load_slice(acc, at) * std.simd.f32x4.splat(kh.weights[i])
+                at += ch
+            }
+            let a = t.to_array()
+            let o = (y * dw + x) * ch
+            for c in 0..ch {
+                let v = a[c]
+                v = (if v < 0.0 { 0.0 } else if v > max { max } else { v }).round()
+                if is_wide { out.wide[o + c] = v.to_u16() } else { out.data[o + c] = v.to_u8() }
+            }
+        }
+    }
+    out
+}
+
+/// The premultiplied texture typst renders for a raster image drawn `width` x `height` pixels large.
+pub fn build_texture(src: codec.Pixels, width: u32, height: u32, is_pixelated: bool) -> Option<Pixmap> {
+    if data_len_for_size(width, height) is .None { return .None }
+    let rgba: Vec<u8> = Vec.new()
+    if width == src.width && height == src.height {
+        rgba = src.to_rgba8()
+    } else {
+        let f = if is_pixelated { ResizeFilter.Nearest } else if width > src.width { ResizeFilter.CatmullRom } else { ResizeFilter.Lanczos3 }
+        rgba = resize(src, width, height, f).to_rgba8()
+    }
+    if src.color.has_alpha() { premultiply_in_place(mut rgba) }
+    Pixmap.from_vec(move rgba, width, height)
+}
+
+fn premultiply_in_place(mut d: [u8]) {
+    for i in 0..d.len() / 4 {
+        let a = d[i * 4 + 3]
+        if a == 255 { continue }
+        let c = premultiply_rgba8([d[i * 4], d[i * 4 + 1], d[i * 4 + 2], a])
+        for k in 0..3 { d[i * 4 + k] = c[k] }
+    }
+}

@@ -1,0 +1,974 @@
+// Ports roxmltree 0.21: tokenizer.rs and parse.rs (DTD allowed, no entity resolver).
+// All strings are byte ranges into `XmlDoc.pool`, which starts with the source text.
+namespace usvg
+
+@derive(Copy, Eq)
+pub enum ErrorKind { NotUtf8, Gzip, TooLarge, InvalidSize, CloseTag, UnknownEntity, DuplicateAttribute, NoRoot, Xml }
+
+// `msg` is the Rust Display text. For CloseTag a/b are expected/actual, for UnknownEntity and
+// DuplicateAttribute a is the name. row/col are 1-based (roxmltree TextPos).
+pub struct Error {
+    pub kind: ErrorKind
+    pub msg: str
+    pub a: str = ""
+    pub b: str = ""
+    pub row: u32 = 1
+    pub col: u32 = 1
+}
+
+@derive(Copy)
+struct Span {
+    a: u32 = 0
+    b: u32 = 0
+}
+
+const XML_ROOT: u8 = 0
+const XML_ELEMENT: u8 = 1
+const XML_OTHER: u8 = 2
+const XML_TEXT: u8 = 3
+
+const NS_NONE: u8 = 0
+const NS_SVG: u8 = 1
+const NS_XLINK: u8 = 2
+const NS_XML: u8 = 3
+const NS_OTHER: u8 = 4
+
+@derive(Copy)
+struct XmlNode {
+    kind: u8
+    parent: u32 = 0
+    prev: u32 = 0
+    next_subtree: u32 = 0
+    last_child: u32 = 0
+    ns: u8 = 0
+    prefix: Span = Span {}
+    // Element name, or text content.
+    name: Span = Span {}
+    attrs: Span = Span {}
+    nss: Span = Span {}
+}
+
+@derive(Copy)
+struct XmlAttr {
+    ns: u8
+    uri: Span
+    name: Span
+    value: Span
+}
+
+@derive(Copy)
+struct XmlNs {
+    default: bool
+    name: Span
+    uri: Span
+}
+
+struct XmlDoc {
+    pool: str
+    nodes: Vec<XmlNode>
+    attrs: Vec<XmlAttr>
+    ns: Vec<XmlNs>
+    order: Vec<u32>
+}
+
+fn XmlDoc.s(d: XmlDoc, x: Span) -> view str { d.pool[x.a.to_u64()..x.b.to_u64()] }
+
+fn XmlDoc.intern(mut d: XmlDoc, x: view str) -> Span {
+    let a = d.pool.len().to_u32()
+    d.pool.push(x)
+    Span { a: a, b: d.pool.len().to_u32() }
+}
+
+fn XmlDoc.first_child(d: XmlDoc, n: u32) -> u32 {
+    if d.nodes[n.to_u64()].last_child == 0 { 0 } else { n + 1 }
+}
+
+fn XmlDoc.next_sibling(d: XmlDoc, n: u32) -> u32 {
+    let x = d.nodes[n.to_u64()].next_subtree
+    if x != 0 && d.nodes[x.to_u64()].prev == n { x } else { 0 }
+}
+
+fn uri_kind(u: view str) -> u8 {
+    match u {
+        "http://www.w3.org/2000/svg" => NS_SVG
+        "http://www.w3.org/1999/xlink" => NS_XLINK
+        "http://www.w3.org/XML/1998/namespace" => NS_XML
+        _ => NS_OTHER
+    }
+}
+
+@derive(Copy)
+struct Entity {
+    name: Span
+    value: Span
+}
+
+@derive(Copy)
+struct TempAttr {
+    prefix: Span
+    local: Span
+    value: Span
+    pos: u32
+}
+
+@derive(Copy)
+struct TagName {
+    prefix: Span = Span {}
+    name: Span = Span {}
+    pos: u32 = 0
+}
+
+struct XmlCtx {
+    doc: XmlDoc
+    ns_start: u64 = 1
+    cur: Vec<TempAttr> = []
+    awaiting: Vec<u32> = []
+    prefixes: Vec<Span> = []
+    entities: Vec<Entity> = []
+    after: Vec<Span> = []
+    parent: u32 = 0
+    tag: TagName = TagName {}
+    depth: u64 = 0
+    refs: u64 = 0
+}
+
+struct Xs {
+    t: view str
+    p: u64
+    e: u64
+}
+
+fn text_pos(t: view str, at: u64) -> (u32, u32) {
+    let end = if at < t.len() { at } else { t.len() }
+    let b: [u8] = t
+    let row: u32 = 1
+    let col: u32 = 1
+    for i in 0..end {
+        let c = b[i]
+        if c == '\n' {
+            row += 1
+            col = 1
+        } else if (c & 192) != 128 {
+            col += 1
+        }
+    }
+    (row, col)
+}
+
+fn err_at(t: view str, at: u64, pre: str, post: str) -> Error {
+    let p = text_pos(t, at)
+    Error { kind: .Xml, msg: "$pre${p.0}:${p.1}$post", row: p.0, col: p.1 }
+}
+
+fn eof_err() -> Error { Error { kind: .Xml, msg: "unexpected end of stream" } }
+
+fn Xs.end(s: Xs) -> bool { s.p >= s.e }
+fn Xs.at(s: Xs) -> u8 { if s.p < s.e { s.t.byte(s.p) } else { 0 } }
+fn Xs.is(s: Xs, c: u8) -> bool { s.p < s.e && s.t.byte(s.p) == c }
+fn Xs.starts(s: Xs, x: str) -> bool {
+    let n = x.len()
+    if s.p + n > s.e { return false }
+    for i in 0..n { if s.t.byte(s.p + i) != x.byte(i) { return false } }
+    true
+}
+fn Xs.spaces(mut s: Xs) { while s.p < s.e && is_space(s.t.byte(s.p)) { s.p += 1 } }
+fn Xs.at_space(s: Xs) -> bool { s.p < s.e && is_space(s.t.byte(s.p)) }
+fn Xs.span(s: Xs, a: u64) -> Span { Span { a: a.to_u32(), b: s.p.to_u32() } }
+
+fn char2_err(s: Xs, what: str) -> Error {
+    if s.end() { return eof_err() }
+    let c = std.text.from_scalar(s.at().to_u32())
+    err_at(s.t, s.p, "expected $what not '$c' at ", "")
+}
+
+fn Xs.eat(mut s: Xs, c: u8) fails { Error } {
+    if s.end() { fail eof_err() }
+    if s.at() != c {
+        let x = std.text.from_scalar(c.to_u32())
+        let y = std.text.from_scalar(s.at().to_u32())
+        fail err_at(s.t, s.p, "expected '$x' not '$y' at ", "")
+    }
+    s.p += 1
+}
+
+fn Xs.lit(mut s: Xs, x: str) fails { Error } {
+    if !s.starts(x) { fail err_at(s.t, s.p, "expected '$x' at ", "") }
+    s.p += x.len()
+}
+
+fn Xs.need_spaces(mut s: Xs) fails { Error } {
+    if !s.at_space() { fail char2_err(s, "a whitespace") }
+    s.spaces()
+}
+
+fn Xs.quote(mut s: Xs) -> u8 fails { Error } {
+    let c = s.at()
+    if s.end() || (c != '\'' && c != '"') { fail char2_err(s, "a quote") }
+    s.p += 1
+    c
+}
+
+fn Xs.eq(mut s: Xs) fails { Error } {
+    s.spaces()
+    s.eat('=')?
+    s.spaces()
+}
+
+fn char_debug(c: u32) -> str {
+    if c == 0 { return "'\\0'" }
+    let h = ""
+    let v = c
+    while v > 0 {
+        let d = (v & 15).to_u8()
+        let x = std.text.from_scalar((if d < 10 { d + '0' } else { d - 10 + 'a' }).to_u32())
+        h = "$x$h"
+        v = v >> 4
+    }
+    "'\\u{$h}'"
+}
+
+fn nonxml(t: view str, at: u64, c: u32) -> Error {
+    let d = char_debug(c)
+    err_at(t, at, "a non-XML character $d found at ", "")
+}
+
+// Length of the character at p when valid XML, 0 otherwise.
+fn xml_char_len(t: view str, p: u64) -> u64 {
+    let c = t.byte(p)
+    if c < 128 { return if c >= 32 || is_space(c) { 1 } else { 0 } }
+    if c == 239 && t.byte(p + 1) == 191 && t.byte(p + 2) >= 190 { return 0 }
+    if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+}
+
+// Advances up to `stop` (first byte c0); fails on non-XML characters.
+fn Xs.until(mut s: Xs, stop: str) fails { Error } {
+    let c0 = stop.byte(0)
+    while s.p < s.e {
+        let c = s.t.byte(s.p)
+        let n = xml_char_len(s.t, s.p)
+        if n == 0 { fail nonxml(s.t, s.p, std.text.decode_char(s.t, s.p).c) }
+        if c == c0 && s.starts(stop) { break }
+        s.p += n
+    }
+}
+
+fn is_name_start_byte(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == ':' || c == '_' }
+fn is_name_byte(c: u8) -> bool { is_name_start_byte(c) || is_digit(c) || c == '-' || c == '.' }
+
+fn uni_name_start(c: u32) -> bool {
+    (c >= 0xC0 && c <= 0xD6) || (c >= 0xD8 && c <= 0xF6) || (c >= 0xF8 && c <= 0x2FF) || (c >= 0x370 && c <= 0x37D)
+        || (c >= 0x37F && c <= 0x1FFF) || (c >= 0x200C && c <= 0x200D) || (c >= 0x2070 && c <= 0x218F)
+        || (c >= 0x2C00 && c <= 0x2FEF) || (c >= 0x3001 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFDCF)
+        || (c >= 0xFDF0 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0xEFFFF)
+}
+
+fn uni_name(c: u32) -> bool {
+    c == 0xB7 || (c >= 0x300 && c <= 0x36F) || (c >= 0x203F && c <= 0x2040) || uni_name_start(c)
+}
+
+// Byte length of a name (start) character at p, 0 if not one.
+fn name_len(t: view str, p: u64, start: bool) -> u64 {
+    let b = t.byte(p)
+    if b < 128 { return if start && is_name_start_byte(b) || !start && is_name_byte(b) { 1 } else { 0 } }
+    let d = std.text.decode_char(t, p)
+    if start && uni_name_start(d.c) || !start && uni_name(d.c) { d.len } else { 0 }
+}
+
+fn Xs.name(mut s: Xs) -> Span fails { Error } {
+    let a = s.p
+    if !s.end() {
+        let n = name_len(s.t, s.p, true)
+        if n == 0 { fail err_at(s.t, a, "invalid name token at ", "") }
+        s.p += n
+        while s.p < s.e {
+            let k = name_len(s.t, s.p, false)
+            if k == 0 { break }
+            s.p += k
+        }
+    }
+    if a == s.p { fail err_at(s.t, a, "invalid name token at ", "") }
+    s.span(a)
+}
+
+fn Xs.qname(mut s: Xs) -> (Span, Span) fails { Error } {
+    let a = s.p
+    let split = a
+    let has = false
+    while s.p < s.e {
+        if s.t.byte(s.p) == ':' {
+            if has { fail err_at(s.t, a, "invalid name token at ", "") }
+            has = true
+            split = s.p
+            s.p += 1
+            continue
+        }
+        let k = name_len(s.t, s.p, false)
+        if k == 0 { break }
+        s.p += k
+    }
+    let local = if has { split + 1 } else { a }
+    if has && split > a && name_len(s.t, a, true) == 0 { fail err_at(s.t, a, "invalid name token at ", "") }
+    if local >= s.p || name_len(s.t, local, true) == 0 { fail err_at(s.t, a, "invalid name token at ", "") }
+    (Span { a: a.to_u32(), b: split.to_u32() }, s.span(local))
+}
+
+// Character value, or entity name (kind 1 / 2). Kind 0: malformed.
+struct Ref {
+    kind: u8
+    c: u32 = 0
+    name: Span = Span {}
+}
+
+fn Xs.reference(mut s: Xs) -> Ref {
+    s.p += 1
+    let r = Ref { kind: 1 }
+    if s.is('#') {
+        s.p += 1
+        let hex = s.is('x')
+        if hex { s.p += 1 }
+        let a = s.p
+        let v: u64 = 0
+        while s.p < s.e {
+            let c = s.t.byte(s.p)
+            if !(is_digit(c) || hex && is_hex(c)) { break }
+            v = if hex { v * 16 + hex_val(c).to_u64() } else { v * 10 + (c - '0').to_u64() }
+            if v > 0xFFFFFFFF { return Ref { kind: 0 } }
+            s.p += 1
+        }
+        if a == s.p { return Ref { kind: 0 } }
+        if v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) { v = 0xFFFD }
+        if v < 32 && !is_space(v.to_u8()) || v == 0xFFFF || v == 0xFFFE { return Ref { kind: 0 } }
+        r.c = v.to_u32()
+    } else {
+        let n = s.name() catch { Error { .. } => return Ref { kind: 0 } }
+        let w: view str = s.t[n.a.to_u64()..n.b.to_u64()]
+        let c: u32 = match w {
+            "quot" => 34
+            "amp" => 38
+            "apos" => 39
+            "lt" => 60
+            "gt" => 62
+            _ => 0
+        }
+        r = if c != 0 { Ref { kind: 1, c: c } } else { Ref { kind: 2, name: n } }
+    }
+    if !s.is(';') { return Ref { kind: 0 } }
+    s.p += 1
+    r
+}
+
+fn parse_xml(text: view str) -> XmlDoc fails { Error } {
+    let doc = XmlDoc { pool: text.to_owned(), nodes: [], attrs: [], ns: [], order: [] }
+    doc.nodes.push(XmlNode { kind: XML_ROOT })
+    let p = doc.intern("xml")
+    let u = doc.intern("http://www.w3.org/XML/1998/namespace")
+    doc.ns.push(XmlNs { default: false, name: p, uri: u })
+    doc.order.push(0)
+    let cx = XmlCtx { doc: move doc }
+    cx.prefixes.push(Span {})
+    let s = Xs { t: text, p: 0, e: text.len() }
+    xml_decl(mut s)?
+    xml_misc(mut s, mut cx)?
+    s.spaces()
+    if s.starts("<!DOCTYPE") {
+        xml_doctype(mut s, mut cx)?
+        xml_misc(mut s, mut cx)?
+    }
+    s.spaces()
+    if s.is('<') { xml_element(mut s, mut cx)? }
+    xml_misc(mut s, mut cx)?
+    if !s.end() { fail err_at(text, s.p, "unknown token at ", "") }
+    let found = false
+    let c = cx.doc.first_child(0)
+    while c != 0 {
+        if cx.doc.nodes[c.to_u64()].kind == XML_ELEMENT { found = true }
+        c = cx.doc.next_sibling(c)
+    }
+    if !found { fail Error { kind: .NoRoot, msg: "the document does not have a root node" } }
+    if cx.prefixes.len() > 1 { fail Error { kind: .Xml, msg: "the root node was opened but never closed" } }
+    let XmlCtx { doc: out, .. } = move cx
+    out
+}
+
+fn xml_misc(mut s: Xs, mut cx: XmlCtx) fails { Error } {
+    while !s.end() {
+        s.spaces()
+        if s.starts("<!--") { xml_comment(mut s, mut cx)? }
+        else if s.starts("<?") { xml_pi(mut s, mut cx)? }
+        else { break }
+    }
+}
+
+fn xml_decl(mut s: Xs) fails { Error } {
+    if s.e >= 3 && s.t.byte(0) == 0xEF && s.t.byte(1) == 0xBB && s.t.byte(2) == 0xBF { s.p += 3 }
+    if !s.starts("<?xml ") { return }
+    s.p += 5
+    decl_spaces(mut s)?
+    if !s.starts("version") { s.lit("version")? }
+    decl_attr(mut s)?
+    decl_spaces(mut s)?
+    if s.starts("encoding") {
+        decl_attr(mut s)?
+        decl_spaces(mut s)?
+    }
+    if s.starts("standalone") { decl_attr(mut s)? }
+    s.spaces()
+    s.lit("?>")?
+}
+
+fn decl_spaces(mut s: Xs) fails { Error } {
+    if s.at_space() { s.spaces() }
+    else if !s.starts("?>") && !s.end() { fail char2_err(s, "a whitespace") }
+}
+
+fn decl_attr(mut s: Xs) fails { Error } {
+    let _ = s.qname()?
+    s.eq()?
+    let q = s.quote()?
+    while s.p < s.e {
+        let n = xml_char_len(s.t, s.p)
+        if n == 0 { fail nonxml(s.t, s.p, std.text.decode_char(s.t, s.p).c) }
+        if s.at() == q || s.at() == '<' { break }
+        s.p += n
+    }
+    s.eat(q)?
+}
+
+fn xml_comment(mut s: Xs, mut cx: XmlCtx) fails { Error } {
+    let start = s.p
+    s.p += 4
+    let a = s.p
+    s.until("-->")?
+    let b = s.p
+    s.lit("-->")?
+    let body: view str = s.t[a..b]
+    if body.contains("--") || body.ends_with("-") { fail err_at(s.t, start, "comment at ", " contains '--'") }
+    cx.flush_text()
+    let _ = cx.append(XmlNode { kind: XML_OTHER })
+}
+
+fn xml_pi(mut s: Xs, mut cx: XmlCtx) fails { Error } {
+    if s.starts("<?xml ") { fail err_at(s.t, s.p, "unexpected XML declaration at ", "") }
+    s.p += 2
+    let _ = s.name()?
+    s.spaces()
+    s.until("?>")?
+    s.lit("?>")?
+    cx.flush_text()
+    let _ = cx.append(XmlNode { kind: XML_OTHER })
+}
+
+fn xml_doctype(mut s: Xs, mut cx: XmlCtx) fails { Error } {
+    let start = s.p
+    s.p += 9
+    s.need_spaces()?
+    let _ = s.name()?
+    s.spaces()
+    let _ = external_id(mut s)?
+    s.spaces()
+    if s.end() || (s.at() != '[' && s.at() != '>') { fail char2_err(s, "'[' or '>'") }
+    let c = s.at()
+    s.p += 1
+    if c == '>' { return }
+    while !s.end() {
+        s.spaces()
+        if s.starts("<!ENTITY") { entity_decl(mut s, mut cx)? }
+        else if s.starts("<!--") { xml_comment(mut s, mut cx)? }
+        else if s.starts("<?") { xml_pi(mut s, mut cx)? }
+        else if s.is(']') {
+            s.p += 1
+            s.spaces()
+            if !s.is('>') { fail char2_err(s, "'>'") }
+            s.p += 1
+            break
+        } else if s.starts("<!ELEMENT") || s.starts("<!ATTLIST") || s.starts("<!NOTATION") {
+            while !s.end() && s.at() != '>' { s.p += 1 }
+            if s.end() { fail err_at(s.t, start, "unknown token at ", "") }
+            s.p += 1
+        } else {
+            fail err_at(s.t, s.p, "unknown token at ", "")
+        }
+    }
+}
+
+fn quoted_literal(mut s: Xs) fails { Error } {
+    let q = s.quote()?
+    while !s.end() && s.at() != q { s.p += 1 }
+    s.eat(q)?
+}
+
+fn external_id(mut s: Xs) -> bool fails { Error } {
+    let sys = s.starts("SYSTEM")
+    if !sys && !s.starts("PUBLIC") { return false }
+    s.p += 6
+    s.need_spaces()?
+    quoted_literal(mut s)?
+    if !sys {
+        s.need_spaces()?
+        quoted_literal(mut s)?
+    }
+    true
+}
+
+fn entity_decl(mut s: Xs, mut cx: XmlCtx) fails { Error } {
+    s.p += 8
+    s.need_spaces()?
+    let ge = true
+    if s.is('%') {
+        s.p += 1
+        s.need_spaces()?
+        ge = false
+    }
+    let name = s.name()?
+    s.need_spaces()?
+    if s.end() { fail eof_err() }
+    let c = s.at()
+    if c == '"' || c == '\'' {
+        s.p += 1
+        let a = s.p
+        while !s.end() && s.at() != c { s.p += 1 }
+        let v = s.span(a)
+        s.eat(c)?
+        cx.entities.push(Entity { name: name, value: v })
+    } else if c == 'S' || c == 'P' {
+        if !external_id(mut s)? { fail err_at(s.t, s.p, "invalid ExternalID at ", "") }
+        if ge {
+            s.spaces()
+            if s.starts("NDATA") {
+                s.p += 5
+                s.need_spaces()?
+                let _ = s.name()?
+            }
+        }
+    } else {
+        fail char2_err(s, "a quote, SYSTEM or PUBLIC")
+    }
+    s.spaces()
+    s.eat('>')?
+}
+
+fn xml_element(mut s: Xs, mut cx: XmlCtx) fails { Error } {
+    let start = s.p
+    s.p += 1
+    let q = s.qname()?
+    cx.flush_text()
+    if s.t[q.0.a.to_u64()..q.0.b.to_u64()] == "xmlns" {
+        fail err_at(s.t, start + 1, "the 'xmlns' prefix is used at ", ", but it must not be")
+    }
+    cx.tag = TagName { prefix: q.0, name: q.1, pos: start.to_u32() }
+    let open = false
+    while !s.end() {
+        let has_space = s.at_space()
+        s.spaces()
+        let a = s.p
+        if s.end() { fail eof_err() }
+        let c = s.at()
+        if c == '/' {
+            s.p += 1
+            s.eat('>')?
+            cx.flush_text()
+            cx.start_element(s.t, false)?
+            break
+        }
+        if c == '>' {
+            s.p += 1
+            cx.flush_text()
+            cx.start_element(s.t, true)?
+            open = true
+            break
+        }
+        if !has_space { s.need_spaces()? }
+        let n = s.qname()?
+        s.eq()?
+        let quote = s.quote()?
+        let v = s.p
+        let special = false
+        while true {
+            if s.p >= s.e { fail eof_err() }
+            let ch = s.t.byte(s.p)
+            if ch == quote || ch == '<' { break }
+            if ch < 32 || ch == '&' { special = true }
+            s.p += 1
+        }
+        let val = s.span(v)
+        let i = v
+        while i < s.p {
+            let k = xml_char_len(s.t, i)
+            if k == 0 { fail nonxml(s.t, i, std.text.decode_char(s.t, i).c) }
+            i += k
+        }
+        s.eat(quote)?
+        if special {
+            let buf = std.bytes.Bytes.new()
+            normalize_attr(s.t, val, mut buf, mut cx)?
+            let u = buf.to_str() catch { std.Malformed { .. } => fail eof_err() }
+            val = cx.doc.intern(u)
+        }
+        cx.attribute(s.t, a, n.0, n.1, val)?
+    }
+    if open { xml_content(mut s, mut cx)? }
+}
+
+fn xml_content(mut s: Xs, mut cx: XmlCtx) fails { Error } {
+    while !s.end() {
+        if s.at() != '<' {
+            xml_text(mut s, mut cx)?
+            continue
+        }
+        if s.p + 1 >= s.e { fail err_at(s.t, s.p, "unknown token at ", "") }
+        let c = s.t.byte(s.p + 1)
+        if c == '!' {
+            if s.starts("<!--") { xml_comment(mut s, mut cx)? }
+            else if s.starts("<![CDATA[") { xml_cdata(mut s, mut cx)? }
+            else { fail err_at(s.t, s.p, "unknown token at ", "") }
+        } else if c == '?' {
+            xml_pi(mut s, mut cx)?
+        } else if c == '/' {
+            let start = s.p
+            s.p += 2
+            let q = s.qname()?
+            s.spaces()
+            s.eat('>')?
+            cx.flush_text()
+            cx.close_element(s.t, start, q.0, q.1)?
+            break
+        } else {
+            xml_element(mut s, mut cx)?
+        }
+    }
+}
+
+fn xml_cdata(mut s: Xs, mut cx: XmlCtx) fails { Error } {
+    s.p += 9
+    let a = s.p
+    s.until("]]>")?
+    let v = s.span(a)
+    s.lit("]]>")?
+    let body: view str = s.t[a..v.b.to_u64()]
+    let cr = false
+    let b: [u8] = body
+    for c in b { if c == '\r' { cr = true } }
+    if cr {
+        let out = ""
+        let from: u64 = 0
+        let i: u64 = 0
+        while i < b.len() {
+            if b[i] == '\r' {
+                out.push(body[from..i])
+                out.push("\n")
+                if i + 1 < b.len() && b[i + 1] == '\n' { i += 1 }
+                from = i + 1
+            }
+            i += 1
+        }
+        out.push(body[from..body.len()])
+        v = cx.doc.intern(out)
+    }
+    cx.append_text(v)
+}
+
+fn push_from_text(mut b: std.bytes.Bytes, c: u8, at_end: bool) {
+    let n = b.len()
+    if n > 0 && b.view_of()[n - 1] == '\r' {
+        b.truncate(n - 1)
+        b.push_byte('\n')
+        if at_end && c == '\r' { b.push_byte('\n') } else if c != '\n' { b.push_byte(c) }
+    } else if at_end && c == '\r' {
+        b.push_byte('\n')
+    } else {
+        b.push_byte(c)
+    }
+}
+
+fn XmlCtx.take_text(mut cx: XmlCtx, mut buf: std.bytes.Bytes) fails { Error } {
+    if buf.len() == 0 { return }
+    let u = buf.to_str() catch { std.Malformed { .. } => fail eof_err() }
+    let v = cx.doc.intern(u)
+    cx.append_text(v)
+    buf.clear()
+}
+
+fn XmlCtx.inc_refs(mut cx: XmlCtx, t: view str, at: u64) fails { Error } {
+    if cx.depth > 0 {
+        if cx.refs == 255 { fail err_at(t, at, "a possible entity reference loop is detected at ", "") }
+        cx.refs += 1
+    }
+    if cx.depth >= 10 { fail err_at(t, at, "a possible entity reference loop is detected at ", "") }
+    cx.depth += 1
+}
+
+fn XmlCtx.dec_depth(mut cx: XmlCtx) {
+    if cx.depth > 0 { cx.depth -= 1 }
+    if cx.depth == 0 { cx.refs = 0 }
+}
+
+fn XmlCtx.find_entity(cx: XmlCtx, t: view str, n: Span, at: u64) -> Span fails { Error } {
+    let w: view str = t[n.a.to_u64()..n.b.to_u64()]
+    for e in cx.entities { if t[e.name.a.to_u64()..e.name.b.to_u64()] == w { return e.value } }
+    let p = text_pos(t, at)
+    fail Error { kind: .UnknownEntity, msg: "unknown entity reference '$w' at ${p.0}:${p.1}", a: w.to_owned(), row: p.0, col: p.1 }
+}
+
+fn push_scalar(mut b: std.bytes.Bytes, c: u32) { b.push_str(std.text.from_scalar(c)) }
+
+fn xml_text(mut s: Xs, mut cx: XmlCtx) fails { Error } {
+    let a = s.p
+    s.until("<")?
+    let v = s.span(a)
+    let special = false
+    let gt = false
+    for i in a..s.p {
+        let c = s.t.byte(i)
+        if c == '&' || c == '\r' { special = true }
+        if c == '>' { gt = true }
+    }
+    if gt {
+        let w: view str = s.t[a..s.p]
+        if w.contains("]]>") { fail err_at(s.t, s.p, "']]>' at ", " is not allowed inside a character data") }
+    }
+    if !special {
+        cx.append_text(v)
+        return
+    }
+    let buf = std.bytes.Bytes.new()
+    let as_is = false
+    let r = Xs { t: s.t, p: a, e: s.p }
+    while !r.end() {
+        let c = r.at()
+        if c != '&' {
+            r.p += 1
+            if as_is {
+                buf.push_byte(c)
+                as_is = false
+            } else {
+                push_from_text(mut buf, c, r.end())
+            }
+            continue
+        }
+        let at = r.p
+        let x = r.reference()
+        if x.kind == 0 { fail err_at(s.t, at, "malformed entity reference at ", "") }
+        if x.kind == 1 {
+            if cx.depth > 0 {
+                let ch = std.text.from_scalar(x.c)
+                let cb: [u8] = ch
+                for k in cb { push_from_text(mut buf, k, r.end()) }
+            } else {
+                push_scalar(mut buf, x.c)
+                as_is = true
+            }
+            continue
+        }
+        let ent = cx.find_entity(s.t, x.name, at)?
+        as_is = false
+        cx.take_text(mut buf)?
+        cx.inc_refs(s.t, r.p)?
+        let tag = cx.tag
+        cx.tag = TagName {}
+        let inner = Xs { t: s.t, p: ent.a.to_u64(), e: ent.b.to_u64() }
+        xml_content(mut inner, mut cx)?
+        cx.tag = tag
+        buf.clear()
+        cx.dec_depth()
+    }
+    cx.take_text(mut buf)?
+}
+
+fn normalize_attr(t: view str, v: Span, mut buf: std.bytes.Bytes, mut cx: XmlCtx) fails { Error } {
+    let s = Xs { t: t, p: v.a.to_u64(), e: v.b.to_u64() }
+    while !s.end() {
+        let c = s.at()
+        if c != '&' {
+            s.p += 1
+            if c == '\r' && s.is('\n') { continue }
+            buf.push_byte(if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+            continue
+        }
+        let at = s.p
+        let x = s.reference()
+        if x.kind == 0 { fail err_at(t, at, "malformed entity reference at ", "") }
+        if x.kind == 1 {
+            if cx.depth > 0 {
+                if x.c == '<' { fail err_at(t, at, "unescaped '<' found at ", "") }
+                push_scalar(mut buf, if x.c == 10 || x.c == 13 || x.c == 9 { 32 } else { x.c })
+            } else {
+                push_scalar(mut buf, x.c)
+            }
+            continue
+        }
+        let ent = cx.find_entity(t, x.name, at)?
+        cx.inc_refs(t, s.p)?
+        normalize_attr(t, ent, mut buf, mut cx)?
+        cx.dec_depth()
+    }
+}
+
+fn XmlCtx.append(mut cx: XmlCtx, move n: XmlNode) -> u32 {
+    let id = cx.doc.nodes.len().to_u32()
+    let par = cx.parent.to_u64()
+    let node = n
+    node.parent = cx.parent
+    node.prev = cx.doc.nodes[par].last_child
+    let el = node.kind == XML_ELEMENT
+    cx.doc.nodes.push(node)
+    cx.doc.nodes[par].last_child = id
+    for a in cx.awaiting { cx.doc.nodes[a.to_u64()].next_subtree = id }
+    cx.awaiting.clear()
+    if !el { cx.awaiting.push(id) }
+    id
+}
+
+fn XmlCtx.append_text(mut cx: XmlCtx, v: Span) {
+    if cx.after.len() == 0 { let _ = cx.append(XmlNode { kind: XML_TEXT, name: v }) }
+    cx.after.push(v)
+}
+
+fn XmlCtx.flush_text(mut cx: XmlCtx) {
+    if cx.after.len() > 1 {
+        let j = ""
+        for v in cx.after { j.push(cx.doc.s(v)) }
+        let v = cx.doc.intern(j)
+        let k = cx.doc.nodes.len() - 1
+        cx.doc.nodes[k].name = v
+    }
+    cx.after.clear()
+}
+
+fn XmlCtx.ns_exists(cx: XmlCtx, default: bool, name: Span) -> bool {
+    let i = cx.ns_start
+    let w = cx.doc.s(name)
+    while i < cx.doc.order.len() {
+        let n = cx.doc.ns[cx.doc.order[i].to_u64()]
+        if n.default == default && (default || cx.doc.s(n.name) == w) { return true }
+        i += 1
+    }
+    false
+}
+
+fn XmlCtx.push_ns(mut cx: XmlCtx, default: bool, name: Span, uri: Span) {
+    cx.doc.order.push(cx.doc.ns.len().to_u32())
+    cx.doc.ns.push(XmlNs { default: default, name: name, uri: uri })
+}
+
+fn XmlCtx.attribute(mut cx: XmlCtx, t: view str, at: u64, prefix: Span, local: Span, value: Span) fails { Error } {
+    let is_prefix = cx.doc.s(prefix) == "xmlns"
+    if !is_prefix && cx.doc.s(local) != "xmlns" {
+        cx.cur.push(TempAttr { prefix: prefix, local: local, value: value, pos: at.to_u32() })
+        return
+    }
+    let xmlns_uri = cx.doc.s(value) == "http://www.w3.org/2000/xmlns/"
+    let xml_uri = cx.doc.s(value) == "http://www.w3.org/XML/1998/namespace"
+    let bad_xmlns = err_kind_xmlns()
+    if is_prefix {
+        if xmlns_uri { fail err_at(t, at, "the 'xmlns' URI is used at ", bad_xmlns) }
+        if cx.doc.s(local) == "xml" {
+            if !xml_uri { fail err_at(t, at, "'xml' namespace prefix mapped to wrong URI at ", "") }
+        } else if xml_uri {
+            fail err_at(t, at, "the 'xml' namespace URI is used for not 'xml' prefix at ", "")
+        }
+        if cx.ns_exists(false, local) {
+            let n = cx.doc.s(local).to_owned()
+            fail err_at(t, at, "namespace '$n' at ", " is already defined")
+        }
+        if !xml_uri { cx.push_ns(false, local, value) }
+        return
+    }
+    if xml_uri { fail err_at(t, at, "the 'xml' namespace URI is used for not 'xml' prefix at ", "") }
+    if xmlns_uri { fail err_at(t, at, "the 'xmlns' URI is used at ", bad_xmlns) }
+    cx.push_ns(true, local, value)
+}
+
+fn err_kind_xmlns() -> str { ", but it must not be declared" }
+
+fn XmlCtx.find_ns(cx: XmlCtx, t: view str, r: Span, prefix: Span, at: u64) -> Option<u32> fails { Error } {
+    let w = cx.doc.s(prefix)
+    let default = w.is_empty()
+    for i in r.a.to_u64()..r.b.to_u64() {
+        let k = cx.doc.order[i]
+        let n = cx.doc.ns[k.to_u64()]
+        if n.default == default && (default || cx.doc.s(n.name) == w) { return .Some(k) }
+    }
+    if default { return .None }
+    fail err_at(t, at, "an unknown namespace prefix '$w' at ", "")
+}
+
+fn XmlCtx.start_element(mut cx: XmlCtx, t: view str, open: bool) fails { Error } {
+    let par = cx.doc.nodes[cx.parent.to_u64()]
+    let nss = Span { a: cx.ns_start.to_u32(), b: cx.doc.order.len().to_u32() }
+    if par.kind == XML_ELEMENT {
+        if nss.a == nss.b {
+            nss = par.nss
+        } else {
+            for i in par.nss.a.to_u64()..par.nss.b.to_u64() {
+                let k = cx.doc.order[i]
+                let n = cx.doc.ns[k.to_u64()]
+                if !cx.ns_exists(n.default, n.name) { cx.doc.order.push(k) }
+            }
+            nss.b = cx.doc.order.len().to_u32()
+        }
+    }
+    cx.ns_start = cx.doc.order.len()
+
+    let first = cx.doc.attrs.len()
+    for i in 0..cx.cur.len() {
+        let c = cx.cur[i]
+        let uri = Span {}
+        let kind = NS_NONE
+        if cx.doc.s(c.prefix) == "xml" {
+            uri = cx.doc.ns[0].uri
+            kind = NS_XML
+        } else if c.prefix.a != c.prefix.b {
+            if cx.find_ns(t, nss, c.prefix, c.pos.to_u64())? is .Some(k) {
+                uri = cx.doc.ns[k.to_u64()].uri
+                kind = uri_kind(cx.doc.s(uri))
+            }
+        }
+        for j in first..cx.doc.attrs.len() {
+            let o = cx.doc.attrs[j]
+            if o.ns == kind && cx.doc.s(o.name) == cx.doc.s(c.local) && (kind != NS_OTHER || cx.doc.s(o.uri) == cx.doc.s(uri)) {
+                let n = cx.doc.s(c.local).to_owned()
+                let p = text_pos(t, c.pos.to_u64())
+                fail Error { kind: .DuplicateAttribute, msg: "attribute '$n' at ${p.0}:${p.1} is already defined", a: n.clone(), row: p.0, col: p.1 }
+            }
+        }
+        cx.doc.attrs.push(XmlAttr { ns: kind, uri: uri, name: c.local, value: c.value })
+    }
+    cx.cur.clear()
+    let kind = NS_NONE
+    if cx.find_ns(t, nss, cx.tag.prefix, cx.tag.pos.to_u64() + 1)? is .Some(k) {
+        kind = uri_kind(cx.doc.s(cx.doc.ns[k.to_u64()].uri))
+    }
+    let id = cx.append(XmlNode {
+        kind: XML_ELEMENT
+        ns: kind
+        prefix: cx.tag.prefix
+        name: cx.tag.name
+        attrs: Span { a: first.to_u32(), b: cx.doc.attrs.len().to_u32() }
+        nss: nss
+    })
+    if open {
+        cx.parent = id
+        cx.prefixes.push(cx.tag.prefix)
+    } else {
+        cx.awaiting.push(id)
+    }
+}
+
+fn XmlCtx.close_element(mut cx: XmlCtx, t: view str, at: u64, prefix: Span, local: Span) fails { Error } {
+    if cx.tag.name.a == cx.tag.name.b { fail err_at(t, at, "unexpected close tag at ", "") }
+    // `resolve_namespaces` also runs for close tags; nothing is pending then.
+    let n = cx.doc.nodes[cx.parent.to_u64()]
+    let pp = cx.prefixes[cx.prefixes.len() - 1]
+    if n.kind == XML_ELEMENT && (cx.doc.s(prefix) != cx.doc.s(pp) || cx.doc.s(local) != cx.doc.s(n.name)) {
+        let e = qname_str(cx.doc.s(pp), cx.doc.s(n.name))
+        let a = qname_str(cx.doc.s(prefix), cx.doc.s(local))
+        let p = text_pos(t, at)
+        fail Error { kind: .CloseTag, msg: "expected '$e' tag, not '$a' at ${p.0}:${p.1}", a: e.clone(), b: a.clone(), row: p.0, col: p.1 }
+    }
+    cx.awaiting.push(cx.parent)
+    if n.kind == XML_ROOT { fail err_at(t, at, "unexpected close tag at ", "") }
+    cx.parent = n.parent
+    cx.prefixes.truncate(cx.prefixes.len() - 1)
+}
+
+fn qname_str(p: view str, l: view str) -> str { if p.is_empty() { l.to_owned() } else { "$p:$l" } }

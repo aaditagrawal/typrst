@@ -1,0 +1,561 @@
+// Reads `.sublime-syntax` files. Ports syntect 5.3 parsing/yaml_load.rs and, for a set of one
+// syntax, the linking step of parsing/syntax_set.rs.
+namespace highlight
+
+const R_NAMED: u8 = 0
+const R_SCOPE: u8 = 1
+const R_FILE: u8 = 2
+
+/// A context by name, or `sub` of the syntax with a scope or file name.
+struct Ref { kind: u8, name: str, sub: str = "main" }
+
+struct DefPattern {
+    include: bool = false,
+    op: u8 = DO_NONE,
+    refs: bool = false,
+    regex: str = "",
+    scope: Vec<u32>,
+    captures: Vec<u32>,
+    targets: Vec<Ref>,
+    proto: Option<str> = .None,
+}
+
+struct DefContext {
+    name: str,
+    meta: Vec<u32>,
+    content: Vec<u32>,
+    include_prototype: bool,
+    clear: u32,
+    refs: bool,
+    patterns: Vec<DefPattern>,
+}
+
+/// Names the anonymous contexts within a named one.
+struct Namer { name: str, next: u32 }
+
+struct Loader {
+    set: SyntaxSet,
+    variables: Vec<(str, str)>,
+    contexts: Vec<DefContext>,
+}
+
+fn mismatch() -> LoadError { LoadError { message: "Type mismatch" } }
+
+fn bad_scope() -> LoadError { LoadError { message: "Invalid scope: Too many atoms. Max 2^16-2 atoms allowed." } }
+
+fn missing(key: str) -> LoadError { LoadError { message: "Missing mandatory key in YAML file: $key" } }
+
+fn Yaml.get(y: Yaml, key: str) -> Option<Yaml> {
+    if y is .Map(m) { for e in m { if e.0 is .Str(k) { if k == key { return .Some(e.1.clone()) } } } }
+    .None
+}
+
+fn Yaml.get_str(y: Yaml, key: str) -> Option<str> { if y.get(key) is .Some(.Str(s)) { .Some(s) } else { .None } }
+
+fn Yaml.get_bool(y: Yaml, key: str) -> Option<bool> { if y.get(key) is .Some(.Bool(b)) { .Some(b) } else { .None } }
+
+fn Yaml.is_map(y: Yaml) -> bool { if y is .Map(_) { true } else { false } }
+
+/// Loads a set with the single syntax defined by `text`.
+pub fn SyntaxSet.load(text: str) -> SyntaxSet fails { LoadError } {
+    let docs = load_yaml(text)?
+    if docs.is_empty() { fail LoadError { message: "The file must contain at least one YAML document" } }
+    let doc = docs[0].clone()
+    if !doc.is_map() { fail mismatch() }
+    let l = Loader { set: SyntaxSet.empty(), variables: Vec.new<(str, str)>(), contexts: Vec.new<DefContext>() }
+    if doc.get("variables") is .Some(.Map(m)) {
+        for e in m { if e.0 is .Str(k) { if e.1 is .Str(v) { l.variables.push((k.clone(), v.clone())) } } }
+    }
+    let contexts = doc.get("contexts")
+    if contexts.is_none() { fail missing("contexts") }
+    let .Some(.Map(entries)) = contexts else { fail mismatch() }
+    let scope_value = doc.get("scope")
+    if scope_value.is_none() { fail missing("scope") }
+    let .Some(.Str(scope)) = scope_value else { fail mismatch() }
+    let top = l.set.scopes.intern(scope)
+    if top == NO_SCOPE { fail bad_scope() }
+    for e in entries {
+        if e.0 is .Str(name) {
+            if e.1 is .List(items) {
+                let namer = Namer { name: name.clone(), next: 0 }
+                l.context(items, name == "prototype", mut namer)?
+            }
+        }
+    }
+    let .Some(main) = l.find("main") else { fail LoadError { message: "Context 'main' is missing" } }
+    l.initial_contexts(main, top)
+    let extensions = Vec.new<str>()
+    for key in ["file_extensions", "hidden_file_extensions"] {
+        if doc.get(key) is .Some(.List(items)) { for i in items { if i is .Str(s) { extensions.push(s.clone()) } } }
+    }
+    let name = doc.get_str("name") ?? "Unnamed"
+    l.link(Syntax {
+        name, extensions, scope, hidden: doc.get_bool("hidden") ?? false, first_line: doc.get_str("first_line_match"),
+        start: 0, chunk: 0, at: 0, packed: 0, size: 0, base: 0,
+    })
+    move l.set
+}
+
+fn Loader.find(l: Loader, name: str) -> Option<u64> {
+    for i in 0..l.contexts.len() { if l.contexts[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Adds a context, replacing one of the same name.
+fn Loader.insert(mut l: Loader, move c: DefContext) {
+    if l.find(c.name) is .Some(i) { l.contexts[i] = c } else { l.contexts.push(c) }
+}
+
+/// The names of the main context and the first anonymous one count up from there.
+fn Namer.take(mut n: Namer) -> str {
+    n.next = n.next + 1
+    if n.next == 1 { n.name.clone() } else { "#anon_${n.name}_${n.next - 2}" }
+}
+
+fn empty_context(move name: str, include_prototype: bool) -> DefContext {
+    DefContext { name, meta: Vec.new<u32>(), content: Vec.new<u32>(), include_prototype, clear: 0, refs: false, patterns: Vec.new<DefPattern>() }
+}
+
+fn empty_pattern() -> DefPattern { DefPattern { scope: Vec.new<u32>(), captures: Vec.new<u32>(), targets: Vec.new<Ref>() } }
+
+/// `__start` enters `__main`, which behaves like `main` but cannot be left for good.
+fn Loader.initial_contexts(mut l: Loader, main: u64, top: u32) {
+    let start = empty_context("__start", false)
+    start.content.push(top)
+    let enter = empty_pattern()
+    enter.op = DO_PUSH
+    enter.targets.push(Ref { kind: R_NAMED, name: "__main" })
+    start.patterns.push(enter)
+    l.insert(start)
+    let outer = empty_context("__main", l.contexts[main].include_prototype)
+    outer.meta = l.contexts[main].meta.clone()
+    outer.content = l.contexts[main].content.clone()
+    let include = empty_pattern()
+    include.include = true
+    include.targets.push(Ref { kind: R_NAMED, name: "main" })
+    outer.patterns.push(include)
+    l.insert(outer)
+    let content: Vec<u32> = [top]
+    for x in l.contexts[main].content { content.push(x) }
+    l.contexts[main].content = content
+}
+
+fn Loader.scopes(mut l: Loader, s: str) -> Vec<u32> fails { LoadError } {
+    let out = Vec.new<u32>()
+    for w in words(s) {
+        let id = l.set.scopes.intern(w)
+        if id == NO_SCOPE { fail bad_scope() }
+        out.push(id)
+    }
+    out
+}
+
+/// Reads a context and those nested in it. Returns its name.
+fn Loader.context(mut l: Loader, items: Vec<Yaml>, prototype: bool, mut namer: Namer) -> str fails { LoadError } {
+    let name = namer.take()
+    let c = empty_context(name.clone(), !prototype)
+    for y in items {
+        if !y.is_map() { fail mismatch() }
+        let special = false
+        if y.get_str("meta_scope") is .Some(s) {
+            c.meta = l.scopes(s)?
+            special = true
+        }
+        if y.get_str("meta_content_scope") is .Some(s) {
+            c.content = l.scopes(s)?
+            special = true
+        }
+        if y.get_bool("meta_include_prototype") is .Some(b) {
+            c.include_prototype = b
+            special = true
+        }
+        if y.get("clear_scopes") is .Some(v) {
+            if v is .Bool(b) {
+                if b {
+                    c.clear = 1
+                    special = true
+                }
+            }
+            if v is .Int(n) {
+                c.clear = if n < 0 || n > 1000000 { 1000002 } else { n.to_u32() + 2 }
+                special = true
+            }
+        }
+        if special { continue }
+        if y.get("include") is .Some(x) {
+            let p = empty_pattern()
+            p.include = true
+            let r = l.reference(x, mut namer)?
+            p.targets.push(r)
+            c.patterns.push(p)
+        } else {
+            let p = l.pattern(y, mut namer)?
+            c.refs = c.refs || p.refs
+            c.patterns.push(p)
+        }
+    }
+    l.insert(c)
+    name
+}
+
+fn Loader.reference(mut l: Loader, y: Yaml, mut namer: Namer) -> Ref fails { LoadError } {
+    match y {
+        .Str(s) => {
+            let parts = s.split("#")
+            let sub = if parts.len() > 1 { parts[1].clone() } else { "main" }
+            let head = parts[0].clone()
+            if head.starts_with("scope:") {
+                let scope = head[6..head.len()].clone()
+                if l.set.scopes.intern(scope) == NO_SCOPE { fail bad_scope() }
+                return Ref { kind: R_SCOPE, name: scope, sub }
+            }
+            if head.ends_with(".sublime-syntax") {
+                let path = head.split("/")
+                let file = path[path.len() - 1].clone()
+                let stem = file.len() - 15
+                return Ref { kind: R_FILE, name: if stem == 0 { file } else { file[0..stem].clone() }, sub }
+            }
+            Ref { kind: R_NAMED, name: head }
+        },
+        .List(items) => Ref { kind: R_NAMED, name: l.context(items, false, mut namer)? },
+        _ => fail mismatch(),
+    }
+}
+
+fn Loader.pattern(mut l: Loader, y: Yaml, mut namer: Namer) -> DefPattern fails { LoadError } {
+    let p = empty_pattern()
+    let raw = y.get("match")
+    if raw.is_none() { fail missing("match") }
+    let .Some(.Str(source)) = raw else { fail mismatch() }
+    p.regex = l.regex(source)?
+    if y.get_str("scope") is .Some(s) { p.scope = l.scopes(s)? }
+    if y.get("captures") is .Some(.Map(m)) {
+        let valid = consuming_groups(p.regex)
+        for e in m {
+            if e.0 is .Int(n) {
+                if e.1 is .Str(s) {
+                    if n < 0 || !valid.contains(n.to_u32()) { continue }
+                    let ids = l.scopes(s)?
+                    p.captures.push(n.to_u32())
+                    p.captures.push(ids.len().to_u32())
+                    for i in ids { p.captures.push(i) }
+                }
+            }
+        }
+    }
+    if y.get("pop").is_some() {
+        p.refs = has_backref(p.regex)
+        p.op = DO_POP
+    } else if y.get("push") is .Some(x) {
+        p.op = DO_PUSH
+        p.targets = l.push_targets(x, mut namer)?
+    } else if y.get("set") is .Some(x) {
+        p.op = DO_SET
+        p.targets = l.push_targets(x, mut namer)?
+    } else if y.get("embed") is .Some(x) {
+        let items = Vec.new<Yaml>()
+        items.push(.Map([(Yaml.Str("meta_include_prototype"), Yaml.Bool(false))]))
+        if y.get("embed_scope") is .Some(s) { items.push(.Map([(Yaml.Str("meta_content_scope"), s)])) }
+        let .Some(escape) = y.get("escape") else { fail missing("escape") }
+        let end: Vec<(Yaml, Yaml)> = [(Yaml.Str("match"), escape), (Yaml.Str("pop"), Yaml.Bool(true))]
+        if y.get("escape_captures") is .Some(c) { end.push((Yaml.Str("captures"), c)) }
+        items.push(.Map(end))
+        p.op = DO_PUSH
+        let name = l.context(items, false, mut namer)?
+        p.targets.push(Ref { kind: R_NAMED, name })
+        let r = l.reference(x, mut namer)?
+        p.targets.push(r)
+    }
+    if y.get("with_prototype") is .Some(.List(items)) {
+        p.proto = .Some(l.context(items, true, mut namer)?)
+    } else if y.get("escape") is .Some(v) {
+        let .Str(escape) = v else { fail mismatch() }
+        let name = namer.take()
+        let c = empty_context(name.clone(), false)
+        let end = empty_pattern()
+        end.regex = l.regex("(?=$escape)")?
+        end.refs = has_backref(end.regex)
+        end.op = DO_POP
+        c.refs = end.refs
+        c.patterns.push(end)
+        l.insert(c)
+        p.proto = .Some(name)
+    }
+    p
+}
+
+fn Loader.push_targets(mut l: Loader, y: Yaml, mut namer: Namer) -> Vec<Ref> fails { LoadError } {
+    let out = Vec.new<Ref>()
+    if y is .List(items) {
+        let several = false
+        if items.len() > 0 {
+            if items[0] is .Str(_) { several = true }
+            if items[0] is .List(inner) { several = inner.len() > 0 && inner[0].is_map() }
+        }
+        if several {
+            for i in items {
+                let r = l.reference(i, mut namer)?
+                out.push(r)
+            }
+            return out
+        }
+    }
+    let r = l.reference(y, mut namer)?
+    out.push(r)
+    out
+}
+
+/// Resolves variables and rewrites a regex for lines without line breaks; checks that it compiles.
+fn Loader.regex(mut l: Loader, raw: str) -> str fails { LoadError } {
+    let s = l.resolve(raw, 0)
+    s = s.replace("[:alpha:]", "\\p{L}").replace("[:alnum:]", "\\p{L}\\p{N}").replace("[:lower:]", "\\p{Ll}")
+    s = s.replace("[:upper:]", "\\p{Lu}").replace("[:digit:]", "\\p{Nd}")
+    if s.contains("\\n") { s = without_newlines(s.replace("(?:\\n)?", "(?:$|)")) }
+    let probe = substitute_groups(s)
+    try { l.set.vm.compile(probe, false)? } catch {
+        RegexError { message } => fail LoadError { message: "Error while compiling regex '$probe': $message" },
+    }
+    s
+}
+
+/// Replaces `{{name}}` by the variable, which may contain others.
+fn Loader.resolve(l: Loader, raw: str, depth: u32) -> str {
+    let out = ""
+    // A variable that contains itself makes syntect overflow its stack.
+    if depth > 64 { return out }
+    let b: [u8] = raw
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 4 < b.len() {
+        if b[i] == '{' && b[i + 1] == '{' {
+            let e = i + 2
+            while e < b.len() && is_name(b[e].to_u32()) && b[e] != '-' { e = e + 1 }
+            if e > i + 2 && e + 1 < b.len() && b[e] == '}' && b[e + 1] == '}' {
+                out.push(raw[from..i])
+                let name = raw[i + 2..e]
+                for v in l.variables { if v.0 == name { out.push(l.resolve(v.1, depth + 1)) } }
+                i = e + 2
+                from = i
+                continue
+            }
+        }
+        i = i + 1
+    }
+    out.push(raw[from..raw.len()])
+    out
+}
+
+/// Replaces back-references by placeholders, since their text is not known yet.
+fn substitute_groups(s: str) -> str {
+    let out = Vec.new<u8>()
+    let b: [u8] = s
+    let escaped = false
+    for x in b {
+        if escaped && x >= '0' && x <= '9' {
+            out.push_str("<placeholder_")
+            out.push(x)
+            out.push('>')
+        } else if escaped {
+            out.push('\\')
+            out.push(x)
+        } else if x != '\\' { out.push(x) }
+        escaped = x == '\\' && !escaped
+    }
+    if escaped { out.push('\\') }
+    std.text.from_utf8_lossy(out)
+}
+
+fn has_backref(s: str) -> bool {
+    let b: [u8] = s
+    for i in 1..b.len() { if b[i - 1] == '\\' && b[i] >= '0' && b[i] <= '9' { return true } }
+    // The `\d` of the original check also covers other decimal digits.
+    for i in 1..b.len() { if b[i - 1] == '\\' && b[i] >= 0x80 && unicode_digit(decode_at(b, i)) { return true } }
+    false
+}
+
+fn unicode_digit(c: u32) -> bool {
+    let r = Ranges.new()
+    r.add_table(uni_table("d") ?? 0)
+    let i: u64 = 0
+    while i < r.v.len() {
+        if r.v[i] <= c && c <= r.v[i + 1] { return true }
+        i = i + 2
+    }
+    false
+}
+
+/// The end of the character class at `i`, and whether it matches a line break directly.
+fn class_end(b: [u8], start: u64) -> (u64, bool) {
+    let i = start + 1
+    let negated = i < b.len() && b[i] == '^'
+    if negated { i = i + 1 }
+    if i < b.len() && b[i] == ']' { i = i + 1 }
+    let depth: u32 = 0
+    let newline = false
+    while i < b.len() {
+        let c = b[i]
+        i = i + 1
+        if c == '\\' {
+            if i < b.len() {
+                if b[i] == 'n' && !negated && depth == 0 { newline = true }
+                i = i + 1
+            }
+        } else if c == '[' { depth = depth + 1 } else if c == ']' {
+            if depth == 0 { break }
+            depth = depth - 1
+        }
+    }
+    (i, newline)
+}
+
+/// Makes `\n` match the end of a line that is given without its break.
+fn without_newlines(s: str) -> str {
+    let out = Vec.new<u8>()
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 1 < b.len() {
+            let next: u8 = if i + 2 < b.len() { b[i + 2] } else { 0 }
+            if b[i + 1] == 'n' && next != '?' && next != '+' && next != '*' { out.push('$') } else {
+                out.push('\\')
+                out.push(b[i + 1])
+            }
+            i = i + 2
+        } else if b[i] == '[' {
+            let r = class_end(b, i)
+            let wrap = r.1 && !(r.0 < b.len() && b[r.0] == '?')
+            if wrap { out.push_str("(?:") }
+            for k in i..r.0 { out.push(b[k]) }
+            if wrap { out.push_str("|$)") }
+            i = r.0
+        } else {
+            out.push(b[i])
+            i = i + 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn byte_or_zero(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+/// The numbers of the groups outside of look-arounds.
+fn consuming_groups(s: str) -> Vec<u32> {
+    let out: Vec<u32> = [0]
+    let stack: Vec<bool> = [false]
+    let b: [u8] = s
+    let look = false
+    let count: u32 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' { i = i + 2 } else if c == '[' { i = class_end(b, i).0 } else if c == '(' {
+            i = i + 1
+            stack.push(look)
+            if i >= b.len() { break }
+            if b[i] != '?' {
+                count = count + 1
+                if !look { out.push(count) }
+                continue
+            }
+            let k = byte_or_zero(b, i + 1)
+            i = i + 2
+            if k == '=' || k == '!' { look = true } else if k == '<' {
+                if byte_or_zero(b, i) == '=' || byte_or_zero(b, i) == '!' {
+                    i = i + 1
+                    look = true
+                }
+            } else if k == 'P' && byte_or_zero(b, i) == '<' {
+                count = count + 1
+                if !look { out.push(count) }
+            }
+        } else {
+            if c == ')' { look = stack.try_pop() ?? look }
+            i = i + 1
+        }
+    }
+    out
+}
+
+/// Turns the named contexts into the form that the matcher uses.
+fn Loader.link(mut l: Loader, move syntax: Syntax) {
+    // Contexts are numbered in the order of their names, like in syntect.
+    let order = Vec.new<(str, u64)>()
+    for i in 0..l.contexts.len() { order.push((l.contexts[i].name.clone(), i)) }
+    order.sort()
+    let ids = Map.new<str, u32>()
+    for i in 0..order.len() { ids.insert(order[i].0.clone(), i.to_u32()) }
+    let own = l.set.scopes.all[l.set.scopes.intern(syntax.scope).to_u64()]
+
+    // Neither the prototype nor what it uses gets the prototype.
+    let bare = Vec.filled<bool>(order.len(), false)
+    let proto = ids.lookup("prototype") ?? NONE_ID
+    if proto != NONE_ID {
+        let queue: Vec<u32> = [proto]
+        while queue.try_pop() is .Some(i) {
+            if bare[i.to_u64()] { continue }
+            bare[i.to_u64()] = true
+            for p in l.contexts[order[i.to_u64()].1].patterns {
+                for t in p.targets { if t.kind == R_NAMED { if ids.lookup(t.name) is .Some(k) { queue.push(k) } } }
+            }
+        }
+    }
+
+    let refs = Vec.with_capacity<bool>(order.len())
+    for o in order { refs.push(l.contexts[o.1].refs) }
+    loop {
+        let changed = false
+        for i in 0..order.len() {
+            if refs[i] { continue }
+            for p in l.contexts[order[i].1].patterns {
+                if !p.include { continue }
+                let t = l.target(p.targets[0], ids, own, syntax.name)
+                if t != NONE_ID && refs[t.to_u64()] {
+                    refs[i] = true
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+
+    for i in 0..order.len() {
+        let k = order[i].1
+        let entries = Vec.new<u32>()
+        for j in 0..l.contexts[k].patterns.len() {
+            let targets = Vec.new<u32>()
+            for t in l.contexts[k].patterns[j].targets { targets.push(l.target(t, ids, own, syntax.name)) }
+            if l.contexts[k].patterns[j].include {
+                if targets[0] != NONE_ID { entries.push(INCLUDE | targets[0]) }
+                continue
+            }
+            let regex = l.set.add_regex(l.contexts[k].patterns[j].regex)
+            let scope = l.set.list(l.contexts[k].patterns[j].scope)
+            let captures = l.set.list(l.contexts[k].patterns[j].captures)
+            let with = NONE_ID
+            if l.contexts[k].patterns[j].proto is .Some(n) { with = ids.lookup(n) ?? NONE_ID }
+            let list = l.set.list(targets)
+            entries.push(l.set.patterns.len().to_u32())
+            l.set.patterns.push(Pattern {
+                op: l.contexts[k].patterns[j].op, refs: l.contexts[k].patterns[j].refs, regex, scope, captures, targets: list, proto: with,
+            })
+        }
+        let meta = l.set.list(l.contexts[k].meta)
+        let content = l.set.list(l.contexts[k].content)
+        let patterns = l.set.list(entries)
+        let own_proto = if l.contexts[k].include_prototype && !bare[i] { proto } else { NONE_ID }
+        l.set.contexts.push(Context { meta, content, clear: l.contexts[k].clear, proto: own_proto, refs: refs[i], patterns })
+    }
+    let s = move syntax
+    s.start = ids.lookup("__start") ?? 0
+    l.set.syntaxes.push(s)
+}
+
+/// The number of a context, or `NONE_ID` if it is not in this syntax.
+fn Loader.target(l: Loader, r: Ref, ids: Map<str, u32>, own: Scope, name: str) -> u32 {
+    if r.kind == R_NAMED { return ids.lookup(if r.name == "$$top_level_main" { "main" } else { r.name }) ?? NONE_ID }
+    if r.kind == R_SCOPE {
+        let id = l.set.scopes.ids.lookup(r.name) ?? 0
+        if l.set.scopes.all[id.to_u64()] != own { return NONE_ID }
+    } else if r.name != name { return NONE_ID }
+    ids.lookup(r.sub) ?? NONE_ID
+}

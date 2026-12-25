@@ -1,0 +1,319 @@
+namespace ty
+
+// typst-layout/src/shapes.rs: line, curve, polygon, and the containers rect, square, ellipse, circle.
+// Fills and strokes of rectangles are in shape_rect.blood.
+
+// Axes<Rel<Length>>.resolve(styles) relative to a size.
+fn World.shape_point(mut w: World, v: Value, st: Chain, size: Point) -> Point {
+    let .Array(a) = v else { return Point { } }
+    let x = w.aget(a, 0)
+    let y = w.aget(a, 1)
+    Point { x: flow_nz(rel_to(w.resolve_rel(x, st), size.x)), y: flow_nz(rel_to(w.resolve_rel(y, st), size.y)) }
+}
+
+pub fn layout_line(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Region) -> FrameId needs { Io } fails { Err } {
+    let start = w.shape_point(w.field(elem, LINE_START, st), st, reg.size)
+    let end = w.field(elem, LINE_END, st)
+    let delta = if end is .Array(_) { w.shape_point(end, st, reg.size).sub(start) } else {
+        let length = w.resolve_rel(w.field(elem, LINE_LENGTH, st), st)
+        let angle = if w.field(elem, LINE_ANGLE, st) is .Angle(r) { r } else { 0.0 }
+        let cos = libm.cos(angle)
+        let sin = libm.sin(angle)
+        Point {
+            x: rel_to(Rel { rel: cos * length.rel, abs: abs_mul(length.abs, cos), em: 0.0 }, reg.size.x),
+            y: rel_to(Rel { rel: sin * length.rel, abs: abs_mul(length.abs, sin), em: 0.0 }, reg.size.y),
+        }
+    }
+    let stroke = w.shape_stroke(w.field(elem, LINE_STROKE, st), st) ?? w.default_stroke()
+    let far = start.add(delta)
+    let size = Point { x: fmax(fmax(start.x, far.x), 0.0), y: fmax(fmax(start.y, far.y), 0.0) }
+    let span = w.span_of(elem)
+    if !is_finite(size.x) || !is_finite(size.y) { return w.bail(span, "cannot create line with infinite length")? }
+    let frame = w.soft(size)
+    w.fpush(frame, start, .Shape { shape: Shape { geometry: .Line(delta), stroke: .Some(stroke) }, span })
+    frame
+}
+
+// A resolved stroke, or none.
+fn World.shape_stroke(mut w: World, v: Value, st: Chain) -> Option<u32> {
+    if v is .Stroke(i) { .Some(w.fixed_stroke(i, st)) } else { .None }
+}
+// FixedStroke::default()
+pub fn World.default_stroke(mut w: World) -> u32 {
+    w.x.strokes.push(FixedStroke { paint: .Solid(Color { }), dash: [] })
+    (w.x.strokes.len() - 1).to_u32()
+}
+// Smart<Option<Stroke>> with the default for shapes without fill.
+fn World.shape_smart_stroke(mut w: World, v: Value, st: Chain, filled: bool) -> Option<u32> {
+    if v is .Auto { return if filled { .None } else { .Some(w.default_stroke()) } }
+    w.shape_stroke(v, st)
+}
+fn World.fill_rule(w: World, v: Value) -> FillRule { if w.kw(v) == K_EVEN_ODD { .EvenOdd } else { .NonZero } }
+
+pub fn layout_polygon(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Region) -> FrameId needs { Io } fails { Err } {
+    let vertices = w.get(elem, POLYGON_VERTICES)
+    let n = if vertices is .Array(a) { w.alen(a) } else { 0 }
+    let items: Vec<CurveItem> = Vec.with_capacity(n + 1)
+    let size = Point { }
+    if vertices is .Array(a) {
+        for i in 0..n {
+            let p = w.shape_point(w.aget(a, i), st, reg.size)
+            size = Point { x: fmax(p.x, size.x), y: fmax(p.y, size.y) }
+            items.push(if i == 0 { .Move(p) } else { .Line(p) })
+        }
+    }
+    let span = w.span_of(elem)
+    if !is_finite(size.x) || !is_finite(size.y) { return w.bail(span, "cannot create polygon with infinite size")? }
+    let frame = w.soft(size)
+    // Only create a curve if there are more than zero points.
+    if n == 0 { return frame }
+    // Prepare fill and stroke.
+    let fill = to_paint(w.field(elem, POLYGON_FILL, st))
+    let rule = w.fill_rule(w.field(elem, POLYGON_FILL_RULE, st))
+    let stroke = w.shape_smart_stroke(w.field(elem, POLYGON_STROKE, st), st, fill.is_some())
+    // Construct a closed curve given all points.
+    items.push(.Close)
+    let curve = w.curve(move items)
+    w.fpush(frame, Point { }, .Shape { shape: Shape { geometry: .Curve(curve), fill, rule, stroke }, span })
+    frame
+}
+
+// ---------------------------------------------------------------- curve
+
+struct CurveBuilder {
+    curve: Vec<CurveItem>, size: Point = Point { },
+    start_point: Point = Point { },
+    // Mirror of the first control point leaving `start_point`, needed for closing.
+    start_control_into: Point = Point { },
+    last_point: Point = Point { },
+    // Mirror of the last control point.
+    last_control_from: Point = Point { },
+    is_started: bool = false, is_empty: bool = true,
+}
+fn curve_c2q(p: Point, c: Point) -> Point { Point { x: 1.5 * c.x - 0.5 * p.x, y: 1.5 * c.y - 0.5 * p.y } }
+fn curve_q2c(p: Point, c: Point) -> Point { Point { x: (p.x + 2.0 * c.x) / 3.0, y: (p.y + 2.0 * c.y) / 3.0 } }
+fn curve_mirror(p: Point, c: Point) -> Point { Point { x: 2.0 * p.x - c.x, y: 2.0 * p.y - c.y } }
+
+fn CurveBuilder.expand(mut b: CurveBuilder, p: Point) {
+    b.size.x = fmax(b.size.x, p.x)
+    b.size.y = fmax(b.size.y, p.y)
+}
+fn CurveBuilder.move_to(mut b: CurveBuilder, p: Point) {
+    // Delay the actual move in case there is another move element before any drawing.
+    b.expand(p)
+    b.start_point = p
+    b.start_control_into = p
+    b.last_point = p
+    b.last_control_from = p
+    b.is_started = true
+    b.is_empty = true
+}
+fn CurveBuilder.start_component(mut b: CurveBuilder) {
+    b.curve.push(.Move(b.start_point))
+    b.is_empty = false
+    b.is_started = true
+}
+fn CurveBuilder.line(mut b: CurveBuilder, p: Point) {
+    if b.is_empty {
+        b.start_component()
+        b.start_control_into = b.start_point
+    }
+    b.curve.push(.Line(p))
+    b.expand(p)
+    b.last_point = p
+    b.last_control_from = p
+}
+fn CurveBuilder.cubic(mut b: CurveBuilder, c1: Point, c2: Point, end: Point) {
+    if b.is_empty {
+        b.start_component()
+        b.start_control_into = curve_mirror(b.start_point, c1)
+    }
+    b.curve.push(.Cubic { a: c1, b: c2, c: end })
+    let p = b.last_point
+    b.size.x = fmax(b.size.x, cubic_range(p.x, c1.x, c2.x, end.x).1)
+    b.size.y = fmax(b.size.y, cubic_range(p.y, c1.y, c2.y, end.y).1)
+    b.last_point = end
+    b.last_control_from = curve_mirror(end, c2)
+}
+fn CurveBuilder.close(mut b: CurveBuilder, smooth: bool) {
+    if b.is_started && !b.is_empty {
+        if smooth {
+            let c1 = b.last_control_from
+            let c2 = b.start_control_into
+            let end = b.start_point
+            b.cubic(c1, c2, end)
+        }
+        b.curve.push(.Close)
+        b.last_point = b.start_point
+        b.last_control_from = b.start_point
+    }
+    b.is_started = false
+    b.is_empty = true
+}
+
+pub fn layout_curve(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Region) -> FrameId needs { Io } fails { Err } {
+    let b = CurveBuilder { curve: [] }
+    let components = w.get(elem, CURVE_COMPONENTS)
+    if components is .Array(a) {
+        for i in 0..w.alen(a) {
+            let .Content(c) = w.aget(a, i) else { continue }
+            match w.node(c).elem {
+                E_CURVE_MOVE => {
+                    let p = w.curve_point(w.get(c, CURVE_MOVE_START), w.bool_field(c, CURVE_MOVE_RELATIVE, st), st, reg, b.last_point)
+                    b.move_to(p)
+                },
+                E_CURVE_LINE => {
+                    let p = w.curve_point(w.get(c, CURVE_LINE_END), w.bool_field(c, CURVE_LINE_RELATIVE, st), st, reg, b.last_point)
+                    b.line(p)
+                },
+                E_CURVE_QUAD => {
+                    let relative = w.bool_field(c, CURVE_QUAD_RELATIVE, st)
+                    let end = w.curve_point(w.get(c, CURVE_QUAD_END), relative, st, reg, b.last_point)
+                    let v = w.get(c, CURVE_QUAD_CONTROL)
+                    let control = match v {
+                        .Auto => curve_c2q(b.last_point, b.last_control_from),
+                        .Array(_) => w.curve_point(v, relative, st, reg, b.last_point),
+                        _ => end,
+                    }
+                    let c1 = curve_q2c(b.last_point, control)
+                    let c2 = curve_q2c(end, control)
+                    b.cubic(c1, c2, end)
+                },
+                E_CURVE_CUBIC => {
+                    let relative = w.bool_field(c, CURVE_CUBIC_RELATIVE, st)
+                    let end = w.curve_point(w.get(c, CURVE_CUBIC_END), relative, st, reg, b.last_point)
+                    let v1 = w.get(c, CURVE_CUBIC_CONTROL_START)
+                    let c1 = match v1 {
+                        .Array(_) => w.curve_point(v1, relative, st, reg, b.last_point),
+                        .Auto => b.last_control_from,
+                        _ => b.last_point,
+                    }
+                    let v2 = w.get(c, CURVE_CUBIC_CONTROL_END)
+                    let c2 = if v2 is .Array(_) { w.curve_point(v2, relative, st, reg, b.last_point) } else { end }
+                    b.cubic(c1, c2, end)
+                },
+                _ => b.close(w.kw(w.field(c, CURVE_CLOSE_MODE, st)) != K_STRAIGHT),
+            }
+        }
+    }
+    let size = b.size
+    if b.curve.is_empty() { return w.soft(size) }
+    let span = w.span_of(elem)
+    if !is_finite(size.x) || !is_finite(size.y) { return w.bail(span, "cannot create curve with infinite size")? }
+    // Prepare fill and stroke.
+    let fill = to_paint(w.field(elem, CURVE_FILL, st))
+    let rule = w.fill_rule(w.field(elem, CURVE_FILL_RULE, st))
+    let stroke = w.shape_smart_stroke(w.field(elem, CURVE_STROKE, st), st, fill.is_some())
+    let frame = w.soft(size)
+    let curve = w.curve(move b.curve)
+    w.fpush(frame, Point { }, .Shape { shape: Shape { geometry: .Curve(curve), fill, rule, stroke }, span })
+    frame
+}
+fn World.curve_point(mut w: World, v: Value, relative: bool, st: Chain, reg: Region, last: Point) -> Point {
+    let p = w.shape_point(v, st, reg.size)
+    if relative { p.add(last) } else { p }
+}
+
+// ---------------------------------------------------------------- containers
+
+@derive(Copy) struct ShapeFields { fill: Fld, stroke: Fld, inset: Fld, outset: Fld, body: Fld, round: bool, quadratic: bool }
+
+pub fn layout_rect(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Region) -> FrameId needs { Io } fails { Err } {
+    let f = ShapeFields { fill: RECT_FILL, stroke: RECT_STROKE, inset: RECT_INSET, outset: RECT_OUTSET, body: RECT_BODY, round: false, quadratic: false }
+    layout_shape(mut w, elem, loc, st, reg, f, w.field(elem, RECT_RADIUS, st))?
+}
+pub fn layout_square(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Region) -> FrameId needs { Io } fails { Err } {
+    let f = ShapeFields { fill: SQUARE_FILL, stroke: SQUARE_STROKE, inset: SQUARE_INSET, outset: SQUARE_OUTSET, body: SQUARE_BODY, round: false, quadratic: true }
+    layout_shape(mut w, elem, loc, st, reg, f, w.field(elem, SQUARE_RADIUS, st))?
+}
+pub fn layout_ellipse(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Region) -> FrameId needs { Io } fails { Err } {
+    let f = ShapeFields { fill: ELLIPSE_FILL, stroke: ELLIPSE_STROKE, inset: ELLIPSE_INSET, outset: ELLIPSE_OUTSET, body: ELLIPSE_BODY, round: true, quadratic: false }
+    layout_shape(mut w, elem, loc, st, reg, f, .None)?
+}
+pub fn layout_circle(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Region) -> FrameId needs { Io } fails { Err } {
+    let f = ShapeFields { fill: CIRCLE_FILL, stroke: CIRCLE_STROKE, inset: CIRCLE_INSET, outset: CIRCLE_OUTSET, body: CIRCLE_BODY, round: true, quadratic: true }
+    layout_shape(mut w, elem, loc, st, reg, f, .None)?
+}
+
+fn layout_shape(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Region, f: ShapeFields, radius: Value) -> FrameId needs { Io } fails { Err } {
+    let frame = if w.field(elem, f.body, st) is .Content(child) {
+        let inset = w.resolve_sides(w.field(elem, f.inset, st), st)
+        if f.round {
+            // Apply extra inset to round shapes.
+            let extra = 0.5 - std.f64.sqrt(2.0) / 4.0
+            inset.left.rel += extra
+            inset.top.rel += extra
+            inset.right.rel += extra
+            inset.bottom.rel += extra
+        }
+        let has_inset = !inset.is_zero()
+        // Take the inset, if any, into account.
+        let pod = reg
+        if has_inset { pod.size = pad_shrink(reg.size, inset) }
+        // If the shape is quadratic, we first measure it to determine its size
+        // and then layout with full expansion to force the aspect ratio and
+        // make sure it's really quadratic.
+        if f.quadratic {
+            let length = if quadratic_size(pod) is .Some(l) { l } else {
+                // Take as much as the child wants, but without overflowing.
+                let s = w.fsize(layout_frame(mut w, child, loc, st, pod)?)
+                fmin(fmax(s.x, s.y), fmin(pod.size.x, pod.size.y))
+            }
+            pod = Region { size: Point { x: length, y: length }, expand: Expand { x: true, y: true } }
+        }
+        // Layout the child.
+        let inner = layout_frame(mut w, child, loc, st, pod)?
+        // Apply the inset.
+        if has_inset { pad_grow(mut w, inner, inset) }
+        inner
+    } else {
+        // The default size that a shape takes on if it has no child and no
+        // forced sizes.
+        let default = Point { x: fmin(45.0, reg.size.x), y: fmin(30.0, reg.size.y) }
+        let size = if f.quadratic {
+            let l = quadratic_size(reg) ?? fmin(default.x, default.y)
+            Point { x: l, y: l }
+        } else {
+            // For each dimension, pick the region size if forced, otherwise
+            // use the default size (or the region size if the default
+            // is too large for the region).
+            Point { x: if reg.expand.x { reg.size.x } else { default.x }, y: if reg.expand.y { reg.size.y } else { default.y } }
+        }
+        w.soft(size)
+    }
+
+    let fill = to_paint(w.field(elem, f.fill, st))
+    let stroke = w.field(elem, f.stroke, st)
+    let outset = w.field(elem, f.outset, st)
+    let span = w.span_of(elem)
+
+    // Add fill and/or stroke.
+    if f.round {
+        let fixed = w.shape_smart_stroke(stroke, st, fill.is_some())
+        if fill.is_none() && fixed.is_none() { return frame }
+        let fsize = w.fsize(frame)
+        let out = w.resolve_sides(outset, st).relative_to(fsize)
+        let size = Point { x: fsize.x + (out.left + out.right), y: fsize.y + (out.top + out.bottom) }
+        let curve = w.curve_ellipse(size)
+        w.fprepend(frame, Point { x: -out.left, y: -out.top }, .Shape { shape: Shape { geometry: .Curve(curve), fill, stroke: fixed }, span })
+    } else {
+        let strokes = if stroke is .Auto {
+            if fill.is_some() { StrokeSides { } } else {
+                let s = w.default_stroke()
+                StrokeSides { left: .Some(s), top: .Some(s), right: .Some(s), bottom: .Some(s) }
+            }
+        } else { w.fixed_sides(stroke, st) }
+        if fill.is_none() && !strokes.any() { return frame }
+        let r = w.resolve_corners(radius, st)
+        w.fill_and_stroke_fixed(frame, fill, strokes, w.resolve_sides(outset, st), r, span)
+    }
+    frame
+}
+// Handles the expansion of quadratic shapes: the forced side length, if any.
+fn quadratic_size(r: Region) -> Option<f64> {
+    if r.expand.x && r.expand.y {
+        // If both `width` and `height` are specified, we choose the
+        // smaller one.
+        .Some(fmin(r.size.x, r.size.y))
+    } else if r.expand.x { .Some(r.size.x) } else if r.expand.y { .Some(r.size.y) } else { .None }
+}

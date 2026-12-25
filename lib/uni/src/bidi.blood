@@ -1,0 +1,751 @@
+namespace uni.bidi
+
+// Unicode Bidirectional Algorithm (UAX #9). Ports unicode-bidi 0.3.18: src/lib.rs, src/explicit.rs,
+// src/prepare.rs, src/implicit.rs (UTF-8 text source). Levels and classes are kept per byte, as in
+// the crate.
+
+// BidiClass, in the crate's order.
+pub const AL: u8 = 0
+pub const AN: u8 = 1
+pub const B: u8 = 2
+pub const BN: u8 = 3
+pub const CS: u8 = 4
+pub const EN: u8 = 5
+pub const ES: u8 = 6
+pub const ET: u8 = 7
+pub const FSI: u8 = 8
+pub const L: u8 = 9
+pub const LRE: u8 = 10
+pub const LRI: u8 = 11
+pub const LRO: u8 = 12
+pub const NSM: u8 = 13
+pub const ON: u8 = 14
+pub const PDF: u8 = 15
+pub const PDI: u8 = 16
+pub const R: u8 = 17
+pub const RLE: u8 = 18
+pub const RLI: u8 = 19
+pub const RLO: u8 = 20
+pub const S: u8 = 21
+pub const WS: u8 = 22
+
+priv const MAX_DEPTH: u8 = 125
+
+/// A byte range of one level. In `visual_runs` output, ranges are offsets into the text.
+@derive(Copy, Eq) pub struct Run { start: u64, end: u64, level: u8 }
+
+pub fn Run.is_rtl(r: Run) -> bool { (r.level & 1) == 1 }
+
+/// A paragraph (split at class B characters) with its base level.
+@derive(Copy, Eq) pub struct Para { start: u64, end: u64, level: u8 }
+
+/// `BidiInfo`. When `pure_ltr` is set all levels are 0, and `classes` and `paras` are left empty.
+pub struct Info { levels: Vec<u8>, classes: Vec<u8>, paras: Vec<Para>, pure_ltr: bool }
+
+priv struct Seq { runs: Vec<Run>, sos: u8, eos: u8 }
+
+/// The BidiClass of a character.
+@inline
+pub fn class_of(c: u32) -> u8 {
+    (uni.trie8(uni.data.BIDI_1, uni.data.BIDI_2, uni.data.BIDI_3, c) ^ 9).to_u8()
+}
+
+@inline
+fn removed(c: u8) -> bool {
+    c == RLE || c == LRE || c == RLO || c == LRO || c == PDF || c == BN
+}
+
+@inline
+fn level_class(level: u8) -> u8 { if (level & 1) == 1 { R } else { L } }
+
+@inline
+fn is_ni(c: u8) -> bool {
+    c == B || c == S || c == WS || c == ON || c == FSI || c == LRI || c == RLI || c == PDI
+}
+
+/// Whether the text has no right-to-left characters, Arabic numbers or directional formatting
+/// characters, so that with a left-to-right base every level is 0. Does no table lookups for
+/// scripts below U+0590 and most of the BMP's CJK range.
+@overflow(wrap)
+pub fn is_pure_ltr(b: [u8]) -> bool {
+    let i: u64 = 0
+    let n: u64 = b.len()
+    while i < n {
+        if i + 8 <= n && (std.bytes.load_u64_le(b, i) & 0x8080808080808080u64) == 0 {
+            i = i + 8
+            continue
+        }
+        let x: u8 = b[i]
+        if x < 0x80 { i = i + 1 }
+        else if x < 0xD6 { i = i + 2 }
+        else if x >= 0xE3 && x <= 0xE9 { i = i + 3 }
+        else {
+            let d: uni.Cp = uni.decode(b, i)
+            let c: u8 = class_of(d.c)
+            if c != L && c != ON && c != NSM && c != EN && c != WS {
+                if c == R || c == AL || c == AN || c == FSI || c == LRI || c == RLI
+                    || c == LRE || c == RLE || c == LRO || c == RLO { return false }
+            }
+            i = d.at
+        }
+    }
+    true
+}
+
+/// Computes the embedding level of every byte. `base` is the paragraph level (0 or 1), or `.None`
+/// to derive it from the first strong character of each paragraph.
+pub fn Info.new(text: [u8], base: Option<u8>) -> Info {
+    if (base is .Some(lvl) && lvl == 0) && is_pure_ltr(text) {
+        return Info { levels: Vec.zeroed_u8(text.len()), classes: [], paras: [], pure_ltr: true }
+    }
+    let n: u64 = text.len()
+    let classes: Vec<u8> = Vec.with_capacity<u8>(n)
+    let paras: Vec<Para> = []
+    let flags: Vec<u8> = []
+    initial(text, base, mut classes, mut paras, mut flags)
+    let levels: Vec<u8> = Vec.with_capacity<u8>(n)
+    let proc: Vec<u8> = classes.clone()
+    for p in 0..paras.len() {
+        let para: Para = paras[p]
+        levels.resize_u8(para.end, para.level)
+        if para.level == 0 && (flags[p] & 1) == 1 { continue }
+        paragraph(text, para, (flags[p] & 2) == 2, classes, mut proc, mut levels)
+    }
+    Info { levels: move levels, classes: move classes, paras: move paras, pure_ltr: false }
+}
+
+// compute_initial_info: classes, P1-P3 and X5c. Flag bit 0: pure LTR, bit 1: has isolates.
+@overflow(wrap)
+fn initial(text: [u8], base: Option<u8>, mut classes: Vec<u8>, mut paras: Vec<Para>, mut flags: Vec<u8>) {
+    let fixed: bool = base.is_some()
+    let default_level: u8 = base ?? 0
+    let stack: Vec<u64> = []
+    let start: u64 = 0
+    let known: bool = fixed
+    let level: u8 = default_level
+    let pure: bool = true
+    let isolates: bool = false
+    let i: u64 = 0
+    while i < text.len() {
+        let d: uni.Cp = uni.decode(text, i)
+        let c: u8 = class_of(d.c)
+        for _ in i..d.at { classes.push(c) }
+        if c == L || c == R || c == AL {
+            if c != L { pure = false }
+            if stack.len() > 0 {
+                let s: u64 = stack[stack.len() - 1]
+                if classes[s] == FSI {
+                    let to: u8 = if c == L { LRI } else { RLI }
+                    for j in s..s + 3 { classes[j] = to }
+                }
+            } else if !known {
+                level = if c != L { 1 } else { 0 }
+                known = true
+            }
+        } else if c == B {
+            paras.push(Para { start: start, end: d.at, level: level })
+            flags.push((if pure { 1u8 } else { 0u8 }) | (if isolates { 2u8 } else { 0u8 }))
+            start = d.at
+            known = fixed
+            level = default_level
+            pure = true
+            isolates = false
+            stack.clear()
+        } else if c == AN || c == LRE || c == RLE || c == LRO || c == RLO {
+            pure = false
+        } else if c == RLI || c == LRI || c == FSI {
+            pure = false
+            isolates = true
+            stack.push(i)
+        } else if c == PDI {
+            let _ = stack.try_pop()
+        }
+        i = d.at
+    }
+    if start < text.len() {
+        paras.push(Para { start: start, end: text.len(), level: level })
+        flags.push((if pure { 1u8 } else { 0u8 }) | (if isolates { 2u8 } else { 0u8 }))
+    }
+}
+
+// compute_bidi_info_for_para. All offsets are offsets into the whole text.
+fn paragraph(text: [u8], para: Para, isolates: bool, orig: [u8], mut proc: Vec<u8>, mut levels: Vec<u8>) {
+    let runs: Vec<Run> = []
+    explicit(text, para, orig, mut levels, mut proc, mut runs)
+    let seqs: Vec<Seq> = []
+    sequences(para, orig, levels, runs, isolates, mut seqs)
+    let et: Vec<u64> = []
+    let bn: Vec<u64> = []
+    for q in 0..seqs.len() {
+        resolve_weak(text, seqs[q], mut proc, mut et, mut bn)
+        resolve_neutral(text, seqs[q], levels, orig, mut proc)
+    }
+    resolve_levels(para, proc, mut levels)
+    // assign_levels_to_removed_chars
+    for i in para.start..para.end {
+        if removed(orig[i]) { levels[i] = if i > para.start { levels[i - 1] } else { para.level } }
+    }
+}
+
+// Directional status stack entries: level and override (0 neutral, 1 LTR, 2 RTL, 3 isolate).
+@derive(Copy) priv struct Status { level: u8, over: u8 }
+
+// X1-X8 and level runs (BD7).
+@overflow(wrap)
+fn explicit(text: [u8], para: Para, orig: [u8], mut levels: Vec<u8>, mut proc: Vec<u8>, mut runs: Vec<Run>) {
+    let stack: Vec<Status> = []
+    stack.push(Status { level: para.level, over: 0 })
+    let overflow_isolate: u64 = 0
+    let overflow_embedding: u64 = 0
+    let valid_isolate: u64 = 0
+    let run_level: u8 = 0
+    let run_start: u64 = para.start
+    let i: u64 = para.start
+    while i < para.end {
+        let next: u64 = uni.decode(text, i).at
+        let last: Status = stack[stack.len() - 1]
+        let c: u8 = orig[i]
+        if c == RLE || c == LRE || c == RLO || c == LRO || c == RLI || c == LRI || c == FSI {
+            levels[i] = last.level
+            let is_isolate: bool = c == RLI || c == LRI || c == FSI
+            if is_isolate {
+                if last.over == 2 { proc[i] = R } else if last.over == 1 { proc[i] = L }
+            }
+            let rtl: bool = c == RLE || c == RLO || c == RLI
+            let new_level: u8 = if rtl { (last.level + 1) | 1 } else { (last.level + 2) & 0xFE }
+            if new_level <= MAX_DEPTH && overflow_isolate == 0 && overflow_embedding == 0 {
+                let over: u8 = if c == RLO { 2 } else if c == LRO { 1 } else if is_isolate { 3 } else { 0 }
+                stack.push(Status { level: new_level, over: over })
+                if is_isolate { valid_isolate = valid_isolate + 1 } else { levels[i] = new_level }
+            } else if is_isolate {
+                overflow_isolate = overflow_isolate + 1
+            } else if overflow_isolate == 0 {
+                overflow_embedding = overflow_embedding + 1
+            }
+            if !is_isolate { proc[i] = BN }
+        } else if c == PDI {
+            if overflow_isolate > 0 {
+                overflow_isolate = overflow_isolate - 1
+            } else if valid_isolate > 0 {
+                overflow_embedding = 0
+                while stack.try_pop() is .Some(st) { if st.over == 3 { break } }
+                valid_isolate = valid_isolate - 1
+            }
+            let top: Status = stack[stack.len() - 1]
+            levels[i] = top.level
+            if top.over == 2 { proc[i] = R } else if top.over == 1 { proc[i] = L }
+        } else if c == PDF {
+            if overflow_isolate > 0 {
+            } else if overflow_embedding > 0 {
+                overflow_embedding = overflow_embedding - 1
+            } else if last.over != 3 && stack.len() >= 2 {
+                let _ = stack.try_pop()
+            }
+            levels[i] = stack[stack.len() - 1].level
+            proc[i] = BN
+        } else if c != B {
+            levels[i] = last.level
+            if c != BN {
+                if last.over == 2 { proc[i] = R } else if last.over == 1 { proc[i] = L }
+            }
+        }
+        let lv: u8 = levels[i]
+        let pc: u8 = proc[i]
+        for j in i + 1..next {
+            levels[j] = lv
+            proc[j] = pc
+        }
+        if i == para.start {
+            run_level = lv
+        } else if !removed(c) && lv != run_level {
+            runs.push(Run { start: run_start, end: i, level: run_level })
+            run_level = lv
+            run_start = i
+        }
+        i = next
+    }
+    if para.end > run_start { runs.push(Run { start: run_start, end: para.end, level: run_level }) }
+}
+
+// First index in from..to (or `to`) whose class is not removed by X9.
+fn next_kept(orig: [u8], from: u64, to: u64) -> u64 {
+    let i: u64 = from
+    while i < to && removed(orig[i]) { i = i + 1 }
+    i
+}
+
+// One past the last index in from..to whose class is not removed by X9, or `from`.
+fn prev_kept(orig: [u8], from: u64, to: u64) -> u64 {
+    let i: u64 = to
+    while i > from && removed(orig[i - 1]) { i = i - 1 }
+    i
+}
+
+@inline
+fn max8(a: u8, b: u8) -> u8 { if a > b { a } else { b } }
+
+// X9-X10: isolating run sequences with their sos and eos.
+fn sequences(para: Para, orig: [u8], levels: [u8], runs: Vec<Run>, isolates: bool, mut out: Vec<Seq>) {
+    if !isolates {
+        for run in runs {
+            let a: u64 = next_kept(orig, run.start, run.end)
+            let seq_level: u8 = levels[if a < run.end { a } else { run.start }]
+            let z: u64 = prev_kept(orig, run.start, run.end)
+            let end_level: u8 = levels[if z > run.start { z - 1 } else { run.end - 1 }]
+            let one: Vec<Run> = []
+            one.push(run)
+            out.push(Seq {
+                runs: move one,
+                sos: level_class(max8(seq_level, pred_level(para, orig, levels, run.start))),
+                eos: level_class(max8(end_level, succ_level(para, orig, levels, run.end))),
+            })
+        }
+        return
+    }
+    let stack: Vec<Vec<Run>> = []
+    stack.push([])
+    let done: Vec<Vec<Run>> = []
+    for run in runs {
+        let start_class: u8 = orig[run.start]
+        let z: u64 = prev_kept(orig, run.start, run.end)
+        let end_class: u8 = if z > run.start { orig[z - 1] } else { start_class }
+        let seq: Vec<Run> = []
+        if start_class == PDI && stack.len() > 1 { seq = stack.try_pop() ?? [] }
+        seq.push(run)
+        if end_class == RLI || end_class == LRI || end_class == FSI { stack.push(move seq) }
+        else { done.push(move seq) }
+    }
+    while stack.try_pop() is .Some(seq) {
+        if seq.len() > 0 { done.push(move seq) }
+    }
+    for seq in move done {
+        let start: u64 = seq[0].start
+        let end: u64 = seq[seq.len() - 1].end
+        let seq_level: u8 = levels[start]
+        for r in seq {
+            let k: u64 = next_kept(orig, r.start, r.end)
+            if k < r.end {
+                seq_level = levels[k]
+                break
+            }
+        }
+        let end_level: u8 = levels[end - 1]
+        let ri: u64 = seq.len()
+        while ri > 0 {
+            ri = ri - 1
+            let z: u64 = prev_kept(orig, seq[ri].start, seq[ri].end)
+            if z > seq[ri].start {
+                end_level = levels[z - 1]
+                break
+            }
+        }
+        let pred: u8 = pred_level(para, orig, levels, start)
+        let z: u64 = prev_kept(orig, para.start, end)
+        let last: u8 = if z > para.start { orig[z - 1] } else { BN }
+        let succ: u8 = if last == RLI || last == LRI || last == FSI { para.level }
+            else { succ_level(para, orig, levels, end) }
+        out.push(Seq {
+            runs: move seq,
+            sos: level_class(max8(seq_level, pred)),
+            eos: level_class(max8(end_level, succ)),
+        })
+    }
+}
+
+fn pred_level(para: Para, orig: [u8], levels: [u8], at: u64) -> u8 {
+    let z: u64 = prev_kept(orig, para.start, at)
+    if z > para.start { levels[z - 1] } else { para.level }
+}
+
+fn succ_level(para: Para, orig: [u8], levels: [u8], at: u64) -> u8 {
+    let a: u64 = next_kept(orig, at, para.end)
+    if a < para.end { levels[a] } else { para.level }
+}
+
+// Class of the first character at or after `pos` (in run `ri`) that is not BN-like, or eos.
+fn next_class(q: Seq, ri: u64, pos: u64, proc: [u8]) -> u8 {
+    let s: u64 = pos
+    for k in ri..q.runs.len() {
+        if k > ri { s = q.runs[k].start }
+        for j in s..q.runs[k].end { if !removed(proc[j]) { return proc[j] } }
+    }
+    q.eos
+}
+
+// Sets the contiguous BN classes after `pos` to `to`.
+fn spread_forward(q: Seq, ri: u64, pos: u64, mut proc: Vec<u8>, to: u8) {
+    let s: u64 = pos
+    for k in ri..q.runs.len() {
+        if k > ri { s = q.runs[k].start }
+        for j in s..q.runs[k].end {
+            if proc[j] != BN { return }
+            proc[j] = to
+        }
+    }
+}
+
+// Sets the contiguous BN classes before `pos` to `to`.
+fn spread_backward(q: Seq, ri: u64, pos: u64, mut proc: Vec<u8>, to: u8) {
+    let k: u64 = ri
+    let e: u64 = pos
+    loop {
+        while e > q.runs[k].start {
+            e = e - 1
+            if proc[e] != BN { return }
+            proc[e] = to
+        }
+        if k == 0 { return }
+        k = k - 1
+        e = q.runs[k].end
+    }
+}
+
+// N0: characters after a bracket that were NSM before W1 take the bracket's class.
+fn spread_nsm(q: Seq, ri: u64, pos: u64, orig: [u8], mut proc: Vec<u8>, to: u8) {
+    let s: u64 = pos
+    for k in ri..q.runs.len() {
+        if k > ri { s = q.runs[k].start }
+        for j in s..q.runs[k].end {
+            if orig[j] == NSM || proc[j] == BN { proc[j] = to } else { return }
+        }
+    }
+}
+
+// W1-W7.
+fn resolve_weak(text: [u8], q: Seq, mut proc: Vec<u8>, mut et: Vec<u64>, mut bn: Vec<u64>) {
+    let before_w4: u8 = q.sos
+    let before_w5: u8 = q.sos
+    let before_w1: u8 = q.sos
+    let last_al: bool = false
+    et.clear()
+    bn.clear()
+    for ri in 0..q.runs.len() {
+        for i in q.runs[ri].start..q.runs[ri].end {
+            if proc[i] == BN {
+                bn.push(i)
+                continue
+            }
+            let w2: u8 = proc[i]
+            if w2 == NSM {
+                let p: u8 = before_w1
+                w2 = if p == RLI || p == LRI || p == FSI || p == PDI { ON } else { p }
+                proc[i] = w2
+            }
+            before_w1 = w2
+            let c: u8 = w2
+            if c == EN { if last_al { c = AN } } else if c == AL { c = R }
+            if w2 == L || w2 == R { last_al = false } else if w2 == AL { last_al = true }
+            let before_w456: u8 = c
+            if c == EN {
+                for j in et { proc[j] = EN }
+                et.clear()
+            } else if c == ES || c == CS {
+                if (text[i] & 0xC0) != 0x80 {
+                    let next: u64 = uni.decode(text, i).at
+                    let nc: u8 = next_class(q, ri, next, proc)
+                    if nc == EN && last_al { nc = AN }
+                    c = if before_w4 == EN && nc == EN { EN }
+                        else if before_w4 == AN && c == CS && nc == AN { AN }
+                        else { ON }
+                    if c == ON {
+                        spread_backward(q, ri, i, mut proc, ON)
+                        spread_forward(q, ri, next, mut proc, ON)
+                    }
+                } else {
+                    c = proc[i - 1]
+                }
+            } else if c == ET {
+                if before_w5 == EN { c = EN } else {
+                    for j in bn { et.push(j) }
+                    et.push(i)
+                }
+            }
+            proc[i] = c
+            bn.clear()
+            before_w5 = c
+            if c != ET {
+                for j in et { proc[j] = ON }
+                et.clear()
+            }
+            before_w4 = before_w456
+        }
+    }
+    for j in et { proc[j] = ON }
+    et.clear()
+
+    let last_l: bool = q.sos == L
+    for r in q.runs {
+        for i in r.start..r.end {
+            let c: u8 = proc[i]
+            if c == EN { if last_l { proc[i] = L } }
+            else if c == L { last_l = true }
+            else if c == R || c == AL { last_l = false }
+        }
+    }
+}
+
+@derive(Copy) priv struct Pair { start: u64, end: u64, start_run: u64, end_run: u64 }
+@derive(Copy) priv struct Open { key: u32, at: u64, run: u64 }
+
+/// The normalized opening bracket of a paired bracket (0 if `c` is none), and whether `c` opens.
+fn bracket(c: u32) -> (u32, bool) {
+    if c < 128 {
+        if c == 40 { return (40, true) }
+        if c == 41 { return (40, false) }
+        if c == 91 { return (91, true) }
+        if c == 93 { return (91, false) }
+        if c == 123 { return (123, true) }
+        if c == 125 { return (123, false) }
+        return (0, false)
+    }
+    let n: u64 = uni.data.BRACKETS.len() / 8
+    let i: u64 = uni.find32(uni.data.BRACKETS, n, c)
+    if i == n { return (0, false) }
+    let v: u32 = uni.le32(uni.data.BRACKETS, n + i)
+    (v >> 1, (v & 1) == 1)
+}
+
+// BD16. The classes passed in are the processing classes.
+fn bracket_pairs(text: [u8], q: Seq, proc: [u8], mut pairs: Vec<Pair>) {
+    let stack: Vec<Open> = []
+    for ri in 0..q.runs.len() {
+        let i: u64 = q.runs[ri].start
+        let end: u64 = q.runs[ri].end
+        while i < end {
+            let d: uni.Cp = uni.decode(text, i)
+            if proc[i] == ON {
+                let (key, opens): (u32, bool) = bracket(d.c)
+                if key != 0 {
+                    if opens {
+                        if stack.len() >= 63 { break }
+                        stack.push(Open { key: key, at: i, run: ri })
+                    } else {
+                        let k: u64 = stack.len()
+                        while k > 0 {
+                            k = k - 1
+                            if stack[k].key == key {
+                                pairs.push(Pair { start: stack[k].at, end: i, start_run: stack[k].run, end_run: ri })
+                                stack.truncate(k)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            i = d.at
+        }
+    }
+    pairs.sort_by { a, b => a.start.cmp(b.start) }
+}
+
+// N0-N2.
+fn resolve_neutral(text: [u8], q: Seq, levels: [u8], orig: [u8], mut proc: Vec<u8>) {
+    let e: u8 = level_class(levels[q.runs[0].start])
+    let not_e: u8 = if e == L { R } else { L }
+    let pairs: Vec<Pair> = []
+    bracket_pairs(text, q, proc, mut pairs)
+    for p in pairs {
+        let after_start: u64 = uni.decode(text, p.start).at
+        let to: u8 = pair_class(q, p, after_start, proc, e, not_e)
+        if to == 255 { continue }
+        let after_end: u64 = uni.decode(text, p.end).at
+        for j in p.start..after_start { proc[j] = to }
+        for j in p.end..after_end { proc[j] = to }
+        spread_backward(q, p.start_run, p.start, mut proc, to)
+        spread_nsm(q, p.start_run, after_start, orig, mut proc, to)
+        spread_nsm(q, p.end_run, after_end, orig, mut proc, to)
+    }
+
+    // N1 and N2. An open NI run is `ni_run`/`ni_at` up to the current position.
+    let prev: u8 = q.sos
+    let open: bool = false
+    let ni_run: u64 = 0
+    let ni_at: u64 = 0
+    for ri in 0..q.runs.len() {
+        for i in q.runs[ri].start..q.runs[ri].end {
+            let c: u8 = proc[i]
+            if is_ni(c) || c == BN {
+                if !open {
+                    open = true
+                    ni_run = ri
+                    ni_at = i
+                }
+            } else {
+                if open {
+                    fill(q, ni_run, ni_at, ri, i, mut proc, neutral_class(prev, c, e))
+                    open = false
+                }
+                prev = c
+            }
+        }
+    }
+    if open {
+        let last: u64 = q.runs.len() - 1
+        fill(q, ni_run, ni_at, last, q.runs[last].end, mut proc, neutral_class(prev, q.eos, e))
+    }
+}
+
+fn neutral_class(prev: u8, next: u8, e: u8) -> u8 {
+    if prev == L && next == L { return L }
+    if (prev == R || prev == AN || prev == EN) && (next == R || next == AN || next == EN) { return R }
+    e
+}
+
+// Sets every class from (run r0, i0) up to but excluding (run r1, i1).
+fn fill(q: Seq, r0: u64, i0: u64, r1: u64, i1: u64, mut proc: Vec<u8>, to: u8) {
+    for k in r0..=r1 {
+        let s: u64 = if k == r0 { i0 } else { q.runs[k].start }
+        let z: u64 = if k == r1 { i1 } else { q.runs[k].end }
+        for j in s..z { proc[j] = to }
+    }
+}
+
+// The class N0 assigns to a bracket pair, or 255 for none.
+fn pair_class(q: Seq, p: Pair, from: u64, proc: [u8], e: u8, not_e: u8) -> u8 {
+    let found_not_e: bool = false
+    let s: u64 = from
+    for k in p.start_run..=p.end_run {
+        if k > p.start_run { s = q.runs[k].start }
+        let z: u64 = if k == p.end_run { p.end } else { q.runs[k].end }
+        for j in s..z {
+            let c: u8 = proc[j]
+            if c == e { return e }
+            if c == not_e { found_not_e = true }
+            else if c == EN || c == AN {
+                if e == L { found_not_e = true } else { return e }
+            }
+        }
+    }
+    if !found_not_e { return 255 }
+    let k: u64 = p.start_run
+    let i: u64 = p.start
+    loop {
+        while i > q.runs[k].start {
+            i = i - 1
+            let c: u8 = proc[i]
+            if c == L || c == R { return c }
+            if c == EN || c == AN { return R }
+        }
+        if k == 0 { break }
+        k = k - 1
+        i = q.runs[k].end
+    }
+    q.sos
+}
+
+// I1 and I2.
+fn resolve_levels(para: Para, proc: [u8], mut levels: Vec<u8>) {
+    for i in para.start..para.end {
+        let c: u8 = proc[i]
+        let lv: u8 = levels[i]
+        if (lv & 1) == 0 {
+            if c == AN || c == EN { levels[i] = lv + 2 } else if c == R { levels[i] = lv + 1 }
+        } else if c == L || c == EN || c == AN {
+            levels[i] = lv + 1
+        }
+    }
+}
+
+/// Whether any level's direction differs from that of `base` (0 LTR, 1 RTL); typst's `is_bidi`.
+pub fn Info.differs_from(info: Info, base: u8) -> bool {
+    if info.pure_ltr { return (base & 1) == 1 && info.levels.len() > 0 }
+    let v: [u8] = info.levels
+    for x in v { if (x & 1) != (base & 1) { return true } }
+    false
+}
+
+/// Index of the paragraph that contains byte `at`.
+pub fn Info.para_at(info: Info, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = info.paras.len()
+    while lo + 1 < hi {
+        let mid: u64 = (lo + hi) / 2
+        if info.paras[mid].start <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// `BidiInfo::visual_runs` for the non-empty line `start..end` of the paragraph that contains
+/// `start`: writes the level runs in visual order. `levels` is scratch space.
+pub fn Info.visual_runs(info: Info, text: [u8], start: u64, end: u64, mut levels: Vec<u8>, mut runs: Vec<Run>) {
+    runs.clear()
+    if info.pure_ltr {
+        runs.push(Run { start: start, end: end, level: 0 })
+        return
+    }
+    let para_level: u8 = info.paras[info.para_at(start)].level
+    info.line_levels(text, start, end, para_level, mut levels)
+    let s: u64 = 0
+    let lv: u8 = levels[0]
+    let lo: u8 = lv
+    let hi: u8 = lv
+    for i in 1..levels.len() {
+        let x: u8 = levels[i]
+        if x != lv {
+            runs.push(Run { start: start + s, end: start + i, level: lv })
+            s = i
+            lv = x
+            if x < lo { lo = x }
+            if x > hi { hi = x }
+        }
+    }
+    runs.push(Run { start: start + s, end: end, level: lv })
+    // L2, down to the lowest odd level.
+    let min: u8 = lo | 1
+    while hi >= min {
+        let a: u64 = 0
+        while a < runs.len() {
+            if runs[a].level < hi {
+                a = a + 1
+                continue
+            }
+            let z: u64 = a + 1
+            while z < runs.len() && runs[z].level >= hi { z = z + 1 }
+            let x: u64 = a
+            let y: u64 = z - 1
+            while x < y {
+                runs.swap(x, y)
+                x = x + 1
+                y = y - 1
+            }
+            a = z
+        }
+        hi = hi - 1
+    }
+}
+
+// reorder_levels (L1) for the line start..end; `out[i]` is the level of byte `start + i`.
+fn Info.line_levels(info: Info, text: [u8], start: u64, end: u64, para_level: u8, mut out: Vec<u8>) {
+    out.clear()
+    out.push_bytes(info.levels.view_of()[start..end])
+    let has_from: bool = true
+    let from: u64 = 0
+    let prev: u8 = para_level
+    let i: u64 = start
+    while i < end {
+        let next: u64 = uni.decode(text, i).at
+        let k: u64 = i - start
+        let c: u8 = info.classes[i]
+        if c == B || c == S {
+            if !has_from { from = k }
+            for j in from..next - start { out[j] = para_level }
+            has_from = false
+        } else if c == WS || c == FSI || c == LRI || c == RLI || c == PDI {
+            if !has_from {
+                has_from = true
+                from = k
+            }
+        } else if removed(c) {
+            if !has_from {
+                has_from = true
+                from = k
+            }
+            for j in k..next - start { out[j] = prev }
+        } else {
+            has_from = false
+        }
+        prev = out[k]
+        i = next
+    }
+    if has_from { for j in from..out.len() { out[j] = para_level } }
+}

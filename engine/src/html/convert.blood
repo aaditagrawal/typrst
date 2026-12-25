@@ -1,0 +1,390 @@
+namespace ty
+
+// Ports convert.rs and fragment.rs of typst-html: realized content to DOM nodes.
+
+// `trail`: where the current run of trailing whitespace starts, -1 = none.
+struct HConv { pre: bool, out: Vec<HNode>, trail: i64 = -1, single: bool = false }
+
+// convert_to_nodes. `block`: the nodes are the whole contents of a block-level element.
+fn World.html_nodes(mut w: World, pairs: [Pair], mut loc: SplitLocator, mut q: SmartQuoter, pre: bool, block: bool) -> Vec<HNode> needs { Io } fails { Err } {
+    let v = HConv { pre, out: [] }
+    for p in pairs { w.html_handle(mut v, mut loc, mut q, p.c, p.st)? }
+    w.html_flush(mut v)
+    let out = std.mem.take(mut v.out)
+    if block && !pre { w.html_protect(mut out) }
+    out
+}
+
+fn World.html_handle(mut w: World, mut v: HConv, mut loc: SplitLocator, mut q: SmartQuoter, c: Content, st: Chain) needs { Io } fails { Err } {
+    let n = w.node(c)
+    match n.elem {
+        E_TAG => v.out.push(.Tag(w.tag_of(c))),
+        E_HTML => w.html_handle_elem(mut v, mut loc, mut q, c, st)?,
+        E_SPACE => w.html_push(mut v, .Text(w.x.html.space, n.span)),
+        E_TEXT => {
+            let .Str(text) = w.get(c, TEXT_TEXT) else { return }
+            let case = w.prop(st, TEXT_CASE)
+            if !(case is .None) {
+                let t = w.owned(text)
+                let k = w.kw(case)
+                text = w.str(if k == K_UPPER { uni.case.to_upper(t) } else { uni.case.to_lower(t) })
+            }
+            w.html_text(mut v, text, n.span)
+        },
+        E_H if w.html_zero_h(c) => (),
+        E_LINEBREAK => {
+            if v.pre { w.html_push(mut v, .Text(w.x.html.newline, n.span)) } else {
+                let br = w.html_new("br", n.span)
+                w.html_push(mut v, w.html_add(move br))
+            }
+        },
+        E_SMART_QUOTE => {
+            let double = w.bool_field(c, SMART_QUOTE_DOUBLE, st)
+            let quote = if double { "\"" } else { "'" }
+            if w.bool_field(c, SMART_QUOTE_ENABLED, st) {
+                let alternative = w.bool_field(c, SMART_QUOTE_ALTERNATIVE, st)
+                let custom = w.field(c, SMART_QUOTE_QUOTES, st)
+                let country = if w.prop(st, TEXT_REGION) is .Str(s) { w.sym_of(s) } else { NO_SYM }
+                let lang = if w.prop(st, TEXT_LANG) is .Str(s) { w.sym_of(s) } else { NO_SYM }
+                let quotes = w.smart_quotes(custom, lang, country, alternative)
+                quote = q.quote(w.html_last_char(v.out) ?? 32, quotes, double)
+            }
+            let s = w.str(quote)
+            w.html_text(mut v, s, n.span)
+        },
+        E_BOX => w.html_handle_box(mut v, mut loc, mut q, c, st)?,
+        E_BLOCK => w.html_handle_block(mut v, mut loc, c, st)?,
+        E_FRAME => {
+            let at = loc.next(n.span.v)
+            let paged = w.sv("paged")
+            let inner = w.chain1(st, TARGET_TARGET, paged)
+            let frame = layout_frame(mut w, w.body(c, FRAME_BODY), at, inner, Region { size: Point { x: INF, y: INF }, expand: Expand { x: false, y: false } })?
+            let text_size = w.font_size(st)
+            // A frame is block-level by default like an image. It can be wrapped in a box to omit the display annotation.
+            let css: Vec<HAttr> = []
+            let name = w.sym("display")
+            let val = w.str("block")
+            css.push(HAttr { name, val })
+            w.x.html.frames.push(HFrame { inner: frame, text_size, css: move css, anchors: [], span: n.span })
+            w.html_push(mut v, .Frame((w.x.html.frames.len() - 1).to_u32()))
+        },
+        _ => w.warn(n.span, "${elem_name(n.elem)} was ignored during HTML export"),
+    }
+}
+// Zero-sized spacing is sometimes used to destruct spaces, e.g. in footnotes.
+priv fn World.html_zero_h(w: World, c: Content) -> bool {
+    match w.get(c, H_AMOUNT) { .Fraction(f) => f == 0.0, v => to_rel(v).is_zero() }
+}
+
+fn World.html_handle_elem(mut w: World, mut v: HConv, mut loc: SplitLocator, mut q: SmartQuoter, c: Content, st: Chain) needs { Io } fails { Err } {
+    let span = w.span_of(c)
+    let .Str(name) = w.get(c, HTML_TAG) else { return }
+    let tag = w.sym_of(name)
+    let info = w.html_tag(tag)
+    // `<p>` elements do not take the role, see the docs of HtmlElem::role.
+    let role: Value = if info.has(HT_P) { .None } else { w.prop(st, HTML_ROLE) }
+    let children: Vec<HNode> = []
+    if w.field(c, HTML_BODY, st) is .Content(body) {
+        let pre = v.pre || info.has(HT_PRE | HT_RAW | HT_ESCAPABLE)
+        // The role only applies to the first element in the hierarchy.
+        let inner = if role is .None { st } else { w.chain1(st, HTML_ROLE, .None) }
+        if info.display == .Block {
+            children = w.html_block_fragment(body, loc.next(span.v), inner, pre)?
+            q = SmartQuoter { }
+        } else { children = w.html_inline(body, mut loc, mut q, inner, pre, info.has(HT_MATHML))? }
+    }
+    let e = HElem { tag, attrs: [], css: [], children: move children, span }
+    if w.field(c, HTML_ATTRS, st) is .Dict(d) {
+        for i in 0..w.dlen(d) { let x = w.dent(d, i); if x.val is .Str(s) { e.attrs.push(HAttr { name: x.key, val: s }) } }
+    }
+    if role is .Str(r) { let k = w.sym("role"); e.attrs.push(HAttr { name: k, val: r }) }
+    if w.field(c, HTML_CSS, st) is .Dict(d) {
+        for i in 0..w.dlen(d) { let x = w.dent(d, i); if x.val is .Str(s) { w.html_css_put(mut e.css, x.key, s) } }
+    }
+    if w.own(c, HTML_PARENT) is .Some(.Location(l)) { e.parent = l }
+    w.html_push(mut v, w.html_add(move e))
+}
+
+// ------------------------------------------------------------ text
+
+// 0 = a normal character, 1 = space, 2 = tab, 3 = newline, 4 = default ignorable
+priv fn html_kind(c: u32) -> u8 {
+    if c == 32 { 1 } else if c == 9 { 2 } else if c == 10 || c == 13 { 3 } else if c >= 0xad && uni.is_default_ignorable(c) { 4 } else { 0 }
+}
+// Whether the text needs no treatment at all: only single spaces between other characters. May say no wrongly.
+fn html_plain(b: [u8]) -> bool {
+    let after_space = true
+    for x in b {
+        if x == 32 {
+            if after_space { return false }
+            after_space = true
+            continue
+        }
+        if x < 32 { if x == 9 || x == 10 || x == 13 { return false } }
+        // The first bytes of all default ignorable characters.
+        else if x >= 0xc2 && (x == 0xc2 || x == 0xcd || x == 0xd8 || (x >= 0xe1 && x <= 0xe3) || x == 0xef || x == 0xf0 || x == 0xf3) { return false }
+        after_space = false
+    }
+    !after_space
+}
+fn World.html_text(mut w: World, mut v: HConv, text: Str, span: Span) {
+    if v.pre { w.html_push(mut v, .Text(text, span)); return }
+    if text.len == 0 { return }
+    if html_plain(w.s(text)) { w.html_push(mut v, .Text(text, span)); return }
+    let s = w.owned(text)
+    let b: [u8] = s
+    let emitted: u64 = 0
+    let i: u64 = 0
+    let prev: u8 = 255   // 255: no previous character
+    while i < b.len() {
+        let ch = uni.decode(b, i)
+        let next = ch.at
+        let kind = html_kind(ch.c)
+        let before = prev
+        prev = kind
+        let at = i
+        i = next
+        if kind == 0 { continue }
+        // A space surrounded by normal characters is already protected.
+        if kind == 1 && before == 0 && next < b.len() && html_kind(uni.decode(b, next).c) == 0 { continue }
+        if emitted < at {
+            w.html_push(mut v, .Text(html_sub(text, emitted, at), span))
+            emitted = at
+        }
+        if kind == 3 {
+            // Skip the CR because the LF will already turn into a line break.
+            if ch.c == 13 && next < b.len() && b[next] == 10 { emitted += 1; continue }
+            let br = w.html_new("br", span)
+            w.html_push(mut v, w.html_add(move br))
+        } else { w.html_push(mut v, .Text(html_sub(text, at, next), span)) }
+        emitted = next
+    }
+    if emitted < b.len() { w.html_push(mut v, .Text(html_sub(text, emitted, b.len()), span)) }
+}
+fn html_sub(s: Str, from: u64, to: u64) -> Str { Str { off: s.off + from.to_u32(), len: (to - from).to_u32() } }
+
+// ------------------------------------------------------------ boxes and blocks
+
+fn World.html_handle_box(mut w: World, mut v: HConv, mut loc: SplitLocator, mut q: SmartQuoter, c: Content, st: Chain) needs { Io } fails { Err } {
+    let children: Vec<HNode> = []
+    if w.field(c, BOX_BODY, st) is .Content(body) {
+        children = w.html_inline(body, mut loc, mut q, st, v.pre, false)?
+        if html_lone(children) is .Some(i) {
+            // make_inline_level: only block-level equations need a display property.
+            w.html_display(children[i], if w.html_block_math(children[i]) { "inline math" } else { "" })
+            for n in children { w.html_push(mut v, n) }
+            return
+        }
+    }
+    let e = w.html_new("span", w.span_of(c))
+    let name = w.sym("display")
+    let val = w.str("inline-block")
+    e.css.push(HAttr { name, val })
+    e.children = move children
+    w.html_push(mut v, w.html_add(move e))
+}
+fn World.html_handle_block(mut w: World, mut v: HConv, mut loc: SplitLocator, c: Content, st: Chain) needs { Io } fails { Err } {
+    let span = w.span_of(c)
+    let children: Vec<HNode> = []
+    match w.field(c, BLOCK_BODY, st) {
+        .None => (),
+        .Content(body) => {
+            children = w.html_block_fragment(body, loc.next(span.v), st, v.pre)?
+            if html_lone(children) is .Some(i) && w.html_make_block(children[i]) {
+                for n in children { w.html_push(mut v, n) }
+                return
+            }
+        },
+        _ => return w.bail(span, "blocks with layout routines should not occur in HTML export \u{2013} this is a bug")?,
+    }
+    let e = w.html_new("div", span)
+    e.children = move children
+    w.html_push(mut v, w.html_add(move e))
+}
+priv fn World.html_block_math(mut w: World, n: HNode) -> bool {
+    let .Elem(i) = n else { return false }
+    let k = i.to_u64()
+    let tag = w.x.html.elems[k].tag
+    if !w.html_tag(tag).has(HT_MATH) { return false }
+    let name = w.sym("display")
+    let found = html_find(w.x.html.elems[k].attrs, name)
+    if found is .Some(s) { w.s(s) == "block" } else { false }
+}
+// make_block_level. False: the node cannot be promoted and has to be wrapped.
+priv fn World.html_make_block(mut w: World, n: HNode) -> bool {
+    let default: HDisplay = match n {
+        .Elem(i) => if w.html_block_math(n) { .BlockMath } else { w.html_tag(w.x.html.elems[i.to_u64()].tag).display },
+        .Frame(_) => .Inline,
+        _ => return false,
+    }
+    let mode = match default {
+        .None | .Block | .Table | .ListItem | .Contents | .BlockMath => "",
+        .Unknown | .Inline | .InlineBlock => "block",
+        .InlineMath => "block math",
+        _ => return false,
+    }
+    w.html_display(n, mode)
+    true
+}
+// set_display; "" removes the property.
+priv fn World.html_display(mut w: World, n: HNode, mode: str) {
+    let name = w.sym("display")
+    let val = if mode.is_empty() { Str { } } else { w.str(mode) }
+    match n {
+        .Elem(i) => {
+            let css = std.mem.take(mut w.x.html.elems[i.to_u64()].css)
+            if mode.is_empty() { html_css_remove(mut css, name) } else { w.html_css_put(mut css, name, val) }
+            w.x.html.elems[i.to_u64()].css = move css
+        },
+        .Frame(i) => {
+            let css = std.mem.take(mut w.x.html.frames[i.to_u64()].css)
+            if mode.is_empty() { html_css_remove(mut css, name) } else { w.html_css_put(mut css, name, val) }
+            w.x.html.frames[i.to_u64()].css = move css
+        },
+        _ => (),
+    }
+}
+// to_lone_element: the index of the only node that is not a tag, if it is an element or a frame.
+priv fn html_lone(nodes: [HNode]) -> Option<u64> {
+    let found: Option<u64> = Option.None
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            .Tag(_) => (),
+            .Text(_, _) => return .None,
+            _ => { if found is .Some(_) { return .None }; found = .Some(i) },
+        }
+    }
+    found
+}
+
+// ------------------------------------------------------------ whitespace
+
+fn World.html_push(mut w: World, mut v: HConv, n: HNode) {
+    match n {
+        .Tag(_) => (),
+        .Text(t, _) if t.len == 1 && (w.s(t) == " " || w.s(t) == "\t") => {
+            if v.trail >= 0 { v.single = false } else { v.trail = v.out.len().to_i64(); v.single = w.s(t) == " " }
+        },
+        _ => w.html_flush(mut v),
+    }
+    v.out.push(n)
+}
+// Wrap a run of several whitespace nodes so that it is not collapsed.
+fn World.html_flush(mut w: World, mut v: HConv) {
+    if v.pre || v.trail < 0 { return }
+    let from = v.trail.to_u64()
+    v.trail = -1
+    if v.single { return }
+    let nodes: Vec<HNode> = []
+    for i in from..v.out.len() { nodes.push(v.out[i]) }
+    v.out.truncate(from)
+    v.out.push(w.html_pre_wrap(move nodes))
+}
+fn World.html_pre_wrap(mut w: World, move nodes: Vec<HNode>) -> HNode {
+    let span = NO_SPAN
+    for n in nodes { let s = w.html_node_span(n); if s.v != 0 { span = s; break } }
+    let e = w.html_new("span", span)
+    let name = w.sym("white-space")
+    let val = w.str("pre-wrap")
+    e.css.push(HAttr { name, val })
+    e.children = move nodes
+    e.pre_span = true
+    w.html_add(move e)
+}
+
+// Protector: the spaces at the start and end of a block and next to line breaks would vanish.
+@derive(Copy) struct HSpot { owner: i64, at: u64 }   // owner -1: the top-level list
+// state: 0 = collapsing, 1 = supportive, 2 = after the space `held`.
+struct HProtect { state: u8 = 0, held: HSpot = HSpot { owner: -1, at: 0 }, out: Vec<HSpot> }
+fn World.html_protect(mut w: World, mut nodes: Vec<HNode>) {
+    let p = HProtect { out: [] }
+    html_protect_in(w, mut p, nodes, -1)
+    if p.state == 2 { p.out.push(p.held) }
+    for spot in p.out {
+        if spot.owner < 0 { nodes[spot.at] = w.html_pre_wrap([nodes[spot.at]]) } else {
+            let k = spot.owner.to_u64()
+            let wrapped = w.html_pre_wrap([w.x.html.elems[k].children[spot.at]])
+            w.x.html.elems[k].children[spot.at] = wrapped
+        }
+    }
+}
+priv fn html_protect_in(w: World, mut p: HProtect, nodes: [HNode], owner: i64) {
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            .Tag(_) => (),
+            .Text(t, _) => {
+                let s = w.s(t)
+                if s == " " {
+                    let here = HSpot { owner, at: i }
+                    if p.state == 0 { p.out.push(here); p.state = 1; continue }
+                    if p.state == 2 { p.out.push(p.held) }
+                    p.held = here
+                    p.state = 2
+                } else if html_visible(s) { p.state = 1 }
+            },
+            .Elem(k) => {
+                let info = w.x.html.info[w.x.html.elems[k.to_u64()].tag.i.to_u64()]
+                if info.display == .Block || info.has(HT_BR) {
+                    if p.state == 2 { p.out.push(p.held) }
+                    p.state = 0
+                } else if info.has(HT_REPLACED) { p.state = 1 }
+                // Do not visit the spans that were generated above.
+                else if !w.x.html.elems[k.to_u64()].pre_span { html_protect_in(w, mut p, w.x.html.elems[k.to_u64()].children, k.to_i64()) }
+            },
+            .Frame(_) => { p.state = 1 },
+        }
+    }
+}
+priv fn html_visible(s: str) -> bool { for c: u32 in s.chars() { if !uni.is_default_ignorable(c) { return true } }; false }
+priv fn World.html_last_char(w: World, nodes: [HNode]) -> Option<u32> {
+    let i = nodes.len()
+    while i > 0 {
+        i -= 1
+        match nodes[i] {
+            .Text(t, _) => {
+                let b: [u8] = w.s(t)
+                let k = b.len()
+                while k > 0 {
+                    k = uni.prev_start(b, k)
+                    let c = uni.decode(b, k).c
+                    if !uni.is_default_ignorable(c) { return .Some(c) }
+                }
+            },
+            .Elem(e) => if w.html_last_char(w.x.html.elems[e.to_u64()].children) is .Some(c) { return .Some(c) },
+            _ => (),
+        }
+    }
+    .None
+}
+
+// ------------------------------------------------------------ fragments
+
+fn World.html_check_depth(mut w: World, span: Span) fails { Err } {
+    let mark = w.errs.len()
+    try { w.check_html_depth()? } catch { Err { .. } => w.at<()>(mark, span)? }
+}
+fn World.html_block_fragment(mut w: World, c: Content, loc: Locator, st: Chain, pre: bool) -> Vec<HNode> needs { Io } fails { Err } {
+    w.route.html += 1
+    let r = try w.html_block_inner(c, loc, st, pre)
+    w.route.html -= 1
+    r?
+}
+priv fn World.html_block_inner(mut w: World, c: Content, loc: Locator, st: Chain, pre: bool) -> Vec<HNode> needs { Io } fails { Err } {
+    w.html_check_depth(w.span_of(c))?
+    let l = loc.split()
+    let pairs = w.realize(.HtmlFragment, mut l, c, st)?.pairs
+    let q = SmartQuoter { }
+    w.html_nodes(pairs, mut l, mut q, pre, true)?
+}
+// html_inline_fragment and html_math_fragment.
+fn World.html_inline(mut w: World, c: Content, mut loc: SplitLocator, mut q: SmartQuoter, st: Chain, pre: bool, math: bool) -> Vec<HNode> needs { Io } fails { Err } {
+    w.route.html += 1
+    let r = try w.html_inline_inner(c, mut loc, mut q, st, pre, math)
+    w.route.html -= 1
+    r?
+}
+priv fn World.html_inline_inner(mut w: World, c: Content, mut loc: SplitLocator, mut q: SmartQuoter, st: Chain, pre: bool, math: bool) -> Vec<HNode> needs { Io } fails { Err } {
+    w.html_check_depth(w.span_of(c))?
+    let pairs = w.realize(if math { .Math } else { .HtmlFragment }, mut loc, c, st)?.pairs
+    w.html_nodes(pairs, mut loc, mut q, pre, false)?
+}

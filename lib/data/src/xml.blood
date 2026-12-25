@@ -1,0 +1,862 @@
+/// XML as roxmltree 0.21 parses it (`tokenizer.rs`, `parse.rs`: entities, namespaces, limits, error
+/// texts), shaped like typst's `loading/xml.rs`: the root is an array of children, an element a
+/// dictionary of namespace, tag, attrs and children, text a string. Comments and processing
+/// instructions become elements with an empty tag.
+namespace data.xml
+
+@derive(Copy)
+struct Slice { at: u64, end: u64 }
+const EMPTY: Slice = Slice { at: 0, end: 0 }
+
+@derive(Copy)
+struct Entity { name: Slice, value: Slice }
+
+/// A namespace declaration in scope order; `prefix` is empty for the default one.
+@derive(Copy)
+struct Space { prefix: Slice, uri: u32 }
+
+struct Attr { prefix: Slice, local: Slice, value: u32, at: u64 }
+
+/// An open element. Its children wait on `kids` from `base`; `ns..ns_end` are its namespaces.
+@derive(Copy)
+struct Frame { prefix: Slice, local: Slice, uri: u32, attrs: u32, base: u64, ns: u64, ns_end: u64 }
+
+@derive(Copy)
+struct Tag { prefix: Slice, local: Slice }
+
+enum Ref { Bad, Char(u32), Entity(Slice) }
+
+const NO_URI: u32 = 0xffff_ffff
+
+struct Xml {
+    b: Vec<u8>, pos: u64, end: u64,
+    tree: data.Tree, kids: Vec<u32>, frames: Vec<Frame>, spaces: Vec<Space>, unique: Map<str, bool>,
+    entities: Vec<Entity>, attrs: Vec<Attr>, space_start: u64, tag: Tag,
+    text: std.bytes.Bytes, texts: u64, first_text: u64,
+    depth: u32, references: u32, has_root: bool, empty_map: u32, empty_array: u32,
+    key_ns: u32, key_tag: u32, key_attrs: u32, key_children: u32, none: u32, xml_uri: u32,
+}
+
+const XML_URI: str = "http://www.w3.org/XML/1998/namespace"
+const XMLNS_URI: str = "http://www.w3.org/2000/xmlns/"
+
+/// `bytes` must be valid UTF-8 (typst checks that before).
+pub fn decode(bytes: [u8]) -> data.Tree fails { data.DataError } {
+    if !std.bytes.is_valid_utf8(bytes) { fail data.DataError { msg: "file is not valid UTF-8" } }
+    let t: data.Tree = data.Tree.new()
+    let empty: Vec<u32> = []
+    let empty_map: u32 = t.add_map(empty)
+    let empty_array: u32 = t.add_array(empty)
+    let key_ns: u32 = t.add_str("namespace")
+    let key_tag: u32 = t.add_str("tag")
+    let key_attrs: u32 = t.add_str("attrs")
+    let key_children: u32 = t.add_str("children")
+    let none: u32 = t.add(.None)
+    let xml_uri: u32 = t.add_str(XML_URI)
+    let x: Xml = Xml {
+        b: bytes.to_vec(), pos: 0, end: bytes.len(), tree: move t, kids: [], frames: [], spaces: [], unique: Map.new(),
+        entities: [], attrs: [], space_start: 0, tag: Tag { prefix: EMPTY, local: EMPTY },
+        text: std.bytes.Bytes.new(), texts: 0, first_text: 0, depth: 0, references: 0, has_root: false,
+        empty_map, empty_array, key_ns, key_tag, key_attrs, key_children, none, xml_uri,
+    }
+    x.document()?
+    // A text never followed by another token keeps its first piece only.
+    if x.texts > 0 {
+        x.text.truncate(x.first_text)
+        x.texts = 1
+        x.flush_text()
+    }
+    if !x.has_root { fail x.plain("missing root node") }
+    if x.frames.len() > 0 { fail x.plain("the root node was opened but never closed") }
+    x.tree.root = x.tree.add_array(x.kids)
+    move x.tree
+}
+
+// Errors.
+
+fn Xml.locate(x: Xml, at: u64) -> data.DataError {
+    let row: u64 = 1
+    let col: u64 = 1
+    let stop: u64 = if at < x.b.len() { at } else { x.b.len() }
+    for i in 0..stop {
+        if x.b[i] == '\n' {
+            row += 1
+            col = 1
+        } else if x.b[i] & 0xc0 != 0x80 { col += 1 }
+    }
+    data.DataError { msg: "", line: row, column: col }
+}
+
+fn Xml.plain(x: Xml, msg: str) -> data.DataError { data.DataError { msg: msg.clone(), line: 1, column: 1 } }
+
+/// `before at ROW:COL after`.
+fn Xml.err(x: Xml, before: str, at: u64, after: str) -> data.DataError {
+    let e: data.DataError = x.locate(at)
+    e.msg = "${before} at ${e.line}:${e.column}${after}"
+    move e
+}
+
+/// The error's text names no position.
+fn Xml.bare(x: Xml, msg: str, at: u64) -> data.DataError {
+    let e: data.DataError = x.locate(at)
+    e.msg = msg.clone()
+    move e
+}
+
+fn Xml.eos(x: Xml) -> data.DataError { x.plain("unexpected end of stream") }
+
+fn latin(c: u8) -> str {
+    let o: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = o.push_scalar(c.to_u32())
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+fn hex(c: u32) -> str {
+    let o: std.bytes.Bytes = std.bytes.Bytes.new()
+    let shift: u32 = 28
+    loop {
+        let d: u8 = ((c >> shift) & 15).to_u8()
+        if d != 0 || o.len() > 0 || shift == 0 { o.push_byte(if d < 10 { '0' + d } else { 'a' + (d - 10) }) }
+        if shift == 0 { break }
+        shift -= 4
+    }
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+fn Xml.not_xml_char(x: Xml, c: u32, at: u64) -> data.DataError {
+    let shown: str = if c == 0 { "\\0" } else { "\\u{${hex(c)}}" }
+    x.err("a non-XML character '${shown}' found", at, "")
+}
+
+// Stream.
+
+fn Xml.slice(x: Xml, s: Slice) -> [u8] from { x } { x.b[s.at..s.end] }
+fn Xml.str_of(x: Xml, s: Slice) -> str { std.text.from_utf8_lossy(x.b[s.at..s.end]) }
+
+fn Xml.same(x: Xml, a: Slice, b: Slice) -> bool {
+    if a.end - a.at != b.end - b.at { return false }
+    for i in 0..a.end - a.at { if x.b[a.at + i] != x.b[b.at + i] { return false } }
+    true
+}
+
+fn Xml.is(x: Xml, s: Slice, lit: str) -> bool {
+    if s.end - s.at != lit.len() { return false }
+    for i in 0..lit.len() { if x.b[s.at + i] != std.text.byte(lit, i) { return false } }
+    true
+}
+
+fn Xml.at_end(x: Xml) -> bool { x.pos >= x.end }
+
+/// The byte here, 0 at the end (a NUL is refused wherever that could matter).
+fn Xml.peek(x: Xml) -> u8 { if x.pos < x.end { x.b[x.pos] } else { 0 } }
+
+fn Xml.curr(x: Xml) -> u8 fails { data.DataError } {
+    if x.pos >= x.end { fail x.eos() }
+    x.b[x.pos]
+}
+
+fn Xml.starts(x: Xml, lit: str) -> bool {
+    if x.pos + lit.len() > x.end { return false }
+    for i in 0..lit.len() { if x.b[x.pos + i] != std.text.byte(lit, i) { return false } }
+    true
+}
+
+fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+fn Xml.starts_with_space(x: Xml) -> bool { x.pos < x.end && is_space(x.b[x.pos]) }
+fn Xml.skip_spaces(mut x: Xml) { while x.starts_with_space() { x.pos += 1 } }
+
+fn Xml.expected(x: Xml, what: str, c: u8) -> data.DataError { x.err("expected ${what} not '${latin(c)}'", x.pos, "") }
+
+fn Xml.consume_spaces(mut x: Xml) -> () fails { data.DataError } {
+    if x.at_end() { fail x.eos() }
+    if !x.starts_with_space() { fail x.expected("a whitespace", x.b[x.pos]) }
+    x.skip_spaces()
+}
+
+fn Xml.consume_byte(mut x: Xml, c: u8) -> () fails { data.DataError } {
+    let now: u8 = x.curr()?
+    if now != c { fail x.expected("'${latin(c)}'", now) }
+    x.pos += 1
+}
+
+fn Xml.skip_string(mut x: Xml, lit: str) -> () fails { data.DataError } {
+    if !x.starts(lit) { fail x.err("expected '${lit}'", x.pos, "") }
+    x.pos += lit.len()
+}
+
+fn is_xml_char(c: u32) -> bool {
+    if c < 0x20 { return c == 9 || c == 10 || c == 13 }
+    c != 0xffff && c != 0xfffe
+}
+
+/// Skips to `until` (or the end), refusing characters XML does not have.
+fn Xml.skip_to(mut x: Xml, until: str) -> Slice fails { data.DataError } {
+    let at: u64 = x.pos
+    let first: u8 = std.text.byte(until, 0)
+    while x.pos < x.end {
+        let c: u8 = x.b[x.pos]
+        if c < 0x80 {
+            if c < 0x20 && !is_space(c) { fail x.not_xml_char(c.to_u32(), x.pos) }
+            if c == first && x.starts(until) { break }
+            x.pos += 1
+        } else {
+            let s: data.Scalar = data.scalar_at(x.b, x.pos)
+            if !is_xml_char(s.c) { fail x.not_xml_char(s.c, x.pos) }
+            x.pos += s.n
+        }
+    }
+    Slice { at, end: x.pos }
+}
+
+fn is_name_start(c: u32) -> bool {
+    if c <= 128 { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == ':' || c == '_' }
+    (c >= 0xc0 && c <= 0x2ff && c != 0xd7 && c != 0xf7) || (c >= 0x370 && c <= 0x1fff && c != 0x37e) ||
+        c == 0x200c || c == 0x200d || (c >= 0x2070 && c <= 0x218f) || (c >= 0x2c00 && c <= 0x2fef) ||
+        (c >= 0x3001 && c <= 0xd7ff) || (c >= 0xf900 && c <= 0xfdcf) || (c >= 0xfdf0 && c <= 0xfffd) ||
+        (c >= 0x10000 && c <= 0xeffff)
+}
+
+fn is_name(c: u32) -> bool {
+    if c <= 128 { return is_name_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '.' }
+    c == 0xb7 || (c >= 0x300 && c <= 0x36f) || c == 0x203f || c == 0x2040 || is_name_start(c)
+}
+
+fn Xml.skip_name(mut x: Xml) -> () fails { data.DataError } {
+    let first: bool = true
+    while x.pos < x.end {
+        let s: data.Scalar = data.scalar_at(x.b, x.pos)
+        if first {
+            if !is_name_start(s.c) { fail x.err("invalid name token", x.pos, "") }
+            first = false
+        } else if !is_name(s.c) { break }
+        x.pos += s.n
+    }
+}
+
+fn Xml.consume_name(mut x: Xml) -> Slice fails { data.DataError } {
+    let at: u64 = x.pos
+    x.skip_name()?
+    if x.pos == at { fail x.err("invalid name token", at, "") }
+    Slice { at, end: x.pos }
+}
+
+fn Xml.name_starts(x: Xml, s: Slice) -> bool { s.end > s.at && is_name_start(data.scalar_at(x.b, s.at).c) }
+
+fn Xml.consume_qname(mut x: Xml) -> Tag fails { data.DataError } {
+    let at: u64 = x.pos
+    let split: u64 = 0
+    let has_split: bool = false
+    while x.pos < x.end {
+        let s: data.Scalar = data.scalar_at(x.b, x.pos)
+        if s.c == ':' {
+            if has_split { fail x.err("invalid name token", at, "") }
+            has_split = true
+            split = x.pos
+        } else if !is_name(s.c) { break }
+        x.pos += s.n
+    }
+    let prefix: Slice = if has_split { Slice { at, end: split } } else { EMPTY }
+    let local: Slice = Slice { at: if has_split { split + 1 } else { at }, end: x.pos }
+    if (prefix.end > prefix.at && !x.name_starts(prefix)) || !x.name_starts(local) {
+        fail x.err("invalid name token", at, "")
+    }
+    Tag { prefix, local }
+}
+
+fn Xml.consume_eq(mut x: Xml) -> () fails { data.DataError } {
+    x.skip_spaces()
+    x.consume_byte('=')?
+    x.skip_spaces()
+}
+
+fn Xml.consume_quote(mut x: Xml) -> u8 fails { data.DataError } {
+    let c: u8 = x.curr()?
+    if c != '\'' && c != '"' { fail x.expected("a quote", c) }
+    x.pos += 1
+    c
+}
+
+fn Xml.consume_until(mut x: Xml, quote: u8) -> Slice {
+    let at: u64 = x.pos
+    while x.pos < x.end && x.b[x.pos] != quote { x.pos += 1 }
+    Slice { at, end: x.pos }
+}
+
+/// A reference at `&`; `Bad` when malformed.
+fn Xml.reference(mut x: Xml) -> Ref {
+    x.pos += 1
+    let found: Ref = .Bad
+    if x.peek() == '#' {
+        x.pos += 1
+        let hex: bool = x.peek() == 'x'
+        if hex { x.pos += 1 }
+        let n: u64 = 0
+        let at: u64 = x.pos
+        while x.pos < x.end {
+            let c: u8 = x.b[x.pos]
+            let d: u64 = 0
+            if c >= '0' && c <= '9' { d = (c - '0').to_u64() } else if hex && (c | 32) >= 'a' && (c | 32) <= 'f' { d = ((c | 32) - 'a').to_u64() + 10 } else { break }
+            if n <= 0xffff_ffff { n = n * (if hex { 16 } else { 10 }) + d }
+            x.pos += 1
+        }
+        if x.pos == at || n > 0xffff_ffff { return .Bad }
+        let c: u32 = if n > 0x10ffff || (n >= 0xd800 && n < 0xe000) { 0xfffd } else { n.to_u32() }
+        if !is_xml_char(c) { return .Bad }
+        found = .Char(c)
+    } else {
+        let r: Result<Slice, data.DataError> = try { x.consume_name()? }
+        let .Ok(name) = r else { return .Bad }
+        found = if x.is(name, "quot") { .Char('"') } else if x.is(name, "amp") { .Char('&') } else if x.is(name, "apos") { .Char('\'') } else if x.is(name, "lt") { .Char('<') } else if x.is(name, "gt") { .Char('>') } else { .Entity(name) }
+    }
+    if x.peek() != ';' { return .Bad }
+    x.pos += 1
+    found
+}
+
+// Tokenizer.
+
+fn Xml.document(mut x: Xml) -> () fails { data.DataError } {
+    x.declaration()?
+    x.misc()?
+    x.skip_spaces()
+    if x.starts("<!DOCTYPE") {
+        x.doctype()?
+        x.misc()?
+    }
+    x.skip_spaces()
+    if x.peek() == '<' { if x.element()? { x.content()? } }
+    x.misc()?
+    if !x.at_end() { fail x.err("unknown token", x.pos, "") }
+}
+
+fn Xml.misc(mut x: Xml) -> () fails { data.DataError } {
+    while !x.at_end() {
+        x.skip_spaces()
+        if x.starts("<!--") { x.comment()? } else if x.starts("<?") { x.instruction()? } else { break }
+    }
+}
+
+fn Xml.declaration_space(mut x: Xml) -> () fails { data.DataError } {
+    if x.starts_with_space() { x.skip_spaces() } else if !x.starts("?>") && !x.at_end() {
+        fail x.expected("a whitespace", x.b[x.pos])
+    }
+}
+
+fn Xml.declaration(mut x: Xml) -> () fails { data.DataError } {
+    if x.end >= 3 && x.b[0] == 0xef && x.b[1] == 0xbb && x.b[2] == 0xbf { x.pos = 3 }
+    if !x.starts("<?xml ") { return }
+    x.pos += 5
+    x.declaration_space()?
+    if !x.starts("version") {
+        x.skip_string("version")?
+        return
+    }
+    x.declaration_attribute()?
+    x.declaration_space()?
+    if x.starts("encoding") {
+        x.declaration_attribute()?
+        x.declaration_space()?
+    }
+    if x.starts("standalone") { x.declaration_attribute()? }
+    x.skip_spaces()
+    x.skip_string("?>")?
+}
+
+fn Xml.declaration_attribute(mut x: Xml) -> () fails { data.DataError } {
+    let _ = x.consume_qname()?
+    x.consume_eq()?
+    let quote: u8 = x.consume_quote()?
+    while x.pos < x.end {
+        let s: data.Scalar = data.scalar_at(x.b, x.pos)
+        if !is_xml_char(s.c) { fail x.not_xml_char(s.c, x.pos) }
+        if s.c == quote.to_u32() || s.c == '<' { break }
+        x.pos += s.n
+    }
+    x.consume_byte(quote)?
+}
+
+fn Xml.comment(mut x: Xml) -> () fails { data.DataError } {
+    let start: u64 = x.pos
+    x.pos += 4
+    let text: Slice = x.skip_to("-->")?
+    x.skip_string("-->")?
+    let bad: bool = text.end > text.at && x.b[text.end - 1] == '-'
+    let i: u64 = text.at
+    while i + 1 < text.end && !bad {
+        if x.b[i] == '-' && x.b[i + 1] == '-' { bad = true }
+        i += 1
+    }
+    if bad { fail x.err("comment", start, " contains '--'") }
+    x.empty_node()
+}
+
+fn Xml.instruction(mut x: Xml) -> () fails { data.DataError } {
+    if x.starts("<?xml ") { fail x.err("unexpected XML declaration", x.pos, "") }
+    x.pos += 2
+    let _ = x.consume_name()?
+    x.skip_spaces()
+    let _ = x.skip_to("?>")?
+    x.skip_string("?>")?
+    x.empty_node()
+}
+
+fn Xml.doctype(mut x: Xml) -> () fails { data.DataError } {
+    let start: u64 = x.pos
+    x.pos += 9
+    x.consume_spaces()?
+    x.skip_name()?
+    x.skip_spaces()
+    let _ = x.external_id()?
+    x.skip_spaces()
+    let c: u8 = x.curr()?
+    if c != '[' && c != '>' { fail x.expected("'[' or '>'", c) }
+    x.pos += 1
+    if c == '>' { return }
+    while !x.at_end() {
+        x.skip_spaces()
+        if x.starts("<!ENTITY") { x.entity_declaration()? } else if x.starts("<!--") { x.comment()? } else if x.starts("<?") { x.instruction()? } else if x.starts("]") {
+            x.pos += 1
+            x.skip_spaces()
+            let d: u8 = x.curr()?
+            if d != '>' { fail x.expected("'>'", d) }
+            x.pos += 1
+            break
+        } else if x.starts("<!ELEMENT") || x.starts("<!ATTLIST") || x.starts("<!NOTATION") {
+            let _ = x.consume_until('>')
+            if x.at_end() { fail x.err("unknown token", start, "") }
+            x.pos += 1
+        } else { fail x.err("unknown token", x.pos, "") }
+    }
+}
+
+/// Skips `SYSTEM "uri"` or `PUBLIC "id" "uri"`; false when there is none.
+fn Xml.external_id(mut x: Xml) -> bool fails { data.DataError } {
+    let system: bool = x.starts("SYSTEM")
+    if !system && !x.starts("PUBLIC") { return false }
+    x.pos += 6
+    let ids: u32 = if system { 1 } else { 2 }
+    for _ in 0..ids {
+        x.consume_spaces()?
+        let quote: u8 = x.consume_quote()?
+        let _ = x.consume_until(quote)
+        x.consume_byte(quote)?
+    }
+    true
+}
+
+fn Xml.entity_declaration(mut x: Xml) -> () fails { data.DataError } {
+    x.pos += 8
+    x.consume_spaces()?
+    let general: bool = x.peek() != '%'
+    if !general {
+        x.pos += 1
+        x.consume_spaces()?
+    }
+    let name: Slice = x.consume_name()?
+    x.consume_spaces()?
+    let c: u8 = x.curr()?
+    if c == '"' || c == '\'' {
+        x.pos += 1
+        let value: Slice = x.consume_until(c)
+        x.consume_byte(c)?
+        x.entities.push(Entity { name, value })
+    } else if c == 'S' || c == 'P' {
+        if !x.external_id()? { fail x.err("invalid ExternalID", x.pos, "") }
+        if general {
+            x.skip_spaces()
+            if x.starts("NDATA") {
+                x.pos += 5
+                x.consume_spaces()?
+                x.skip_name()?
+            }
+        }
+    } else { fail x.expected("a quote, SYSTEM or PUBLIC", c) }
+    x.skip_spaces()
+    x.consume_byte('>')?
+}
+
+/// Reads a start tag; true if its content follows.
+fn Xml.element(mut x: Xml) -> bool fails { data.DataError } {
+    let start: u64 = x.pos
+    x.pos += 1
+    let tag: Tag = x.consume_qname()?
+    x.flush_text()
+    if x.is(tag.prefix, "xmlns") { fail x.err("the 'xmlns' prefix is used", start + 1, ", but it must not be") }
+    x.tag = tag
+    while !x.at_end() {
+        let has_space: bool = x.starts_with_space()
+        x.skip_spaces()
+        let at: u64 = x.pos
+        let c: u8 = x.curr()?
+        if c == '/' {
+            x.pos += 1
+            x.consume_byte('>')?
+            x.flush_text()
+            x.open_element()?
+            x.close_element()
+            return false
+        }
+        if c == '>' {
+            x.pos += 1
+            x.flush_text()
+            x.open_element()?
+            return true
+        }
+        if !has_space { x.consume_spaces()? }
+        let name: Tag = x.consume_qname()?
+        x.consume_eq()?
+        let quote: u8 = x.consume_quote()?
+        let value: Slice = Slice { at: x.pos, end: x.pos }
+        while x.pos < x.end && x.b[x.pos] != quote && x.b[x.pos] != '<' { x.pos += 1 }
+        if x.at_end() { fail x.eos() }
+        value.end = x.pos
+        let i: u64 = value.at
+        while i < value.end {
+            let s: data.Scalar = data.scalar_at(x.b, i)
+            if !is_xml_char(s.c) { fail x.not_xml_char(s.c, i) }
+            i += s.n
+        }
+        x.consume_byte(quote)?
+        x.attribute(name, value, at)?
+    }
+    false
+}
+
+/// Content up to the end tag that closes it.
+fn Xml.content(mut x: Xml) -> () fails { data.DataError } {
+    let depth: u64 = 0
+    while !x.at_end() {
+        if x.b[x.pos] != '<' {
+            x.char_data()?
+            continue
+        }
+        let next: u8 = if x.pos + 1 < x.end { x.b[x.pos + 1] } else { 0 }
+        if x.pos + 1 >= x.end { fail x.err("unknown token", x.pos, "") }
+        if next == '!' {
+            if x.starts("<!--") { x.comment()? } else if x.starts("<![CDATA[") { x.cdata()? } else {
+                fail x.err("unknown token", x.pos, "")
+            }
+        } else if next == '?' { x.instruction()? } else if next == '/' {
+            x.end_tag()?
+            if depth == 0 { break }
+            depth -= 1
+        } else if x.element()? { depth += 1 }
+    }
+}
+
+fn Xml.cdata(mut x: Xml) -> () fails { data.DataError } {
+    x.pos += 9
+    let s: Slice = x.skip_to("]]>")?
+    x.skip_string("]]>")?
+    let i: u64 = s.at
+    while i < s.end {
+        let c: u8 = x.b[i]
+        if c == '\r' {
+            c = '\n'
+            if i + 1 < s.end && x.b[i + 1] == '\n' { i += 1 }
+        }
+        x.text.push_byte(c)
+        i += 1
+    }
+    x.piece()
+}
+
+fn Xml.end_tag(mut x: Xml) -> () fails { data.DataError } {
+    let start: u64 = x.pos
+    x.pos += 2
+    let tag: Tag = x.consume_qname()?
+    x.skip_spaces()
+    x.consume_byte('>')?
+    x.flush_text()
+    if x.tag.local.end == x.tag.local.at || x.frames.len() == 0 { fail x.err("unexpected close tag", start, "") }
+    let open: Frame = x.frames[x.frames.len() - 1]
+    if !x.same(tag.prefix, open.prefix) || !x.same(tag.local, open.local) {
+        fail x.bare("found closing tag '${x.qname(tag.prefix, tag.local)}' instead of '${x.qname(open.prefix, open.local)}'", start)
+    }
+    x.space_start = x.spaces.len()
+    x.close_element()
+}
+
+fn Xml.qname(x: Xml, prefix: Slice, local: Slice) -> str {
+    if prefix.end == prefix.at { x.str_of(local) } else { "${x.str_of(prefix)}:${x.str_of(local)}" }
+}
+
+fn Xml.char_data(mut x: Xml) -> () fails { data.DataError } {
+    let s: Slice = x.skip_to("<")?
+    let special: bool = false
+    for i in s.at..s.end {
+        let c: u8 = x.b[i]
+        if c == '>' && i >= s.at + 2 && x.b[i - 1] == ']' && x.b[i - 2] == ']' {
+            fail x.err("']]>'", x.pos, " is not allowed inside a character data")
+        }
+        if c == '&' || c == '\r' { special = true }
+    }
+    if special { x.references_in(s)? } else {
+        x.text.push_bytes(x.b[s.at..s.end])
+        x.piece()
+    }
+}
+
+// Tree building.
+
+/// Ends a piece of text just written to `text`.
+fn Xml.piece(mut x: Xml) {
+    if x.texts == 0 { x.first_text = x.text.len() }
+    x.texts += 1
+}
+
+fn Xml.flush_text(mut x: Xml) {
+    if x.texts == 0 { return }
+    x.kids.push(x.tree.add_text(x.text.view_of()))
+    x.text.clear()
+    x.texts = 0
+}
+
+fn Xml.empty_node(mut x: Xml) {
+    x.flush_text()
+    let tag: u32 = x.tree.add_str("")
+    x.kids.push(x.dict(NO_URI, tag, x.empty_map, x.empty_array))
+}
+
+fn Xml.dict(mut x: Xml, uri: u32, tag: u32, attrs: u32, children: u32) -> u32 {
+    let ns: u32 = if uri == NO_URI { x.none } else { uri }
+    let ids: [u32; 8] = [x.key_ns, ns, x.key_tag, tag, x.key_attrs, attrs, x.key_children, children]
+    x.tree.add_map(ids)
+}
+
+fn Xml.uri_is(x: Xml, id: u32, lit: str) -> bool { x.tree.str_of(id) == lit }
+
+fn Xml.same_uri(x: Xml, a: u32, b: u32) -> bool {
+    a == b || (a != NO_URI && b != NO_URI && x.tree.same_text(a, b))
+}
+
+fn Xml.attribute(mut x: Xml, name: Tag, value: Slice, at: u64) -> () fails { data.DataError } {
+    let special: bool = false
+    for i in value.at..value.end {
+        let c: u8 = x.b[i]
+        if c == '&' || c == '\t' || c == '\n' || c == '\r' { special = true }
+    }
+    let id: u32 = 0
+    if special {
+        let o: std.bytes.Bytes = std.bytes.Bytes.new()
+        x.normalize(value, mut o)?
+        id = x.tree.add_text(o.view_of())
+    } else { id = x.tree.add_text(x.b[value.at..value.end]) }
+    if x.is(name.prefix, "xmlns") {
+        if x.uri_is(id, XMLNS_URI) { fail x.err("the 'xmlns' URI is used", at, ", but it must not be declared") }
+        let is_xml: bool = x.uri_is(id, XML_URI)
+        if x.is(name.local, "xml") {
+            if !is_xml { fail x.err("'xml' namespace prefix mapped to wrong URI", at, "") }
+        } else if is_xml { fail x.err("the 'xml' namespace URI is used for not 'xml' prefix", at, "") }
+        for i in x.space_start..x.spaces.len() {
+            if x.same(x.spaces[i].prefix, name.local) {
+                fail x.err("namespace '${x.str_of(name.local)}'", at, " is already defined")
+            }
+        }
+        if !is_xml { x.push_space(name.local, id)? }
+    } else if x.is(name.local, "xmlns") {
+        if x.uri_is(id, XML_URI) { fail x.err("the 'xml' namespace URI is used for not 'xml' prefix", at, "") }
+        if x.uri_is(id, XMLNS_URI) { fail x.err("the 'xmlns' URI is used", at, ", but it must not be declared") }
+        x.push_space(EMPTY, id)?
+    } else { x.attrs.push(Attr { prefix: name.prefix, local: name.local, value: id, at }) }
+}
+
+fn Xml.push_space(mut x: Xml, prefix: Slice, uri: u32) -> () fails { data.DataError } {
+    let key: str = "${x.str_of(prefix)}=${x.tree.str_of(uri)}"
+    if !(x.unique.get(key) ?? false) {
+        if x.unique.len() >= 65535 { fail x.plain("more than 2^16 unique namespaces were parsed") }
+        x.unique.insert(move key, true)
+    }
+    x.spaces.push(Space { prefix, uri })
+}
+
+fn Xml.find_space(x: Xml, from: u64, to: u64, prefix: Slice, at: u64) -> u32 fails { data.DataError } {
+    for i in from..to { if x.same(x.spaces[i].prefix, prefix) { return x.spaces[i].uri } }
+    if prefix.end > prefix.at { fail x.err("an unknown namespace prefix '${x.str_of(prefix)}'", at, "") }
+    NO_URI
+}
+
+/// Resolves the tag and attributes just read and opens the element.
+fn Xml.open_element(mut x: Xml) -> () fails { data.DataError } {
+    let ns: u64 = x.space_start
+    let ns_end: u64 = x.spaces.len()
+    if x.frames.len() > 0 {
+        let up: Frame = x.frames[x.frames.len() - 1]
+        if ns == ns_end {
+            ns = up.ns
+            ns_end = up.ns_end
+        } else {
+            for i in up.ns..up.ns_end {
+                let known: bool = false
+                for k in ns..x.spaces.len() { if x.same(x.spaces[k].prefix, x.spaces[i].prefix) { known = true } }
+                if !known { x.spaces.push(x.spaces[i]) }
+            }
+            ns_end = x.spaces.len()
+        }
+    }
+    x.space_start = x.spaces.len()
+    let attrs: u32 = x.empty_map
+    if x.attrs.len() > 0 {
+        let uris: Vec<u32> = []
+        let ids: Vec<u32> = []
+        for a in x.attrs {
+            let uri: u32 = NO_URI
+            if x.is(a.prefix, "xml") { uri = x.xml_uri } else if a.prefix.end > a.prefix.at { uri = x.find_space(ns, ns_end, a.prefix, a.at)? }
+            for k in 0..uris.len() {
+                if x.same(x.attrs[k].local, a.local) && x.same_uri(uris[k], uri) {
+                    fail x.bare("duplicate attribute '${x.str_of(a.local)}'", a.at)
+                }
+            }
+            uris.push(uri)
+        }
+        for a in x.attrs {
+            ids.push(x.tree.add_text(x.b[a.local.at..a.local.end]))
+            ids.push(a.value)
+        }
+        attrs = x.tree.add_map(ids)
+        x.attrs.clear()
+    }
+    let uri: u32 = x.find_space(ns, ns_end, x.tag.prefix, x.tag_at())?
+    if x.frames.len() == 0 { x.has_root = true }
+    x.frames.push(Frame { prefix: x.tag.prefix, local: x.tag.local, uri, attrs, base: x.kids.len(), ns, ns_end })
+}
+
+fn Xml.tag_at(x: Xml) -> u64 { if x.tag.prefix.end > x.tag.prefix.at { x.tag.prefix.at } else { x.tag.local.at } }
+
+fn Xml.close_element(mut x: Xml) {
+    let f: Frame = x.frames[x.frames.len() - 1]
+    x.frames.truncate(x.frames.len() - 1)
+    let children: u32 = if x.kids.len() == f.base { x.empty_array } else { x.tree.add_array(x.kids[f.base..x.kids.len()]) }
+    x.kids.truncate(f.base)
+    let tag: u32 = x.tree.add_text(x.b[f.local.at..f.local.end])
+    x.kids.push(x.dict(f.uri, tag, f.attrs, children))
+}
+
+// References.
+
+fn Xml.enter_entity(mut x: Xml) -> () fails { data.DataError } {
+    if x.depth > 0 {
+        if x.references == 255 { fail x.err("a possible entity reference loop is detected", x.pos, "") }
+        x.references += 1
+    }
+    if x.depth >= 10 { fail x.err("a possible entity reference loop is detected", x.pos, "") }
+    x.depth += 1
+}
+
+fn Xml.leave_entity(mut x: Xml) {
+    if x.depth > 0 { x.depth -= 1 }
+    if x.depth == 0 { x.references = 0 }
+}
+
+fn Xml.entity(x: Xml, name: Slice, at: u64) -> Slice fails { data.DataError } {
+    for e in x.entities { if x.same(e.name, name) { return e.value } }
+    fail x.bare("unknown entity '${x.str_of(name)}'", at)
+}
+
+/// Text with references or carriage returns: `process_text`.
+fn Xml.references_in(mut x: Xml, s: Slice) -> () fails { data.DataError } {
+    let after: u64 = x.pos
+    let outer: u64 = x.end
+    x.pos = s.at
+    x.end = s.end
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let as_is: bool = false
+    while x.pos < x.end {
+        let c: u8 = x.b[x.pos]
+        if c != '&' {
+            x.pos += 1
+            if as_is {
+                buf.push_byte(c)
+                as_is = false
+            } else { push_from_text(mut buf, c, x.at_end()) }
+            continue
+        }
+        let at: u64 = x.pos
+        match x.reference() {
+            .Bad => fail x.err("malformed entity reference", at, ""),
+            .Char(ch) => {
+                let from: u64 = buf.len()
+                let _ = buf.push_scalar(ch)
+                if x.depth > 0 {
+                    let one: std.bytes.Bytes = std.bytes.Bytes.new()
+                    one.push_bytes(buf.view_range(from, buf.len()))
+                    buf.truncate(from)
+                    for b in one.view_of() { push_from_text(mut buf, b, x.at_end()) }
+                } else { as_is = true }
+            }
+            .Entity(name) => {
+                let value: Slice = x.entity(name, at)?
+                as_is = false
+                if buf.len() > 0 {
+                    x.text.push_bytes(buf.view_of())
+                    x.piece()
+                    buf.clear()
+                }
+                x.enter_entity()?
+                let back: u64 = x.pos
+                let tag: Tag = x.tag
+                x.tag = Tag { prefix: EMPTY, local: EMPTY }
+                x.pos = value.at
+                x.end = value.end
+                x.content()?
+                x.tag = tag
+                x.pos = back
+                x.end = s.end
+                x.leave_entity()
+            }
+        }
+    }
+    if buf.len() > 0 {
+        x.text.push_bytes(buf.view_of())
+        x.piece()
+    }
+    x.pos = after
+    x.end = outer
+}
+
+fn push_from_text(mut o: std.bytes.Bytes, c: u8, at_end: bool) {
+    let n: u64 = o.len()
+    if n > 0 && o.byte(n - 1) == '\r' {
+        o.set(n - 1, '\n')
+        if at_end && c == '\r' { o.push_byte('\n') } else if c != '\n' { o.push_byte(c) }
+    } else { o.push_byte(if at_end && c == '\r' { '\n' } else { c }) }
+}
+
+fn push_from_attr(mut o: std.bytes.Bytes, c: u8, next: u8) {
+    if c == '\r' && next == '\n' { return }
+    o.push_byte(if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+}
+
+fn Xml.normalize(mut x: Xml, s: Slice, mut o: std.bytes.Bytes) -> () fails { data.DataError } {
+    let after: u64 = x.pos
+    let outer: u64 = x.end
+    x.pos = s.at
+    x.end = s.end
+    while x.pos < x.end {
+        let c: u8 = x.b[x.pos]
+        if c != '&' {
+            x.pos += 1
+            push_from_attr(mut o, c, x.peek())
+            continue
+        }
+        let at: u64 = x.pos
+        match x.reference() {
+            .Bad => fail x.err("malformed entity reference", at, ""),
+            .Char(ch) => {
+                if x.depth > 0 {
+                    if ch == '<' { fail x.err("unescaped '<' found", at, "") }
+                    if ch < 0x80 { push_from_attr(mut o, ch.to_u8(), 0) } else { let _ = o.push_scalar(ch) }
+                } else { let _ = o.push_scalar(ch) }
+            }
+            .Entity(name) => {
+                let value: Slice = x.entity(name, at)?
+                x.enter_entity()?
+                x.normalize(value, mut o)?
+                x.leave_entity()
+            }
+        }
+    }
+    x.pos = after
+    x.end = outer
+}

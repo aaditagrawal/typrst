@@ -1,0 +1,104 @@
+namespace ty
+
+// Port of typst-cli/src/watch.rs and typst-kit/src/watcher.rs. Changes are found by polling the size and
+// modification time of the dependencies, which also covers network drives and files that do not exist yet.
+
+const WATCH_POLL_MS: i64 = 60
+const WATCH_SETTLE_NS: u64 = 100000000
+const WATCH_STARVE_NS: u64 = 500000000
+
+// Status::print; level 0 note, 1 warning, 2 error
+pub fn CliJob.status(j: CliJob, message: str, level: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    let style = if level == 2 { TERM_ERROR } else if level == 1 { TERM_WARN } else { TERM_NOTE }
+    let time = std.time.at_offset(std.sys.Clock.wall(), std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch { _ => 0 }).time
+    j.term.clear_screen()
+    let out = "${j.term.styled(style, "watching")} ${if j.input == "-" { "<stdin>" } else { j.input }}\n"
+    out.push("${j.term.styled(style, "writing to")} ${j.output}\n")
+    if !j.server.is_empty() { out.push("${j.term.styled(style, "serving at")} http://${j.server[0].addr()}\n") }
+    out.push("\n[${watch_two(time.hour.to_u64())}:${watch_two(time.minute.to_u64())}:${watch_two(time.second.to_u64())}] ${message}\n\n")
+    term_err(out)
+}
+fn watch_two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+struct Watched { path: str, seen: (bool, u64, i64, u64) }
+// Exists, size, modification time and identity; follows links, whose targets are what is compiled.
+fn watch_state(path: str) -> (bool, u64, i64, u64) needs { std.sys.Fs } {
+    let at = std.sys.Fs.resolve(path) catch { _ => return (false, 0, 0, 0) }
+    let s = std.sys.Fs.stat(at) catch { _ => return (false, 0, 0, 0) }
+    (true, s.len, s.modified.ns, s.inode)
+}
+struct Watcher { files: Vec<Watched> = Vec.new() }
+fn Watcher.update(mut w: Watcher, paths: [str]) needs { std.sys.Fs } {
+    let old: Map<str, (bool, u64, i64, u64)> = Map.new()
+    for f in w.files { old.insert(f.path.clone(), f.seen) }
+    let files: Vec<Watched> = Vec.new()
+    // A file already watched keeps its old state, so a change during the compilation is noticed.
+    for p in paths { files.push(Watched { path: p.clone(), seen: old.lookup(p) ?? watch_state(p) }) }
+    w.files = move files
+}
+fn Watcher.poll(mut w: Watcher) -> bool needs { std.sys.Fs } {
+    let hit = false
+    for i in 0..w.files.len() {
+        let now = watch_state(w.files[i].path)
+        if now != w.files[i].seen { w.files[i].seen = now; hit = true }
+    }
+    hit
+}
+// Watcher::wait: until something changed and then was quiet for a moment.
+fn CliJob.wait(mut j: CliJob, mut w: Watcher) needs { CliIo } {
+    let first: u64 = 0
+    let last: u64 = 0
+    let next: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= next {
+            if w.poll() { last = now; if first == 0 { first = now } }
+            next = now + 60000000
+        }
+        if first > 0 && (now - last >= WATCH_SETTLE_NS || now - first >= WATCH_STARVE_NS) { return }
+        if j.server.is_empty() { std.sys.Clock.sleep(std.time.millis(WATCH_POLL_MS)); continue }
+        let busy = j.server[0].pump()
+        if !busy { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+}
+
+// `typst watch`. Only returns with an error.
+pub fn run_watch(args: CliArgs, t: Term) needs { CliIo } fails { CliErr } {
+    let j = new_job(args, t, true)?
+    let w = Watcher { }
+    let p = Project { root: "", main: "", workdir: "" }
+    loop {
+        let gone = ""
+        let msg = ""
+        try { p = open_project(args, j.input, j.workdir)? } catch {
+            CliGone { path, msg: m } => { gone = path; msg = m },
+            e => fail e,
+        }
+        if gone.is_empty() { break }
+        w.update([gone])
+        j.status("compiled with errors", 2)
+        t.error(msg)
+        j.wait(mut w)
+    }
+    // Search the fonts now, so that it does not count as compilation time.
+    let fonts = cli_fonts()
+    if j.format != "html" {
+        let scan = p.world(args, move fonts)
+        scan.load_system_fonts()
+        fonts = std.mem.replace(mut scan.x.text, TextState.new())
+    }
+    let kept: Vec<World> = Vec.new()
+    let done = j.compile_once(mut p, mut fonts, mut kept)?
+    if j.input == "-" {
+        let w0 = World.new()
+        w0.print_diags(t, p.workdir, [], [plain_diag(false, "cannot watch changes for stdin", ["to recompile on changes, watch a regular file instead", "to compile once and exit, please use `typst compile` instead"])], j.short)
+    }
+    while true {
+        // The output is no reason to compile again, even if the document reads it.
+        let paths: Vec<str> = Vec.new()
+        for d in done.deps { if d != path_join(p.workdir, j.output) { paths.push(d.clone()) } }
+        w.update(paths)
+        j.wait(mut w)
+        done = j.compile_once(mut p, mut fonts, mut kept)?
+    }
+}

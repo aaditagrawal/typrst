@@ -1,0 +1,366 @@
+namespace ty
+
+// Recorded introspections, convergence checks and their diagnosis (introspection/{convergence,location,locator}.rs,
+// Engine::introspect in engine.rs, the diagnostics of introspection/query.rs).
+//
+// Everything that looks at the previous iteration's document while laying out must go through the functions here:
+// each one records what it observed, and the document is final once the observations are the same in the new one.
+
+pub const MAX_ITERS: u64 = 5
+
+// ------------------------------------------------------------------ running and recording
+
+// Computes an introspection against the current introspector.
+fn World.intro_run(mut w: World, r: IntroRec) -> IntroOut needs { Io } fails { Err } {
+    match r.kind {
+        .CounterAt | .CounterBoth | .CounterFinal => .Nums(w.counter_run(r)?),
+        .StateAt | .StateFinal => .Val(w.state_run(r)?),
+        .Unique => .Elem(w.intro_unique(r.key)?),
+        .Label => .Elem(w.query_label(Sym { i: r.key })?),
+        _ => w.intro_plain(r),
+    }
+}
+fn World.intro_plain(mut w: World, r: IntroRec) -> IntroOut {
+    match r.kind {
+        .Measure => if w.intro_locator(r.id, r.loc) is .Some(l) { .Loc(l) } else { .Missing },
+        .Query | .Cites => .List(w.intro_query(r.key)),
+        .First => if w.query_first(r.key) is .Some(c) { .Elem(c) } else { .Missing },
+        .FirstAt => if w.query_loc(r.loc) is .Some(c) { .Elem(c) } else { .Missing },
+        .Position => { let (page, at) = w.position(r.loc); if page == 0 { .Pos { page: 1, at: Point { } } } else { .Pos { page, at } } },
+        .Page => { let p = w.page_of(r.loc); .Page(if p == 0 { 1 } else { p }) },
+        .PageNumbering => .Val(w.page_numbering_of(r.loc)),
+        .PageSupplement => .Val(.Content(w.page_supplement_of(r.loc))),
+        .Anchor => if w.anchor_of(r.loc) is .Some(s) { .Val(.Str(s)) } else { .Missing },
+        .Document => if w.bundle_document_of(r.loc) is .Some(l) { .Loc(l) } else { .Missing },
+        .Path => if w.bundle_path_of(r.loc) is .Some(s) { .Val(.Str(s)) } else { .Missing },
+        _ => .Missing,
+    }
+}
+fn intro_rec_hash(r: IntroRec) -> u64 { mix(mix(mix(mix(intro_kind_no(r.kind), r.id), r.loc.v), r.span.v), r.span2.v) }
+fn World.intro_record(mut w: World, r: IntroRec) {
+    let h = intro_rec_hash(r)
+    if w.x.intro.seen.contains(h) { return }
+    w.x.intro.seen.insert(h, true)
+    w.x.intro.recs.push(r)
+}
+fn intro_kind_no(k: IntroKind) -> u64 {
+    match k {
+        .Measure => 1, .Query => 2, .First => 3, .FirstAt => 4, .Unique => 5, .Label => 6, .CounterAt => 7, .CounterBoth => 8,
+        .CounterFinal => 9, .StateAt => 10, .StateFinal => 11, .Position => 12, .Page => 13, .PageNumbering => 14,
+        .PageSupplement => 15, .Path => 16, .Document => 17, .Anchor => 18, .Cites => 19,
+    }
+}
+// Engine::introspect
+fn World.introspect(mut w: World, rec: IntroRec) -> IntroOut needs { Io } fails { Err } {
+    let r = rec
+    if w.x.intro.mute { w.x.intro.touched = true; return w.intro_run(r)? }
+    let mark = w.errs.len()
+    try {
+        r.out = w.intro_run(r)?
+        w.intro_record(r)
+        w.memo_look(r)
+        r.out
+    } catch { Err { .. } => {
+        r.out = .Failed(w.intro_errs_hash(mark))
+        w.intro_record(r)
+        fail Err { }
+    } }
+}
+// The same for introspections that neither fail nor call functions.
+fn World.introspect_plain(mut w: World, rec: IntroRec) -> IntroOut {
+    let r = rec
+    r.out = w.intro_plain(r)
+    if w.x.intro.mute { w.x.intro.touched = true } else { w.intro_record(r); w.memo_look(r) }
+    r.out
+}
+fn World.intro_errs_hash(w: World, mark: u64) -> u64 {
+    let h: u64 = 7
+    for i in mark..w.errs.len() { h = mix(mix(h, w.errs[i].span.v), hash_bytes(w.errs[i].msg).to_u64()) }
+    h
+}
+
+// ------------------------------------------------------------------ interface for other areas
+
+// SplitLocator::next_location. In a measurement this looks for the element in the previous document.
+pub fn World.next_location(mut w: World, mut l: SplitLocator, key: u64, span: Span) -> Loc {
+    let base = l.measure
+    let at = l.span
+    w.x.memo.located += 1
+    let k = l.next(key).local
+    if base.is_none() { return Loc { v: if k == 0 { 1 } else { k } } }
+    if w.introspect_plain(IntroRec { kind: .Measure, id: key, loc: base, span: at, span2: span }) is .Loc(x) { x } else { base }
+}
+pub fn World.introspect_query(mut w: World, sel: u32, span: Span) -> Vec<Content> {
+    let id = w.value_key(.Selector(sel))
+    if w.introspect_plain(IntroRec { kind: .Query, key: sel, id, span }) is .List(l) { w.intro_contents(l) } else { [] }
+}
+// BibliographyIntrospection: all bibliographies and citation groups. `sel` selects them.
+pub fn World.introspect_cites(mut w: World, sel: u32, span: Span) -> Vec<Content> {
+    let id = w.value_key(.Selector(sel))
+    if w.introspect_plain(IntroRec { kind: .Cites, key: sel, id, span }) is .List(l) { w.intro_contents(l) } else { [] }
+}
+pub fn World.introspect_first(mut w: World, sel: u32, span: Span) -> Option<Content> {
+    let id = w.value_key(.Selector(sel))
+    if w.introspect_plain(IntroRec { kind: .First, key: sel, id, span }) is .Elem(c) { .Some(c) } else { .None }
+}
+// QueryFirstIntrospection(Selector::Location(loc), span)
+pub fn World.introspect_loc(mut w: World, loc: Loc, span: Span) -> Option<Content> {
+    if w.introspect_plain(IntroRec { kind: .FirstAt, loc, span }) is .Elem(c) { .Some(c) } else { .None }
+}
+// The errors have no span.
+pub fn World.introspect_unique(mut w: World, sel: u32, span: Span) -> Content needs { Io } fails { Err } {
+    let id = w.value_key(.Selector(sel))
+    if w.introspect(IntroRec { kind: .Unique, key: sel, id, span })? is .Elem(c) { c } else { EMPTY }
+}
+pub fn World.introspect_label(mut w: World, label: Sym, span: Span) -> Content needs { Io } fails { Err } {
+    if w.introspect(IntroRec { kind: .Label, key: label.i, id: label.i.to_u64(), span })? is .Elem(c) { c } else { EMPTY }
+}
+pub fn World.introspect_page(mut w: World, loc: Loc, span: Span) -> u32 {
+    if w.introspect_plain(IntroRec { kind: .Page, loc, span }) is .Page(p) { p } else { 1 }
+}
+pub fn World.introspect_position(mut w: World, loc: Loc, span: Span) -> (u32, Point) {
+    if w.introspect_plain(IntroRec { kind: .Position, loc, span }) is .Pos { page, at } { (page, at) } else { (1, Point { }) }
+}
+// .None if the page has no numbering.
+pub fn World.introspect_page_numbering(mut w: World, loc: Loc, span: Span) -> Value {
+    if w.introspect_plain(IntroRec { kind: .PageNumbering, loc, span }) is .Val(v) { v } else { .None }
+}
+pub fn World.introspect_page_supplement(mut w: World, loc: Loc, span: Span) -> Content {
+    if w.introspect_plain(IntroRec { kind: .PageSupplement, loc, span }) is .Val(.Content(c)) { c } else { EMPTY }
+}
+// LinkAnchorIntrospection (HTML)
+pub fn World.introspect_anchor(mut w: World, loc: Loc, span: Span) -> Option<Str> {
+    if w.introspect_plain(IntroRec { kind: .Anchor, loc, span }) is .Val(.Str(s)) { .Some(s) } else { .None }
+}
+
+// ------------------------------------------------------------------ comparing observations
+
+fn World.intro_same_node(mut w: World, a: Content, b: Content) -> bool {
+    if a.i == b.i { return true }
+    let p = w.node(a)
+    let q = w.node(b)
+    if p.elem != q.elem || p.label != q.label || p.span != q.span || p.loc != q.loc || p.n != q.n { return false }
+    if p.lo == q.lo { return true }
+    let skip = grid_field(p.elem)
+    for k in 0..p.n.to_u64() {
+        let x = w.fields[p.lo.to_u64() + k]
+        let y = w.fields[q.lo.to_u64() + k]
+        if x.id != y.id { return false }
+        if x.id == skip { continue }
+        if !w.intro_same_value(x.val, y.val) { return false }
+    }
+    true
+}
+// Values that are the same in every observable way. Equal handles are the common case.
+fn World.intro_same_value(mut w: World, a: Value, b: Value) -> bool {
+    match a {
+        .Content(x) => if b is .Content(y) { return w.intro_same_node(x, y) },
+        .Array(x) => if b is .Array(y) { if x == y { return true } },
+        .Dict(x) => if b is .Dict(y) { if x == y { return true } },
+        .Str(x) => return if b is .Str(y) { w.str_eq(x, y) } else { false },
+        .Int(x) => return if b is .Int(y) { x == y } else { false },
+        .Bool(x) => return if b is .Bool(y) { x == y } else { false },
+        .None => return b is .None,
+        .Auto => return b is .Auto,
+        _ => (),
+    }
+    w.value_key(a) == w.value_key(b)
+}
+fn World.intro_same_out(mut w: World, a: IntroOut, sa: u64, b: IntroOut, sb: u64) -> bool {
+    match a {
+        .Missing => b is .Missing,
+        .Failed(x) => if b is .Failed(y) { x == y } else { false },
+        .Nums(x) => if b is .Nums(y) { w.same_nums(x, y) } else { false },
+        .Val(x) => if b is .Val(y) { w.intro_same_value(x, y) } else { false },
+        .Elem(x) => if b is .Elem(y) { w.intro_same_node(x, y) } else { false },
+        .Pos { page, at } => if b is .Pos { page: q, at: p } { page == q && at == p } else { false },
+        .Loc(x) => if b is .Loc(y) { x == y } else { false },
+        .Page(x) => if b is .Page(y) { x == y } else { false },
+        .List(x) => if b is .List(y) { w.intro_same_list(x, sa, y, sb) } else { false },
+    }
+}
+fn World.intro_same_list(mut w: World, x: IntroList, sa: u64, y: IntroList, sb: u64) -> bool {
+    if x.n != y.n { return false }
+    for k in 0..x.n {
+        let i = w.x.intro.items[(x.lo + k).to_u64()].to_u64()
+        let j = w.x.intro.items[(y.lo + k).to_u64()].to_u64()
+        let p = w.x.intro.specs[sa].elems[i].c
+        let q = w.x.intro.specs[sb].elems[j].c
+        if !w.intro_same_node(p, q) { return false }
+    }
+    true
+}
+
+// Rerun a recorded introspection without side effects.
+fn World.intro_rerun(mut w: World, r: IntroRec, spec: u64) -> IntroOut needs { Io } {
+    let old = w.x.intro.cur
+    let muted = w.x.intro.mute
+    let marks = [w.errs.len(), w.warnings.len(), w.delayed.len()]
+    let noise = w.x.memo.noise
+    let used = w.x.memo.used
+    w.x.intro.cur = spec.to_u32()
+    w.x.intro.mute = true
+    let out = try { w.intro_run(r)? } catch { Err { .. } => IntroOut.Failed(w.intro_errs_hash(marks[0])) }
+    w.x.intro.cur = old
+    w.x.intro.mute = muted
+    w.x.memo.noise = noise
+    w.x.memo.used = used
+    w.errs.truncate(marks[0])
+    w.warnings.truncate(marks[1])
+    w.delayed.truncate(marks[2])
+    out
+}
+// Whether all introspections of this iteration give the same results in the document `spec`.
+pub fn World.intro_stable(mut w: World, spec: u32) -> bool needs { Io } {
+    let old = w.x.intro.cur.to_u64()
+    for i in 0..w.x.intro.recs.len() {
+        let r = w.x.intro.recs[i]
+        let out = w.intro_rerun(r, spec.to_u64())
+        if !w.intro_same_out(r.out, old, out, spec.to_u64()) { return false }
+    }
+    true
+}
+
+// ------------------------------------------------------------------ analyze
+
+// The introspector history must be complete: the empty one and those of five documents.
+pub fn World.intro_analyze(mut w: World) needs { Io } {
+    let mark = w.warnings.len()
+    let earlier = std.mem.take(mut w.warnings)
+    let first = w.x.intro.first.to_u64()
+    let recs = w.x.intro.recs.clone()
+    for r in recs {
+        let outs: Vec<IntroOut> = []
+        for s in 0..MAX_ITERS + 1 { let o = w.intro_rerun(r, first + s); outs.push(o) }
+        if w.intro_same_out(outs[MAX_ITERS - 1], first + MAX_ITERS - 1, outs[MAX_ITERS], first + MAX_ITERS) { continue }
+        let old = w.x.intro.cur
+        w.x.intro.cur = (first + MAX_ITERS).to_u32()
+        w.intro_diagnose(r, outs)
+        w.x.intro.cur = old
+    }
+    let found = std.mem.take(mut w.warnings)
+    w.warnings = move earlier
+    let n = found.len()
+    if n == 0 { return }
+    w.warn(NO_SPAN, "document did not converge within five attempts")
+    if w.warnings.len() > mark {
+        let s = if n > 1 { "s" } else { "" }
+        w.warnings[mark].hints.push(Hint { msg: "see ${n} additional warning${s} for more details" })
+        w.warnings[mark].hints.push(Hint { msg: "see https://typst.app/help/convergence for help" })
+    }
+    for d in move found {
+        let known = false
+        for e in w.warnings { if e.span == d.span && e.msg == d.msg { known = true } }
+        if !known { w.warnings.push(move d) }
+    }
+}
+fn World.intro_history(mut w: World, r: IntroRec, outs: [IntroOut], what: str) -> str {
+    let hint = "the following ${what} were observed:"
+    for i in 0..outs.len() {
+        let text = w.intro_show(r, outs[i])
+        if i < MAX_ITERS { hint.push("\n- run ${i + 1}: ") } else { hint.push("\n- final: ") }
+        hint.push(text)
+    }
+    hint
+}
+fn World.intro_show(mut w: World, r: IntroRec, o: IntroOut) -> str {
+    match r.kind {
+        .Query => if o is .List(l) { "${l.n}" } else { "0" },
+        .First | .FirstAt | .Unique | .Label => if o is .Elem(_) { "1" } else { "0" },
+        .CounterAt | .CounterBoth | .CounterFinal => if o is .Nums(l) {
+            let out = ""
+            for i in 0..l.n { if i > 0 { out.push(", ") }; std.text.push_u64(mut out, w.x.intro.nums[(l.lo + i).to_u64()]) }
+            out
+        } else { "(errored)" },
+        .StateAt | .StateFinal => if o is .Val(v) { let t = w.repr(v); "`${t}`" } else { "(errored)" },
+        .Position => if o is .Pos { page, at } { "page ${page} at (${intro_pt(at.x)}, ${intro_pt(at.y)})" } else { "" },
+        .Page => if o is .Page(p) { "page ${p}" } else { "" },
+        .PageNumbering | .PageSupplement => if o is .Val(v) { let t = w.repr(v); "`${t}`" } else { "`none`" },
+        .Anchor => if o is .Val(.Str(s)) { w.owned(s) } else { "(no anchor)" },
+        .Path => if o is .Val(v) { let t = w.repr(v); "`${t}`" } else { "`none`" },
+        _ => "TODO",
+    }
+}
+// A coordinate rounded to whole points.
+fn intro_pt(x: f64) -> str {
+    let a = if x < 0.0 { -x } else { x }
+    if !(a < 1.0e15) { return "${x}pt" }
+    let n = a.to_u64()
+    if a - n.to_f64() >= 0.5 { n += 1 }
+    if x < 0.0 { "-${n}pt" } else { "${n}pt" }
+}
+fn World.intro_count(w: World, o: IntroOut) -> u32 { match o { .List(l) => l.n, .Elem(_) => 1, _ => 0 } }
+fn World.intro_selector_text(mut w: World, r: IntroRec, noun: str) -> str {
+    if r.kind == .Label { let t = w.repr(.Label(Sym { i: r.key })); return "${noun} labelled `${t}`" }
+    if r.kind == .FirstAt { return "${noun} matching `location(..)`" }
+    let k = r.key.to_u64()
+    match w.x.selectors[k].kind {
+        .Elem => {
+            let n = elem_name(w.x.selectors[k].elem)
+            if w.x.selectors[k].fields.is_empty() { "${n} ${noun}" } else { "matching ${n} ${noun}" }
+        },
+        .Label => { let l = w.x.selectors[k].label; let t = w.repr(.Label(l)); "${noun} labelled `${t}`" },
+        _ => { let t = w.repr(.Selector(r.key)); "${noun} matching `${t}`" },
+    }
+}
+fn World.intro_diagnose(mut w: World, r: IntroRec, outs: [IntroOut]) {
+    match r.kind {
+        .Measure => {
+            w.warn_hint(r.span, "a measured element did not stabilize", "measurement tries to resolve introspections by finding the closest matching elements in the real document")
+            if r.span2.v != 0 { w.intro_add_hint(r.span, "a measured element did not stabilize", "the closest match for this element did not stabilize", r.span2) }
+        },
+        .Cites => w.warn(r.span, "citations and bibliographies did not stabilize"),
+        .Query | .First | .FirstAt | .Unique | .Label => {
+            let changed = w.intro_count(outs[MAX_ITERS - 1]) != w.intro_count(outs[MAX_ITERS])
+            let what = match r.kind {
+                .Query => { let t = w.intro_selector_text(r, "elements"); if changed { "number of ${t}" } else { "query for ${t}" } },
+                .First | .FirstAt => { let t = w.intro_selector_text(r, "element"); "query for the first ${t}" },
+                _ => { let t = w.intro_selector_text(r, "element"); "query for a unique ${t}" },
+            }
+            let hint = if changed { w.intro_history(r, outs, "numbers of elements") } else { "" }
+            w.warn_hint(r.span, "${what} did not stabilize", hint)
+        },
+        .CounterAt | .CounterBoth | .CounterFinal => {
+            let name = if w.x.counters[r.key.to_u64()].kind == .Page { "the page counter" } else { let t = w.repr(.Counter(r.key)); "`${t}`" }
+            let hint = w.intro_history(r, outs, "values")
+            w.warn_hint(r.span, "value of ${name} did not converge", hint)
+        },
+        .StateAt | .StateFinal => {
+            let key = str_repr(w.x.states[r.key.to_u64()].key)
+            let hint = w.intro_history(r, outs, "values")
+            let msg = "value of `state(${key})` did not converge"
+            w.warn_hint(r.span, msg, hint)
+            w.intro_add_hint(r.span, msg, "see https://typst.app/help/state-convergence for help", NO_SPAN)
+        },
+        .Anchor => {
+            let name = if w.query_loc(r.loc) is .Some(c) { elem_name(w.node(c).elem) } else { "element" }
+            let hint = w.intro_history(r, outs, "anchors")
+            w.warn_hint(r.span, "link anchor assigned to the destination ${name} did not stabilize", hint)
+        },
+        _ => {
+            let name = "element"
+            let at = NO_SPAN
+            if w.query_loc(r.loc) is .Some(c) { name = elem_name(w.node(c).elem); at = w.span_of(c) }
+            let (what, plural) = match r.kind {
+                .Position => ("${name} position", "positions"),
+                .Page => ("page number of the ${name}", "page numbers"),
+                .PageNumbering => ("numbering of the page on which the ${name} is located", "numberings"),
+                .PageSupplement => ("supplement of the page on which the ${name} is located", "supplements"),
+                .Path => ("path of the document in which the ${name} is located", "path"),
+                _ => ("document in which the ${name} is located", "path"),
+            }
+            let msg = "${what} did not stabilize"
+            let hint = w.intro_history(r, outs, plural)
+            w.warn(r.span, msg)
+            if at.v != 0 { w.intro_add_hint(r.span, msg, "${name} was created here", at) }
+            w.intro_add_hint(r.span, msg, hint, NO_SPAN)
+        },
+    }
+}
+// Another hint for the warning that was just added (unless it was a duplicate with all its hints).
+fn World.intro_add_hint(mut w: World, span: Span, msg: str, hint: str, at: Span) {
+    let n = w.warnings.len()
+    if n == 0 || w.warnings[n - 1].span != span || w.warnings[n - 1].msg != msg { return }
+    for h in w.warnings[n - 1].hints { if h.msg == hint { return } }
+    w.warnings[n - 1].hints.push(Hint { msg: hint.clone(), span: at })
+}

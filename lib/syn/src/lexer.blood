@@ -1,0 +1,502 @@
+// Ports crates/typst-syntax/src/lexer.rs: shared, markup and raw tokens. The lexer state lives
+// in the parser struct `P`; tokens are byte ranges and only compound tokens touch the arena.
+namespace syn
+
+/// The syntax mode of a portion of Typst code.
+@derive(Copy, Eq) pub enum Mode { Markup, Math, Code }
+
+/// Message and hints of an error node, referenced by `Node.first` while parsing.
+priv struct Diag { msg: str, hints: Vec<str> }
+
+@inline(always)
+fn node(kind: Kind, start: u64, end: u64) -> Node { leaf(kind, start, end) }
+
+fn new_diag(mut p: P, move msg: str) -> u32 {
+    let id: u32 = p.diags.len().to_u32()
+    p.diags.push(Diag { msg: move msg, hints: [] })
+    id
+}
+
+fn error_node(mut p: P, start: u64, end: u64, move msg: str) -> Node {
+    let id: u32 = new_diag(mut p, move msg)
+    Node { kind: .Error, erroneous: true, off: start.to_u32(), len: (end - start).to_u32(), first: id, n: 0 }
+}
+
+/// Records an error for the current token.
+fn lex_error(mut p: P, move msg: str) -> Kind {
+    p.err = new_diag(mut p, move msg)
+    .Error
+}
+
+/// Adds a hint to the current token's error.
+fn lex_hint(mut p: P, hint: str) { p.diags[p.err.to_u64()].hints.push(hint.clone()) }
+
+/// Lexes the next token and moves the cursor behind it.
+fn lex_next(mut p: P) -> Node {
+    let b: [u8] = p.b
+    let start: u64 = p.at
+    p.newline = false
+    if start >= b.len { return node(.End, start, start) }
+    let c: u8 = b[start]
+    if c <= ' ' && (c == ' ' || (c >= 9 && c <= 13)) { return whitespace(mut p, start) }
+    p.at = start + 1
+    let next: u8 = at(b, start + 1)
+    let kind: Kind = match c {
+        '#' if start == 0 && next == '!' => { p.at = find_newline(b, 2, b.len); .Shebang },
+        '/' if next == '/' => { p.at = find_newline(b, start + 2, b.len); .LineComment },
+        '/' if next == '*' => { p.at = block_comment(b, start + 2); .BlockComment },
+        '*' if next == '/' => {
+            p.at = start + 2
+            let k: Kind = lex_error(mut p, "unexpected end of block comment")
+            lex_hint(mut p, "consider escaping the `*` with a backslash or opening the block comment with `/*`")
+            k
+        },
+        '`' if p.mode != .Math => return raw(mut p, start),
+        _ => {
+            let ch: u32 = c.to_u32()
+            if c >= 0x80 {
+                let d: Ch = ch_at(b, start)
+                let ws: bool = if p.mode == .Markup { is_newline(d.c) } else { is_whitespace(d.c) }
+                if ws { return whitespace(mut p, start) }
+                p.at = start + d.n
+                ch = d.c
+            }
+            match p.mode {
+                .Markup => markup_token(mut p, start, c),
+                .Code => code_token(mut p, start, ch),
+                .Math => return math_token(mut p, start, ch),
+            }
+        },
+    }
+    if kind is .Error { return Node { kind, erroneous: true, off: start.to_u32(), len: (p.at - start).to_u32(), first: p.err, n: 0 } }
+    node(kind, start, p.at)
+}
+
+/// Eats whitespace characters greedily.
+fn whitespace(mut p: P, start: u64) -> Node {
+    let b: [u8] = p.b
+    let k: u64 = start
+    let newlines: u64 = 0
+    while k < b.len {
+        let c: u8 = b[k]
+        if c == ' ' || c == 9 { k += 1; continue }
+        if c > 13 && c < 0x80 { break }
+        let n: u64 = newline_at(b, k)
+        if n != 0 {
+            newlines += 1
+            k += n
+            continue
+        }
+        if c < 0x80 || p.mode == .Markup { break }
+        let d: Ch = ch_at(b, k)
+        if !is_whitespace(d.c) { break }
+        k += d.n
+    }
+    p.at = k
+    p.newline = newlines > 0
+    node(if newlines >= 2 && p.mode == .Markup { .Parbreak } else { .Space }, start, k)
+}
+
+/// The end of the block comment whose opening `/*` ends at `i`.
+fn block_comment(b: [u8], i: u64) -> u64 {
+    let k: u64 = i
+    let state: u8 = '_'
+    let depth: u64 = 1
+    // Find the first `*/` that does not correspond to a nested `/*`.
+    while k < b.len {
+        let c: u8 = b[k]
+        k += 1
+        if state == '*' && c == '/' {
+            depth -= 1
+            if depth == 0 { break }
+            state = '_'
+        } else if state == '/' && c == '*' {
+            depth += 1
+            state = '_'
+        } else {
+            state = c
+        }
+    }
+    k
+}
+
+// ---------------------------------------------------------------- Raw
+
+/// Lexes an entire raw segment; its children go straight into the arena.
+fn raw(mut p: P, start: u64) -> Node {
+    let b: [u8] = p.b
+    let k: u64 = start
+    while k < b.len && b[k] == '`' { k += 1 }
+    let ticks: u64 = k - start
+    let first: u32 = p.nodes.len().to_u32()
+
+    // Special case for ``.
+    if ticks == 2 {
+        p.at = k
+        push_node(mut p, node(.RawDelim, start, start + 1))
+        push_node(mut p, node(.RawDelim, start + 1, k))
+        return Node { kind: .Raw, erroneous: false, off: start.to_u32(), len: 2, first, n: 2 }
+    }
+
+    // Find end of raw text.
+    let found: u64 = 0
+    while found < ticks {
+        if k >= b.len {
+            p.at = k
+            return error_node(mut p, start, k, "unclosed raw text")
+        }
+        found = if b[k] == '`' { found + 1 } else { 0 }
+        k += 1
+    }
+    p.at = k
+    let from: u64 = start + ticks
+    let end: u64 = k - ticks
+    push_node(mut p, node(.RawDelim, start, from))
+    if ticks >= 3 {
+        let body: u64 = raw_lang(mut p, start, from, end)
+        blocky_raw(p.b, mut p.nodes, body, end)
+    } else {
+        inline_raw(p.b, mut p.nodes, from, end)
+    }
+    push_node(mut p, node(.RawDelim, end, k))
+    Node { kind: .Raw, erroneous: false, off: start.to_u32(), len: (k - start).to_u32(), first, n: p.nodes.len().to_u32() - first }
+}
+
+/// Lexes the language tag of blocky raw text, emits the related warnings and returns the end of
+/// the tag.
+fn raw_lang(mut p: P, start: u64, from: u64, end: u64) -> u64 {
+    let b: [u8] = p.b[0..end]
+    let future: u64 = from
+    while future < end {
+        let c: Ch = ch_at(b, future)
+        if c.c == '`' || is_whitespace(c.c) { break }
+        future += c.n
+    }
+    if future == from { return from }
+    let n: u64 = id_start_at(b, from)
+    let tag_end: u64 = if n == 0 { from } else { skip_id(b, from + n) }
+    if tag_end > from { push_node(mut p, node(.RawLang, from, tag_end)) }
+
+    let off: u32 = start.to_u32()
+    let len: u32 = (p.at - start).to_u32()
+    let tag_at: (u32, u32) = (from.to_u32(), (tag_end - from).to_u32())
+    if tag_end != future {
+        let at: (u32, u32) = (from.to_u32(), (future - from).to_u32())
+        if tag_end > from {
+            let tag: str = p.s[from..tag_end]
+            p.warns.push(Warn { kind: .Raw, off, len, e: SynError {
+                off: at.0, len: at.1, msg: "no whitespace between language tag and raw text",
+                hints: [
+                    "currently, Typst is treating `$tag` as the language tag",
+                    "in the next version of Typst, this will change and we will treat all text until the first whitespace as the language tag",
+                    "if the current behavior is correct, please add a space after `$tag`",
+                    "otherwise, add a space or newline after the initial backticks",
+                ],
+                hint_at: [(0, 0), (0, 0), tag_at, tag_at],
+            } })
+        } else {
+            p.warns.push(Warn { kind: .Raw, off, len, e: SynError {
+                off: at.0, len: at.1, msg: "no whitespace before raw text",
+                hints: [
+                    "in the next version of Typst, this text will be treated as the language tag for this element",
+                    "to avoid this, add a space after the initial backticks",
+                ],
+                hint_at: [(0, 0), (0, 0)],
+            } })
+        }
+    } else if tag_end == end {
+        let tag: str = p.s[from..tag_end]
+        p.warns.push(Warn { kind: .Raw, off, len, e: SynError {
+            off, len, msg: "empty raw text",
+            hints: [
+                "Typst is treating `$tag` as the language tag",
+                "to treat this as text, add a space after the initial backticks",
+            ],
+            hint_at: [(0, 0), tag_at],
+        } })
+    }
+    tag_end
+}
+
+/// The end of the whitespace run at `i`, and its length in characters.
+@inline
+fn leading_ws(b: [u8], i: u64) -> (u64, u64) {
+    let k: u64 = i
+    let count: u64 = 0
+    while true {
+        let c: Ch = ch_at(b, k)
+        if c.n == 0 || !is_whitespace(c.c) { break }
+        k += c.n
+        count += 1
+    }
+    (k, count)
+}
+
+/// Splits blocky raw text into text and trimmed elements, removing the common indentation.
+///
+/// Deviation: for a whitespace-only first line followed only by a trimmed last line, as in
+/// "```typ \n```", Rust drops the first line's bytes from the tree and shifts all later offsets.
+/// The tree here always covers the full source.
+fn blocky_raw(src: [u8], mut nodes: Vec<Node>, from: u64, end: u64) {
+    let b: [u8] = src[0..end]
+
+    // Determine the dedent level and the last line.
+    let dedent: u64 = std.u64.MAX
+    let last_start: u64 = from
+    let last_blank: bool = false
+    let i: u64 = from
+    while true {
+        let stop: u64 = find_newline(b, i, end)
+        let (ws_end, count) = leading_ws(b[0..stop], i)
+        let last: bool = stop >= end
+        let blank: bool = ws_end >= stop
+        // The line with the closing ``` is always taken into account.
+        if ((i != from && !blank) || last) && count < dedent { dedent = count }
+        if last {
+            last_start = i
+            last_blank = blank
+            break
+        }
+        i = stop + newline_at(b, stop)
+    }
+
+    // The last line loses all or one space of whitespace.
+    let last_end: u64 = end
+    if !last_blank {
+        let k: u64 = end
+        while true {
+            let c: Ch = ch_before(b, k)
+            if !is_whitespace(c.c) { break }
+            k -= c.n
+        }
+        if b[k - 1] == '`' && b[end - 1] == ' ' { last_end = end - 1 }
+    }
+
+    let prev: u64 = from
+    let line: u64 = from
+    let index: u64 = 0
+    while true {
+        let is_last: bool = line == last_start
+        if is_last && last_blank { break }
+        let stop: u64 = if is_last { last_end } else { find_newline(b, line, end) }
+        if index == 0 {
+            // The first line is trimmed if it is all whitespace, or loses a single space.
+            let (ws_end, _) = leading_ws(b[0..stop], line)
+            if ws_end < stop {
+                if b[line] == ' ' {
+                    nodes.push(node(.RawTrimmed, prev, line + 1))
+                    prev = line + 1
+                }
+                nodes.push(node(.Text, prev, stop))
+                prev = stop
+            }
+        } else {
+            let k: u64 = line
+            let skip: u64 = 0
+            while skip < dedent && k < stop {
+                k += ch_at(b, k).n
+                skip += 1
+            }
+            nodes.push(node(.RawTrimmed, prev, k))
+            nodes.push(node(.Text, k, stop))
+            prev = stop
+        }
+        if is_last { break }
+        line = stop + newline_at(b, stop)
+        index += 1
+    }
+
+    // Add final trimmed.
+    if prev < end { nodes.push(node(.RawTrimmed, prev, end)) }
+}
+
+/// Inline raw text is split on newlines, which become `RawTrimmed`.
+fn inline_raw(b: [u8], mut nodes: Vec<Node>, from: u64, end: u64) {
+    let prev: u64 = from
+    while true {
+        let stop: u64 = find_newline(b, prev, end)
+        nodes.push(node(.Text, prev, stop))
+        if stop >= end { break }
+        let next: u64 = stop + newline_at(b, stop)
+        nodes.push(node(.RawTrimmed, stop, next))
+        prev = next
+    }
+}
+
+// ---------------------------------------------------------------- Markup
+
+/// Lexes a markup token whose first character `c` (lead byte) starts at `start`; the cursor is
+/// already behind that character.
+fn markup_token(mut p: P, start: u64, c: u8) -> Kind {
+    let b: [u8] = p.b
+    let k: u64 = p.at
+    let n: u8 = at(b, k)
+    match c {
+        '\\' => backslash(mut p),
+        'h' if starts_link(b, k) != 0 => link(mut p, k + starts_link(b, k)),
+        '<' if id_continue_at(b, k) => label(mut p),
+        '@' if id_continue_at(b, k) => ref_marker(mut p),
+        '.' if n == '.' && at(b, k + 1) == '.' => { p.at = k + 2; .Shorthand },
+        '-' if n == '-' => { p.at = if at(b, k + 1) == '-' { k + 2 } else { k + 1 }; .Shorthand },
+        '-' if n == '?' => { p.at = k + 1; .Shorthand },
+        '-' if is_numeric(ch_at(b, k).c) => .Shorthand,
+        '*' if !in_word(b, start) => .Star,
+        '_' if !in_word(b, start) => .Underscore,
+        '#' => .Hash,
+        '[' => .LeftBracket,
+        ']' => .RightBracket,
+        '\'' | '"' => .SmartQuote,
+        '$' => .Dollar,
+        '~' => .Shorthand,
+        ':' => .Colon,
+        '=' => {
+            while p.at < b.len && b[p.at] == '=' { p.at += 1 }
+            if space_or_end(b, p.at) { .HeadingMarker } else { markup_text(mut p) }
+        },
+        '-' if space_or_end(b, k) => .ListMarker,
+        '+' if space_or_end(b, k) => .EnumMarker,
+        '/' if space_or_end(b, k) => .TermMarker,
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => numbering(mut p, start),
+        _ => markup_text(mut p),
+    }
+}
+
+/// The length of `ttp://` or `ttps://` at `i`, or 0.
+fn starts_link(b: [u8], i: u64) -> u64 {
+    if at(b, i) != 't' || at(b, i + 1) != 't' || at(b, i + 2) != 'p' { return 0 }
+    let s: u64 = if at(b, i + 3) == 's' { 4 } else { 3 }
+    if at(b, i + s) == ':' && at(b, i + s + 1) == '/' && at(b, i + s + 2) == '/' { s + 3 } else { 0 }
+}
+
+/// The value of the hexadecimal digits as a scalar, or `None` if invalid.
+fn hex_scalar(b: [u8], from: u64, to: u64) -> Option<u32> {
+    if from >= to { return .None }
+    let v: u64 = 0
+    for i in from..to {
+        let c: u8 = b[i]
+        let d: u8 = if c >= '0' && c <= '9' { c - 48 } else if c >= 'a' && c <= 'f' { c - 87 } else if c >= 'A' && c <= 'F' { c - 55 } else { return .None }
+        v = v * 16 + d.to_u64()
+        if v > 0x10FFFF { return .None }
+    }
+    if v >= 0xD800 && v <= 0xDFFF { return .None }
+    .Some(v.to_u32())
+}
+
+fn backslash(mut p: P) -> Kind {
+    let b: [u8] = p.b
+    let k: u64 = p.at
+    if at(b, k) == 'u' && at(b, k + 1) == '{' {
+        let end: u64 = skip_alnum(b, k + 2)
+        p.at = end
+        if at(b, end) != '}' { return lex_error(mut p, "unclosed Unicode escape sequence") }
+        p.at = end + 1
+        if hex_scalar(b, k + 2, end) is .None {
+            let hex: view str = p.s[k + 2..end]
+            return lex_error(mut p, "invalid Unicode codepoint: $hex")
+        }
+        return .Escape
+    }
+    let c: Ch = ch_at(b, k)
+    if c.n == 0 || is_whitespace(c.c) { return .Linebreak }
+    p.at = k + c.n
+    .Escape
+}
+
+fn link(mut p: P, k: u64) -> Kind {
+    let (len, balanced) = link_prefix_at(p.b, k)
+    p.at = k + len
+    if !balanced {
+        return lex_error(mut p, "automatic links cannot contain unbalanced brackets, use the `link` function instead")
+    }
+    .Link
+}
+
+fn numbering(mut p: P, start: u64) -> Kind {
+    let b: [u8] = p.b
+    p.at = skip_digits(b, p.at)
+    if at(b, p.at) == '.' {
+        let end: u64 = p.at
+        p.at = end + 1
+        if space_or_end(b, p.at) && (dec_u64(b, start, end) is .Some(_)) { return .EnumMarker }
+    }
+    markup_text(mut p)
+}
+
+/// Parses decimal digits, `None` on overflow.
+@overflow(wrap)
+fn dec_u64(b: [u8], from: u64, to: u64) -> Option<u64> {
+    if from >= to { return .None }
+    let v: u64 = 0
+    for i in from..to {
+        let d: u64 = b[i].to_u64() - 48
+        if d > 9 || v > 1844674407370955161 || (v == 1844674407370955161 && d > 5) { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+fn ref_marker(mut p: P) -> Kind {
+    let b: [u8] = p.b
+    let k: u64 = skip_label(b, p.at)
+    // Don't include the trailing characters likely to be part of text.
+    while b[k - 1] == '.' || b[k - 1] == ':' { k -= 1 }
+    p.at = k
+    .RefMarker
+}
+
+fn label(mut p: P) -> Kind {
+    let b: [u8] = p.b
+    let k: u64 = skip_label(b, p.at)
+    p.at = k
+    if at(b, k) != '>' { return lex_error(mut p, "unclosed label") }
+    p.at = k + 1
+    .Label
+}
+
+fn markup_text(mut p: P) -> Kind {
+    let b: [u8] = p.b
+    let k: u64 = p.at
+    while true {
+        while k < b.len {
+            let v: u8 = BCLASS[b[k].to_u64()]
+            if v & 48 != 0 {
+                if v & 16 != 0 { break }
+                let c: Ch = ch_at(b, k)
+                if is_whitespace(c.c) { break }
+                k += c.n
+            } else {
+                k += 1
+            }
+        }
+        if k >= b.len { break }
+        // Continue with the same text node if the thing would become text anyway.
+        let n: u8 = at(b, k + 1)
+        let more: bool = match b[k] {
+            ' ' => if n < 0x80 { BCLASS[n.to_u64()] & 6 != 0 } else { is_alphanumeric(ch_at(b, k + 1).c) },
+            '/' => n != '/' && n != '*',
+            '-' => n != '-' && n != '?',
+            '.' => !(n == '.' && at(b, k + 2) == '.'),
+            'h' => starts_link(b, k + 1) == 0,
+            '@' => if n < 0x80 { BCLASS[n.to_u64()] & 8 == 0 } else { !is_id_continue(ch_at(b, k + 1).c) },
+            _ => false,
+        }
+        if !more { break }
+        k += 1
+    }
+    p.at = k
+    .Text
+}
+
+/// Whether the character at `i` (one byte) has word characters on both sides.
+fn in_word(b: [u8], i: u64) -> bool { wordy(ch_before(b, i).c) && wordy(ch_at(b, i + 1).c) }
+
+fn wordy(c: u32) -> bool {
+    let v: u8 = props(c)
+    v & (P_ALPHA | P_NUM) != 0 && v & P_CJK == 0
+}
+
+fn space_or_end(b: [u8], i: u64) -> bool {
+    let c: Ch = ch_at(b, i)
+    if c.n == 0 || is_whitespace(c.c) { return true }
+    c.c == '/' && (at(b, i + 1) == '/' || at(b, i + 1) == '*')
+}

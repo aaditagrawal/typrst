@@ -1,123 +1,132 @@
 # typrst
 
-typrst compiles Typst documents to PDF. The default build is a
-[Blood](https://blood-lang.org/) program with its own evaluator, text shaper,
-layout engine and PDF writer. Common documents need a single process.
-For features outside the native subset, typrst can run the official
-[Typst](https://typst.app/) compiler on the original project.
+typrst compiles [Typst](https://typst.app/) documents. It is a
+[Blood](https://blood-lang.org/) port of Typst 0.15.1: parser, evaluator,
+standard library, layout, math, bibliographies, plugins, packages and
+export to PDF, PNG, SVG, HTML and bundles. It runs as one program. The
+official compiler isn't needed.
 
 ## Build and try it
 
 Use Python 3.11+, Make, curl and tar. On Linux, install Clang 16 or newer
 and the system development headers. On Apple Silicon, install Xcode Command
 Line Tools. The bootstrap script supports Linux x86-64 and arm64, and macOS
-arm64. It installs Blood 0.0.20 and Typst 0.15.1 under `.tools/` in this
-checkout and checks the downloaded installer and compiler archives.
+arm64. It installs Blood 0.0.20 under `.tools/` in this checkout, and
+Typst 0.15.1 for the comparisons below. It checks the downloaded installer
+and compiler archives.
 
 ```sh
 make bootstrap
 make
 . scripts/env.sh
-./typrst build fixtures/small.typ -o example.pdf --timing
-./typrst build fixtures/math.typ -o math.pdf --svg overview.svg
+./typrst compile fixtures/small.typ example.pdf
+./typrst compile fixtures/math.typ 'page-{p}.svg'
+./typrst watch fixtures/small.typ
 ```
 
-If the pinned tools are already on `PATH`, just run `make`. The native
-engine needs no separate Rust toolchain or Typst executable. Keep
-`typst` on `PATH` for automatic fallback, or set `TYPRST_TYPST` to its
-absolute path. The per-command override is `--typst PATH`.
+If Blood is already on `PATH`, just run `make`. For a quick build while
+working on the engine, use `make dev`.
 
-For templates that use [New Computer Modern text](docs/fonts.md#new-computer-modern-text),
-run `make bootstrap-newcm`, then `. scripts/env.sh`. The optional target
-installs the four pinned text fonts under `.tools/` for this checkout only.
+## Commands
 
-## Choose a renderer
+The commands and options are Typst's: `compile` (`c`), `watch` (`w`),
+`init`, `query`, `eval`, `fonts`, `update`, `completions` and `info`.
+`typrst help COMMAND` prints them. The environment variables are the same
+too, for example `TYPST_FONT_PATHS` and `TYPST_PACKAGE_CACHE_PATH`.
+Packages come from the same directories and the same registry.
+
+typrst adds:
+
+```sh
+./typrst build main.typ -o main.pdf --timing      # PDF by default, prints the time
+./typrst build main.typ -o main.pdf --svg all.svg # and one stacked preview of all pages
+./typrst bench main.typ -n 101 --json             # the small renderer, in process
+```
 
 | Mode | What happens | When to use it |
 | --- | --- | --- |
-| `--engine auto` (default) | Tries Blood for supported PDF builds. On a native limitation it reports the location and sends the whole input to Typst. | Fast previews across mixed projects |
-| `--engine native` | Uses only Blood. Fails with a diagnostic when a feature needs Typst. | Measuring speed or checking native coverage |
-| `--engine typst` | Invokes the official compiler directly. | Publication, exact layout, PDF tags and standards |
+| `--engine auto` (default) | The complete engine. Never starts another program. | Everything |
+| `--engine native` | The small renderer in `blood/`: a subset of Typst with approximate layout. Fails with a diagnostic when a document needs more. | Quick previews of simple documents |
+| `--engine typst` | Runs the official compiler, found through `--typst PATH`, `TYPRST_TYPST` or `PATH`. | Comparisons |
 
-`--timing` reports the engine on stderr. An accepted native document can
-still differ from Typst. Automatic mode doesn't run a second compiler
-to check its work. For guaranteed Typst semantics, select `--engine typst`
-and use the same Typst version, fonts, packages, flags and environment as
-the target project.
+## How close it is to Typst
+
+Measured on 2026-12-25, against the official 0.15.1 crates and program:
+
+| Compared | The same |
+| --- | --- |
+| Typst's own test suite: layout and diagnostics | 4,045 of 4,045 |
+| Templates, documentation and package examples | 1,287 of 1,288 |
+| Documents from 359 repositories never used while fixing | 1,491 of 1,495 |
+| PDF files of the test suite | 2,088 of 2,089 |
+| SVG files of the test suite | 2,110 of 2,117 |
+| PNG files of the test suite, by pixel | 2,650 of 2,668, 17 more differ by at most 2 of 255 levels |
+| Command lines, with their messages and output files | 496 of 496 |
+
+[SPEC.md](SPEC.md) lists the known differences and explains how to repeat
+the measurements.
+
+## Speed
+
+Median wall times on an Apple Silicon Mac with 10 cores, measured on
+2026-12-25. Fonts of the system are ignored.
+
+| Document | Typst 0.15.1 | typrst |
+| --- | ---: | ---: |
+| One page to PDF | 10 ms | 4 ms |
+| 25 pages to PDF | 45 ms | 16 ms |
+| 223 pages to PDF | 593 ms | 139 ms |
+| 223 pages to SVG | 604 ms | 134 ms |
+| 25 pages to PNG | 165 ms | 94 ms |
+| 223 pages to PNG | 1349 ms | 747 ms |
+| 223 pages, `watch` after changing a word | 203 ms | 111 ms |
+
+Over 28 documents to PDF, among them templates and documents with
+WebAssembly plugins, typrst needs 69% fewer CPU cycles than Typst.
+Documents with plugins gain the least, 33% to 43%.
+
+The small renderer (`--engine native`) is still faster on the simple
+documents it supports: 4 ms instead of 16 ms for the 25 pages of
+`fixtures/large.typ`.
+
+`make optimized` builds `./typrst-pgo` with profile-guided optimization,
+which saves about another 10% on long documents. It takes a few minutes and
+needs Clang's profiling runtime and a matching `llvm-profdata`.
+[Performance measurements](docs/performance.md) describes this and the
+benchmarks of the small renderer.
+
+## Where things are
+
+| Directory | Content |
+| --- | --- |
+| `engine/` | The engine. [docs/engine.md](docs/engine.md) explains its structure. |
+| `lib/` | Its libraries: syntax, fonts, shaping, regular expressions, data formats, CSL, WebAssembly, SVG, rasterizer, PDF writer |
+| `blood/` | The entry point and the small renderer |
+| `scripts/conform/` | Comparisons with official Typst |
+| `scripts/gen/` | Generators for tables made from Typst's sources |
+| `tools/oracle/` | A Rust program that dumps what the official crates lay out |
+| `src/` | The original Rust prototype, for comparison |
+
+## Test
 
 ```sh
-./typrst build main.typ -o main.pdf --timing
-./typrst build main.typ --engine native
-./typrst compile main.typ final.pdf --engine typst --root .
-./typrst compile main.typ 'page-{p}.svg'
-./typrst watch main.typ
-./typrst bench main.typ -n 101 --json
-./typrst fonts -v
-./typrst supported
-```
-
-`build` defaults to PDF. `compile` (alias `c`) infers the format from
-the output path. Use `-` for stdin or stdout. Use `--svg FILE` alongside
-a PDF for a single vertically stacked preview. The native preview uses
-viewer fonts. Standard SVG export through `compile` uses Typst's format.
-
-Watch mode (alias `w`) uses Typst's incremental compiler for edits.
-Stdin, other output formats and options such as `--root`, `--font-path`,
-`--pages` and `--pdf-standard` also select Typst directly. Both engines accept
-[`--input KEY=VALUE`](docs/language.md#document-inputs-and-compiler-version)
-for `sys.inputs`. Local projects can use `--package-path` and
-`--package-cache-path` with either engine. A fallback may fetch missing packages under Typst's normal
-package policy.
-
-## What runs in Blood
-
-The native path handles prose, many Typst expressions and templates,
-local imports, tables, figures, selected image formats, multi-column
-pages and a growing range of math. [SPEC.md](SPEC.md) explains the
-boundaries and links to examples and reproducible tests for each feature.
-
-For large package-based documents, check the actual route with `--timing`.
-The [public corpus](docs/public-corpus.md) includes 108 real templates.
-With the pinned packages and embedded fonts, eight render natively, 96
-produce byte-identical PDFs through Typst, and four fail in the reference
-compiler too. Providing New Computer Modern text fonts brings native
-coverage to 13 templates. Only native builds get the Blood renderer’s speedup.
-
-## Measure and verify
-
-```sh
-make test
+make test       # unit tests and the command line
+make conform    # Typst's own test suite and its exported files
+make corpus     # templates, documentation and package examples
 make sanitize
-make compare
-make compat SUITE=/path/to/typst/tests/suite
-python3 scripts/check_math.py --pixels --count 250
-python3 scripts/hillclimb.py --rounds 15 --json timings.json
 ```
 
-Install PyMuPDF and NumPy for layout and pixel checks, and Poppler's
-`pdftotext` and `pdfinfo` for independent text and page checks. Some
-integration tests are optional when their comparison tools or test fonts
-are missing. Run `make check` for Blood's type checker and linter.
-
-[Performance measurements](docs/performance.md) separate fresh-process
-time including output from repeated in-process compilation. The benchmark
-rejects fallback unless explicitly enabled. To compare with the original
-Rust implementation, run `make rust` and pass `--rust target/release/typrst`
-to `scripts/hillclimb.py`. Cargo still builds the original sources in
-`src/` for comparison. The Blood package in `blood/` produces `./typrst`.
-
-Use `make optimized` for profile-guided optimization with ThinLTO. On
-Linux with static system libraries, `make optimized-static` builds
-`./typrst-pgo-static` to reduce startup costs. Both targets require the
-Clang profiling runtime and matching `llvm-profdata`. See
-[profile-guided builds](docs/performance.md#profile-guided-builds)
-for training, verification and measurements.
-
-For workloads that use Typst, you can [train the official compiler on local
-projects](docs/performance.md#profile-the-official-compiler-on-your-projects).
-That build has its own PDF and diagnostic checks.
+`make conform` and `make corpus` need git and a Rust toolchain. They build a
+reference program from the official sources at tag v0.15.1 under
+`~/.cache/typrst-conform`, or `TYPRST_REF`. Install PyMuPDF and NumPy for the
+layout checks of the small renderer, and Poppler's `pdftotext` and
+`pdfinfo` for its text and page checks. `make check` runs Blood's type
+checker and linter.
 
 ## License
 
-The project is MIT licensed. See the notices for [fonts and data](blood/NOTICE),
+The project is MIT licensed. The engine and its libraries are translations of
+Typst (Apache 2.0) and of crates with their own licenses, listed with their
+texts in [NOTICE](NOTICE). The small renderer has separate notices for
+[fonts and data](blood/NOTICE),
 [math fonts](blood/NOTICE.math) and [Typst-derived material](blood/NOTICE.typst).

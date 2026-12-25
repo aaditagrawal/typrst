@@ -1,0 +1,382 @@
+// Ports usvg 0.47 text/layout.rs: cluster positioning, spacing, baselines and decorations.
+namespace usvg
+
+fn Anchor.shift(a: Anchor, w: f32) -> f32 {
+    match a {
+        .Start => 0.0
+        .Middle => -w / 2.0
+        .End => -w
+    }
+}
+
+fn clusters_len(cs: Vec<Cluster>) -> f32 {
+    let w: f32 = 0.0
+    for c in cs { w += c.advance }
+    w
+}
+
+// dominant_baseline_shift and alignment_baseline_shift: hardcoded values like Chrome.
+fn FontMetrics.baseline(f: FontMetrics, b: Baseline, size: f32) -> f32 {
+    match b {
+        .Auto | .Baseline | .Alphabetic => 0.0
+        .BeforeEdge | .TextBeforeEdge => f.asc(size)
+        .Middle => f.x_height * f.scale(size) * 0.5
+        .Central => f.asc(size) - f.height(size) * 0.5
+        .AfterEdge | .TextAfterEdge | .Ideographic => f.desc(size)
+        .Hanging => f.asc(size) * 0.8
+        .Mathematical => f.asc(size) * 0.5
+    }
+}
+
+fn TextIn.resolve_baseline(t: TextIn, sp: SpanIn, f: FontMetrics) -> f32 {
+    let v: f32 = 0.0
+    let i = sp.shift_b
+    while i > sp.shift_a {
+        i -= 1
+        let s = t.shifts[i]
+        match s.kind {
+            .Baseline => {}
+            .Sub => { v -= f.sub * f.scale(sp.size) }
+            .Super => { v += f.sup * f.scale(sp.size) }
+            .Number => { v += s.n }
+        }
+    }
+    let r = -v
+    if !t.vertical {
+        let b = if sp.alignment == .Auto || sp.alignment == .Baseline { sp.dominant } else { sp.alignment }
+        r += f.baseline(b, sp.size)
+    }
+    r
+}
+
+fn apply_writing_mode(mut cs: Vec<Cluster>) {
+    for i in 0..cs.len() {
+        let c = cs[i]
+        if uni.orientation(c.ch) == .Upright {
+            let ts = Transform.identity().pre_translate(0.0, (c.ascent + c.descent) / 2.0)
+            cs[i].path_ts = ts.pre_rotate_at(-90.0, c.width / 2.0, -(c.ascent + c.descent) / 2.0)
+            cs[i].ascent = c.width / 2.0
+            cs[i].descent = -c.width / 2.0
+        } else {
+            cs[i].transform = c.transform.pre_translate(0.0, (c.ascent + c.descent) / 2.0)
+        }
+    }
+}
+
+fn Transform.pre_rotate_at(t: Transform, a: f32, x: f32, y: f32) -> Transform { t.pre_concat(Transform.from_rotate_at(a, x, y)) }
+
+fn script_spaced(c: u32) -> bool {
+    let s = uni.script.of(c)
+    let no = [
+        uni.script.ARABIC, uni.script.SYRIAC, uni.script.NKO, uni.script.MANICHAEAN, uni.script.PSALTER_PAHLAVI, uni.script.MANDAIC
+        uni.script.MONGOLIAN, uni.script.PHAGS_PA, uni.script.DEVANAGARI, uni.script.BENGALI, uni.script.GURMUKHI, uni.script.MODI
+        uni.script.SHARADA, uni.script.SYLOTI_NAGRI, uni.script.TIRHUTA, uni.script.OGHAM
+    ]
+    for x in no { if x == s { return false } }
+    true
+}
+
+fn TextIn.apply_spacing(t: TextIn, ch: Chunk, mut cs: Vec<Cluster>) {
+    let letter = false
+    let word = false
+    for i in ch.span_a..ch.span_b {
+        if !approx_zero_ulps(t.spans[i].letter, 4) { letter = true }
+        if !approx_zero_ulps(t.spans[i].word, 4) { word = true }
+    }
+    if letter {
+        for i in 0..cs.len() {
+            if !script_spaced(cs[i].ch) { continue }
+            let .Some(k) = t.span_at(ch, cs[i].at) else { continue }
+            if i != cs.len() - 1 { cs[i].advance += t.spans[k].letter }
+            if !valid_len(cs[i].advance) {
+                cs[i].width = 0.0
+                cs[i].advance = 0.0
+                cs[i].b = cs[i].a
+            }
+        }
+    }
+    if word {
+        for i in 0..cs.len() {
+            let c = cs[i].ch
+            let sep = c == 0x20 || c == 0xA0 || c == 0x1361 || c == 0x10100 || c == 0x10101 || c == 0x1039F || c == 0x1091F
+            if !sep { continue }
+            if t.span_at(ch, cs[i].at) is .Some(k) { cs[i].advance += t.spans[k].word }
+        }
+    }
+}
+
+fn TextIn.apply_length_adjust(t: TextIn, ch: Chunk, mut cs: Vec<Cluster>) {
+    let any = false
+    for i in ch.span_a..ch.span_b { if t.spans[i].length is .Some(_) { any = true } }
+    if !any { return }
+    // First cluster of every byte offset.
+    let seen: Set<u64> = Set.new()
+    let first: Vec<bool> = Vec.with_capacity(cs.len())
+    for c in cs { first.push(seen.insert(c.at)) }
+    for i in ch.span_a..ch.span_b {
+        let sp = t.spans[i]
+        let .Some(target) = sp.length else { continue }
+        let idx: Vec<u64> = []
+        let width: f32 = 0.0
+        for k in 0..cs.len() {
+            if first[k] && sp.has(cs[k].at) {
+                idx.push(k)
+                width += cs[k].width
+            }
+        }
+        if idx.len() == 0 { continue }
+        if !sp.adjust_glyphs {
+            let f: f32 = if idx.len() > 1 { (target - width) / (idx.len() - 1).to_f32() } else { 0.0 }
+            for k in idx { cs[k].advance = cs[k].width + f }
+            continue
+        }
+        let f = target / width
+        if f < 0.001 { continue }
+        for k in idx {
+            cs[k].transform = cs[k].transform.pre_scale(f, 1.0)
+            if ch.flow != NIL {
+                cs[k].advance *= f
+                cs[k].width *= f
+            }
+        }
+    }
+}
+
+// `cp` maps a byte offset of the chunk to a character index of the text element.
+fn TextIn.place_linear(t: TextIn, ch: Chunk, cp: Vec<u64>, mut cs: Vec<Cluster>) -> (f32, f32) {
+    let x = ch.anchor.shift(clusters_len(cs))
+    let y: f32 = 0.0
+    for i in 0..cs.len() {
+        let k = cp[cs[i].at]
+        if k < t.pos.len() {
+            let dx = t.pos[k].dx ?? 0.0
+            let dy = t.pos[k].dy ?? 0.0
+            if !t.vertical {
+                x += dx
+                y += dy
+            } else {
+                y -= dx
+                x += dy
+            }
+            cs[i].shifted = !approx_zero_ulps(dx, 4) || !approx_zero_ulps(dy, 4)
+        }
+        cs[i].transform = cs[i].transform.pre_translate(x, y)
+        if k < t.rotate.len() && !approx_zero_ulps(t.rotate[k], 4) {
+            cs[i].transform = cs[i].transform.pre_rotate(t.rotate[k])
+            cs[i].shifted = true
+        }
+        x += cs[i].advance
+    }
+    (x, y)
+}
+
+fn TextIn.place_on_path(t: TextIn, ch: Chunk, cp: Vec<u64>, mut cs: Vec<Cluster>) -> (f32, f32) {
+    let fl: view Flow = t.flows[ch.flow.to_u64()]
+    let base = if t.vertical { ch.y ?? 0.0 } else { ch.x ?? 0.0 }
+    let adv = base + fl.offset + ch.anchor.shift(clusters_len(cs))
+    let offs: Vec<f64> = Vec.with_capacity(cs.len())
+    let normals: Vec<Option<Normal>> = Vec.with_capacity(cs.len())
+    for c in cs {
+        let k = cp[c.at]
+        if k < t.pos.len() { adv += t.pos[k].dx ?? 0.0 }
+        let o = adv + c.width / 2.0
+        if o < 0.0 { normals.push(.None) }
+        offs.push(o.to_f64())
+        adv += c.advance
+    }
+    path_normals(fl.path, t.abs, offs, mut normals)
+    let last_x: f32 = 0.0
+    let last_y: f32 = 0.0
+    let dy: f32 = 0.0
+    for i in 0..cs.len() {
+        let .Some(n) = normals[i] else {
+            cs[i].visible = false
+            continue
+        }
+        cs[i].shifted = true
+        let orig = cs[i].transform
+        let half = cs[i].width / 2.0
+        let ts = Transform.identity().pre_translate(n.x - half, n.y).pre_rotate_at(n.angle, half, 0.0)
+        let k = cp[cs[i].at]
+        if k < t.pos.len() { dy += t.pos[k].dy ?? 0.0 }
+        let shift: f32 = 0.0
+        if t.span_at(ch, cs[i].at) is .Some(j) {
+            let sp = t.spans[j]
+            if t.fonts[sp.font].metrics is .Some(m) { shift = -t.resolve_baseline(sp, m) }
+        }
+        if !approx_zero_ulps(dy, 4) || !approx_zero_ulps(shift, 4) { ts = ts.pre_translate(0.0, dy - shift) }
+        if k < t.rotate.len() && !approx_zero_ulps(t.rotate[k], 4) { ts = ts.pre_rotate(t.rotate[k]) }
+        cs[i].transform = ts.pre_concat(orig)
+        last_x = n.x + cs[i].advance
+        last_y = n.y
+    }
+    (last_x, last_y)
+}
+
+@derive(Copy)
+struct DecoSpan { width: f32, ts: Transform }
+
+fn deco_spans(sp: SpanIn, cs: Vec<Cluster>) -> Vec<DecoSpan> {
+    let out: Vec<DecoSpan> = []
+    let on = false
+    let w: f32 = 0.0
+    let ts = Transform {}
+    for c in cs {
+        if sp.has(c.at) {
+            if on && c.shifted {
+                on = false
+                out.push(DecoSpan { width: w, ts: ts })
+            }
+            if !on {
+                w = c.advance
+                on = true
+                ts = c.transform
+            } else {
+                w += c.advance
+            }
+        } else if on {
+            out.push(DecoSpan { width: w, ts: ts })
+            on = false
+        }
+    }
+    if on { out.push(DecoSpan { width: w, ts: ts }) }
+    move out
+}
+
+fn Cx.decoration_path(mut c: Cx, dy: f32, sp: SpanIn, f: FontMetrics, q: Deco, ds: Vec<DecoSpan>, ts: Transform, mut bbox: BBox) -> u32 {
+    let th = f.underline_thick * f.scale(sp.size)
+    let b = PathBuilder.new()
+    for d in ds {
+        let .Some(r) = Rect.nz_from_xywh(0.0, -th / 2.0, d.width, th) else { continue }
+        if Path.from_rect(r).transform(d.ts.pre_translate(0.0, dy)) is .Some(p) { b.push_path(p) }
+    }
+    let .Some(p0) = b.finish() else { return NIL }
+    let .Some(p) = p0.transform(ts) else { return NIL }
+    let bounds = p.bounds
+    let g = c.t.push_geom(p)
+    let .Some(n) = c.t.finish_path(PathNode { visible: sp.visible, fill: q.fill, stroke: q.stroke, geom: g }) else { return NIL }
+    bbox.expand(bounds)
+    c.t.paths.push(n)
+    (c.t.paths.len() - 1).to_u32()
+}
+
+// The box of all visible clusters from font metrics.
+fn clusters_bbox(cs: Vec<Cluster>, ts: Transform) -> Option<Rect> {
+    let b = PathBuilder.new()
+    for c in cs {
+        if !c.visible { continue }
+        let adv: f32 = if c.advance <= 0.0 { 1.0 } else { c.advance }
+        if Rect.nz_from_xywh(0.0, -c.ascent, adv, c.ascent - c.descent) is .Some(r) {
+            if r.nz_transform(c.ts()) is .Some(q) { b.push_rect(q) }
+        }
+    }
+    let p = b.finish()?
+    let q = p.transform(ts)?
+    q.compute_tight_bounds()?.to_nz()
+}
+
+fn Env.layout_text(e: Env, mut c: Cx, mut t: TextIn) -> Option<Rect> {
+    let f: view FontSet = e.fonts
+    // The first span using a font spec selects its font.
+    let asked: Vec<bool> = []
+    for _ in t.fonts { asked.push(false) }
+    for i in 0..t.spans.len() {
+        let k = t.spans[i].font
+        if asked[k] { continue }
+        asked[k] = true
+        let m = f.select(mut c, t.fonts[k].families, t.fonts[k].variant)
+        t.fonts[k].metrics = m
+    }
+    let s = Shaping { scratch: shaper.Scratch.new() }
+    let bbox = BBox {}
+    let offset: u64 = 0
+    let last_x: f32 = 0.0
+    let last_y: f32 = 0.0
+    let base = c.t.text.len()
+    c.t.text.push(t.text)
+    for ci in 0..t.chunks.len() {
+        let ch = t.chunks[ci]
+        let linear = ch.flow == NIL
+        let x: f32 = if linear { ch.x ?? last_x } else { 0.0 }
+        let y: f32 = if linear { ch.y ?? last_y } else { 0.0 }
+        let cs = s.chunk(f, mut c, t, ch)
+        // Character index of every byte.
+        let cp: Vec<u64> = Vec.with_capacity(ch.text_b - ch.text_a)
+        let n = offset
+        for p in ch.text_a..ch.text_b {
+            if p > ch.text_a && (t.text.byte(p) & 0xC0) != 0x80 { n += 1 }
+            cp.push(n)
+        }
+        if ch.text_b > ch.text_a { offset = n + 1 }
+        if cs.len() == 0 { continue }
+        if t.vertical { apply_writing_mode(mut cs) }
+        t.apply_spacing(ch, mut cs)
+        t.apply_length_adjust(ch, mut cs)
+        let cur = if linear { t.place_linear(ch, cp, mut cs) } else { t.place_on_path(ch, cp, mut cs) }
+        let text_ts = Transform {}
+        if t.vertical && linear { text_ts = text_ts.pre_rotate_at(90.0, x, y) }
+        for si in ch.span_a..ch.span_b { t.place_span(mut c, s, cs, ch, t.spans[si], text_ts, x, y, base, mut bbox) }
+        if t.vertical && linear {
+            last_x = x + cur.1
+            last_y = y + cur.0
+        } else {
+            last_x = x + cur.0
+            last_y = y + cur.1
+        }
+    }
+    bbox.nz()
+}
+
+fn TextIn.place_span(t: TextIn, mut c: Cx, s: Shaping, cs: Vec<Cluster>, ch: Chunk, sp: SpanIn, text_ts: Transform, x: f32, y: f32, base: u64, mut bbox: BBox) {
+    let .Some(f) = t.fonts[sp.font].metrics else { return }
+    let ts = text_ts.pre_translate(x, y)
+    if ch.flow == NIL { ts = ts.pre_translate(0.0, t.resolve_baseline(sp, f)) }
+    let under = NIL
+    let over = NIL
+    let through = NIL
+    if sp.underline is .Some(_) || sp.overline is .Some(_) || sp.line_through is .Some(_) {
+        let ds = deco_spans(sp, cs)
+        if sp.underline is .Some(q) {
+            let dy = if t.vertical { f.height(sp.size) / 2.0 } else { -(f.underline_pos * f.scale(sp.size)) }
+            under = c.decoration_path(dy, sp, f, q, ds, ts, mut bbox)
+        }
+        if sp.overline is .Some(q) {
+            let dy = if t.vertical { -f.height(sp.size) / 2.0 } else { -f.asc(sp.size) }
+            over = c.decoration_path(dy, sp, f, q, ds, ts, mut bbox)
+        }
+        if sp.line_through is .Some(q) {
+            let dy = if t.vertical { 0.0 } else { -(f.strike_pos * f.scale(sp.size)) }
+            through = c.decoration_path(dy, sp, f, q, ds, ts, mut bbox)
+        }
+    }
+    let .Some(b) = clusters_bbox(cs, ts) else { return }
+    bbox.expand(b)
+    let ga = c.t.glyphs.len().to_u32()
+    for k in cs {
+        if !k.visible || !sp.has(k.at) { continue }
+        let kts = ts.pre_concat(k.ts())
+        for i in k.a..k.b {
+            let g = s.placed[i]
+            let m = s.fonts[g.font]
+            let sx = k.size / m.upem
+            let at = base + ch.text_a + g.at
+            c.t.glyphs.push(TextGlyph {
+                id: g.id, font: m.id, font_size: k.size, units_per_em: m.upem
+                transform: kts.pre_scale(sx, sx).pre_concat(g.ts), text_a: at.to_u32(), text_b: (at + g.len).to_u32()
+            })
+        }
+    }
+    let va = c.t.variations.len().to_u32()
+    for v in t.fonts[sp.font].vars { c.t.variations.push(v) }
+    let fill = sp.fill
+    if fill is .Some(q) {
+        let z = q
+        z.rule = .NonZero
+        fill = .Some(z)
+    }
+    c.t.spans.push(TextSpan {
+        fill: fill, stroke: sp.stroke, paint_order: sp.order, font_size: sp.size, visible: sp.visible, optical_sizing: sp.optical
+        var_a: va, var_b: c.t.variations.len().to_u32(), glyph_a: ga, glyph_b: c.t.glyphs.len().to_u32()
+        underline: under, overline: over, line_through: through
+    })
+}

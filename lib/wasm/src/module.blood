@@ -1,0 +1,683 @@
+/// The module structure and its section-level validation. Ports wasmparser 0.228 `parser.rs`,
+/// `validator.rs` and `validator/core.rs`, driven in the order of wasmi 1.0.9 `module/parser/buffered.rs`.
+namespace wasm
+
+/// A function type; its value types sit in `Module.vals` as params then results.
+/// The first 128 entries of `vals` count up from 0, so a one-value block result borrows like any other list.
+@derive(Copy)
+pub struct FuncType {
+    at: u32,
+    np: u32,
+    nr: u32,
+    /// Index of the first structurally equal type, so signatures compare by number.
+    canon: u32,
+    /// Stack slots of the params and results (a v128 takes two).
+    sp: u32,
+    sr: u32,
+}
+
+@derive(Copy)
+pub struct TableType { elem: u8, is64: bool, has_max: bool, min: u64, max: u64 }
+
+@derive(Copy)
+pub struct MemoryType { is64: bool, has_max: bool, min: u64, max: u64 }
+
+@derive(Copy)
+pub struct GlobalType { ty: u8, mutable: bool }
+
+@derive(Copy, Eq)
+pub enum ExternKind { Func, Table, Memory, Global }
+
+pub struct Import { module: str, name: str, kind: ExternKind, index: u32 }
+pub struct Export { name: str, kind: ExternKind, index: u32 }
+
+/// A constant expression, as its byte range in the module.
+@derive(Copy)
+pub struct ConstExpr { at: u64, end: u64 }
+
+@derive(Copy)
+pub struct Body { at: u64, end: u64 }
+
+@derive(Copy, Eq)
+pub enum SegmentMode { Active, Passive, Declared }
+
+/// An element segment. Items `from..to` index `Module.elem_items`: function indices, or const expr starts with `ELEM_EXPR` set.
+@derive(Copy)
+pub struct Elem { mode: SegmentMode, table: u32, offset: ConstExpr, ty: u8, from: u64, to: u64 }
+pub const ELEM_EXPR: u64 = 0x8000_0000_0000_0000
+
+@derive(Copy)
+pub struct Data { mode: SegmentMode, memory: u32, offset: ConstExpr, at: u64, end: u64 }
+
+/// A decoded and fully validated module. It owns a copy of its bytes, since function bodies compile on first call.
+pub struct Module {
+    bytes: Vec<u8> = Vec.new(),
+    types: Vec<FuncType> = Vec.new(),
+    vals: Vec<u8> = Vec.new(),
+    imports: Vec<Import> = Vec.new(),
+    exports: Vec<Export> = Vec.new(),
+    export_index: Map<str, u32> = Map.new(),
+    /// Type index of every function, imports first.
+    funcs: Vec<u32> = Vec.new(),
+    tables: Vec<TableType> = Vec.new(),
+    memories: Vec<MemoryType> = Vec.new(),
+    globals: Vec<GlobalType> = Vec.new(),
+    global_inits: Vec<ConstExpr> = Vec.new(),
+    /// First slot of every global (a v128 takes two), and the total at the end.
+    global_slots: Vec<u32> = Vec.new(),
+    bodies: Vec<Body> = Vec.new(),
+    elems: Vec<Elem> = Vec.new(),
+    elem_items: Vec<u64> = Vec.new(),
+    datas: Vec<Data> = Vec.new(),
+    start: Option<u32> = .None,
+    data_count: Option<u32> = .None,
+    imported_funcs: u32 = 0,
+    imported_tables: u32 = 0,
+    imported_memories: u32 = 0,
+    imported_globals: u32 = 0,
+    /// Functions named by exports, globals or element segments: `ref.func` may only use these.
+    referenced: Vec<bool> = Vec.new(),
+}
+
+@inline
+pub fn Module.params(m: Module, t: u32) -> [u8] from { m } {
+    let f: FuncType = m.types[t.to_u64()]
+    let at: u64 = f.at.to_u64()
+    m.vals[at..at + f.np.to_u64()]
+}
+
+@inline
+pub fn Module.results(m: Module, t: u32) -> [u8] from { m } {
+    let f: FuncType = m.types[t.to_u64()]
+    let at: u64 = (f.at + f.np).to_u64()
+    m.vals[at..at + f.nr.to_u64()]
+}
+
+@inline
+pub fn Module.block_params(m: Module, b: BlockType) -> [u8] from { m } {
+    if b.kind == 2 { m.params(b.v) } else { m.vals[0..0] }
+}
+
+@inline
+pub fn Module.block_results(m: Module, b: BlockType) -> [u8] from { m } {
+    if b.kind == 0 { return m.vals[0..0] }
+    if b.kind == 1 { return m.vals[b.v.to_u64()..b.v.to_u64() + 1] }
+    m.results(b.v)
+}
+
+/// Decodes and validates `bytes`. The error text matches wasmi's.
+pub fn Module.parse(bytes: [u8]) -> Module fails { WasmError } {
+    let m = Module {}
+    for i in 0..128 { m.vals.push(i.to_u8()) }
+    let bias: u64 = 0
+    parse_module(bytes, mut m, mut bias) catch { WasmError { msg, off } => {
+        if off == NO_OFFSET { fail WasmError { msg } }
+        // The arity error counts from the start of the reader's buffer, so no bias applies.
+        let at: u64 = if msg == "invalid result arity" { off } else { off + bias }
+        fail WasmError { msg: "$msg (at offset ${hex(at)})" }
+    } }
+    m.bytes = bytes.to_vec()
+    let slot: u32 = 0
+    for i in 0..m.globals.len() {
+        m.global_slots.push(slot)
+        slot += slots(m.globals[i].ty)
+    }
+    m.global_slots.push(slot)
+    m
+}
+
+@inline
+pub fn Module.global_slot(m: Module, g: u64) -> u64 { m.global_slots[g].to_u64() }
+
+pub fn Module.export(m: Module, name: str) -> Option<u32> {
+    let i: u32 = m.export_index.get_cloned_str(name)?
+    .Some(i)
+}
+
+/// The function index behind the export `name`, if it is a function.
+pub fn Module.export_func(m: Module, name: str) -> Option<u32> {
+    let i: u32 = m.export_index.get_cloned_str(name)?
+    if m.exports[i.to_u64()].kind == .Func { .Some(m.exports[i.to_u64()].index) } else { .None }
+}
+
+priv fn parse_header(d: [u8], mut p: u64) fails { WasmError } {
+    if d.len() < 4 { fail eof_at(0) }
+    if !(d[0] == 0 && d[1] == 0x61 && d[2] == 0x73 && d[3] == 0x6D) {
+        let actual: str = "["
+        for i in 0..4 { actual.push("\n    ${hex(d[i].to_u64())},") }
+        fail err_at("magic header not detected: bad magic number - expected=[\n    0x0,\n    0x61,\n    0x73,\n    0x6d,\n] actual=$actual\n]", 0)
+    }
+    if d.len() < 8 { fail eof_at(4) }
+    p = 8
+    let num: u64 = d[4].to_u64() | (d[5].to_u64() << 8)
+    let kind: u64 = d[6].to_u64() | (d[7].to_u64() << 8)
+    if kind > 1 {
+        let v: str = hex((kind << 16) | num)
+        while v.len() < 10 { v = " $v" }
+        fail err_at("unknown binary version: $v", 4)
+    }
+    if kind == 1 {
+        fail err_at("unknown binary version and encoding combination: ${hex(num)} and 0x1, note: encoded as a component but the WebAssembly component model feature is not enabled - enable the feature to allow component validation", 0)
+    }
+    if num != 1 { fail err_at("unknown binary version: ${hex(num)}", 0) }
+}
+
+/// One section as the parser first sees it: content range, item count and the position after the count.
+@derive(Copy)
+struct Section { id: u8, start: u64, end: u64, count: u32, at: u64 }
+
+priv fn read_section(d: [u8], mut p: u64) -> Section fails { WasmError } {
+    let id_pos: u64 = p
+    let id: u8 = rd_u8(d, mut p, d.len())?
+    if id & 0x80 != 0 { fail err_at("malformed section id", id_pos) }
+    let len: u64 = rd_u32(d, mut p, d.len())?.to_u64()
+    let start: u64 = p
+    if id == 10 {
+        let count: u32 = rd_u32(d, mut p, d.len())?
+        if p - start > len { fail eof_at(start) }
+        return Section { id, start, end: start + len, count, at: p }
+    }
+    if len > d.len() - p { fail eof_at(p) }
+    let end: u64 = start + len
+    let at: u64 = p
+    let count: u32 = 0
+    if id == 0 { let _ = rd_str(d, mut at, end)? } else if id <= 13 {
+        count = rd_u32(d, mut at, end)?
+        if (id == 8 || id == 12) && at != end { fail err_at("unexpected content in the ${if id == 8 { "start" } else { "data count" }} section", at) }
+    }
+    p = end
+    Section { id, start, end, count, at }
+}
+
+/// Section id to its rank in the required order.
+priv const ORDER: [u8; 14] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 11, 6]
+
+priv fn check_max(cur: u64, add: u32, max: u64, desc: str, off: u64) fails { WasmError } {
+    if cur > max || add.to_u64() > max - cur { fail err_at("$desc count exceeds limit of $max", off) }
+}
+
+priv fn parse_module(d: [u8], mut m: Module, mut bias: u64) fails { WasmError } {
+    let p: u64 = 0
+    parse_header(d, mut p)?
+    let v = Validator {}
+    let order: u8 = 0
+    // Some(n) while n function bodies are still expected.
+    let expected: Option<u32> = .None
+    let data_segments: u32 = 0
+    let saw_code: bool = false
+    let type_size: u64 = 1
+    let sigs: Map<Vec<u8>, u32> = Map.new()
+    while p < d.len() {
+        let full: u64 = p
+        let s: Section = read_section(d, mut p)?
+        // wasmi reads the section after the code twice without telling the parser, and a data section
+        // without code three times, so the offsets it reports from there on are too large.
+        if s.id == 11 && !saw_code {
+            bias = 2 * (p - full)
+            saw_code = true
+        }
+        if s.id == 0 { continue }
+        if s.id > 13 { fail err_at("malformed section id: ${s.id}", s.start) }
+        if s.id == 13 { fail err_at("exceptions proposal not enabled", s.start) }
+        if order >= ORDER[s.id] { fail err_at("section out of order", s.start) }
+        order = ORDER[s.id]
+        let at: u64 = s.at
+        match s.id {
+            1 => {
+                check_max(0, s.count, 1000000, "types", s.start)?
+                m.types.reserve(min64(s.count.to_u64(), s.end - at))
+                for i in 0..s.count { read_type(d, mut at, s.end, mut m, mut sigs)? }
+            }
+            2 => {
+                check_max(0, s.count, 1000000, "imports", s.start)?
+                for i in 0..s.count { read_import(d, mut at, s.end, mut m, mut type_size)? }
+            }
+            3 => {
+                check_max(m.funcs.len(), s.count, 1000000, "functions", s.start)?
+                expected = .Some(s.count)
+                m.funcs.reserve(min64(s.count.to_u64(), s.end - at))
+                for i in 0..s.count {
+                    let off: u64 = at
+                    let t: u32 = rd_u32(d, mut at, s.end)?
+                    check_type_index(m, t, off)?
+                    m.funcs.push(t)
+                }
+            }
+            4 => {
+                check_max(m.tables.len(), s.count, 100, "tables", s.start)?
+                for i in 0..s.count { read_table(d, mut at, s.end, s.start, mut m)? }
+            }
+            5 => {
+                check_max(m.memories.len(), s.count, 100, "memories", s.start)?
+                for i in 0..s.count {
+                    let off: u64 = at
+                    let l: Limits = rd_limits(d, mut at, s.end, true)?
+                    m.memories.push(check_memory(l, off)?)
+                }
+            }
+            6 => {
+                check_max(m.globals.len(), s.count, 1000000, "globals", s.start)?
+                for i in 0..s.count {
+                    let off: u64 = at
+                    let t: u32 = 0
+                    let mutable: bool = rd_global_type(d, mut at, s.end, mut t)?
+                    let from: u64 = at
+                    skip_const_expr(d, mut at, s.end, s.start)?
+                    let ty: u8 = check_type(t, off)?
+                    validate_const(mut m, mut v, d, from, at, ty, true)?
+                    m.globals.push(GlobalType { ty, mutable })
+                    m.global_inits.push(ConstExpr { at: from, end: at })
+                }
+            }
+            7 => {
+                check_max(0, s.count, 1000000, "exports", s.start)?
+                for i in 0..s.count { read_export(d, mut at, s.end, mut m, mut type_size)? }
+            }
+            8 => {
+                let t: u32 = func_type_index(m, s.count, s.start)?
+                let f: FuncType = m.types[t.to_u64()]
+                if f.np != 0 || f.nr != 0 { fail err_at("invalid start function type", s.start) }
+                m.start = .Some(s.count)
+            }
+            9 => {
+                check_max(0, s.count, 100000, "element segments", s.start)?
+                for i in 0..s.count { read_elem(d, mut at, s.end, s.start, mut m, mut v)? }
+            }
+            12 => {
+                if s.count > 100000 { fail err_at("data count section specifies too many data segments", s.start) }
+                m.data_count = .Some(s.count)
+            }
+            10 => {
+                let n: u32 = expected ?? {
+                    if s.count != 0 { fail err_at("code section without function section", s.start) }
+                    0
+                }
+                if n != s.count { fail err_at("function and code section have inconsistent lengths", s.start) }
+                expected = .None
+                p = read_code(d, at, s, mut m, mut v)?
+                saw_code = true
+                if p < d.len() {
+                    let q: u64 = p
+                    let next: Section = read_section(d, mut q)?
+                    bias = q - p
+                    // A second code section leaves the parser expecting a body where the section header still is.
+                    if next.id == 10 {
+                        bias = next.at - p
+                        let len: u64 = next.end - next.at
+                        if next.count != 0 {
+                            q = p
+                            let size: u64 = rd_u32(d, mut q, d.len())?.to_u64()
+                            let body: u64 = q
+                            skip_bytes(mut q, d.len(), size)?
+                            if q - p > len { fail eof_at(p) }
+                            fail err_at("code section entry exceeds number of functions", body)
+                        }
+                        if len != 0 { fail err_at("trailing bytes at end of section", p) }
+                    }
+                }
+                continue
+            }
+            _ => {
+                data_segments = s.count
+                check_max(0, s.count, 100000, "data segments", s.start)?
+                for i in 0..s.count { read_data(d, mut at, s.end, s.start, mut m, mut v)? }
+            }
+        }
+        if at != s.end { fail err_at("section size mismatch: unexpected data at the end of the section", at) }
+    }
+    if m.data_count is .Some(n) {
+        if n != data_segments { fail err_at("data count and data section have inconsistent lengths", p) }
+    }
+    if expected is .Some(n) {
+        if n > 0 { fail err_at("function and code section have inconsistent lengths", p) }
+    }
+}
+
+priv fn check_type_index(m: Module, t: u32, off: u64) fails { WasmError } {
+    if t.to_u64() >= m.types.len() { fail err_at("unknown type $t: type index out of bounds", off) }
+}
+
+priv fn func_type_index(m: Module, f: u32, off: u64) -> u32 fails { WasmError } {
+    if f.to_u64() >= m.funcs.len() { fail err_at("unknown function $f: func index out of bounds", off) }
+    m.funcs[f.to_u64()]
+}
+
+@inline
+pub fn min64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@inline
+pub fn slots(t: u8) -> u32 { if t == V128 { 2 } else { 1 } }
+
+/// Parses past a type that wasmi's feature set rejects, so that errors inside it come first.
+priv fn skip_sub_type(d: [u8], mut p: u64, end: u64) fails { WasmError } {
+    let pos: u64 = p
+    let lead: u8 = rd_u8(d, mut p, end)?
+    if lead == 0x50 || lead == 0x4F {
+        let n: u32 = rd_u32(d, mut p, end)?
+        if n > 1 { fail err_at("supertype idxs size is out of bounds", pos + 1) }
+        if n == 1 && rd_u32(d, mut p, end)? > 0xFFFFF { fail err_at("type index greater than implementation limits", p) }
+        lead = rd_u8(d, mut p, end)?
+    }
+    if lead == 0x65 { lead = rd_u8(d, mut p, end)? }
+    let at: u64 = p
+    match lead {
+        0x60 => {
+            for k in 0..2 {
+                at = p
+                let n: u32 = rd_u32(d, mut p, end)?
+                if n > 1000 { fail err_at("function ${if k == 0 { "params" } else { "returns" }} size is out of bounds", at) }
+                for i in 0..n { let _ = rd_val_type(d, mut p, end)? }
+            }
+        }
+        0x5E => skip_field(d, mut p, end)?,
+        0x5F => {
+            let n: u32 = rd_u32(d, mut p, end)?
+            if n > 10000 { fail err_at("struct fields size is out of bounds", at) }
+            for i in 0..n { skip_field(d, mut p, end)? }
+        }
+        0x5D => {
+            let i: i64 = rd_s33(d, mut p, end)?
+            if i < 0 { fail err_at("invalid continuation type", p) }
+            if i > 0xFFFFF { fail err_at("type index greater than implementation limits", p) }
+        }
+        _ => { fail err_at("invalid leading byte (${hex(lead.to_u64())}) for type", p - 1) }
+    }
+}
+
+priv fn skip_field(d: [u8], mut p: u64, end: u64) fails { WasmError } {
+    if p >= end { fail eof_at(p) }
+    if d[p] == 0x78 || d[p] == 0x77 { p += 1 } else { let _ = rd_val_type(d, mut p, end)? }
+    if rd_u8(d, mut p, end)? > 1 { fail err_at("malformed mutability byte for field type", p) }
+}
+
+priv fn read_type(d: [u8], mut p: u64, end: u64, mut m: Module, mut sigs: Map<Vec<u8>, u32>) fails { WasmError } {
+    let off: u64 = p
+    if p >= end { fail eof_at(p) }
+    if d[p] == 0x4E {
+        p += 1
+        let at: u64 = p
+        let n: u32 = rd_u32(d, mut p, end)?
+        if n > 1000000 { fail err_at("rec group types size is out of bounds", at) }
+        for i in 0..n { skip_sub_type(d, mut p, end)? }
+        fail err_at("rec group usage requires `gc` proposal to be enabled", off)
+    }
+    if d[p] != 0x60 {
+        let q: u64 = p
+        skip_sub_type(d, mut q, end)?
+        if d[p] == 0x50 || (d[p] == 0x4F && d[p + 1] != 0) { fail err_at("gc proposal must be enabled to use subtypes", off) }
+        if d[p] == 0x4F { p += 2 }
+        let lead: u8 = d[p]
+        if lead != 0x60 {
+            fail err_at(
+                if lead == 0x65 { "shared composite types require the shared-everything-threads proposal" }
+                else if lead == 0x5E { "array indexed types not supported without the gc feature" }
+                else if lead == 0x5F { "struct indexed types not supported without the gc feature" }
+                else { "cannot define continuation types when stack switching is disabled" },
+                off,
+            )
+        }
+    }
+    p += 1
+    let at: u64 = m.vals.len()
+    let bad: Option<u32> = .None
+    let np: u32 = read_type_list(d, mut p, end, mut m.vals, "function params", mut bad)?
+    let nr: u32 = read_type_list(d, mut p, end, mut m.vals, "function returns", mut bad)?
+    if bad is .Some(t) { check_type(t, off)? }
+    let sp: u32 = 0
+    let sr: u32 = 0
+    let key: Vec<u8> = Vec.with_capacity<u8>((np + nr).to_u64() + 1)
+    for i in 0..(np + nr).to_u64() {
+        let t: u8 = m.vals[at + i]
+        if i == np.to_u64() { key.push(0) }
+        key.push(t)
+        if i < np.to_u64() { sp += slots(t) } else { sr += slots(t) }
+    }
+    if nr == 0 { key.push(0) }
+    let id: u32 = m.types.len().to_u32()
+    let slot: u64 = sigs.ensure(move key, id)
+    m.types.push(FuncType { at: at.to_u32(), np, nr, canon: sigs.values_view()[slot], sp, sr })
+}
+
+/// Appends the raw types; a type that needs a disabled feature is only reported after the whole signature parsed.
+priv fn read_type_list(d: [u8], mut p: u64, end: u64, mut out: Vec<u8>, desc: str, mut bad: Option<u32>) -> u32 fails { WasmError } {
+    let pos: u64 = p
+    let n: u32 = rd_u32(d, mut p, end)?
+    if n > 1000 { fail err_at("$desc size is out of bounds", pos) }
+    for i in 0..n {
+        let t: u32 = rd_val_type(d, mut p, end)?
+        if bad is .None && !((t >= 0x7B && t <= 0x7F) || t == 0x70 || t == 0x6F) { bad = .Some(t) }
+        out.push(t.to_u8())
+    }
+    n
+}
+
+/// Skips to after the first `end`. wasmparser reports a bad select arity relative to the section content at `base`.
+priv fn skip_const_expr(d: [u8], mut p: u64, end: u64, base: u64) fails { WasmError } {
+    while true {
+        let op: u32 = skip_op(d, mut p, end) catch { WasmError { msg, off } => {
+            fail WasmError { off: if msg == "invalid result arity" { off - base } else { off }, msg }
+        } }
+        if op == 0x0B { break }
+    }
+}
+
+priv fn rd_global_type(d: [u8], mut p: u64, end: u64, mut t: u32) -> bool fails { WasmError } {
+    t = rd_val_type(d, mut p, end)?
+    let flags: u8 = rd_u8(d, mut p, end)?
+    if flags > 1 { fail err_at("malformed mutability -- or shared globals require the shared-everything-threads proposal", p - 1) }
+    flags == 1
+}
+
+priv fn check_limits(l: Limits, off: u64) fails { WasmError } {
+    if l.has_max && l.min > l.max { fail err_at("size minimum must not be greater than maximum", off) }
+}
+
+priv fn check_memory(l: Limits, off: u64) -> MemoryType fails { WasmError } {
+    check_limits(l, off)?
+    if l.page_log2 != 0xFFFF { fail err_at("the custom page sizes proposal must be enabled to customize a memory's page size", off) }
+    let max: u64 = if l.is64 { 0x1_0000_0000_0000 } else { 65536 }
+    if l.min > max || (l.has_max && l.max > max) {
+        fail err_at(if l.is64 { "memory size must be at most 2**48 pages" } else { "memory size must be at most 65536 pages (4GiB)" }, off)
+    }
+    if l.shared { fail err_at("threads must be enabled for shared memories", off) }
+    MemoryType { is64: l.is64, has_max: l.has_max, min: l.min, max: l.max }
+}
+
+priv fn check_table(t: u32, l: Limits, off: u64) -> TableType fails { WasmError } {
+    let elem: u8 = check_type(t, off)?
+    check_limits(l, off)?
+    if l.shared { fail err_at("shared tables require the shared-everything-threads proposal", off) }
+    TableType { elem, is64: l.is64, has_max: l.has_max, min: l.min, max: l.max }
+}
+
+priv fn read_table(d: [u8], mut p: u64, end: u64, base: u64, mut m: Module) fails { WasmError } {
+    let off: u64 = p
+    if p >= end { fail eof_at(p) }
+    let init: bool = d[p] == 0x40
+    if init {
+        p += 1
+        if rd_u8(d, mut p, end)? != 0 { fail err_at("invalid table encoding", p - 1) }
+    }
+    let t: u32 = rd_ref_type(d, mut p, end, 1)?
+    let l: Limits = rd_limits(d, mut p, end, false)?
+    if init { skip_const_expr(d, mut p, end, base)? }
+    let ty: TableType = check_table(t, l, off)?
+    if init { fail err_at("tables with expression initializers require the function-references proposal", off) }
+    m.tables.push(ty)
+}
+
+priv fn grow_type_size(mut size: u64, m: Module, kind: ExternKind, index: u32, off: u64) fails { WasmError } {
+    size += if kind == .Func {
+        let f: FuncType = m.types[m.funcs[index.to_u64()].to_u64()]
+        (1 + f.np + f.nr).to_u64()
+    } else { 1 }
+    if size >= 1000000 { fail err_at("effective type size exceeds the limit of 1000000", off) }
+}
+
+priv fn rd_kind(d: [u8], mut p: u64, end: u64) -> u8 fails { WasmError } {
+    let b: u8 = rd_u8(d, mut p, end)?
+    if b > 4 { fail err_at("invalid leading byte (${hex(b.to_u64())}) for external kind", p - 1) }
+    b
+}
+
+priv fn read_import(d: [u8], mut p: u64, end: u64, mut m: Module, mut size: u64) fails { WasmError } {
+    let off: u64 = p
+    let module: str = rd_str(d, mut p, end)?
+    let name: str = rd_str(d, mut p, end)?
+    match rd_kind(d, mut p, end)? {
+        0 => {
+            let t: u32 = rd_u32(d, mut p, end)?
+            check_type_index(m, t, off)?
+            m.funcs.push(t)
+            m.imported_funcs += 1
+            m.imports.push(Import { module, name, kind: .Func, index: m.imported_funcs - 1 })
+            check_max(m.funcs.len(), 0, 1000000, "functions", off)?
+            grow_type_size(mut size, m, .Func, m.imported_funcs - 1, off)?
+        }
+        1 => {
+            let t: u32 = rd_ref_type(d, mut p, end, 1)?
+            let l: Limits = rd_limits(d, mut p, end, false)?
+            m.tables.push(check_table(t, l, off)?)
+            m.imported_tables += 1
+            m.imports.push(Import { module, name, kind: .Table, index: m.imported_tables - 1 })
+            check_max(m.tables.len(), 0, 100, "tables", off)?
+            grow_type_size(mut size, m, .Table, 0, off)?
+        }
+        2 => {
+            let l: Limits = rd_limits(d, mut p, end, true)?
+            m.memories.push(check_memory(l, off)?)
+            m.imported_memories += 1
+            m.imports.push(Import { module, name, kind: .Memory, index: m.imported_memories - 1 })
+            check_max(m.memories.len(), 0, 100, "memories", off)?
+            grow_type_size(mut size, m, .Memory, 0, off)?
+        }
+        3 => {
+            let t: u32 = 0
+            let mutable: bool = rd_global_type(d, mut p, end, mut t)?
+            m.globals.push(GlobalType { ty: check_type(t, off)?, mutable })
+            m.imported_globals += 1
+            m.imports.push(Import { module, name, kind: .Global, index: m.imported_globals - 1 })
+            check_max(m.globals.len(), 0, 1000000, "globals", off)?
+            grow_type_size(mut size, m, .Global, 0, off)?
+        }
+        _ => {
+            let at: u64 = p
+            if rd_u8(d, mut p, end)? != 0 { fail err_at("invalid tag attributes", at) }
+            let _ = rd_u32(d, mut p, end)?
+            fail err_at("exceptions proposal not enabled", off)
+        }
+    }
+}
+
+priv fn read_export(d: [u8], mut p: u64, end: u64, mut m: Module, mut size: u64) fails { WasmError } {
+    let off: u64 = p
+    let name: str = rd_str(d, mut p, end)?
+    let kind: u8 = rd_kind(d, mut p, end)?
+    let index: u32 = rd_u32(d, mut p, end)?
+    let total: u64 = match kind { 0 => m.funcs.len(), 1 => m.tables.len(), 2 => m.memories.len(), 3 => m.globals.len(), _ => 0 }
+    if index.to_u64() >= total {
+        let desc: str = match kind { 0 => "function", 1 => "table", 2 => "memory", 3 => "global", _ => "tag" }
+        fail err_at("unknown $desc $index: exported $desc index out of bounds", off)
+    }
+    let k: ExternKind = match kind { 0 => .Func, 1 => .Table, 2 => .Memory, _ => .Global }
+    if k == .Func { mark_referenced(mut m, index) }
+    grow_type_size(mut size, m, k, index, off)?
+    if m.export_index.contains_str(name) { fail err_at("duplicate export name `$name` already defined", off) }
+    m.export_index.insert(name.clone(), m.exports.len().to_u32())
+    m.exports.push(Export { name, kind: k, index })
+}
+
+pub fn mark_referenced(mut m: Module, f: u32) {
+    let i: u64 = f.to_u64()
+    if i >= m.funcs.len() { return }
+    while m.referenced.len() < m.funcs.len() { m.referenced.push(false) }
+    m.referenced[i] = true
+}
+
+priv fn read_elem(d: [u8], mut p: u64, end: u64, base: u64, mut m: Module, mut v: Validator) fails { WasmError } {
+    let off: u64 = p
+    let flags: u32 = rd_u32(d, mut p, end)?
+    if flags > 7 { fail err_at("invalid flags byte in element segment", p - 1) }
+    let mode: SegmentMode = if flags & 1 == 0 { .Active } else if flags & 2 != 0 { .Declared } else { .Passive }
+    let table: u32 = if mode == .Active && flags & 2 != 0 { rd_u32(d, mut p, end)? } else { 0 }
+    let offset = ConstExpr { at: p, end: p }
+    if mode == .Active {
+        skip_const_expr(d, mut p, end, base)?
+        offset.end = p
+    }
+    let exprs: bool = flags & 4 != 0
+    let raw: u32 = 0x70
+    if flags & 3 != 0 {
+        if exprs { raw = rd_ref_type(d, mut p, end, 1)? } else if rd_kind(d, mut p, end)? != 0 {
+            fail err_at("only the function external type is supported in elem segment", p - 1)
+        }
+    }
+    let count: u32 = rd_u32(d, mut p, end)?
+    let from: u64 = p
+    for i in 0..count { if exprs { skip_const_expr(d, mut p, end, base)? } else { let _ = rd_u32(d, mut p, end)? } }
+    let ty: u8 = if exprs { check_type(raw, off)? } else { FUNC_NN }
+    if mode == .Active {
+        if table.to_u64() >= m.tables.len() { fail err_at("unknown table $table: table index out of bounds", off) }
+        let t: TableType = m.tables[table.to_u64()]
+        if !subtype(ty, t.elem) { fail err_at("type mismatch: invalid element type `${type_name(ty)}` for table type `${type_name(t.elem)}`", off) }
+        validate_const(mut m, mut v, d, offset.at, offset.end, if t.is64 { I64 } else { I32 }, true)?
+    }
+    if count > 10000000 { fail err_at("number of elements is out of bounds", off) }
+    let first: u64 = m.elem_items.len()
+    let q: u64 = from
+    m.elem_items.reserve(count.to_u64())
+    for i in 0..count {
+        let at: u64 = q
+        if exprs {
+            skip_const_expr(d, mut q, p, base)?
+            validate_const(mut m, mut v, d, at, q, ty, true)?
+            m.elem_items.push(ELEM_EXPR | at)
+        } else {
+            let f: u32 = rd_u32(d, mut q, p)?
+            func_type_index(m, f, at)?
+            mark_referenced(mut m, f)
+            m.elem_items.push(f.to_u64())
+        }
+    }
+    m.elems.push(Elem { mode, table, offset, ty, from: first, to: first + count.to_u64() })
+}
+
+priv fn read_data(d: [u8], mut p: u64, end: u64, base: u64, mut m: Module, mut v: Validator) fails { WasmError } {
+    let off: u64 = p
+    let flags: u32 = rd_u32(d, mut p, end)?
+    if flags > 2 { fail err_at("invalid flags byte in data segment", off) }
+    let memory: u32 = if flags == 2 { rd_u32(d, mut p, end)? } else { 0 }
+    let offset = ConstExpr { at: p, end: p }
+    if flags != 1 {
+        skip_const_expr(d, mut p, end, base)?
+        offset.end = p
+    }
+    let len: u64 = rd_u32(d, mut p, end)?.to_u64()
+    let at: u64 = p
+    skip_bytes(mut p, end, len)?
+    if flags != 1 {
+        if memory.to_u64() >= m.memories.len() { fail err_at("unknown memory $memory: memory index out of bounds", off) }
+        let is64: bool = m.memories[memory.to_u64()].is64
+        validate_const(mut m, mut v, d, offset.at, offset.end, if is64 { I64 } else { I32 }, false)?
+    }
+    m.datas.push(Data { mode: if flags == 1 { .Passive } else { .Active }, memory, offset, at, end: p })
+}
+
+/// Reads and validates every function body; returns the position after the code section.
+priv fn read_code(d: [u8], from: u64, s: Section, mut m: Module, mut v: Validator) -> u64 fails { WasmError } {
+    let p: u64 = from
+    m.bodies.reserve(s.count.to_u64())
+    for i in 0..s.count {
+        let start: u64 = p
+        let size: u64 = rd_u32(d, mut p, d.len())?.to_u64()
+        let at: u64 = p
+        skip_bytes(mut p, d.len(), size)?
+        if p > s.end { fail eof_at(start) }
+        let f: u64 = m.imported_funcs.to_u64() + i.to_u64()
+        if f >= m.funcs.len() { fail err_at("code section entry exceeds number of functions", at) }
+        validate_body(m, mut v, d, at, p, m.funcs[f])?
+        m.bodies.push(Body { at, end: p })
+    }
+    if p < s.end { fail err_at("trailing bytes at end of section", p) }
+    p
+}

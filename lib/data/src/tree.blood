@@ -1,0 +1,155 @@
+/// The value tree every loader produces and every encoder reads. It follows how typst's `Value`
+/// deserializes (`foundations/value.rs`): integers beyond 64 bits become floats, a repeated key
+/// keeps its first place and its last value.
+namespace data
+
+/// Ranges of `Str` and `Bytes` lie in `Tree.text`. An array's children are `n` node ids from
+/// `Tree.kids[first]`; a map's are `n` pairs, a `Str` key and its value.
+@derive(Copy)
+pub enum Node {
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str { at: u32, len: u32 },
+    Bytes { at: u32, len: u32 },
+    Array { first: u32, n: u32 },
+    Map { first: u32, n: u32 },
+    Datetime(data.datetime.Datetime),
+}
+
+pub struct Tree { nodes: Vec<Node>, kids: Vec<u32>, text: std.bytes.Bytes, root: u32 }
+
+/// Why data could not be read. `msg` is the crate's own text, positions included where the crate
+/// prints them. `line` and `column` count from 1 (0: not known); `offset..end` is a byte range.
+pub struct DataError { msg: str, line: u64 = 0, column: u64 = 0, has_offset: bool = false, offset: u64 = 0, end: u64 = 0 }
+
+pub fn Tree.new() -> Tree { Tree { nodes: [], kids: [], text: std.bytes.Bytes.new(), root: 0 } }
+
+pub fn Tree.add(mut t: Tree, n: Node) -> u32 {
+    t.nodes.push(n)
+    (t.nodes.len() - 1).to_u32()
+}
+
+pub fn Tree.add_str(mut t: Tree, s: str) -> u32 {
+    let at: u32 = t.text.len().to_u32()
+    t.text.push_str(s)
+    t.add(.Str { at, len: s.len().to_u32() })
+}
+
+/// `b` must be UTF-8.
+fn Tree.add_text(mut t: Tree, b: [u8]) -> u32 {
+    let at: u32 = t.text.len().to_u32()
+    t.text.push_bytes(b)
+    t.add(.Str { at, len: b.len().to_u32() })
+}
+
+pub fn Tree.add_bytes(mut t: Tree, b: [u8]) -> u32 {
+    let at: u32 = t.text.len().to_u32()
+    t.text.push_bytes(b)
+    t.add(.Bytes { at, len: b.len().to_u32() })
+}
+
+pub fn Tree.add_array(mut t: Tree, ids: [u32]) -> u32 {
+    let first: u32 = t.kids.len().to_u32()
+    for id in ids { t.kids.push(id) }
+    t.add(.Array { first, n: ids.len().to_u32() })
+}
+
+/// `ids` alternates keys (`Str` nodes) and values.
+pub fn Tree.add_map(mut t: Tree, ids: [u32]) -> u32 {
+    let first: u64 = t.kids.len()
+    let count: u64 = ids.len() / 2
+    let seen: Map<u64, u32> = Map.new()
+    for k in 0..count {
+        let key: u32 = ids[2 * k]
+        let old: u64 = 0xffff_ffff
+        if count <= 12 {
+            let j: u64 = first
+            while j < t.kids.len() {
+                if t.same_text(t.kids[j], key) {
+                    old = j
+                    break
+                }
+                j += 2
+            }
+        } else {
+            let h: u64 = t.hash_text(key)
+            loop {
+                let at: u32 = seen.get(h) ?? 0xffff_ffff
+                if at == 0xffff_ffff { break }
+                if t.same_text(t.kids[at.to_u64()], key) {
+                    old = at.to_u64()
+                    break
+                }
+                h = if h == 0xffff_ffff_ffff_ffff { 0 } else { h + 1 }
+            }
+            if old == 0xffff_ffff { seen.insert(h, t.kids.len().to_u32()) }
+        }
+        if old != 0xffff_ffff { t.kids[old + 1] = ids[2 * k + 1] } else {
+            t.kids.push(key)
+            t.kids.push(ids[2 * k + 1])
+        }
+    }
+    let n: u64 = (t.kids.len() - first) / 2
+    t.add(.Map { first: first.to_u32(), n: n.to_u32() })
+}
+
+fn Tree.same_text(t: Tree, a: u32, b: u32) -> bool {
+    if t.nodes[a.to_u64()] is .Str { at: x, len: n } && t.nodes[b.to_u64()] is .Str { at: y, len: m } {
+        if n != m { return false }
+        let b: [u8] = t.text.view_of()
+        for i in 0..n.to_u64() { if b[x.to_u64() + i] != b[y.to_u64() + i] { return false } }
+        return true
+    }
+    false
+}
+
+@overflow(wrap)
+fn Tree.hash_text(t: Tree, id: u32) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    if t.nodes[id.to_u64()] is .Str { at, len } {
+        for c in t.text.view_range(at.to_u64(), (at + len).to_u64()) { h = (h ^ c.to_u64()) * 0x100000001b3 }
+    }
+    h
+}
+
+pub fn Tree.node(t: Tree, id: u32) -> Node { t.nodes[id.to_u64()] }
+pub fn Tree.kid(t: Tree, i: u32) -> u32 { t.kids[i.to_u64()] }
+
+/// The bytes of a `Str` or `Bytes` node.
+pub fn Tree.raw(t: Tree, at: u32, len: u32) -> [u8] from { t } { t.text.view_range(at.to_u64(), (at + len).to_u64()) }
+
+/// The text of a `Str` node, "" for any other.
+pub fn Tree.str_of(t: Tree, id: u32) -> str {
+    if t.nodes[id.to_u64()] is .Str { at, len } { return std.text.from_utf8_lossy(t.raw(at, len)) }
+    ""
+}
+
+/// What typst does after reading any dictionary: a lone `$__toml_private_datetime` that parses is a
+/// datetime.
+fn Tree.finish_map(mut t: Tree, ids: [u32]) -> u32 {
+    if ids.len() == 2 && t.nodes[ids[1].to_u64()] is .Str { at, len } {
+        if t.nodes[ids[0].to_u64()] is .Str { at: ka, len: kn } && kn == 24 {
+            if t.str_of(ids[0]) == "$$__toml_private_datetime" {
+                let text: str = std.text.from_utf8_lossy(t.raw(at, len))
+                if data.datetime.parse_toml(text) is .Some(d) { return t.add(.Datetime(d)) }
+            }
+        }
+    }
+    t.add_map(ids)
+}
+
+@derive(Copy)
+struct Scalar { c: u32, n: u64 }
+
+/// The code point at `i` of valid UTF-8 and its length.
+fn scalar_at(b: [u8], i: u64) -> Scalar {
+    let c: u32 = b[i].to_u32()
+    if c < 0x80 { return Scalar { c, n: 1 } }
+    let d: u32 = b[i + 1].to_u32() & 0x3f
+    if c < 0xe0 { return Scalar { c: ((c & 0x1f) << 6) | d, n: 2 } }
+    let e: u32 = b[i + 2].to_u32() & 0x3f
+    if c < 0xf0 { return Scalar { c: ((c & 0xf) << 12) | (d << 6) | e, n: 3 } }
+    Scalar { c: ((c & 7) << 18) | (d << 12) | (e << 6) | (b[i + 3].to_u32() & 0x3f), n: 4 }
+}

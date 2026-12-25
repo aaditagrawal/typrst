@@ -1,0 +1,397 @@
+namespace ty
+
+// Layout of equations (typst-layout/src/math/{mod,text}.rs).
+
+// MathContext. `fonts`: font instances, the last one is the current base font.
+pub struct MCtx { base: Point, fonts: Vec<u32>, frags: Vec<Frag> }
+pub fn MCtx.font(cx: MCtx) -> u32 { cx.fonts[cx.fonts.len() - 1] }
+fn MCtx.new(base: Point, font: u32) -> MCtx { MCtx { base, fonts: [font], frags: [] } }
+
+const NUMBER_GUTTER: f64 = 0.5
+
+// Layout an inline equation (in a paragraph).
+pub fn layout_equation_inline(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Point) -> Vec<InlineItem> needs { Io } fails { Err } {
+    let span = w.span_of(elem)
+    let font = lay_get_font(mut w, st, span)?
+    warn_non_math_font(mut w, font, span)
+    let styles = script_scale_chain(mut w, st, font)
+
+    let mark = w.math_mark()
+    let item = w.resolve_equation(elem, loc, styles)?
+    let cx = MCtx.new(reg, font)
+    let items: Vec<InlineItem> = []
+    if w.mitem(item).is_multiline() {
+        let f = layout_into_fragment(mut w, item, mut cx, styles)?
+        items.push(.Frame(frag_into_frame(mut w, f)))
+    } else {
+        layout_into_self(mut w, item, mut cx, styles)?
+        items = run_into_par_items(mut w, cx.frags)
+    }
+    w.math_reset(mark)
+
+    // An empty equation should have a height, so we still create a frame (which is then resized in the loop).
+    if items.is_empty() { items.push(.Frame(w.soft(Point { }))) }
+
+    let leading = w.prop(styles, PAR_LEADING)
+    let slack = abs_mul(w.res_len(leading, styles), 0.7)
+    for i in 0..items.len() {
+        let .Frame(frame) = items[i] else { continue }
+        let frame_ascent = w.fbaseline(frame)
+        let frame_descent = abs_sub(w.fsize(frame).y, frame_ascent)
+        let (t, b) = lay_edges(mut w, font, styles, frame_ascent, frame_descent)
+        let ascent = fmax(t, abs_sub(frame_ascent, slack))
+        let descent = fmax(b, abs_sub(frame_descent, slack))
+        w.ftranslate(frame, Point { x: 0.0, y: abs_sub(ascent, frame_ascent) })
+        w.set_fsize(frame, Point { x: w.fsize(frame).x, y: abs_add(ascent, descent) })
+    }
+    move items
+}
+
+// Layout a block-level equation (in a flow).
+pub fn layout_equation_block(mut w: World, elem: Content, loc: Locator, st: Chain, regions: Regions) -> Vec<FrameId> needs { Io } fails { Err } {
+    let span = w.span_of(elem)
+    let font = lay_get_font(mut w, st, span)?
+    warn_non_math_font(mut w, font, span)
+    let styles = script_scale_chain(mut w, st, font)
+
+    let mark = w.math_mark()
+    let item = w.resolve_equation(elem, loc, styles)?
+    let cx = MCtx.new(regions.base(), font)
+    let it = w.mitem(item)
+    let full = if it.kind is .Multiline { rows, .. } { layout_multiline(mut w, rows, mut cx, it.st)? } else {
+        layout_into_self(mut w, item, mut cx, styles)?
+        let frame = run_into_frame(mut w, cx.frags)
+        RowsFrame.of(w, frame)
+    }
+    w.math_reset(mark)
+    let width = full.size.x
+
+    let builders: Vec<RowsFrame> = []
+    let regs = regions
+    if w.bool_prop(styles, BLOCK_BREAKABLE) {
+        let n = full.rows.len()
+        let i: u64 = 0
+        let last_first_pos = Point { }
+        while i < n {
+            // Keep track of the position of the first row in this region, so that the offset can be reverted later.
+            let first_pos = full.rows[i].pos
+            last_first_pos = first_pos
+            let rows: Vec<RowFrame> = []
+            let height: f64 = 0.0
+            while i < n {
+                let row = full.rows[i]
+                row.pos.y = abs_sub(row.pos.y, first_pos.y)
+                let h = w.fsize(row.frame).y
+                // Finish this region if the line doesn't fit. Only do it if we placed at least one line _or_ we
+                // still have non-last regions. Crucially, we don't want to infinitely create new regions which
+                // are too small.
+                if !fits(regs.size.y, abs_add(h, row.pos.y)) && (regs.may_progress() || (regs.may_break() && !rows.is_empty())) { break }
+                height = fmax(height, abs_add(row.pos.y, h))
+                rows.push(row)
+                i += 1
+            }
+            builders.push(RowsFrame { size: Point { x: width, y: height }, rows: move rows })
+            regs = w.next_region(regs)
+        }
+        // Recompute the height of the last region. (All rows were placed above.)
+        if builders.len() > 0 {
+            let k = builders.len() - 1
+            if builders[k].rows.len() > 0 {
+                let height = -INF
+                for r in builders[k].rows { height = fmax(height, abs_add(w.fsize(r.frame).y, r.pos.y)) }
+                builders[k].size.y = height
+            }
+        }
+        // Ensure that there is at least one frame, even for empty equations.
+        if builders.is_empty() { builders.push(RowsFrame { rows: [] }) }
+    } else { builders.push(move full) }
+
+    let frames: Vec<FrameId> = []
+    let numbering = w.field(elem, EQUATION_NUMBERING, styles)
+    if numbering is .None {
+        for b in builders { frames.push(build_rows(mut w, b, true)) }
+        return move frames
+    }
+
+    let loc_of = w.node(elem).loc
+    let number_content = w.spanned(lay_counter_display(mut w, elem, loc_of, styles, numbering, span)?, span)
+    let split = loc.split()
+    let number = layout_frame(mut w, number_content, split.next(0), styles, Region { size: regions.base(), expand: Expand { x: false, y: false } })?
+    let full_number_width = abs_add(w.fsize(number).x, lay_em(NUMBER_GUTTER, w.font_size(styles)))
+
+    let na = if w.field(elem, EQUATION_NUMBER_ALIGN, styles) is .Alignment(a) { a } else { Alignment { } }
+    if !na.has_x { na.x = .End; na.has_x = true }
+    if !na.has_y { na.y = .Horizon; na.has_y = true }
+    let number_align = w.resolve_align(.Alignment(na), styles)
+    let equation_align = lay_align_x(mut w, styles)
+
+    // Add equation numbers to each equation region.
+    let region_count = builders.len()
+    for b in builders {
+        if b.rows.is_empty() && region_count > 1 {
+            // Don't number empty regions, but do number empty equations.
+            frames.push(build_rows(mut w, b, true))
+            continue
+        }
+        // `number` is cloned in Rust as every region gets its own.
+        let own = if region_count > 1 { w.frame_clone(number) } else { number }
+        frames.push(add_equation_number(mut w, b, own, number_align, equation_align, regions.size.x, full_number_width))
+    }
+    move frames
+}
+
+@derive(Copy) struct RowInfo { size: Point, pos: Point = Point { }, baseline: f64 = 0.0 }
+fn row_info(w: World, b: RowsFrame, i: u64) -> RowInfo {
+    if b.rows.is_empty() { return RowInfo { size: b.size } }
+    let r = b.rows[i]
+    RowInfo { size: w.fsize(r.frame), pos: r.pos, baseline: w.fbaseline(r.frame) }
+}
+
+fn add_equation_number(mut w: World, b: RowsFrame, number: FrameId, number_align: FixedAxes, equation_align: Fixed, region_size_x: f64, full_number_width: f64) -> FrameId {
+    let line_count = b.rows.len()
+    let first = row_info(w, b, 0)
+    let last = row_info(w, b, if line_count > 0 { line_count - 1 } else { 0 })
+    let equation = build_rows(mut w, b, true)
+    let width = if is_finite(region_size_x) { region_size_x } else { abs_add(w.fsize(equation).x, 2.0 * full_number_width) }
+
+    let is_multiline = line_count >= 2
+    let resizing_offset = resize_equation(mut w, equation, number, number_align, equation_align, width, is_multiline, first, last)
+    let shift = if equation_align == .Start && number_align.x == .Start { full_number_width }
+        else if equation_align == .End && number_align.x == .End { -full_number_width } else { 0.0 }
+    w.ftranslate(equation, Point { x: shift, y: 0.0 })
+
+    let ns = w.fsize(number)
+    let nb = w.fbaseline(number)
+    let es = w.fsize(equation)
+    let x = if number_align.x == .Start { 0.0 } else { abs_sub(es.x, ns.x) }
+    // The center lines (not baselines) are aligned if the number is centered at a multiline equation.
+    let y = if number_align.y == .Center && is_multiline { abs_sub(es.y, ns.y) / 2.0 }
+        else if number_align.y == .End { abs_sub(abs_add(abs_add(resizing_offset.y, last.pos.y), last.baseline), nb) }
+        else { abs_sub(abs_add(abs_add(resizing_offset.y, first.pos.y), first.baseline), nb) }
+    w.push_frame(equation, Point { x, y }, number)
+    equation
+}
+
+// Resize the equation's frame accordingly so that it encompasses the number.
+fn resize_equation(mut w: World, equation: FrameId, number: FrameId, number_align: FixedAxes, equation_align: Fixed, width: f64, is_multiline: bool, first: RowInfo, last: RowInfo) -> Point {
+    let ns = w.fsize(number)
+    let nb = w.fbaseline(number)
+    let height = w.fsize(equation).y
+    if number_align.y == .Center && is_multiline {
+        return w.fresize(equation, Point { x: width, y: fmax(height, ns.y) }, equation_align, .Center)
+    }
+    let excess_above = fmax(0.0, if !is_multiline || number_align.y == .Start { abs_sub(nb, first.baseline) } else { 0.0 })
+    let excess_below = fmax(0.0, if !is_multiline || number_align.y == .End { abs_sub(abs_sub(ns.y, nb), abs_sub(last.size.y, last.baseline)) } else { 0.0 })
+    // The vertical expansion is asymmetric on the top and bottom edges, so we first align at the top then
+    // translate the content downward later.
+    let offset = w.fresize(equation, Point { x: width, y: abs_add(abs_add(height, excess_above), excess_below) }, equation_align, .Start)
+    w.ftranslate(equation, Point { x: 0.0, y: excess_above })
+    Point { x: offset.x, y: abs_add(offset.y, excess_above) }
+}
+
+// ---------------------------------------------------------------- MathContext
+
+// item.styles().unwrap_or(styles)
+pub fn item_styles(w: World, m: MId, st: Chain) -> Chain { let it = w.mitem(m); if it.is_component() { it.st } else { st } }
+
+pub fn layout_into_fragments(mut w: World, m: MId, mut cx: MCtx, st: Chain) -> Vec<Frag> needs { Io } fails { Err } {
+    let start = cx.frags.len()
+    layout_into_self(mut w, m, mut cx, st)?
+    let out = Vec.with_capacity<Frag>(cx.frags.len() - start)
+    for i in start..cx.frags.len() { out.push(cx.frags[i]) }
+    cx.frags.truncate(start)
+    move out
+}
+
+pub fn layout_into_fragment(mut w: World, m: MId, mut cx: MCtx, st: Chain) -> Frag needs { Io } fails { Err } {
+    let start = cx.frags.len()
+    layout_into_self(mut w, m, mut cx, st)?
+    if cx.frags.len() == start + 1 {
+        let f = cx.frags[start]
+        cx.frags.truncate(start)
+        return f
+    }
+    // Fragments without a math_size are ignored: the notion of size does not apply to them, so their
+    // text-likeness is meaningless.
+    let text_like = true
+    for i in start..cx.frags.len() { if cx.frags[i].has_math_size() && !cx.frags[i].is_text_like() { text_like = false } }
+    let styles = item_styles(w, m, st)
+    let frame = run_into_frame(mut w, cx.frags.view_of()[start..cx.frags.len()])
+    cx.frags.truncate(start)
+    let msize = w.math_size(styles)
+    let f = frame_frag_as(mut w, .Normal, msize, styles, frame)
+    f.text_like = text_like
+    f
+}
+
+pub fn layout_into_self(mut w: World, m: MId, mut cx: MCtx, st: Chain) needs { Io } fails { Err } {
+    let it = w.mitem(m)
+    if it.kind is .Group(l) {
+        for i in 0..l.n.to_u64() { let x = w.mlist_at(l, i); layout_with_font(mut w, x, mut cx, it.st)? }
+    } else { layout_with_font(mut w, m, mut cx, if it.is_component() { it.st } else { st })? }
+}
+fn layout_with_font(mut w: World, m: MId, mut cx: MCtx, outer: Chain) needs { Io } fails { Err } {
+    let it = w.mitem(m)
+    let st = if it.is_component() { it.st } else { outer }
+    // Whilst this check isn't exact, it more or less suffices as a change in font variant probably won't
+    // have an effect on metrics.
+    if st.i != outer.i && lay_font_changed(mut w, st, outer) {
+        let font = lay_get_font(mut w, st, it.span)?
+        let depth = cx.fonts.len()
+        cx.fonts.push(font)
+        let scaled = script_scale_chain(mut w, st, font)
+        layout_realized(mut w, it, m, mut cx, scaled)?
+        cx.fonts.truncate(depth)
+    } else { layout_realized(mut w, it, m, mut cx, st)? }
+}
+
+// Lays out a single math item.
+fn layout_realized(mut w: World, it: MathItem, m: MId, mut cx: MCtx, st: Chain) needs { Io } fails { Err } {
+    // Handle non-component items first.
+    match it.kind {
+        .Spacing { len, size, .. } => { cx.frags.push(Frag.space(len.at(size))); return },
+        .Space => {
+            let font = cx.font()
+            let width = lay_em(lay_math(w, font).space_width, w.font_size(st))
+            cx.frags.push(Frag.space(width))
+            return
+        },
+        .Tag(t) => { cx.frags.push(tag_frag(mut w, t)); return },
+        .Linebreak | .Align => return,
+        _ => (),
+    }
+
+    // Insert left spacing. Items with an alignment form get their spacing handled by the multiline layout instead.
+    if it.has_lspace && !it.align_form_infix && it.lspace != 0.0 { cx.frags.push(Frag.space(lay_em(it.lspace, w.font_size(st)))) }
+
+    match it.kind {
+        .Box { elem, loc } => {
+            let frame = layout_box(mut w, elem, loc, st, cx.base)?
+            cx.frags.push(frame_frag(mut w, it, st, frame))
+        },
+        // Ignore a MathML HTML element during paged export.
+        .Mathml { elem, .. } => { let span = w.span_of(elem); w.warn(span, "MathML element was ignored during paged export") },
+        .External { content, loc } => {
+            let frame = layout_frame(mut w, content, loc, st, Region { size: cx.base, expand: Expand { x: false, y: false } })?
+            if !w.fhas_baseline(frame) {
+                let font = cx.font()
+                let axis = lay_em(lay_axis_height(w, font), w.font_size(st))
+                let height = w.fsize(frame).y
+                w.set_baseline(frame, abs_add(height / 2.0, axis))
+            }
+            cx.frags.push(frame_frag(mut w, it, st, frame))
+        },
+        .Glyph(g) => { let item = w.mglyph(g); layout_glyph_item(mut w, it, item, mut cx, st) },
+        .Cancel(c) => { let item = w.mcancel(c); layout_cancel(mut w, it, item, mut cx, st)? },
+        .Radical { radicand, index, sqrt } => layout_radical(mut w, it, radicand, index, sqrt, mut cx, st)?,
+        .Line { base, position } => layout_math_line(mut w, it, base, position, mut cx, st)?,
+        .Accent { base, accent, position, exact_frame_width, .. } => layout_accent(mut w, it, base, accent, position, exact_frame_width, mut cx, st)?,
+        .Scripts { .. } => layout_scripts(mut w, it, mut cx, st)?,
+        .Primes(count) => layout_primes(mut w, it, count, mut cx, st),
+        .Table(t) => layout_math_table(mut w, it, t, mut cx, st)?,
+        .Fraction { num, denom, line, padding } => layout_fraction(mut w, it, num, denom, line, padding, mut cx, st)?,
+        .SkewedFraction { num, denom, slash } => layout_skewed_fraction(mut w, it, num, denom, slash, mut cx, st)?,
+        .Text { text, loc } => layout_text_item(mut w, it, text, loc, mut cx, st)?,
+        .Number(text) => layout_number(mut w, it, text, mut cx, st),
+        .Fenced { open, close, body, sizing, balanced } => layout_fenced(mut w, open, close, body, sizing, balanced, mut cx, st)?,
+        .Multiline { rows, centered } => {
+            // Don't set the baseline by default, unless the item is centered.
+            let built = layout_multiline(mut w, rows, mut cx, st)?
+            let frame = build_rows(mut w, built, false)
+            if centered {
+                let font = cx.font()
+                let axis = lay_em(lay_axis_height(w, font), w.font_size(st))
+                let height = w.fsize(frame).y
+                w.set_baseline(frame, abs_add(height / 2.0, axis))
+            }
+            cx.frags.push(frame_frag(mut w, it, st, frame))
+        },
+        .Group(_) => {
+            let inner = layout_into_fragment(mut w, m, mut cx, st)?
+            let (top, bottom) = inner.accent_attach()
+            let frame = frag_into_frame(mut w, inner)
+            let f = frame_frag(mut w, it, st, frame)
+            f.italics = inner.italics
+            f.attach_top = top
+            f.attach_bottom = bottom
+            cx.frags.push(f)
+        },
+        .Spacing { .. } | .Space | .Tag(_) | .Linebreak | .Align => (),
+    }
+
+    // Insert right spacing.
+    if it.has_rspace && it.rspace != 0.0 { cx.frags.push(Frag.space(lay_em(it.rspace, w.font_size(st)))) }
+}
+
+// EquationElem::script_scale from the font's constants.
+fn script_scale_chain(mut w: World, st: Chain, font: u32) -> Chain {
+    let m = lay_math(w, font)
+    let v = w.arr([.Int(m.script_percent_scale_down.to_i64()), .Int(m.script_script_percent_scale_down.to_i64())])
+    w.chain1(st, EQUATION_SCRIPT_SCALE, v)
+}
+
+// ---------------------------------------------------------------- text, numbers and glyphs (text.rs)
+fn layout_text_item(mut w: World, it: MathItem, text: Str, loc: Locator, mut cx: MCtx, st: Chain) needs { Io } fails { Err } {
+    let elem = w.elem(E_TEXT, it.span, [fv(TEXT_TEXT, .Str(text))])
+    // There isn't a natural width for a paragraph in a math environment; because it will be placed somewhere
+    // probably not at the left margin it will overflow. So emulate an `hbox` instead and allow the paragraph
+    // to extend as far as needed.
+    let split = loc.split()
+    let frames = layout_inline(mut w, [Pair { c: elem, st }], mut split, st, Point { x: INF, y: INF }, false)?
+    let f = frame_frag(mut w, it, st, frames[0])
+    f.text_like = true
+    cx.frags.push(f)
+}
+
+fn layout_number(mut w: World, it: MathItem, text: Str, mut cx: MCtx, st: Chain) needs { Io } {
+    // Small optimization for numbers. Note that this lays out slightly differently to normal text.
+    let frags: Vec<Frag> = []
+    let s = w.owned(text)
+    for c: u32 in s.chars() { if synthetic_glyph(mut w, st, c, it.span) is .Some(g) { frags.push(g) } }
+    let frame = run_into_frame(mut w, frags)
+    let f = frame_frag(mut w, it, st, frame)
+    f.text_like = true
+    cx.frags.push(f)
+}
+
+// Layout a single character in the math font.
+fn layout_glyph_item(mut w: World, it: MathItem, item: GlyphItem, mut cx: MCtx, st: Chain) needs { Io } {
+    let styles = st
+    let text = item.text
+    if item.flac { styles = lay_flac_chain(mut w, st) }
+    let dotless = false
+    for c: u32 in w.s(item.text).chars() { if try_dotless(c) != 0 { dotless = true } }
+    if dotless && lay_has_feature(w, cx.font(), TAG_DTLS) {
+        let s = w.owned(item.text)
+        let out: Vec<u8> = []
+        let variant = lay_variant(mut w, styles)
+        let bold = w.bool_prop(styles, EQUATION_BOLD)
+        let italic: Option<bool> = if w.prop(styles, EQUATION_ITALIC) is .Bool(b) { Option.Some(b) } else { Option.None }
+        for c: u32 in s.chars() {
+            let d = try_dotless(c)
+            let plain = if d != 0 { d } else { c }
+            let (a, b) = symbols.to_style(plain, symbols.select_style(plain, variant, bold, italic))
+            uni.push_char(mut out, a)
+            if b != 0 { uni.push_char(mut out, b) }
+        }
+        text = w.str(std.text.from_utf8_slice(out) ?? "")
+        styles = lay_dtls_chain(mut w, styles)
+    }
+    if new_glyph(mut w, text, item.stretch, styles, it, item.class) is .Some(g) {
+        let f = g
+        // TeXbook p 155. Large operators are always vertically centered on the axis.
+        if f.class == .Large { center_on_axis(mut w, mut f) }
+        f.class = it.math_class()
+        cx.frags.push(f)
+    }
+}
+// The non-dotless version of a dotless character that can be used with the `dtls` OpenType feature.
+fn try_dotless(c: u32) -> u32 {
+    match c { 0x131 | 0x1D6A4 => 'i', 0x237 | 0x1D6A5 => 'j', _ => 0 }
+}
+fn lay_variant(mut w: World, st: Chain) -> Option<symbols.MathVariant> {
+    match w.prop(st, EQUATION_VARIANT) {
+        .Int(0) => Option.Some(.Plain), .Int(1) => Option.Some(.Fraktur), .Int(2) => Option.Some(.SansSerif), .Int(3) => Option.Some(.Monospace),
+        .Int(4) => Option.Some(.DoubleStruck), .Int(5) => Option.Some(.Chancery), .Int(6) => Option.Some(.Roundhand), _ => Option.None,
+    }
+}

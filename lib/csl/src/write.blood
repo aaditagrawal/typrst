@@ -1,0 +1,666 @@
+// Ports the writing side of hayagriva 0.10.1 src/csl/mod.rs: StyleContext::lookup_locale, WritingContext and the
+// text methods of Context. One `Writer` is reused for every render, so its stacks and buffers stay allocated.
+namespace csl
+
+/// What the locale chain of one style and locale answers, computed once (StyleContext).
+@derive(Copy)
+struct StyleCtx {
+    /// Indices into `Style.locales` in lookup order.
+    chain: [u32; 6],
+    len: u64,
+    punctuation_in_quote: bool,
+    limit_day_ordinals: bool,
+    /// Locale that defines the ordinals, or `NONE`.
+    ordinals: u32,
+    close_quote: u32,
+    close_inner_quote: u32
+}
+
+@derive(Copy, Eq)
+enum IbidState { Different, IbidWithLocator, Ibid }
+
+/// Which kind of citation label was used (IdentifierUsage).
+@derive(Copy, Eq)
+enum Usage { None, OnlyLabel, OnlyNumber, Mixed }
+
+/// DisambiguateState; `Names` points into `Writer.props`.
+@derive(Copy, Eq)
+enum Dis { None, Names { ix: u32 }, Choose, YearSuffix { n: u32 } }
+
+@derive(Copy, Eq)
+enum Sorting { None, Variable, Macro }
+
+@derive(Copy, Eq)
+enum SpecialForm { None, VarOnly(Variable), OnlyFirstDate, OnlyYearSuffix, SuppressAuthor }
+
+/// CiteProperties: certain and speculative ones.
+@derive(Copy)
+struct Props {
+    note_number: Option<u32> = .None,
+    first_note_number: Option<u32> = .None,
+    is_near_note: bool = false,
+    is_first: bool = false,
+    initial_idx: u32 = 0,
+    /// Index into `Db.locators` or `NONE`.
+    locator: u32 = NONE,
+    citation_number: u32 = 0,
+    ibid: IbidState = .Different,
+    dis: Dis = .None,
+    usage: Usage = .None
+}
+
+/// NameDisambiguationProperties in flat arenas. A form is 0 if the name is suppressed, else 1 + its rank.
+@derive(Copy)
+struct NameProps {
+    /// Range of `Writer.forms`.
+    forms: Range,
+    /// Range of `Writer.form_lens`: number of names per variable.
+    lens: Range,
+    /// Range of `Writer.form_vars`.
+    vars: Range,
+    default_form: u8
+}
+
+/// A position in the element stack and the format stack.
+@derive(Copy)
+struct Loc { frame: u64, format: u64 }
+
+/// A place text was last written to.
+@derive(Copy, Eq)
+enum Last { None, Folder, Text { id: u64 } }
+
+struct Writer {
+    x: StyleCtx,
+    // Instance data.
+    entry: u32,
+    p: Props,
+    loc_kind: Option<Locator>,
+    english: bool,
+    bibliography: bool,
+    sorting: Sorting,
+    form: SpecialForm,
+    usage: Usage,
+    // Dynamic settings.
+    pull_punctuation: bool,
+    inner_quotes: bool,
+    strip_periods: bool,
+    suppressing: bool,
+    suppressed: Vec<Variable>,
+    checked_disambiguate: bool,
+    first_date: bool,
+    /// Index into `props` of the first cs:names output or `NONE`.
+    first_name: u32,
+    // Stacks.
+    formats: Vec<Formatting>,
+    cases: Vec<Option<TextCase>>,
+    name_options: Vec<InheritableNameOptions>,
+    delimiters: Vec<u32>,
+    buf: bib.CaseFolder,
+    /// Finished elements of all open subtrees; `frames` holds where each subtree starts.
+    stack: Vec<u32>,
+    frames: Vec<u64>,
+    /// Everything rendered so far.
+    t: Tree,
+    props: Vec<NameProps>,
+    forms: Vec<u8>,
+    form_lens: Vec<u32>,
+    form_vars: Vec<NameVar>
+}
+
+const NO_CTX: StyleCtx = StyleCtx {
+    chain: [0, 0, 0, 0, 0, 0], len: 0, punctuation_in_quote: false, limit_day_ordinals: false, ordinals: NONE,
+    close_quote: NONE, close_inner_quote: NONE
+}
+
+fn Writer.new() -> Writer {
+    Writer {
+        x: NO_CTX, entry: 0, p: Props {}, loc_kind: .None, english: true, bibliography: false, sorting: .None, form: .None,
+        usage: .None, pull_punctuation: false, inner_quotes: false, strip_periods: false, suppressing: false,
+        suppressed: Vec.new(), checked_disambiguate: false, first_date: true, first_name: NONE, formats: Vec.new(),
+        cases: Vec.new(), name_options: Vec.new(), delimiters: Vec.new(), buf: bib.CaseFolder.new(), stack: Vec.new(),
+        frames: Vec.new(), t: Tree.new(), props: Vec.new(), forms: Vec.new(), form_lens: Vec.new(), form_vars: Vec.new()
+    }
+}
+
+/// Starts a new render of `entry`.
+fn Writer.begin(mut w: Writer, st: Style, db: Db, x: StyleCtx, entry: u32, p: Props, english: bool, bibliography: bool, sorting: Sorting) {
+    w.x = x
+    w.entry = entry
+    w.p = p
+    w.loc_kind = if p.locator == NONE { .None } else { .Some(db.locators[p.locator.to_u64()].kind) }
+    w.english = english
+    w.bibliography = bibliography
+    w.sorting = sorting
+    w.form = .None
+    w.usage = p.usage
+    w.pull_punctuation = false
+    w.inner_quotes = false
+    w.strip_periods = false
+    w.suppressing = false
+    w.suppressed.clear()
+    w.checked_disambiguate = false
+    w.first_date = true
+    w.first_name = NONE
+    w.formats.clear()
+    w.formats.push(Formatting {})
+    w.cases.clear()
+    w.cases.push(.None)
+    w.name_options.clear()
+    w.name_options.push(st.settings.options)
+    w.delimiters.clear()
+    w.delimiters.push(NONE)
+    if !w.buf.is_empty() { w.buf = bib.CaseFolder.new() }
+    w.stack.clear()
+    w.frames.clear()
+    w.frames.push(0)
+}
+
+/// Ends the render and returns its elements as a child list.
+fn Writer.flush(mut w: Writer) -> Range {
+    w.save_to_block()
+    let r = w.t.add_list(w.stack.view_of())
+    w.stack.clear()
+    r
+}
+
+// Locale lookup.
+
+fn Writer.term_def(w: Writer, st: Style, term: u32, form: TermForm) -> Option<TermDef> {
+    let cell = (term * N_FORMS + TermForm.index(form)).to_u64()
+    for i in 0..w.x.len {
+        let at = st.locales[w.x.chain[i].to_u64()].index[cell]
+        if at != 0 { return .Some(st.terms[at.to_u64() - 1]) }
+    }
+    .None
+}
+
+/// The text of a term as a string handle, `NONE` if there is no such term.
+fn Writer.term(w: Writer, st: Style, term: u32, form: TermForm, plural: bool) -> u32 {
+    let key = term
+    if term == term_number(.Locator) { if w.loc_kind is .Some(k) { key = term_locator(k) } }
+    let f = form
+    loop {
+        if w.term_def(st, key, f) is .Some(d) { return if plural { d.multiple } else { d.single } }
+        let .Some(next) = f.fallback() else { return NONE }
+        f = next
+    }
+}
+
+fn Writer.gender(w: Writer, st: Style, term: u32) -> Option<GrammarGender> {
+    if w.term_def(st, term, .Long) is .Some(d) { d.gender } else { .None }
+}
+
+fn Writer.localized_date(w: Writer, st: Style, form: DateForm) -> Option<DateNode> {
+    for i in 0..w.x.len {
+        let r = st.locales[w.x.chain[i].to_u64()].dates
+        for k in r.at..r.at + r.len {
+            let d = st.ldates[k.to_u64()]
+            if d.form is .Some(f) { if f == form { return .Some(d) } }
+        }
+    }
+    .None
+}
+
+// Buffers and stacks.
+
+fn is_ws(c: u32) -> bool { if c < 128 { c == 32 || (c >= 9 && c <= 13) } else { uni.is_whitespace(c) } }
+
+/// Length without trailing whitespace.
+fn trimmed_len(s: str) -> u64 {
+    let n = s.len()
+    while n > 0 {
+        let b = s.byte(n - 1)
+        if b < 128 {
+            if !is_ws(b.to_u32()) { return n }
+            n -= 1
+        } else {
+            let at = s.floor_char_boundary(n - 1)
+            let last: view str = s[at..n]
+            for c: u32 in last.chars() { if !is_ws(c) { return n } }
+            n = at
+        }
+    }
+    0
+}
+
+fn first_char(s: str) -> u32 {
+    if s.is_empty() { return NONE }
+    let b = s.byte(0)
+    if b < 128 { return b.to_u32() }
+    for c: u32 in s.chars() { return c }
+    NONE
+}
+
+fn cut(mut s: str, n: u64) {
+    if n >= s.len() { return }
+    let w: view str = s[0..n]
+    s = w.to_owned()
+}
+
+fn Writer.fmt(w: Writer) -> Formatting { w.formats[w.formats.len() - 1] }
+
+/// Pushes a format if it is not empty; returns the height to go back to.
+fn Writer.push_format(mut w: Writer, f: Fmt) -> u64 {
+    let pos = w.formats.len()
+    if f.is_empty() { return pos }
+    w.save_to_block()
+    let next = w.fmt().apply(f)
+    w.formats.push(next)
+    pos
+}
+
+fn Writer.pop_format(mut w: Writer, pos: u64) {
+    if pos == w.formats.len() { return }
+    w.save_to_block()
+    w.formats.truncate(pos)
+}
+
+fn Writer.top(w: Writer) -> u64 { w.frames[w.frames.len() - 1] }
+
+/// Moves the buffer to the end of the innermost subtree.
+fn Writer.save_to_block(mut w: Writer) {
+    if w.buf.is_empty() { return }
+    let f = w.fmt()
+    let done = std.mem.replace(mut w.buf, bib.CaseFolder.new())
+    let text = (move done).finish()
+    if w.stack.len() > w.top() {
+        let last = w.t.elems[w.stack[w.stack.len() - 1].to_u64()]
+        if last.kind == .Text && last.fmt == f {
+            w.t.texts[last.text.to_u64()].push(text)
+            return
+        }
+    }
+    let id = w.t.add_text(move text, f)
+    w.stack.push(id)
+}
+
+fn Writer.push_elem(mut w: Writer, f: Fmt) -> Loc {
+    w.save_to_block()
+    let frame = w.frames.len()
+    w.frames.push(w.stack.len())
+    Loc { frame, format: w.push_format(f) }
+}
+
+fn Writer.discard_elem(mut w: Writer, loc: Loc) {
+    w.pop_format(loc.format)
+    w.save_to_block()
+    w.stack.truncate(w.top())
+    w.frames.truncate(loc.frame)
+}
+
+/// Ends the innermost subtree: with a display or meta it becomes one element, else its children move up.
+fn Writer.commit_elem(mut w: Writer, loc: Loc, display: Option<Display>, meta: Meta) {
+    w.pop_format(loc.format)
+    w.save_to_block()
+    let at = w.top()
+    w.frames.truncate(loc.frame)
+    if display is .None && meta == .None { return }
+    let kids = Range { at: w.t.kids.len().to_u32(), len: (w.stack.len() - at).to_u32() }
+    for i in at..w.stack.len() { let id = w.stack[i]; w.t.kids.push(id) }
+    w.stack.truncate(at)
+    let id = w.t.push(Elem { kind: .Elem, kids, display, meta })
+    w.stack.push(id)
+}
+
+fn Writer.has_content_since(mut w: Writer, prefix_len: u64) -> bool {
+    w.save_to_block()
+    let at = w.top()
+    if w.stack.len() == at { return false }
+    let first = w.t.elems[w.stack[at].to_u64()]
+    let has = match first.kind {
+        .Text => prefix_len < w.t.texts[first.text.to_u64()].len() && has_non_space(w.t.texts[first.text.to_u64()], prefix_len),
+        .Elem => w.t.has_content(w.stack[at]),
+        _ => true
+    }
+    if has { return true }
+    for i in at + 1..w.stack.len() { if w.t.has_content(w.stack[i]) { return true } }
+    false
+}
+
+/// Writes the prefix into a new subtree, so that it can be undone if nothing follows.
+fn Writer.apply_prefix(mut w: Writer, st: Style, a: Affixes) -> Loc {
+    let loc = w.push_elem(Fmt {})
+    if a.prefix != NONE { w.buf.push_str(st.str(a.prefix)) }
+    loc
+}
+
+fn Writer.apply_suffix(mut w: Writer, st: Style, a: Affixes, loc: Loc) {
+    let n = if a.prefix == NONE { 0u64 } else { st.str(a.prefix).len() }
+    if !w.has_content_since(n) {
+        w.discard_elem(loc)
+        return
+    }
+    if a.suffix != NONE {
+        let suffix: view str = st.str(a.suffix)
+        let ends = false
+        if !w.buf.is_empty() { ends = w.buf.buf.ends_with(suffix) }
+        else if w.last_text_in(w.top(), w.stack.len()) is .Some(id) { ends = w.t.texts[id].ends_with(suffix) }
+        if !ends { w.push_str(st, suffix) }
+    }
+    w.commit_elem(loc, .None, .None)
+}
+
+/// Text id of the last text leaf of the subtree `stack[at..end]`.
+fn Writer.last_text_in(w: Writer, at: u64, end: u64) -> Option<u64> {
+    if end == at { return .None }
+    if w.t.last_text_of(w.stack[end - 1]) is .Some(e) { .Some(w.t.elems[e.to_u64()].text.to_u64()) } else { .None }
+}
+
+/// The innermost subtree that has text, as a range of `stack`.
+fn Writer.filled_frame(w: Writer) -> Option<(u64, u64)> {
+    let end = w.stack.len()
+    let i = w.frames.len()
+    while i > 0 {
+        i -= 1
+        let at = w.frames[i]
+        for k in at..end { if !w.t.is_empty(w.stack[k]) { return .Some((at, end)) } }
+        end = at
+    }
+    .None
+}
+
+fn Writer.last_buffer(w: Writer) -> Last {
+    if !w.buf.is_empty() { return .Folder }
+    if w.filled_frame() is .Some(r) { if w.last_text_in(r.0, r.1) is .Some(id) { return .Text { id } } }
+    .None
+}
+
+fn ends_with_space(s: str) -> bool { s.ends_with(" ") || s.ends_with("\u{a0}") }
+
+/// Ensures that the text so far is empty or ends with a space.
+fn Writer.ensure_space(mut w: Writer) {
+    if !w.buf.is_empty() {
+        if !ends_with_space(w.buf.buf) { w.buf.push_char(32) }
+    } else if w.last_text_in(w.top(), w.stack.len()) is .Some(id) {
+        if !ends_with_space(w.t.texts[id]) { w.t.texts[id].push(" ") }
+    }
+}
+
+fn Writer.push_case(mut w: Writer, case: Option<TextCase>) -> u64 {
+    let idx = w.cases.len()
+    let c = case
+    if case is .Some(k) { if (k == .SentenceCase || k == .TitleCase) && !w.english { c = .None } }
+    w.cases.push(c)
+    idx
+}
+
+fn Writer.pop_case(mut w: Writer, idx: u64) { w.cases.truncate(idx) }
+
+fn Writer.reconfigure(mut w: Writer) {
+    let case: bib.Case = .NoTransform
+    if w.cases[w.cases.len() - 1] is .Some(c) {
+        case = match c {
+            .Uppercase => .Uppercase, .Lowercase => .Lowercase, .TitleCase => bib.Case.title(),
+            .SentenceCase => bib.Case.sentence(), .CapitalizeFirst => .FirstUpper, .CapitalizeAll => .AllUpper
+        }
+    }
+    w.buf.reconfigure(case)
+}
+
+fn Writer.push_name_options(mut w: Writer, o: InheritableNameOptions) {
+    let next = w.name_options[w.name_options.len() - 1].apply(o)
+    w.name_options.push(next)
+}
+
+fn Writer.pop_name_options(mut w: Writer) { w.name_options.truncate(w.name_options.len() - 1) }
+
+fn Writer.names_opts(w: Writer) -> InheritableNameOptions { w.name_options[w.name_options.len() - 1] }
+
+fn Writer.push_delimiter(mut w: Writer, d: u32) -> u64 {
+    w.delimiters.push(d)
+    w.delimiters.len() - 1
+}
+
+fn Writer.pop_delimiter(mut w: Writer, idx: u64) { w.delimiters.truncate(idx) }
+
+/// Total length of all text written so far.
+fn Writer.len(w: Writer) -> u64 {
+    let n = w.buf.len()
+    for i in 0..w.stack.len() { n += w.t.str_len(w.stack[i]) }
+    n
+}
+
+// Text.
+
+fn Writer.push_quotes(mut w: Writer, st: Style) {
+    let mark = w.term(st, term_other(if w.inner_quotes { OT_OPEN_INNER_QUOTE } else { OT_OPEN_QUOTE }), .Long, false)
+    if mark != NONE { w.push_str(st, st.str(mark)) }
+    w.inner_quotes = !w.inner_quotes
+}
+
+fn Writer.pop_quotes(mut w: Writer, st: Style) {
+    w.inner_quotes = !w.inner_quotes
+    let mark = if w.inner_quotes { w.x.close_inner_quote } else { w.x.close_quote }
+    if mark != NONE { w.push_str(st, st.str(mark)) }
+}
+
+/// Moves the punctuation `p` before a closing quote at the end of the text. Returns the number of consumed bytes.
+fn Writer.pull(mut w: Writer, st: Style, p: str) -> u64 {
+    let at: Last = .Folder
+    if w.buf.is_empty() {
+        if w.filled_frame() is .Some(r) {
+            if w.t.only_text(w.stack[r.1 - 1]) is .Some(e) { at = .Text { id: w.t.elems[e.to_u64()].text.to_u64() } }
+        }
+    }
+    for q in [w.x.close_quote, w.x.close_inner_quote] {
+        if q == NONE { continue }
+        let quote: view str = st.str(q)
+        if at is .Text { id } {
+            if w.t.texts[id].ends_with(quote) {
+                let n = w.t.texts[id].len() - quote.len()
+                cut(mut w.t.texts[id], n)
+                w.t.texts[id].push(p)
+                w.t.texts[id].push(quote)
+                return 1
+            }
+        } else if w.buf.buf.ends_with(quote) {
+            let n = w.buf.buf.len() - quote.len()
+            cut(mut w.buf.buf, n)
+            w.buf.buf.push(p)
+            w.buf.buf.push(quote)
+            w.buf.mark_changed()
+            return 1
+        }
+    }
+    0
+}
+
+/// Appends text: pulls punctuation into quotes, trims doubled spaces and does not repeat punctuation.
+fn Writer.push_str(mut w: Writer, st: Style, whole: str) {
+    let from: u64 = 0
+    if w.pull_punctuation && whole.len() > 0 {
+        let b = whole.byte(0)
+        if b == 46 || b == 44 || b == 59 || b == 33 || b == 63 { from = w.pull(st, whole[0..1]) }
+    }
+    let s: view str = whole[from..whole.len()]
+    w.reconfigure()
+
+    let c = first_char(s)
+    // Punctuation eats spaces.
+    if c != NONE && (c == 46 || c == 44 || c == 93 || c == 41 || is_ws(c)) {
+        match w.last_buffer() {
+            .Folder => { let n = trimmed_len(w.buf.buf); cut(mut w.buf.buf, n) },
+            .Text { id } => { let n = trimmed_len(w.t.texts[id]); cut(mut w.t.texts[id], n) },
+            .None => {}
+        }
+    }
+
+    // Do not print duplicate affixes.
+    let letters = false
+    for ch: u32 in s.chars() { if uni.is_alphabetic(ch) { letters = true; break } }
+    if !letters {
+        let n = trimmed_len(s)
+        if n > 0 {
+            let tail: view str = s[0..n]
+            match w.last_buffer() {
+                .Folder => if w.buf.buf.ends_with(tail) { let k = w.buf.buf.len() - n; cut(mut w.buf.buf, k) },
+                .Text { id } => if w.t.texts[id].ends_with(tail) { let k = w.t.texts[id].len() - n; cut(mut w.t.texts[id], k) },
+                .None => {}
+            }
+        }
+    }
+
+    if w.strip_periods {
+        // Like citeproc.js: a period stays if it follows another one.
+        let last_period = false
+        for ch: u32 in s.chars() {
+            let period = ch == 46
+            if !period || last_period { w.buf.push_char(ch) }
+            last_period = period
+        }
+    } else { w.buf.push_str(s) }
+    w.pull_punctuation = false
+}
+
+/// Writes a string handle; `NONE` writes "".
+fn Writer.push_id(mut w: Writer, st: Style, id: u32) { w.push_str(st, st.str(id)) }
+
+/// `write!(ctx, "{n}")`, piece by piece like Rust's integer formatting.
+fn Writer.push_int(mut w: Writer, st: Style, n: i32) { w.push_padded(st, n, 0) }
+
+/// `write!(ctx, "{n:0width}")`
+fn Writer.push_padded(mut w: Writer, st: Style, n: i32, width: u64) {
+    let digits = ""
+    let v = n.to_i64()
+    if v < 0 { v = -v }
+    digits.push_i64(v)
+    let len = digits.len()
+    if n < 0 { w.push_str(st, "-"); len += 1 }
+    while len < width { w.push_str(st, "0"); len += 1 }
+    w.push_str(st, digits)
+}
+
+fn Writer.push_chunked(mut w: Writer, st: Style, c: bib.ChunkedString) {
+    for i in 0..c.chunks.len() {
+        match c.chunks[i].kind {
+            .Normal => w.push_str(st, c.chunks[i].value),
+            .Verbatim => {
+                w.buf.push_verbatim(c.chunks[i].value)
+                w.pull_punctuation = false
+            },
+            .Math => {
+                w.buf.prevent_trimming()
+                w.save_to_block()
+                w.t.texts.push(c.chunks[i].value.clone())
+                let id = w.t.push(Elem { kind: .Markup, text: (w.t.texts.len() - 1).to_u32() })
+                w.stack.push(id)
+                w.reconfigure()
+                w.buf.prevent_trimming()
+            }
+        }
+    }
+}
+
+fn Writer.push_link(mut w: Writer, move text: str, move url: str) {
+    let fmt = w.fmt()
+    w.save_to_block()
+    w.t.texts.push(move text)
+    w.t.texts.push(move url)
+    let n = w.t.texts.len().to_u32()
+    let id = w.t.push(Elem { kind: .Link, fmt, text: n - 2, url: n - 1 })
+    w.stack.push(id)
+}
+
+fn Writer.push_transparent(mut w: Writer, idx: u32) {
+    let fmt = w.fmt()
+    w.save_to_block()
+    let id = w.t.push(Elem { kind: .Transparent, fmt, idx })
+    w.stack.push(id)
+}
+
+// Variables, honoring suppression.
+
+/// False if the variable is suppressed; notes it if queried variables are to be suppressed.
+fn Writer.may_query(mut w: Writer, v: Variable) -> bool {
+    for i in 0..w.suppressed.len() { if w.suppressed[i] == v { return false } }
+    if w.suppressing { w.suppressed.push(v) }
+    true
+}
+
+/// A resolved standard variable.
+@derive(Copy)
+enum StdVal { Val { id: u32 }, CitationNumber { n: u32 }, YearSuffix { n: u32 } }
+
+@derive(Copy)
+enum NumVal {
+    /// Index into `Db.nums`.
+    Num { id: u32 },
+    Int { n: i32 },
+    /// The citation label (index into `Db.vals`) in place of the citation number.
+    Label { id: u32 },
+    Transparent { ix: u32 }
+}
+
+fn StdVal.text(v: StdVal, db: Db) -> str {
+    match v {
+        .Val { id } => db.vals[id.to_u64()].to_str(),
+        .CitationNumber { n } => { let out = ""; out.push_u64(n.to_u64() + 1); out },
+        .YearSuffix { n } => letter(n)
+    }
+}
+
+fn StdVal.is_empty(v: StdVal, db: Db) -> bool { if v is .Val { id } { db.vals[id.to_u64()].is_empty() } else { false } }
+
+fn Writer.raw_std(w: Writer, db: Db, form: LongShort, v: StdVar) -> Option<StdVal> {
+    if v == .YearSuffix { return if w.p.dis is .YearSuffix { n } { .Some(.YearSuffix { n }) } else { .None } }
+    let id = db.std_id(w.entry, v, form)
+    if id == NONE { .None } else { .Some(.Val { id }) }
+}
+
+fn Writer.raw_num(w: Writer, db: Db, v: NumVar) -> Option<NumVal> {
+    match v {
+        .CitationNumber => .Some(.Int { n: (w.p.citation_number + 1).to_i32() }),
+        .FirstReferenceNoteNumber => if w.p.first_note_number is .Some(n) { .Some(.Int { n: n.to_i32() }) } else { .None },
+        .Locator => {
+            if w.p.locator == NONE { return .None }
+            match db.locators[w.p.locator.to_u64()].payload {
+                .Str { num, .. } => .Some(.Num { id: num }),
+                .Transparent { .. } => .Some(.Transparent { ix: w.p.initial_idx })
+            }
+        },
+        _ => {
+            let id = db.num_id(w.entry, v)
+            if id == NONE { .None } else { .Some(.Num { id }) }
+        }
+    }
+}
+
+fn Writer.std(mut w: Writer, db: Db, form: LongShort, v: StdVar) -> Option<StdVal> {
+    if v == .CitationLabel {
+        // The bibliography repeats the kind of label the citation used.
+        if w.bibliography { if w.usage == .OnlyNumber { return .Some(.CitationNumber { n: w.p.citation_number }) } }
+        else { w.usage = if w.usage == .None || w.usage == .OnlyLabel { .OnlyLabel } else { .Mixed } }
+    }
+    if !w.may_query(.Standard(v)) { return .None }
+    w.raw_std(db, form, v)
+}
+
+fn Writer.num(mut w: Writer, db: Db, v: NumVar) -> Option<NumVal> {
+    if v == .CitationNumber {
+        if w.bibliography {
+            if w.usage == .OnlyLabel {
+                let id = db.std_id(w.entry, .CitationLabel, .Long)
+                return if id == NONE { .None } else { .Some(.Label { id }) }
+            }
+        } else { w.usage = if w.usage == .None || w.usage == .OnlyNumber { .OnlyNumber } else { .Mixed } }
+    }
+    if !w.may_query(.Number(v)) { return .None }
+    w.raw_num(db, v)
+}
+
+/// Index into `Db.pages`.
+fn Writer.page(mut w: Writer, db: Db) -> Option<u64> {
+    if !w.may_query(.Page) { return .None }
+    let id = db.page_ids[w.entry.to_u64()]
+    if id == NONE { .None } else { .Some(id.to_u64()) }
+}
+
+fn Writer.date(mut w: Writer, db: Db, v: DateVar) -> Option<bib.Date> {
+    if !w.may_query(.Date(v)) { return .None }
+    db.date(w.entry, v)
+}
+
+fn Writer.persons(mut w: Writer, db: Db, v: NameVar) -> Range {
+    if !w.may_query(.Name(v)) { return NO_RANGE }
+    db.names_of(w.entry, v)
+}

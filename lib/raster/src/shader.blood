@@ -1,0 +1,386 @@
+// Ports tiny-skia 0.12: shaders/*.rs.
+namespace raster
+
+const DEGENERATE_THRESHOLD: f32 = 1.0 / 32768.0
+
+@derive(Copy, Eq, Show)
+pub enum SpreadMode { Pad, Reflect, Repeat }
+@derive(Copy, Eq, Show)
+pub enum FilterQuality { Nearest, Bilinear, Bicubic }
+
+@derive(Copy)
+pub struct GradientStop { position: f32, color: Color }
+pub fn GradientStop.new(position: f32, color: Color) -> GradientStop { GradientStop { position: norm_clamped(position), color } }
+
+@derive(Copy)
+enum GradientKind { Linear, Radial(f32, f32), Strip(f32), Focal(FocalData), Sweep(f32, f32) }
+@derive(Copy)
+struct FocalData { r1: f32, focal_x: f32, is_swapped: bool }
+
+pub struct Gradient {
+    stops: Vec<GradientStop>, mode: SpreadMode, transform: Transform, points_to_unit: Transform,
+    is_opaque: bool, has_uniform_stops: bool, kind: GradientKind,
+}
+
+@derive(Copy)
+pub struct Pattern { pixmap: PixmapRef, quality: FilterQuality, spread_mode: SpreadMode, opacity: f32, transform: Transform }
+
+/// What a path is filled with.
+pub enum Shader { Solid(Color), Gradient(Gradient), Pattern(Pattern) }
+
+pub fn Pattern.new(pixmap: PixmapRef, spread_mode: SpreadMode, quality: FilterQuality, opacity: f32, transform: Transform) -> Pattern from { pixmap } {
+    Pattern { pixmap, quality, spread_mode, opacity: norm_clamped(opacity), transform }
+}
+
+pub fn Shader.is_opaque(s: Shader) -> bool {
+    match s {
+        .Solid(c) => c.is_opaque(),
+        .Gradient(g) => g.is_opaque && match g.kind { .Linear => true, .Sweep(_, _) => true, _ => false },
+        .Pattern(_) => false,
+    }
+}
+
+fn stops_opaque(stops: [GradientStop]) -> bool {
+    for s in stops { if s.color.a != 1.0 { return false } }
+    true
+}
+
+fn Gradient.build(move stops: Vec<GradientStop>, mode: SpreadMode, transform: Transform, unit: Transform, kind: GradientKind) -> Gradient {
+    let has_first = stops[0].position != 0.0
+    if stops[stops.len() - 1].position != 1.0 { stops.push(GradientStop.new(1.0, stops[stops.len() - 1].color)) }
+    if has_first { stops = prepend_stop(stops) }
+    let start: u64 = if has_first { 0 } else { 1 }
+    let prev: f32 = 0.0
+    let is_uniform = true
+    let step = stops[start].position - prev
+    for i in start..stops.len() {
+        let curr = if i + 1 == stops.len() { 1.0 } else { f32_bound(stops[i].position, prev, 1.0) }
+        is_uniform = is_uniform && nearly_equal(step, curr - prev)
+        stops[i].position = norm_clamped(curr)
+        prev = curr
+    }
+    let is_opaque = stops_opaque(stops)
+    Gradient { stops: move stops, mode, transform, points_to_unit: unit, is_opaque, has_uniform_stops: is_uniform, kind }
+}
+
+fn average_gradient_color(p: [GradientStop]) -> Color {
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..p.len - 1 {
+        let c0 = color_lanes(p[i].color)
+        let c1 = color_lanes(p[i + 1].color)
+        let w = p[i + 1].position - p[i].position
+        for k in 0..4 { out[k] = out[k] + 0.5 * w * (c1[k] + c0[k]) }
+    }
+    if p[0].position > 0.0 {
+        let c = color_lanes(p[0].color)
+        for k in 0..4 { out[k] = out[k] + p[0].position * c[k] }
+    }
+    let last = p[p.len - 1]
+    if last.position < 1.0 {
+        let c = color_lanes(last.color)
+        for k in 0..4 { out[k] = out[k] + (1.0 - last.position) * c[k] }
+    }
+    // Upstream unwraps here; rounding can push a channel a hair above 1.
+    Color { r: norm_clamped(out[0]), g: norm_clamped(out[1]), b: norm_clamped(out[2]), a: norm_clamped(out[3]) }
+}
+fn color_lanes(c: Color) -> [f32; 4] { [c.r, c.g, c.b, c.a] }
+
+pub fn Shader.linear_gradient(start: Point, end: Point, move stops: Vec<GradientStop>, mode: SpreadMode, ts: Transform) -> Option<Shader> {
+    if stops.is_empty() { return .None }
+    if stops.len() == 1 { return .Some(Shader.Solid(stops[0].color)) }
+    let vec = end.sub(start)
+    let length = vec.length()
+    if !length.is_finite() { return .None }
+    if nearly_zero_tol(length, DEGENERATE_THRESHOLD) {
+        if mode == SpreadMode.Pad { return .Some(Shader.Solid(stops[stops.len() - 1].color)) }
+        return .Some(Shader.Solid(average_gradient_color(stops)))
+    }
+    if ts.invert() is .None { return .None }
+    let inv: f32 = if length != 0.0 { 1.0 / length } else { 0.0 }
+    let v = vec.scaled(inv)
+    let sin = -v.y
+    let cos = v.x
+    let cos_inv = 1.0 - cos
+    let unit = Transform.from_row(cos, sin, -sin, cos, sin * start.y + cos_inv * start.x, -sin * start.x + cos_inv * start.y)
+    unit = unit.post_translate(-start.x, -start.y).post_scale(inv, inv)
+    .Some(Shader.Gradient(Gradient.build(move stops, mode, ts, unit, GradientKind.Linear)))
+}
+
+pub fn Shader.radial_gradient(c0: Point, r0: f32, c1: Point, r1: f32, move stops: Vec<GradientStop>, mode: SpreadMode, ts: Transform) -> Option<Shader> {
+    if r0 < 0.0 || r1 < 0.0 || stops.is_empty() { return .None }
+    if stops.len() == 1 { return .Some(Shader.Solid(stops[0].color)) }
+    if ts.invert() is .None { return .None }
+    let length = c0.sub(c1).length()
+    if !length.is_finite() { return .None }
+    if nearly_zero_tol(length, DEGENERATE_THRESHOLD) {
+        if nearly_zero_tol(r0 - r1, DEGENERATE_THRESHOLD) {
+            if mode == SpreadMode.Pad && r1 > DEGENERATE_THRESHOLD {
+                let a = stops[0].color
+                let b = stops[stops.len() - 1].color
+                return .Some(simple_radial(c0, r1, hard_stops(a, b), mode, ts))
+            }
+            return .None
+        }
+        if nearly_zero_tol(r0, DEGENERATE_THRESHOLD) { return .Some(simple_radial(c0, r1, move stops, mode, ts)) }
+    }
+    if nearly_zero(length) {
+        let big = std.f32.max(r0, r1)
+        if nearly_zero(big) || nearly_equal(r0, r1) { return .None }
+        let scale = 1.0 / big
+        let m = Transform.from_translate(-c1.x, -c1.y).post_scale(scale, scale)
+        return .Some(Shader.Gradient(Gradient.build(move stops, mode, ts, m, GradientKind.Radial(r0, r1))))
+    }
+    let .Some(m) = ts_from_poly_to_poly(c0, c1, Point.new(0.0, 0.0), Point.new(1.0, 0.0)) else { return .None }
+    if nearly_zero(r0 - r1) {
+        return .Some(Shader.Gradient(Gradient.build(move stops, mode, ts, m, GradientKind.Strip(r0 / length))))
+    }
+    let .Some(fd) = focal_set(r0 / length, r1 / length, mut m) else { return .None }
+    .Some(Shader.Gradient(Gradient.build(move stops, mode, ts, m, GradientKind.Focal(fd))))
+}
+
+fn simple_radial(center: Point, radius: f32, move stops: Vec<GradientStop>, mode: SpreadMode, ts: Transform) -> Shader {
+    let inv = 1.0 / radius
+    let unit = Transform.from_translate(-center.x, -center.y).post_scale(inv, inv)
+    Shader.Gradient(Gradient.build(move stops, mode, ts, unit, GradientKind.Radial(0.0, radius)))
+}
+
+fn focal_set(r0_in: f32, r1_in: f32, mut m: Transform) -> Option<FocalData> {
+    let r0 = r0_in
+    let r1 = r1_in
+    let fd = FocalData { r1: 0.0, focal_x: r0 / (r0 - r1), is_swapped: false }
+    if nearly_zero(fd.focal_x - 1.0) {
+        m = m.post_translate(-1.0, 0.0).post_scale(-1.0, 1.0)
+        r1 = r0
+        fd.focal_x = 0.0
+        fd.is_swapped = true
+    }
+    let .Some(fm) = ts_from_poly_to_poly(Point.new(fd.focal_x, 0.0), Point.new(1.0, 0.0), Point.new(0.0, 0.0), Point.new(1.0, 0.0)) else { return .None }
+    m = m.post_concat(fm)
+    fd.r1 = r1 / (1.0 - fd.focal_x).abs()
+    if fd.is_focal_on_circle() {
+        m = m.post_scale(0.5, 0.5)
+    } else {
+        m = m.post_scale(fd.r1 / (fd.r1 * fd.r1 - 1.0), 1.0 / (fd.r1 * fd.r1 - 1.0).abs().sqrt())
+    }
+    let k = (1.0 - fd.focal_x).abs()
+    m = m.post_scale(k, k)
+    .Some(fd)
+}
+fn FocalData.is_focal_on_circle(f: FocalData) -> bool { nearly_zero(1.0 - f.r1) }
+fn FocalData.is_well_behaved(f: FocalData) -> bool { !f.is_focal_on_circle() && f.r1 > 1.0 }
+
+fn from_poly2(a: Point, b: Point) -> Transform { Transform.from_row(b.y - a.y, a.x - b.x, b.x - a.x, b.y - a.y, a.x, a.y) }
+fn ts_from_poly_to_poly(s1: Point, s2: Point, d1: Point, d2: Point) -> Option<Transform> {
+    let .Some(res) = from_poly2(s1, s2).invert() else { return .None }
+    .Some(from_poly2(d1, d2).pre_concat(res))
+}
+
+/// Angles are in degrees, clockwise from +x.
+pub fn Shader.sweep_gradient(center: Point, start_angle: f32, end_angle: f32, move stops: Vec<GradientStop>, mode: SpreadMode, ts: Transform) -> Option<Shader> {
+    if !start_angle.is_finite() || !end_angle.is_finite() || start_angle > end_angle || stops.is_empty() { return .None }
+    if stops.len() == 1 { return .Some(Shader.Solid(stops[0].color)) }
+    if ts.invert() is .None { return .None }
+    if nearly_zero_tol(start_angle - end_angle, DEGENERATE_THRESHOLD) {
+        if mode == SpreadMode.Pad && end_angle > DEGENERATE_THRESHOLD {
+            let a = stops[0].color
+            let b = stops[stops.len() - 1].color
+            return Shader.sweep_gradient(center, 0.0, end_angle, hard_stops(a, b), mode, ts)
+        }
+        return .None
+    }
+    let m = if start_angle <= 0.0 && end_angle >= 360.0 { SpreadMode.Pad } else { mode }
+    let kind = GradientKind.Sweep(start_angle / 360.0, end_angle / 360.0)
+    .Some(Shader.Gradient(Gradient.build(move stops, m, ts, Transform.from_translate(-center.x, -center.y), kind)))
+}
+
+fn Shader.transform_of(s: Shader) -> Transform {
+    match s { .Solid(_) => Transform.identity(), .Gradient(g) => g.transform, .Pattern(p) => p.transform }
+}
+
+// Appends the shader's stages; false when its transform is not invertible.
+fn push_shader_stages(s: Shader, ts: Transform, opacity: f32, mut l: StageList, mut c: PipeCtx) -> bool {
+    match s {
+        .Solid(color) => {
+            let k = color
+            if opacity != 1.0 { k.apply_opacity(opacity) }
+            c.set_uniform(k.premultiply())
+            l.push(Stage.UniformColor)
+            true
+        }
+        .Gradient(g) => push_gradient_stages(g, ts, opacity, mut l, mut c),
+        .Pattern(p) => push_pattern_stages(p, ts, opacity, mut l, mut c),
+    }
+}
+
+fn push_transform(ts: Transform, mut l: StageList, mut c: PipeCtx) {
+    if ts.is_finite() && !ts.is_identity() {
+        l.push(Stage.Transform)
+        c.transform = ts
+    }
+}
+
+fn push_pattern_stages(p: Pattern, own: Transform, extra: f32, mut l: StageList, mut c: PipeCtx) -> bool {
+    let .Some(ts) = own.invert() else { return false }
+    l.push(Stage.SeedShader)
+    push_transform(ts, mut l, mut c)
+    let q = p.quality
+    if ts.is_identity() || ts.is_translate() { q = FilterQuality.Nearest }
+    let w = p.pixmap.width.to_f32()
+    let h = p.pixmap.height.to_f32()
+    c.limit_x = w
+    c.limit_y = h
+    c.inv_x = 1.0 / w
+    c.inv_y = 1.0 / h
+    c.spread = p.spread_mode
+    match q {
+        .Nearest => {
+            match p.spread_mode {
+                .Pad => {}
+                .Repeat => { l.push(Stage.Repeat) }
+                .Reflect => { l.push(Stage.Reflect) }
+            }
+            l.push(Stage.Gather)
+        }
+        .Bilinear => { l.push(Stage.Bilinear) }
+        .Bicubic => {
+            l.push(Stage.Bicubic)
+            l.push(Stage.Clamp0)
+            l.push(Stage.ClampA)
+        }
+    }
+    let opacity = p.opacity
+    if extra != 1.0 { opacity = opacity * f32_bound(extra, 0.0, 1.0) }
+    if opacity != 1.0 {
+        c.pattern_coverage = opacity
+        l.push(Stage.Scale1Float)
+    }
+    true
+}
+
+fn push_gradient_stages(g: Gradient, own: Transform, opacity: f32, mut l: StageList, mut c: PipeCtx) -> bool {
+    if opacity != 1.0 {
+        let stops = g.stops.clone()
+        for i in 0..stops.len() { stops[i].color.apply_opacity(opacity) }
+        return push_gradient(g, stops, stops_opaque(stops), own, mut l, mut c)
+    }
+    push_gradient(g, g.stops, g.is_opaque, own, mut l, mut c)
+}
+
+fn push_gradient(g: Gradient, stops: [GradientStop], is_opaque: bool, own: Transform, mut l: StageList, mut c: PipeCtx) -> bool {
+    l.push(Stage.SeedShader)
+    let .Some(inv) = own.invert() else { return false }
+    push_transform(inv.post_concat(g.points_to_unit), mut l, mut c)
+    let has_vector_mask = false
+    match g.kind {
+        .Linear => {}
+        .Radial(r1, r2) => {
+            c.p0 = 1.0
+            c.p1 = 0.0
+            if r1 != 0.0 {
+                let d = r2 - r1
+                c.p0 = std.f32.max(r1, r2) / d
+                c.p1 = -r1 / d
+            }
+            l.push(Stage.XYToRadius)
+            if c.p0 != 1.0 || c.p1 != 0.0 { l.push(Stage.ApplyConcentricScaleBias) }
+        }
+        .Strip(r0) => {
+            c.p0 = r0 * r0
+            c.p1 = 0.0
+            l.push(Stage.ConicalStrip)
+            l.push(Stage.MaskConicalNan)
+            has_vector_mask = true
+        }
+        .Focal(fd) => {
+            c.p0 = 1.0 / fd.r1
+            c.p1 = fd.focal_x
+            let is_well = fd.is_well_behaved()
+            if fd.is_focal_on_circle() {
+                l.push(Stage.ConicalFocalOnCircle)
+            } else if is_well {
+                l.push(Stage.ConicalWellBehaved)
+            } else if fd.is_swapped || (1.0 - fd.focal_x) < 0.0 {
+                l.push(Stage.ConicalSmaller)
+            } else {
+                l.push(Stage.ConicalGreater)
+            }
+            if !is_well { l.push(Stage.MaskConicalDegenerates) }
+            if (1.0 - fd.focal_x) < 0.0 { l.push(Stage.NegateX) }
+            if !nearly_zero(fd.focal_x) { l.push(Stage.ConicalCompensateFocal) }
+            if fd.is_swapped { l.push(Stage.ConicalUnswap) }
+            has_vector_mask = !is_well
+        }
+        .Sweep(t0, t1) => {
+            let scale = 1.0 / (t1 - t0)
+            let bias = -scale * t0
+            c.p0 = scale
+            c.p1 = bias
+            l.push(Stage.XYToUnitAngle)
+            if scale != 1.0 && bias != 0.0 { l.push(Stage.ApplyConcentricScaleBias) }
+        }
+    }
+    match g.mode {
+        .Reflect => { l.push(Stage.ReflectX1) }
+        .Repeat => { l.push(Stage.RepeatX1) }
+        .Pad => { if g.has_uniform_stops { l.push(Stage.PadX1) } }
+    }
+    let n = stops.len
+    if n == 2 {
+        c.f0 = color_diff(stops[1].color, stops[0].color)
+        c.b0 = stops[0].color
+        l.push(Stage.EvenlySpaced2StopGradient)
+    } else {
+        c.build_gradient(stops)
+        l.push(Stage.Gradient)
+    }
+    if !is_opaque { l.push(Stage.Premultiply) }
+    if has_vector_mask { l.push(Stage.ApplyVectorMask) }
+    true
+}
+fn color_diff(a: Color, b: Color) -> Color { Color { r: a.r - b.r, g: a.g - b.g, b: a.b - b.b, a: a.a - b.a } }
+
+fn PipeCtx.push_segment(mut c: PipeCtx, f: Color, b: Color, t: f32) {
+    c.factors.append_copy([f.r, f.g, f.b, f.a])
+    c.biases.append_copy([b.r, b.g, b.b, b.a])
+    c.t_values.push(t)
+}
+
+fn PipeCtx.build_gradient(mut c: PipeCtx, stops: [GradientStop]) {
+    let n = stops.len
+    c.factors = Vec.with_capacity((n + 1) * 4)
+    c.biases = Vec.with_capacity((n + 1) * 4)
+    c.t_values = Vec.with_capacity(n + 1)
+    let first: u64 = if stops[0].color != stops[1].color { 0 } else { 1 }
+    let last = if stops[n - 2].color != stops[n - 1].color { n - 1 } else { n - 2 }
+    let tl = stops[first].position
+    let cl = stops[first].color
+    c.push_segment(TRANSPARENT, cl, 0.0)
+    for i in first..last {
+        let tr = stops[i + 1].position
+        let cr = stops[i + 1].color
+        if tl < tr {
+            let d = tr - tl
+            let f = Color { r: (cr.r - cl.r) / d, g: (cr.g - cl.g) / d, b: (cr.b - cl.b) / d, a: (cr.a - cl.a) / d }
+            c.push_segment(f, Color { r: cl.r - f.r * tl, g: cl.g - f.g * tl, b: cl.b - f.b * tl, a: cl.a - f.a * tl }, norm_clamped(tl))
+        }
+        tl = tr
+        cl = cr
+    }
+    c.push_segment(TRANSPARENT, cl, norm_clamped(tl))
+}
+
+// The degenerate Pad case: `a` up to t = 1, `b` beyond.
+fn hard_stops(a: Color, b: Color) -> Vec<GradientStop> {
+    let v: Vec<GradientStop> = Vec.with_capacity(4)
+    v.push(GradientStop.new(0.0, a))
+    v.push(GradientStop.new(1.0, a))
+    v.push(GradientStop.new(1.0, b))
+    v
+}
+
+fn prepend_stop(stops: [GradientStop]) -> Vec<GradientStop> {
+    let v: Vec<GradientStop> = Vec.with_capacity(stops.len + 1)
+    v.push(GradientStop.new(0.0, stops[0].color))
+    for s in stops { v.push(s) }
+    v
+}

@@ -1,0 +1,600 @@
+namespace shaper
+
+// Port of rustybuzz `hb/ot_layout_gpos_table.rs` and `hb/ot_layout/GPOS/*.rs`.
+
+pub const ATTACH_MARK: u32 = 1
+pub const ATTACH_CURSIVE: u32 = 2
+
+// ---- value records, devices and anchors
+
+/// Offset of a parsable device table, or zero.
+fn device_at(d: [u8], base: u64, end: u64, v: u32) -> u64 {
+    let o = base + v.to_u64()
+    if v == 0 || !fits(end, o, 6) {
+        return 0
+    }
+    let f = be16(d, o + 4)
+    if f == 0x8000 {
+        return o
+    }
+    if f < 1 || f > 3 {
+        return 0
+    }
+    let n = ((1 + 0x10000 + be16(d, o + 2) - be16(d, o)) & 0xFFFF) >> (4 - f)
+    if fits(end, o + 6, n.to_u64() * 2) { o } else { 0 }
+}
+
+/// The delta of a device table. Hinting devices are zero since there is no pixel size.
+fn device_delta(font: Font, d: [u8], o: u64) -> i32 {
+    if be16(d, o + 4) != 0x8000 {
+        return 0
+    }
+    let v = font.gdef.store.delta(d, be16(d, o), be16(d, o + 2), font.coords) ?? return 0
+    round_i32(v)
+}
+
+@inline
+fn value_is_empty(d: [u8], o: u64, f: u32, base: u64, end: u64) -> bool {
+    let p = o
+    for i in 0..8 {
+        if f & (1u32 << i.to_u32()) != 0 {
+            let v = be16(d, p)
+            if v != 0 && (i < 4 || device_at(d, base, end, v) != 0) {
+                return false
+            }
+            p += 2
+        }
+    }
+    true
+}
+
+fn apply_value(font: Font, d: [u8], mut b: Buf, o: u64, f: u32, base: u64, end: u64, i: u64) -> bool {
+    if f == 0 {
+        return false
+    }
+    let hor = b.dir.horizontal()
+    let devs = font.coords.len() != 0
+    let worked = false
+    let p = o
+    let q = b.pos[i]
+    if f & 1 != 0 {
+        let v = bei16(d, p)
+        p += 2
+        q.xo += v
+        worked = worked || v != 0
+    }
+    if f & 2 != 0 {
+        let v = bei16(d, p)
+        p += 2
+        q.yo += v
+        worked = worked || v != 0
+    }
+    if f & 4 != 0 {
+        let v = bei16(d, p)
+        p += 2
+        if hor {
+            q.xa += v
+            worked = worked || v != 0
+        }
+    }
+    if f & 8 != 0 {
+        let v = bei16(d, p)
+        p += 2
+        if !hor {
+            q.ya -= v
+            worked = worked || v != 0
+        }
+    }
+    if f & 0xF0 != 0 && devs {
+        for k in 4u32..8 {
+            if f & (1u32 << k) == 0 {
+                continue
+            }
+            let dev = device_at(d, base, end, be16(d, p))
+            p += 2
+            if dev == 0 {
+                continue
+            }
+            let v = device_delta(font, d, dev)
+            match k {
+                4 => {
+                    q.xo += v
+                    worked = true
+                }
+                5 => {
+                    q.yo += v
+                    worked = true
+                }
+                6 => {
+                    if hor {
+                        q.xa += v
+                        worked = true
+                    }
+                }
+                _ => {
+                    if !hor {
+                        q.ya -= v
+                        worked = true
+                    }
+                }
+            }
+        }
+    }
+    b.pos[i] = q
+    worked
+}
+
+@derive(Copy)
+struct Anchor {
+    x: i32 = 0
+    y: i32 = 0
+}
+
+fn anchor_at(font: Font, d: [u8], o: u64, end: u64) -> Option<Anchor> {
+    let f = be16(d, o)
+    if f < 1 || f > 3 || !fits(end, o, if f == 3 { 10 } else { 6 }) {
+        return .None
+    }
+    let a = Anchor { x: bei16(d, o + 2), y: bei16(d, o + 4) }
+    if f == 3 && font.coords.len() != 0 {
+        let dx = device_at(d, o, end, be16(d, o + 6))
+        let dy = device_at(d, o, end, be16(d, o + 8))
+        if dx != 0 {
+            a.x += device_delta(font, d, dx)
+        }
+        if dy != 0 {
+            a.y += device_delta(font, d, dy)
+        }
+    }
+    .Some(a)
+}
+
+// ---- lookups
+
+@inline
+pub fn apply_pos_lookup(font: Font, d: [u8], mut b: Buf, mut c: Ctx, l: Lookup) -> bool {
+    let g = b.info[b.idx].glyph & 0xFFFF
+    if !l.digest.may_have_glyph(g) {
+        return false
+    }
+    let i = l.first.to_u64()
+    let end = i + l.count.to_u64()
+    while i < end {
+        if font.gpos.subs[i].digest.may_have_glyph(g) {
+            let s = font.gpos.subs[i]
+            let ci = coverage(d, s.cov, g)
+            if ci >= 0 && apply_pos(font, d, mut b, mut c, s, g, ci.to_u32()) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn apply_pos(font: Font, d: [u8], mut b: Buf, mut c: Ctx, s: Sub, g: u32, index: u32) -> bool {
+    let end = font.gpos.tab.end
+    let o = s.off
+    match s.kind {
+        1 => {
+            let f = be16(d, o + 4) & 255
+            let p = o + 6
+            if s.fmt == 2 {
+                if index >= be16(d, o + 6) {
+                    return false
+                }
+                p = o + 8 + index.to_u64() * value_size(f)
+            }
+            apply_value(font, d, mut b, p, f, o, end, b.idx)
+            b.idx += 1
+            true
+        }
+        2 => apply_pair(font, d, mut b, c, s, g, index, end)
+        3 => apply_cursive(font, d, mut b, c, s, index, end)
+        4 => apply_mark_base(font, d, mut b, mut c, o, index, end)
+        5 => apply_mark_lig(font, d, mut b, mut c, o, index, end)
+        6 => apply_mark_mark(font, d, mut b, c, o, index, end)
+        _ => apply_context_sub(font, d, mut b, mut c, end, s, index)
+    }
+}
+
+fn apply_pair(font: Font, d: [u8], mut b: Buf, c: Ctx, s: Sub, g: u32, index: u32, end: u64) -> bool {
+    let o = s.off
+    let it = Skip.new(b, c, b.idx, false)
+    if !it.next(font, d, b) {
+        b.unsafe_to_concat(b.idx, it.unsafe_at)
+        return false
+    }
+    let second = it.idx
+    let g2 = b.info[second].glyph & 0xFFFF
+    let f1 = be16(d, o + 4) & 255
+    let f2 = be16(d, o + 6) & 255
+    let s1 = value_size(f1)
+    let rec: u64 = 0
+    let base = o
+    let lim = end
+    if s.fmt == 1 {
+        if index >= be16(d, o + 8) {
+            return false
+        }
+        let v = be16(d, o + 10 + index.to_u64() * 2).to_u64()
+        let size = 2 + s1 + value_size(f2)
+        let set = o + v
+        let n = be16(d, set).to_u64()
+        if v == 0 || n == 0 || !fits(end, set, 2) || !fits(end, set + 2, n * size) {
+            return false
+        }
+        base = set + 2
+        lim = base + n * size
+        let lo: u64 = 0
+        while n > 1 {
+            let half = n / 2
+            if be16(d, base + (lo + half) * size) <= g2 {
+                lo += half
+            }
+            n -= half
+        }
+        if be16(d, base + lo * size) != g2 {
+            return false
+        }
+        rec = base + lo * size + 2
+    } else {
+        let c1 = class_of(d, o + be16(d, o + 8).to_u64(), g)
+        let c2 = class_of(d, o + be16(d, o + 10).to_u64(), g2)
+        let n2 = be16(d, o + 14)
+        if c1 >= be16(d, o + 12) || c2 >= n2 {
+            b.unsafe_to_concat(b.idx, second + 1)
+            return false
+        }
+        rec = o + 16 + (c1.to_u64() * n2.to_u64() + c2.to_u64()) * (s1 + value_size(f2))
+    }
+    let has1 = !value_is_empty(d, rec, f1, base, lim)
+    let has2 = f2 != 0 && !value_is_empty(d, rec + s1, f2, base, lim)
+    let a1 = has1 && apply_value(font, d, mut b, rec, f1, base, lim, b.idx)
+    let a2 = has2 && apply_value(font, d, mut b, rec + s1, f2, base, lim, second)
+    if a1 || a2 {
+        b.unsafe_to_break(b.idx, second + 1)
+    } else {
+        b.unsafe_to_concat(b.idx, second + 1)
+    }
+    let next = second
+    if has2 {
+        next += 1
+        b.unsafe_to_break(b.idx, next + 1)
+    }
+    b.idx = next
+    true
+}
+
+fn apply_cursive(font: Font, d: [u8], mut b: Buf, c: Ctx, s: Sub, index: u32, end: u64) -> bool {
+    let o = s.off
+    let n = be16(d, o + 4)
+    let v = be16(d, o + 6 + index.to_u64() * 4)
+    if index >= n || v == 0 {
+        return false
+    }
+    let entry = anchor_at(font, d, o + v.to_u64(), end) ?? return false
+    let it = Skip.new(b, c, b.idx, false)
+    if !it.prev(font, d, b) {
+        b.unsafe_to_concat_from_outbuffer(it.unsafe_at, b.idx + 1)
+        return false
+    }
+    let i = it.idx
+    let ci = coverage(d, s.cov, b.info[i].glyph & 0xFFFF)
+    if ci < 0 {
+        return false
+    }
+    let w = if ci < n.to_i32() { be16(d, o + 8 + ci.to_u64() * 4) } else { 0 }
+    let exit = Anchor {}
+    let ok = false
+    if w != 0 {
+        let a = anchor_at(font, d, o + w.to_u64(), end)
+        if a is .Some(x) {
+            exit = x
+            ok = true
+        }
+    }
+    if !ok {
+        b.unsafe_to_concat_from_outbuffer(i, b.idx + 1)
+        return false
+    }
+    let j = b.idx
+    b.unsafe_to_break(i, j + 1)
+    let pi = b.pos[i]
+    let pj = b.pos[j]
+    match b.dir {
+        .Ltr => {
+            pi.xa = exit.x + pi.xo
+            let k = entry.x + pj.xo
+            pj.xa -= k
+            pj.xo -= k
+        }
+        .Rtl => {
+            let k = exit.x + pi.xo
+            pi.xa -= k
+            pi.xo -= k
+            pj.xa = entry.x + pj.xo
+        }
+        .Ttb => {
+            pi.ya = exit.y + pi.yo
+            let k = entry.y + pj.yo
+            pj.ya -= k
+            pj.yo -= k
+        }
+        .Btt => {
+            let k = exit.y + pi.yo
+            pi.ya -= k
+            pi.yo -= k
+            pj.ya = entry.y
+        }
+    }
+    b.pos[i] = pi
+    b.pos[j] = pj
+    let child = i
+    let parent = j
+    let xo = entry.x - exit.x
+    let yo = entry.y - exit.y
+    if c.props & LF_RIGHT_TO_LEFT == 0 {
+        child = j
+        parent = i
+        xo = -xo
+        yo = -yo
+    }
+    let hor = b.dir.horizontal()
+    reverse_cursive(mut b, child, hor, parent)
+    b.pos[child].kind = ATTACH_CURSIVE
+    b.pos[child].chain = wrap16(parent.to_i64() - child.to_i64())
+    b.scratch |= SF_GPOS_ATTACHMENT
+    if hor {
+        b.pos[child].yo = yo
+    } else {
+        b.pos[child].xo = xo
+    }
+    if b.pos[parent].chain == wrap16(-b.pos[child].chain.to_i64()) {
+        b.pos[parent].chain = 0
+        if hor {
+            b.pos[parent].yo = 0
+        } else {
+            b.pos[parent].xo = 0
+        }
+    }
+    b.idx += 1
+    true
+}
+
+fn wrap16(v: i64) -> i32 {
+    s16((((v % 65536) + 65536) % 65536).to_u32())
+}
+
+/// Upstream recurses; the chain is walked twice here to keep the same order of updates.
+fn reverse_cursive(mut b: Buf, i0: u64, hor: bool, parent: u64) {
+    let i = i0
+    let chain = b.pos[i].chain
+    let kind = b.pos[i].kind
+    if chain == 0 || kind & ATTACH_CURSIVE == 0 {
+        return
+    }
+    b.pos[i].chain = 0
+    let j = (i.to_i64() + chain.to_i64()).to_u64()
+    if j == parent {
+        return
+    }
+    reverse_cursive(mut b, j, hor, parent)
+    if hor {
+        b.pos[j].yo = -b.pos[i].yo
+    } else {
+        b.pos[j].xo = -b.pos[i].xo
+    }
+    b.pos[j].chain = wrap16(-chain.to_i64())
+    b.pos[j].kind = kind
+}
+
+/// Attaches the current mark to the glyph at `at` (`MarkArray::apply`); `matrix` is the anchor
+/// matrix table.
+fn attach_mark(font: Font, d: [u8], mut b: Buf, marks: u64, mark: u32, matrix: u64, cols: u32, row: u32, at: u64, end: u64) -> bool {
+    if mark >= be16(d, marks) {
+        return false
+    }
+    let r = marks + 2 + mark.to_u64() * 4
+    let class = be16(d, r)
+    let m = anchor_at(font, d, marks + be16(d, r + 2).to_u64(), end) ?? return false
+    let i = row.to_u64() * cols.to_u64() + class.to_u64()
+    if i >= be16(d, matrix).to_u64() * cols.to_u64() {
+        return false
+    }
+    let v = be16(d, matrix + 2 + i * 2).to_u64()
+    if v == 0 {
+        return false
+    }
+    let a = anchor_at(font, d, matrix + v, end) ?? return false
+    b.unsafe_to_break(at, b.idx + 1)
+    let i2 = b.idx
+    b.pos[i2].xo = a.x - m.x
+    b.pos[i2].yo = a.y - m.y
+    b.pos[i2].kind = ATTACH_MARK
+    b.pos[i2].chain = wrap16(at.to_i64() - i2.to_i64())
+    b.scratch |= SF_GPOS_ATTACHMENT
+    b.idx += 1
+    true
+}
+
+fn accept_base(b: Buf, i: u64) -> bool {
+    let x = b.info[i]
+    if !x.is_multiplied() || x.lig_comp() == 0 || i == 0 {
+        return true
+    }
+    let p = b.info[i - 1]
+    p.is_mark_class() || !p.is_multiplied() || x.lig_id() != p.lig_id() || x.lig_comp() != p.lig_comp() + 1
+}
+
+/// Finds the glyph marks attach to, remembering it for the next marks. -1 if there is none.
+fn find_base(font: Font, d: [u8], b: Buf, mut c: Ctx, bases: u64) -> i64 {
+    if c.last_base_until > b.idx {
+        c.last_base_until = 0
+        c.last_base = -1
+    }
+    let it = Skip.new(b, c, 0, false)
+    it.props = LF_IGNORE_MARKS
+    let j = b.idx
+    while j > c.last_base_until {
+        if it.classify(font, d, b.info[j - 1]) == R_MATCH {
+            if bases == 0 || accept_base(b, j - 1) || coverage(d, bases, b.info[j - 1].glyph & 0xFFFF) >= 0 {
+                c.last_base = j.to_i64() - 1
+                break
+            }
+        }
+        j -= 1
+    }
+    c.last_base_until = b.idx
+    c.last_base
+}
+
+fn apply_mark_base(font: Font, d: [u8], mut b: Buf, mut c: Ctx, o: u64, mark: u32, end: u64) -> bool {
+    let bases = o + be16(d, o + 4).to_u64()
+    let at = find_base(font, d, b, mut c, bases)
+    if at < 0 {
+        b.unsafe_to_concat_from_outbuffer(0, b.idx + 1)
+        return false
+    }
+    let i = at.to_u64()
+    let bi = coverage(d, bases, b.info[i].glyph & 0xFFFF)
+    if bi < 0 {
+        b.unsafe_to_concat_from_outbuffer(i, b.idx + 1)
+        return false
+    }
+    attach_mark(font, d, mut b, o + be16(d, o + 8).to_u64(), mark, o + be16(d, o + 10).to_u64(), be16(d, o + 6), bi.to_u32(), i, end)
+}
+
+fn apply_mark_lig(font: Font, d: [u8], mut b: Buf, mut c: Ctx, o: u64, mark: u32, end: u64) -> bool {
+    let at = find_base(font, d, b, mut c, 0)
+    if at < 0 {
+        b.unsafe_to_concat_from_outbuffer(0, b.idx + 1)
+        return false
+    }
+    let i = at.to_u64()
+    let li = coverage(d, o + be16(d, o + 4).to_u64(), b.info[i].glyph & 0xFFFF)
+    if li < 0 {
+        b.unsafe_to_concat_from_outbuffer(i, b.idx + 1)
+        return false
+    }
+    let arr = o + be16(d, o + 10).to_u64()
+    if li.to_u32() >= be16(d, arr) {
+        return false
+    }
+    let matrix = arr + be16(d, arr + 2 + li.to_u64() * 2).to_u64()
+    let cols = be16(d, o + 6)
+    let rows = be16(d, matrix)
+    if !fits(end, matrix, 2) || !fits(end, matrix + 2, rows.to_u64() * cols.to_u64() * 2) {
+        return false
+    }
+    if rows == 0 {
+        b.unsafe_to_concat_from_outbuffer(i, b.idx + 1)
+        return false
+    }
+    let id = b.info[i].lig_id()
+    let cur = b.info[b.idx]
+    let comp = cur.lig_comp()
+    let row = (if id != 0 && id == cur.lig_id() && comp > 0 { std.num.min(comp, rows) } else { rows }) - 1
+    attach_mark(font, d, mut b, o + be16(d, o + 8).to_u64(), mark, matrix, cols, row, i, end)
+}
+
+fn apply_mark_mark(font: Font, d: [u8], mut b: Buf, c: Ctx, o: u64, mark: u32, end: u64) -> bool {
+    let it = Skip.new(b, c, b.idx, false)
+    it.props = c.props & ~LF_IGNORE_FLAGS
+    if !it.prev(font, d, b) {
+        b.unsafe_to_concat_from_outbuffer(it.unsafe_at, b.idx + 1)
+        return false
+    }
+    let i = it.idx
+    let x = b.info[b.idx]
+    let y = b.info[i]
+    if !y.is_mark_class() {
+        b.unsafe_to_concat_from_outbuffer(i, b.idx + 1)
+        return false
+    }
+    let id1 = x.lig_id()
+    let id2 = y.lig_id()
+    let ok = if id1 == id2 {
+        id1 == 0 || x.lig_comp() == y.lig_comp()
+    } else {
+        (id1 > 0 && x.lig_comp() == 0) || (id2 > 0 && y.lig_comp() == 0)
+    }
+    if !ok {
+        b.unsafe_to_concat_from_outbuffer(i, b.idx + 1)
+        return false
+    }
+    let mi = coverage(d, o + be16(d, o + 4).to_u64(), y.glyph & 0xFFFF)
+    mi >= 0 && attach_mark(font, d, mut b, o + be16(d, o + 8).to_u64(), mark, o + be16(d, o + 10).to_u64(), be16(d, o + 6), mi.to_u32(), i, end)
+}
+
+/// Applies one positioning lookup to the whole buffer.
+pub fn pos_string(font: Font, d: [u8], mut b: Buf, mut c: Ctx, l: Lookup) {
+    if b.len == 0 || c.mask == 0 {
+        return
+    }
+    c.props = l.props
+    b.idx = 0
+    while b.successful {
+        b.idx = next_candidate(b, b.idx, c.mask, l.digest)
+        if b.idx >= b.len {
+            break
+        }
+        if !(check_props(font, d, b.info[b.idx], c.props) && apply_pos_lookup(font, d, mut b, mut c, l)) {
+            b.idx += 1
+        }
+    }
+}
+
+// ---- attachment offsets
+
+pub fn position_start(mut b: Buf) {
+    for i in 0..b.len {
+        b.pos[i].chain = 0
+        b.pos[i].kind = 0
+    }
+}
+
+pub fn position_finish_offsets(mut b: Buf) {
+    if b.scratch & SF_GPOS_ATTACHMENT != 0 {
+        for i in 0..b.len {
+            propagate_attachment(mut b, i)
+        }
+    }
+}
+
+fn propagate_attachment(mut b: Buf, i: u64) {
+    let chain = b.pos[i].chain
+    if chain == 0 {
+        return
+    }
+    b.pos[i].chain = 0
+    let k = i.to_i64() + chain.to_i64()
+    if k < 0 || k >= b.len.to_i64() {
+        return
+    }
+    let j = k.to_u64()
+    propagate_attachment(mut b, j)
+    let p = b.pos[i]
+    if p.kind == ATTACH_MARK {
+        p.xo += b.pos[j].xo
+        p.yo += b.pos[j].yo
+        if !b.dir.backward() {
+            for m in j..i {
+                p.xo -= b.pos[m].xa
+                p.yo -= b.pos[m].ya
+            }
+        } else {
+            for m in j + 1..i + 1 {
+                p.xo += b.pos[m].xa
+                p.yo += b.pos[m].ya
+            }
+        }
+    } else if p.kind == ATTACH_CURSIVE {
+        if b.dir.horizontal() {
+            p.yo += b.pos[j].yo
+        } else {
+            p.xo += b.pos[j].xo
+        }
+    }
+    b.pos[i] = p
+}

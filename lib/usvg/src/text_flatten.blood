@@ -1,0 +1,125 @@
+// Ports usvg 0.47 text/flatten.rs: text as paths and images.
+namespace usvg
+
+struct OutlineFace { font: u32, vars: Vec<Variation>, face: sfnt.Face }
+
+struct Flattener {
+    faces: Vec<OutlineFace> = []
+    pen: sfnt.Outliner = sfnt.Outliner {}
+}
+
+fn Flattener.face(mut z: Flattener, f: FontSet, font: u32, vars: Vec<Variation>) -> Option<u64> {
+    for i in 0..z.faces.len() { if z.faces[i].font == font && same_vars(z.faces[i].vars, vars) { return .Some(i) } }
+    let ff: view FontFace = f.faces[font.to_u64()]
+    let p = (try sfnt.parse(ff.data, ff.index)).ok()?
+    for v in vars { let _ = p.set_variation(ff.data, v.tag, v.value) }
+    z.faces.push(OutlineFace { font: font, vars: vars.clone(), face: p })
+    .Some(z.faces.len() - 1)
+}
+
+fn segs_path(segs: Vec<sfnt.Seg>) -> Option<Path> {
+    let b = PathBuilder.new()
+    for s in segs {
+        match s {
+            .Move { x, y } => b.move_to(x, y)
+            .Line { x, y } => b.line_to(x, y)
+            .Quad { x1, y1, x, y } => b.quad_to(x1, y1, x, y)
+            .Curve { x1, y1, x2, y2, x, y } => b.cubic_to(x1, y1, x2, y2, x, y)
+            .Close => b.close()
+        }
+    }
+    b.finish()
+}
+
+fn Cx.push_outlines(mut c: Cx, g: u32, s: TextSpan, r: ShapeRendering, mut b: PathBuilder) {
+    if b.is_empty() { return }
+    let .Some(p) = std.mem.replace(mut b, PathBuilder.new()).finish() else { return }
+    let i = c.t.push_geom(p)
+    if c.t.finish_path(PathNode {
+        visible: s.visible, fill: s.fill, stroke: s.stroke, paint_order: s.paint_order, rendering: r, geom: i
+    }) is .Some(n) { c.t.push_path_node(g, n) }
+}
+
+fn Cx.push_decoration(mut c: Cx, g: u32, p: u32, r: ShapeRendering) {
+    if p == NIL { return }
+    let n = c.t.paths[p.to_u64()]
+    n.rendering = r
+    c.t.push_path_node(g, n)
+}
+
+fn Cx.push_glyph_node(mut c: Cx, g: u32, x: TextGlyph, n: GlyphNode) {
+    let ts = x.transform
+    if n.kind == GLYPH_COLR { ts = x.outline_transform() }
+    if n.kind == GLYPH_SBIX {
+        // A zero y offset gets the shift macOS applies to Apple Color Emoji.
+        let dy = if approx_zero_ulps(n.y_min, 4) { 0.128 * x.units_per_em } else { -n.y_min }
+        ts = ts.pre_translate(-n.x_min, dy)
+    }
+    if n.kind == GLYPH_SBIX || n.kind == GLYPH_CBDT {
+        let k = x.units_per_em / n.ppem
+        ts = ts.pre_scale(k, k).pre_translate(n.x, -n.h - n.y)
+    }
+    let q = c.t.new_group(Group { transform: ts })
+    c.t.push_child(q, n.node.kind, n.node.idx)
+    c.t.calc_boxes(q)
+    c.t.push_child(g, .Group, q)
+}
+
+fn Env.flatten_text(e: Env, mut c: Cx, x: TextNode) -> u32 {
+    let g = c.t.new_group(Group { id: x.id })
+    let r: ShapeRendering = if x.rendering == .OptimizeSpeed { .CrispEdges } else { .GeometricPrecision }
+    let z = Flattener {}
+    for si in x.span_a.to_u64()..x.span_b.to_u64() {
+        let s = c.t.spans[si]
+        c.push_decoration(g, s.overline, r)
+        c.push_decoration(g, s.underline, r)
+        let b = PathBuilder.new()
+        let vars: Vec<Variation> = []
+        for i in s.var_a.to_u64()..s.var_b.to_u64() { vars.push(c.t.variations[i]) }
+        let last = NIL
+        let plain: u64 = 0
+        let varied: u64 = 0
+        for gi in s.glyph_a.to_u64()..s.glyph_b.to_u64() {
+            let q = c.t.glyphs[gi]
+            let data: [u8] = e.fonts.faces[q.font.to_u64()].data
+            if q.font != last {
+                let none: Vec<Variation> = []
+                let .Some(p) = z.face(e.fonts, q.font, none) else { continue }
+                plain = p
+                varied = p
+                let opsz = false
+                for a in z.faces[p].face.variation_axes() { if a.tag == sfnt.tag("opsz") { opsz = true } }
+                let m = FontMetrics {
+                    id: q.font, upem: 0.0, ascent: 0.0, descent: 0.0, x_height: 0.0, underline_pos: 0.0, underline_thick: 0.0
+                    strike_pos: 0.0, sub: 0.0, sup: 0.0, has_opsz: opsz
+                }
+                let ev = effective_vars(vars, m, s.optical_sizing, q.font_size)
+                if ev.len() > 0 { if z.face(e.fonts, q.font, ev) is .Some(v) { varied = v } }
+                last = q.font
+            }
+            let key = (q.font.to_u64() << 32) | q.id.to_u64()
+            let n = match c.glyph_nodes.lookup(key) {
+                .Some(v) => v
+                .None => {
+                    let v = c.glyph_node(z.faces[plain].face, data, q.id.to_u16(), mut z.pen)
+                    let _ = c.glyph_nodes.insert(key, v)
+                    v
+                }
+            }
+            if n.kind != GLYPH_OUTLINE {
+                // COLR glyphs do not flush the pending outlines first.
+                if n.kind != GLYPH_COLR { c.push_outlines(g, s, r, mut b) }
+                c.push_glyph_node(g, q, n)
+                continue
+            }
+            let ok = z.faces[varied].face.outline(data, q.id.to_u16(), mut z.pen) is .Some(_)
+            if !ok { continue }
+            let .Some(p) = segs_path(z.pen.segs) else { continue }
+            if p.transform(q.outline_transform()) is .Some(w) { b.push_path(w) }
+        }
+        c.push_outlines(g, s, r, mut b)
+        c.push_decoration(g, s.line_through, r)
+    }
+    c.t.calc_boxes(g)
+    g
+}

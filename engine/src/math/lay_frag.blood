@@ -1,0 +1,435 @@
+namespace ty
+
+// Math fragments (typst-layout/src/math/fragment/{mod,glyph}.rs).
+
+@derive(Copy, Eq) pub enum FragKind { Glyph, Frame, Space, Tag }
+
+// MathFragment, GlyphFragment and FrameFragment in one Copy struct. Glyph text items are only materialized
+// when the fragment becomes a frame: `glo`/`gn` is a shared run of World.x.math.lay.glyphs, `extra` (em) is
+// added to the first glyph's x advance and `span` is the span of all its glyphs.
+@derive(Copy) pub struct Frag {
+    kind: FragKind,
+    size: Point = Point { }, baseline: f64 = INF,    // INF = no baseline
+    italics: f64 = 0.0, attach_top: f64 = 0.0, attach_bottom: f64 = 0.0,
+    msize: MathSize = .Text, class: MathClass = .Normal,
+    extended: bool = false, text_like: bool = false,
+    font_size: f64 = 0.0,
+    // glyph
+    st: Chain = Chain { }, font: u32 = 0, text: Str = Str { }, glo: u32 = 0, gn: u32 = 0, extra: f64 = 0.0, span: Span = Span { },
+    shift: f64 = 0.0, align: f64 = 0.0,
+    // Height and baseline in Rust's unit of 1/127 pt where they were computed in it (INF = not). Delimiters often meet
+    // their target exactly, and then rounding decides about the next variant.
+    raw_height: f64 = INF, raw_base: f64 = INF,
+    // frame, tag (a frame that holds just the tag)
+    frame: FrameId = FrameId { i: 0 }, base_ascent: f64 = 0.0, base_descent: f64 = 0.0,
+}
+
+const MAX_REPEATS: u64 = 1024
+
+// Em::at
+fn lay_em_raw(em: f64, raw_size: f64) -> f64 { let r = raw_size * em; if is_finite(r) { r } else { 0.0 } }
+pub fn lay_em(em: f64, size: f64) -> f64 { let r = abs_mul(size, em); if is_finite(r) { r } else { 0.0 } }
+// Em::from_abs
+priv fn lay_to_em(length: f64, size: f64) -> f64 { let r = length / size; if is_finite(r) { r } else { 0.0 } }
+
+pub fn Frag.space(amount: f64) -> Frag { Frag { kind: .Space, size: Point { x: amount, y: 0.0 }, class: .Space } }
+pub fn Frag.ascent(f: Frag) -> f64 {
+    match f.kind { .Glyph | .Frame => if f.baseline == INF { f.size.y } else { f.baseline }, _ => 0.0 }
+}
+pub fn Frag.descent(f: Frag) -> f64 { match f.kind { .Glyph | .Frame => abs_sub(f.size.y, f.ascent()), _ => 0.0 } }
+pub fn Frag.height_raw(f: Frag) -> f64 { if f.raw_height == INF { f.size.y * RAW } else { f.raw_height } }
+pub fn Frag.ascent_raw(f: Frag) -> f64 { if f.raw_base == INF { f.ascent() * RAW } else { f.raw_base } }
+pub fn Frag.descent_raw(f: Frag) -> f64 { match f.kind { .Glyph | .Frame => f.height_raw() - f.ascent_raw(), _ => 0.0 } }
+pub fn Frag.width(f: Frag) -> f64 { f.size.x }
+pub fn Frag.height(f: Frag) -> f64 { f.size.y }
+pub fn Frag.get_base_ascent(f: Frag) -> f64 { if f.kind == .Frame { f.base_ascent } else { f.ascent() } }
+pub fn Frag.get_base_descent(f: Frag) -> f64 { if f.kind == .Frame { f.base_descent } else { f.descent() } }
+pub fn Frag.has_math_size(f: Frag) -> bool { f.kind == .Glyph || f.kind == .Frame }
+pub fn Frag.is_text_like(f: Frag) -> bool { match f.kind { .Glyph => !f.extended, .Frame => f.text_like, _ => false } }
+pub fn Frag.accent_attach(f: Frag) -> (f64, f64) {
+    match f.kind { .Glyph | .Frame => (f.attach_top, f.attach_bottom), _ => (f.size.x / 2.0, f.size.x / 2.0) }
+}
+
+// MathFragment::font
+pub fn frag_font(mut w: World, cx: MCtx, f: Frag, st: Chain) -> (u32, f64) {
+    (if f.kind == .Glyph { f.font } else { cx.font() }, if f.has_math_size() { f.font_size } else { w.font_size(st) })
+}
+
+pub fn tag_frag(mut w: World, t: Tag) -> Frag {
+    let f = w.soft(Point { })
+    w.fpush(f, Point { }, .Tag(t))
+    Frag { kind: .Tag, class: .Special, frame: f }
+}
+
+// FrameFragment::new
+pub fn frame_frag(mut w: World, it: MathItem, st: Chain, frame: FrameId) -> Frag { frame_frag_as(mut w, it.math_class(), it.size, st, frame) }
+pub fn frame_frag_as(mut w: World, class: MathClass, msize: MathSize, st: Chain, frame: FrameId) -> Frag {
+    let size = w.fsize(frame)
+    let base_ascent = w.fbaseline(frame)
+    let baseline = if w.fhas_baseline(frame) { base_ascent } else { INF }
+    let attach = size.x / 2.0
+    let mods = w.frame_modifiers(st)
+    w.modify_frame(frame, mods)
+    let font_size = w.font_size(st)
+    Frag {
+        kind: .Frame, size, baseline, attach_top: attach, attach_bottom: attach, msize, class, font_size,
+        frame, base_ascent, base_descent: abs_sub(size.y, base_ascent),
+    }
+}
+
+// Places a fragment's content into `into`, like `into.push_frame(pos, frag.into_frame())`.
+pub fn push_frag(mut w: World, into: FrameId, pos: Point, f: Frag) {
+    match f.kind {
+        .Glyph => {
+            if w.prop(f.st, LINK_CURRENT) is .None && !w.bool_prop(f.st, HIDE_HIDDEN) {
+                let item = glyph_text_item(mut w, f)
+                w.push_text(into, pos.add(Point { x: 0.0, y: abs_add(abs_add(f.ascent(), f.shift), f.align) }), move item)
+            } else { let sub = frag_into_frame(mut w, f); w.push_frame(into, pos, sub) }
+        },
+        .Frame | .Tag => w.push_frame(into, pos, f.frame),
+        .Space => (),
+    }
+}
+// MathFragment::into_frame
+pub fn frag_into_frame(mut w: World, f: Frag) -> FrameId {
+    match f.kind {
+        .Glyph => {
+            let frame = w.soft(f.size)
+            w.set_baseline(frame, f.ascent())
+            let item = glyph_text_item(mut w, f)
+            w.push_text(frame, Point { x: 0.0, y: abs_add(abs_add(f.ascent(), f.shift), f.align) }, move item)
+            let mods = w.frame_modifiers(f.st)
+            w.modify_frame(frame, mods)
+            frame
+        },
+        .Frame | .Tag => f.frame,
+        .Space => w.soft(f.size),
+    }
+}
+fn glyph_text_item(mut w: World, f: Frag) -> TextItem {
+    let n = f.gn.to_u64()
+    let g0 = w.glyphs.len()
+    for i in 0..n {
+        let g = w.x.math.lay.glyphs[f.glo.to_u64() + i]
+        g.span = f.span
+        if i == 0 { g.x_advance = g.x_advance + f.extra }
+        w.glyphs.push(g)
+    }
+    let fill = lay_text_fill(mut w, f.st)
+    let s = w.lay_inl(f.st)
+    let stroke = s.stroke
+    let lang = s.lang
+    let country = s.country
+    TextItem { font: f.font, size: f.font_size, fill, stroke, lang, country, text: f.text, g0, gn: n }
+}
+
+// ---------------------------------------------------------------- glyph fragments
+
+// GlyphFragment::synthetic
+pub fn synthetic_glyph(mut w: World, st: Chain, c: u32, span: Span) -> Option<Frag> needs { Io } {
+    let class = default_math_class(c) ?? MathClass.Normal
+    let msize = w.math_size(st)
+    let text = lay_char_str(mut w, c)
+    let k = lay_style(mut w, st)
+    let .Some(g) = base_glyph(mut w, st, k, 0, text, class, msize) else { return .None }
+    let r = g
+    r.span = span
+    .Some(r)
+}
+
+// GlyphFragment::new
+pub fn new_glyph(mut w: World, text: Str, stretch: Stretch, st: Chain, it: MathItem, class: MathClass) -> Option<Frag> needs { Io } {
+    let k = lay_style(mut w, st)
+    let .Some(first) = base_glyph(mut w, st, k, 0, text, class, it.size) else { return .None }
+    let g = first
+    let action = decide(mut w, g, stretch)
+    // If the initial glyph isn't sufficient, retry shaping with fewer `ssty` and `flac` features.
+    if action is .Fallback {
+        for i in 0..feat_variants(mut w, k) {
+            let .Some(new) = base_glyph(mut w, st, k, i + 1, text, class, it.size) else { continue }
+            let a = decide(mut w, new, stretch)
+            if a is .Fallback { continue }
+            g = new
+            action = a
+            break
+        }
+    }
+    g.span = it.span
+    match action {
+        .Stretch { vertical, target, short_fall } => {
+            stretch_glyph(mut w, mut g, target, short_fall, vertical)
+            if vertical { center_on_axis(mut w, mut g) }
+        },
+        .WarnBothAxes => warn_font_bug(mut w, it.span, "glyph has both vertical and horizontal constructions", "this is probably a font bug"),
+        .Keep | .Fallback => (),
+    }
+    .Some(g)
+}
+fn warn_font_bug(mut w: World, span: Span, msg: str, hint: str) {
+    let n = w.warnings.len()
+    w.warn_hint(span, msg, hint)
+    if w.warnings.len() > n { w.warnings[n].hints.push(Hint { msg: "please file an issue at https://github.com/typst/typst/issues" }) }
+}
+
+// GlyphFragment::from_shaped with the shaped text from the cache.
+fn base_glyph(mut w: World, st: Chain, k: u32, variant: u32, text: Str, class: MathClass, msize: MathSize) -> Option<Frag> needs { Io } {
+    let b = shaped_glyph(mut w, k, variant, text)
+    if !b.ok { return .None }
+    let f = Frag { kind: .Glyph, st, font: b.font, text, glo: b.glo, gn: b.gn, class, msize, font_size: w.x.math.lay.styles[k.to_u64()].size, shift: w.x.math.lay.styles[k.to_u64()].shift }
+    update_glyph(mut w, mut f)
+    .Some(f)
+}
+
+fn glyphs_width(w: World, f: Frag) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..f.gn.to_u64() {
+        let x = w.x.math.lay.glyphs[f.glo.to_u64() + i].x_advance
+        sum += if i == 0 { x + f.extra } else { x }
+    }
+    lay_em(sum, f.font_size)
+}
+// Sets the boxes for the fragment's (first) glyph.
+fn update_glyph(mut w: World, mut f: Frag) {
+    let id = w.x.math.lay.glyphs[f.glo.to_u64()].id
+    let g = glyph_info(mut w, f.font, id)
+    f.extra = 0.0
+    let width = glyphs_width(w, f)
+    if !g.extended { f.extra = g.italics }
+    let italics = lay_em(g.italics, f.font_size)
+    // The fallback for accents is half the width plus or minus the italics correction.
+    f.attach_top = if g.has_attach { lay_em(g.attach, f.font_size) } else { abs_add(width, italics) / 2.0 }
+    f.attach_bottom = abs_sub(width, italics) / 2.0
+    f.baseline = lay_em(g.ascent, f.font_size)
+    f.size = Point { x: glyphs_width(w, f), y: abs_add(lay_em(g.ascent, f.font_size), lay_em(g.descent, f.font_size)) }
+    let raw_size = f.font_size * RAW
+    f.raw_base = lay_em_raw(g.ascent, raw_size)
+    f.raw_height = f.raw_base + lay_em_raw(g.descent, raw_size)
+    f.italics = italics
+    f.extended = g.extended
+}
+
+// Try to stretch a glyph to a desired width or height (lengths in units of 1/127 pt).
+fn stretch_glyph(mut w: World, mut f: Frag, target: f64, short_fall: f64, vertical: bool) {
+    let advance = f.stretch_advance(vertical)
+    let short_target = target - short_fall
+    if short_target <= advance { return }
+    let first = w.x.math.lay.glyphs[f.glo.to_u64()]
+    let id = first.id
+    let .Some(c) = glyph_construction(w, f.font, id, vertical) else { return }
+
+    // Search for a pre-made variant with a good advance.
+    let best_id = id
+    let best_advance = advance
+    let upem = lay_upem(w, f.font)
+    for i in 0..c.variant_count {
+        let v = c.variant(w.font_data(f.font), i)
+        best_id = v.glyph
+        best_advance = lay_em_raw(v.advance.to_f64() / upem, f.font_size * RAW)
+        if short_target <= best_advance { break }
+    }
+    if short_target <= best_advance || !c.has_assembly {
+        let x_advance = lay_x_advance(w, f.font, best_id)
+        let y_advance = lay_y_advance(w, f.font, best_id)
+        f.glo = w.x.math.lay.glyphs.len().to_u32()
+        f.gn = 1
+        w.x.math.lay.glyphs.push(Glyph { id: best_id, x_advance, y_advance, lo: first.lo, hi: first.hi })
+        update_glyph(mut w, mut f)
+        return
+    }
+    let min_overlap = lay_em_raw((lay_face(w, f.font).math_min_connector_overlap(w.font_data(f.font)) ?? 0).to_f64() / upem, f.font_size * RAW)
+    assemble(mut w, mut f, c, min_overlap, target, vertical)
+}
+// Advance of the glyph along the given axis used during stretching.
+fn Frag.stretch_advance(f: Frag, vertical: bool) -> f64 {
+    if vertical { return f.height_raw() }
+    (if f.extended { f.size.x } else { abs_sub(f.size.x, f.italics) }) * RAW
+}
+
+// Vertically adjust the fragment's frame so that it is centered on the axis.
+pub fn center_on_axis(mut w: World, mut f: Frag) {
+    let h = f.size.y
+    let axis = lay_em(lay_axis_height(w, f.font), f.font_size)
+    f.align = abs_add(f.align, f.ascent())
+    f.baseline = abs_add(h, axis * 2.0) / 2.0
+    f.align = abs_sub(f.align, f.ascent())
+    f.raw_base = (f.height_raw() + lay_em_raw(lay_axis_height(w, f.font), f.font_size * RAW) * 2.0) / 2.0
+}
+
+// ---------------------------------------------------------------- stretching
+
+@derive(Copy) enum GlyphAction { Keep, Stretch { vertical: bool, target: f64, short_fall: f64 }, WarnBothAxes, Fallback }
+@derive(Copy) enum AxisStatus { Sufficient, Stretchable { target: f64, short_fall: f64 }, Fallback }
+
+// Decide how to proceed with the freshly shaped glyph based on the stretch required.
+fn decide(mut w: World, f: Frag, s: Stretch) -> GlyphAction {
+    if s.x.is_none() && s.y.is_none() { return .Keep }
+    let x = assess(mut w, f, s, false)
+    let y = assess(mut w, f, s, true)
+    if x is .Stretchable { target, short_fall } {
+        if y is .Stretchable { .. } { return .WarnBothAxes }
+        return .Stretch { vertical: false, target, short_fall }
+    }
+    if y is .Stretchable { target, short_fall } { return .Stretch { vertical: true, target, short_fall } }
+    if x is .Sufficient && y is .Sufficient { .Keep } else { .Fallback }
+}
+fn assess(mut w: World, f: Frag, s: Stretch, vertical: bool) -> AxisStatus {
+    let .Some(i) = s.resolve(vertical) else { return .Sufficient }
+    // resolve_stretch
+    let relative_to = if i.relative_to is .Some(r) { r }
+        else if vertical && f.class == .Large && f.msize == .Display { lay_em_raw(lay_display_min(w, f.font), f.font_size * RAW) }
+        else if vertical { f.height_raw() } else { f.size.x * RAW }
+    let target = Rel.of(i.target.rel, i.target.abs * RAW).resolve(0.0, relative_to)
+    let short_fall = lay_em_raw(i.short_fall, (i.font_size ?? f.font_size) * RAW)
+
+    let id = w.x.math.lay.glyphs[f.glo.to_u64()].id
+    if glyph_construction(w, f.font, id, vertical).is_some() { return .Stretchable { target, short_fall } }
+    // Not stretchable on this axis, but it might be large enough. Combining marks typically have zero
+    // advance, so consider the bounding box, too.
+    let advance = f.stretch_advance(vertical)
+    let g = glyph_info(mut w, f.font, id)
+    if g.has_bbox { advance = fmax(advance, lay_em_raw(if vertical { g.bbox_h } else { g.bbox_w }, f.font_size * RAW)) }
+    if target - short_fall <= advance { .Sufficient } else { .Fallback }
+}
+
+fn glyph_construction(w: World, font: u32, id: u16, vertical: bool) -> Option<sfnt.GlyphConstruction> {
+    lay_face(w, font).math_construction(w.font_data(font), id, vertical)
+}
+
+// The assembly's parts with extenders repeated: the part at (part, copy) and the next one.
+@derive(Copy) struct PartIter { i: u64 = 0, left: u64 = 0, done: bool = false }
+fn next_part(w: World, font: u32, c: sfnt.GlyphConstruction, repeat: u64, mut it: PartIter) -> Option<sfnt.GlyphPart> {
+    while it.i < c.part_count {
+        let p = c.part(w.font_data(font), it.i)
+        if !it.done { it.left = if p.is_extender() { repeat } else { 1 }; it.done = true }
+        if it.left > 0 { it.left -= 1; return .Some(p) }
+        it.i += 1
+        it.done = false
+    }
+    .None
+}
+priv fn umin16(a: u16, b: u16) -> u16 { if b < a { b } else { a } }
+
+// Assemble a glyph from parts.
+fn assemble(mut w: World, mut f: Frag, c: sfnt.GlyphConstruction, min_overlap: f64, target: f64, vertical: bool) {
+    // How often the extenders are repeated, and how much to spread the parts apart
+    // (0 = maximal overlap, 1 = minimal overlap).
+    let full: f64 = 0.0
+    let ratio: f64 = 0.0
+    let repeat: u64 = 0
+    let upem = lay_upem(w, f.font)
+    // Lengths in Rust's unit of 1/127 pt here: the target is often met exactly, and then rounding decides about another repetition.
+    let size = f.font_size * RAW
+    while true {
+        full = 0.0
+        ratio = 0.0
+        let growable: f64 = 0.0
+        let it = PartIter { }
+        let cur = next_part(w, f.font, c, repeat, mut it)
+        while cur is .Some(part) {
+            let next = next_part(w, f.font, c, repeat, mut it)
+            let advance = lay_em_raw(part.full_advance.to_f64() / upem, size)
+            if next is .Some(n) {
+                let max_overlap = lay_em_raw(umin16(part.end_connector, n.start_connector).to_f64() / upem, size)
+                if max_overlap < min_overlap {
+                    warn_font_bug(mut w, f.span, "glyph has assembly parts with overlap less than minConnectorOverlap", "its rendering may appear broken - this is probably a font bug")
+                }
+                advance -= max_overlap
+                growable += fmax(max_overlap - min_overlap, 0.0)
+            }
+            full += advance
+            cur = next
+        }
+        if full < target {
+            let delta = target - full
+            ratio = fmin(delta / growable, 1.0)
+            full += ratio * growable
+        }
+        if target <= full || repeat >= MAX_REPEATS { break }
+        repeat += 1
+    }
+
+    let first = w.x.math.lay.glyphs[f.glo.to_u64()]
+    let lo = w.x.math.lay.glyphs.len()
+    let it = PartIter { }
+    let cur = next_part(w, f.font, c, repeat, mut it)
+    while cur is .Some(part) {
+        let next = next_part(w, f.font, c, repeat, mut it)
+        let advance = lay_em_raw(part.full_advance.to_f64() / upem, size)
+        if next is .Some(n) {
+            let max_overlap = lay_em_raw(umin16(part.end_connector, n.start_connector).to_f64() / upem, size)
+            advance -= max_overlap
+            advance += ratio * (max_overlap - min_overlap)
+        }
+        let g = Glyph { id: part.glyph, x_advance: 0.0, lo: first.lo, hi: first.hi }
+        if vertical {
+            g.y_advance = lay_to_em(advance, size)
+            // Vertically offset parts by their descent so that they combine properly even if they
+            // aren't aligned at the origin.
+            g.y_offset = glyph_info(mut w, f.font, part.glyph).descent
+        } else { g.x_advance = lay_to_em(advance, size) }
+        w.x.math.lay.glyphs.push(g)
+        cur = next
+    }
+    let hi = w.x.math.lay.glyphs.len()
+    size = f.font_size
+    full /= 127.0
+
+    if vertical {
+        f.baseline = INF
+        f.size.y = full
+        f.raw_base = INF
+        f.raw_height = INF
+        let widest: f64 = 0.0
+        for i in lo..hi {
+            let x = lay_x_advance(w, f.font, w.x.math.lay.glyphs[i].id)
+            widest = if i == lo { x } else { fmax(widest, x) }
+        }
+        f.size.x = lay_em(widest, size)
+    } else {
+        f.size.x = full
+        let some = false
+        let ascent: f64 = 0.0
+        let descent: f64 = 0.0
+        for i in lo..hi {
+            let id = w.x.math.lay.glyphs[i].id
+            let g = glyph_info(mut w, f.font, id)
+            if !g.has_bbox { continue }
+            if some { ascent = fmax(ascent, g.ascent); descent = fmax(descent, g.descent) } else { ascent = g.ascent; descent = g.descent }
+            some = true
+        }
+        f.baseline = lay_em(ascent, size)
+        f.size.y = lay_em(ascent + descent, size)
+        f.raw_base = INF
+        f.raw_height = INF
+    }
+    f.glo = lo.to_u32()
+    f.gn = (hi - lo).to_u32()
+    f.extra = 0.0
+    f.italics = lay_em(c.italics_correction.to_f64() / upem, size)
+    if !vertical { f.attach_top = full / 2.0; f.attach_bottom = full / 2.0 }
+    f.extended = true
+}
+
+// ---------------------------------------------------------------- kerning
+// MathFragment::kern_at_height
+pub fn frag_kern_at_height(w: World, f: Frag, corner: Corner, height: f64) -> f64 {
+    if f.kind != .Glyph { return 0.0 }
+    // For glyph assemblies we pick either the start or end glyph depending on the corner.
+    let vertical = true
+    for i in 0..f.gn.to_u64() { if w.x.math.lay.glyphs[f.glo.to_u64() + i].y_advance == 0.0 { vertical = false; break } }
+    let last = if vertical { corner == .TopLeft || corner == .TopRight } else { corner == .TopRight || corner == .BottomRight }
+    let id = w.x.math.lay.glyphs[f.glo.to_u64() + (if last { f.gn.to_u64() - 1 } else { 0u64 })].id
+    let data = w.font_data(f.font)
+    let c: sfnt.MathCorner = match corner { .TopLeft => .TopLeft, .TopRight => .TopRight, .BottomRight => .BottomRight, .BottomLeft => .BottomLeft }
+    let .Some(kern) = lay_face(w, f.font).math_kern(data, id, c) else { return 0.0 }
+    let upem = lay_upem(w, f.font)
+    let h = lay_to_em(height * RAW, f.font_size * RAW)
+    let i: u64 = 0
+    while i < kern.count {
+        let .Some(limit) = kern.height(data, i) else { return 0.0 }
+        if !(h > limit.to_f64() / upem) { break }
+        i += 1
+    }
+    let .Some(k) = kern.kern(data, i) else { return 0.0 }
+    lay_em(k.to_f64() / upem, f.font_size)
+}

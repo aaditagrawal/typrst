@@ -1,0 +1,474 @@
+// Content builder: paints, strokes, clips, nested streams.
+// Ports krilla/src/content.rs (non-text part) and stream.rs.
+namespace pdfw
+
+@derive(Copy, Eq)
+pub enum Paint {
+    Solid(Color),
+    /// Id returned by `Doc.gradient`.
+    Gradient(u32),
+    /// Id returned by `Doc.tiling`.
+    Pattern(u32),
+}
+
+@derive(Copy, Eq)
+pub struct Fill { paint: Paint = .Solid(.Luma(0)), opacity: f32 = 1.0, even_odd: bool = false }
+
+@derive(Copy, Eq)
+pub enum LineCap { Butt, Round, Square }
+@derive(Copy, Eq)
+pub enum LineJoin { Miter, Round, Bevel }
+
+@derive(Copy, Eq)
+pub struct Stroke {
+    paint: Paint = .Solid(.Luma(0)),
+    width: f32 = 1.0,
+    miter_limit: f32 = 10.0,
+    cap: LineCap = .Butt,
+    join: LineJoin = .Miter,
+    opacity: f32 = 1.0,
+    /// Id returned by `Doc.dash`, 0 = solid.
+    dash: u32 = 0,
+}
+
+pub struct Dash { array: Vec<f32>, offset: f32 }
+
+/// A finished content stream. `h` is made when it is needed: a page, most of the bytes of a document, has none.
+pub struct Stream { content: Vec<u8>, bbox: Rect, deep: bool, res: Res, uses_mask: bool, h: Option<Key> = .None }
+
+struct PatternDef { stream: u32, ts: Transform, w: f32, h: f32 }
+
+@derive(Copy)
+struct GState { ctm: Transform = Transform {}, g: ExtG = ExtG {} }
+
+fn GState.combine(mut s: GState, o: ExtG) {
+    if o.sa >= 0.0 { s.g.sa = o.sa }
+    if o.nsa >= 0.0 { s.g.nsa = o.nsa }
+    if o.bm.is_some() { s.g.bm = o.bm }
+    if o.mask != 0 { s.g.mask = o.mask }
+}
+
+struct Cb {
+    c: Content,
+    res: Res,
+    root: Transform,
+    gs: Vec<GState>,
+    cur: GState,
+    bbox: Rect,
+    has_bbox: bool,
+    bbox_important: bool,
+    uses_mask: bool,
+    marked: bool,
+}
+
+fn Cb.new(root: Transform, important: bool, pretty: bool) -> Cb {
+    Cb {
+        c: Content.new(pretty),
+        res: Res.new(),
+        root: root,
+        gs: [],
+        cur: GState {},
+        bbox: Rect.ltrb(0.0, 0.0, 1.0, 1.0),
+        has_bbox: false,
+        bbox_important: important,
+        uses_mask: false,
+        marked: false,
+    }
+}
+
+fn Cb.finish(move b: Cb, mut sc: Sc) -> Stream {
+    sc.lim.merge(b.c.lim)
+    let c = std.bytes.Bytes.into_vec(std.mem.take(mut b.c.b))
+    Stream.make(move c, b.bbox, b.c.deep, std.mem.replace(mut b.res, Res.new()), b.uses_mask)
+}
+
+fn push_set(mut k: std.bytes.Bytes, s: RefSet) {
+    k.push_u32_le(s.items.len().to_u32())
+    for r in s.items { k.push_u32_le(r) }
+}
+
+fn Stream.make(move content: Vec<u8>, bbox: Rect, deep: bool, move res: Res, uses_mask: bool) -> Stream {
+    Stream { content: move content, bbox: bbox, deep: deep, res: move res, uses_mask: uses_mask }
+}
+
+/// Identifies the stream in `Sc.cache`; to be called before the content is moved out.
+fn Stream.key(mut s: Stream) -> Key {
+    if s.h is .Some(k) { return k }
+    let h = hash_key(s.content)
+    let k = std.bytes.Bytes.new()
+    k.push_u64_le(h.a)
+    k.push_u64_le(h.b)
+    push_set(mut k, s.res.cs)
+    push_set(mut k, s.res.gs)
+    push_set(mut k, s.res.pat)
+    push_set(mut k, s.res.xo)
+    push_set(mut k, s.res.sh)
+    push_set(mut k, s.res.font)
+    k.push_u32_le(s.bbox.l.to_bits())
+    k.push_u32_le(s.bbox.t.to_bits())
+    k.push_u32_le(s.bbox.r.to_bits())
+    k.push_u32_le(s.bbox.b.to_bits())
+    k.push_byte(if s.uses_mask { 1 } else { 0 })
+    let key = hash_key(k.view_of())
+    s.h = .Some(key)
+    key
+}
+
+fn Cb.push_gs(mut b: Cb) { b.gs.push(b.cur) }
+fn Cb.pop_gs(mut b: Cb) { if b.gs.try_pop() is .Some(s) { b.cur = s } }
+fn Cb.full_ctm(b: Cb) -> Transform { b.root.concat(b.cur.ctm) }
+
+fn Cb.expand(mut b: Cb, r: Rect) {
+    if !b.bbox_important { return }
+    let n = r.transform(b.cur.ctm)
+    if b.has_bbox { b.bbox = b.bbox.expand(n) } else { b.bbox = n }
+    b.has_bbox = true
+}
+
+// The three parts of krilla's apply_isolated_op.
+fn Cb.begin(mut b: Cb) {
+    b.push_gs()
+    b.c.save()
+}
+fn Cb.emit_state(mut b: Cb, mut sc: Sc) {
+    let t = b.full_ctm()
+    if !t.is_identity() { b.c.matrix(t, "cm") }
+    if !b.cur.g.is_empty() {
+        let r = sc.ext_g(b.cur.g)
+        let i = b.res.gs.reg(r)
+        b.c.rname(103, i)
+        b.c.op("gs")
+    }
+}
+fn Cb.end(mut b: Cb) {
+    b.c.restore()
+    b.pop_gs()
+}
+
+fn is_pattern(p: Paint) -> bool {
+    match p {
+        .Pattern(_) => true
+        _ => false
+    }
+}
+fn is_solid(p: Paint) -> bool {
+    match p {
+        .Solid(_) => true
+        _ => false
+    }
+}
+
+fn Cb.fill_opacity(mut b: Cb, f: Fill) { if !is_pattern(f.paint) && f.opacity != 1.0 { b.cur.g.nsa = f.opacity } }
+fn Cb.stroke_opacity(mut b: Cb, s: Stroke) { if !is_pattern(s.paint) && s.opacity != 1.0 { b.cur.g.sa = s.opacity } }
+
+fn Cb.solid(mut b: Cb, mut sc: Sc, c: Color, stroke: bool) {
+    let cs = sc.color_cs(c)
+    let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let n = comps(c, mut v)
+    if cs != 0 {
+        let i = b.res.cs.reg(cs)
+        b.c.rname(99, i)
+        b.c.op(if stroke { "CS" } else { "cs" })
+    }
+    for i in 0..n { b.c.num(v[i]) }
+    if cs != 0 {
+        b.c.op(if stroke { "SCN" } else { "scn" })
+    } else {
+        b.c.op(match n {
+            1 => if stroke { "G" } else { "g" }
+            3 => if stroke { "RG" } else { "rg" }
+            _ => if stroke { "K" } else { "k" }
+        })
+    }
+}
+
+fn Cb.use_pattern(mut b: Cb, i: u32, stroke: bool) {
+    b.c.name("Pattern")
+    b.c.op(if stroke { "CS" } else { "cs" })
+    b.c.rname(112, i)
+    b.c.op(if stroke { "SCN" } else { "scn" })
+}
+
+fn Cb.paint(mut b: Cb, mut sc: Sc, bounds: Rect, p: Paint, opacity: f32, stroke: bool) {
+    match p {
+        .Solid(c) => { b.solid(mut sc, c, stroke) }
+        .Gradient(gi) => {
+            let g = gi.to_u64()
+            if sc.grads[g].stops.len() == 1 {
+                let c = sc.grads[g].stops[0].color
+                b.solid(mut sc, c, stroke)
+                return
+            }
+            let pr = sc.grads[g].props(bounds)
+            let mask: u32 = 0
+            if sc.grads[g].translucent { mask = sc.shading_mask(gi, pr, bounds) }
+            let r = sc.shading_pattern(gi, pr, b.full_ctm().concat(pr.ts))
+            let i = b.res.pat.reg(r)
+            if mask != 0 {
+                b.uses_mask = true
+                let gr = sc.ext_g(ExtG { mask: mask })
+                let gx = b.res.gs.reg(gr)
+                b.c.rname(103, gx)
+                b.c.op("gs")
+            }
+            b.use_pattern(i, stroke)
+        }
+        .Pattern(pi) => {
+            let r = sc.tiling(pi, b.full_ctm(), opacity)
+            let i = b.res.pat.reg(r)
+            b.use_pattern(i, stroke)
+        }
+    }
+}
+
+fn Cb.stroke_props(mut b: Cb, mut sc: Sc, bounds: Rect, s: Stroke) {
+    b.paint(mut sc, bounds, s.paint, s.opacity, true)
+    if s.width != 1.0 {
+        b.c.num(s.width)
+        b.c.op("w")
+    }
+    if s.miter_limit != 10.0 {
+        b.c.num(s.miter_limit)
+        b.c.op("M")
+    }
+    if s.cap != .Butt {
+        b.c.int(if s.cap == .Round { 1 } else { 2 })
+        b.c.op("J")
+    }
+    if s.join != .Miter {
+        b.c.int(if s.join == .Round { 1 } else { 2 })
+        b.c.op("j")
+    }
+    if s.dash != 0 {
+        let d = s.dash.to_u64()
+        b.c.pre(true)
+        b.c.b.push_byte(91)
+        for i in 0..sc.dashes[d].array.len() {
+            if i > 0 { b.c.b.push_byte(32) }
+            lim_real(mut b.c.lim, sc.dashes[d].array[i])
+            push_real(mut b.c.b, sc.dashes[d].array[i])
+        }
+        b.c.b.push_byte(93)
+        b.c.num(sc.dashes[d].offset)
+        b.c.op("d")
+    }
+}
+
+// calculate_stroke_bbox: the bounds of the stroked outline.
+fn stroke_bbox(segs: [Seg], b: Rect, s: Stroke) -> Rect {
+    let p = raster.PathBuilder.with_capacity(segs.len(), segs.len() * 2)
+    for e in segs {
+        match e {
+            .Move(x, y) => p.move_to(x, y)
+            .Line(x, y) => p.line_to(x, y)
+            .Quad(a, c, x, y) => p.quad_to(a, c, x, y)
+            .Cubic(a, c, d, e2, x, y) => p.cubic_to(a, c, d, e2, x, y)
+            .Close => p.close()
+        }
+    }
+    let .Some(path) = raster.PathBuilder.finish(move p) else { return b }
+    let stroke = raster.Stroke {
+        width: s.width, miter_limit: s.miter_limit,
+        line_cap: match s.cap { .Butt => .Butt, .Round => .Round, .Square => .Square },
+        line_join: match s.join { .Miter => .Miter, .Round => .Round, .Bevel => .Bevel },
+    }
+    let .Some(outline) = path.stroke(stroke, 1.0) else { return b }
+    let .Some(r) = outline.compute_tight_bounds() else { return b }
+    Rect.ltrb(r.left, r.top, r.right, r.bottom)
+}
+
+/// `segs` must already be normalized by `path_build`.
+fn Cb.draw_path(mut b: Cb, mut sc: Sc, segs: [Seg], fill: Option<Fill>, stroke: Option<Stroke>) {
+    let bb = path_bounds(segs)
+    if bb.width() == 0.0 && bb.height() == 0.0 { return }
+    let is_line = false
+    if segs.len() == 2 {
+        if segs[1] is .Line(_, _) { is_line = true }
+    }
+    let f = fill
+    if bb.width() == 0.0 || bb.height() == 0.0 || is_line { f = .None }
+    if f.is_none() && stroke.is_none() { return }
+    b.begin()
+    let sb = bb
+    if f is .Some(x) {
+        b.expand(bb)
+        b.fill_opacity(x)
+    }
+    if stroke is .Some(x) {
+        if b.bbox_important || !is_solid(x.paint) { sb = stroke_bbox(segs, bb, x) }
+        b.expand(sb)
+        b.stroke_opacity(x)
+    }
+    b.emit_state(mut sc)
+    let even = false
+    if f is .Some(x) {
+        b.paint(mut sc, bb, x.paint, x.opacity, false)
+        even = x.even_odd
+    }
+    if stroke is .Some(x) { b.stroke_props(mut sc, sb, x) }
+    b.c.path(segs)
+    if f.is_some() {
+        if stroke.is_some() { b.c.op(if even { "B*" } else { "B" }) } else { b.c.op(if even { "f*" } else { "f" }) }
+    } else {
+        b.c.op("S")
+    }
+    b.end()
+}
+
+fn Cb.push_clip(mut b: Cb, segs: [Seg], even_odd: bool) {
+    b.c.save()
+    let t = b.full_ctm()
+    if t.is_identity() {
+        b.c.path(segs)
+    } else {
+        let v: Vec<Seg> = Vec.with_capacity(segs.len())
+        for s in segs { v.push(s.transform(t)) }
+        b.c.path(v)
+    }
+    b.c.op(if even_odd { "W*" } else { "W" })
+    b.c.op("n")
+}
+
+// ---- form XObjects, masks, tilings ----
+
+/// Serializes a stream as form XObject. With `keep` the content is copied instead of moved out.
+fn Sc.xobject(mut sc: Sc, mut s: Stream, isolated: bool, force_cs: bool, custom: Option<Rect>, keep: bool) -> u32 {
+    let group = isolated || force_cs || s.uses_mask
+    let bb = custom.unwrap_or(s.bbox)
+    let hk = s.key()
+    sc.key(7)
+    sc.kb.push_u64_le(hk.a)
+    sc.kb.push_u64_le(hk.b)
+    sc.kb.push_byte(if isolated { 1 } else { 0 })
+    sc.kb.push_byte(if group { 1 } else { 0 })
+    sc.kf(bb.l)
+    sc.kf(bb.t)
+    sc.kf(bb.r)
+    sc.kf(bb.b)
+    let fresh = false
+    let r = sc.hit(mut fresh)
+    if !fresh { return r }
+    if s.deep { sc.error_at(.TooHighQNestingLevel, 0) }
+    let cs: u32 = 0
+    if group {
+        sc.error(.Transparency)
+        cs = sc.color_cs(.Rgb(0, 0, 0))
+    }
+    let res = sc.res_object(s.res)
+    let data = if keep { s.content.clone() } else { std.mem.take(mut s.content) }
+    sc.w.stream(r, CAT_S_XOBJECTS, move data, .Content)
+    sc.w.kname("Type", "XObject")
+    sc.w.kname("Subtype", "Form")
+    sc.w.filter_here()
+    sc.w.kres(res)
+    sc.w.krect("BBox", bb)
+    if group {
+        sc.w.key("Group")
+        sc.w.dict()
+        sc.w.kname("Type", "Group")
+        sc.w.kname("S", "Transparency")
+        if isolated { sc.w.kbool("I", true) }
+        sc.w.key("CS")
+        sc.cs_value(cs, .Rgb(0, 0, 0))
+        sc.w.end_dict()
+    }
+    sc.w.end_stream()
+    r
+}
+
+fn Cb.draw_xobject(mut b: Cb, mut sc: Sc, x: u32, bbox: Rect, g: ExtG) {
+    b.begin()
+    b.cur.combine(g)
+    b.expand(bbox)
+    b.emit_state(mut sc)
+    let i = b.res.xo.reg(x)
+    b.c.rname(120, i)
+    b.c.op("Do")
+    b.end()
+}
+
+fn Cb.draw_opacified(mut b: Cb, mut sc: Sc, opacity: f32, mut s: Stream, keep: bool) {
+    let bb = s.bbox
+    let x = sc.xobject(mut s, true, false, .None, keep)
+    b.draw_xobject(mut sc, x, bb, ExtG { nsa: opacity, sa: opacity })
+}
+
+fn Sc.mask_object(mut sc: Sc, x: u32, luminosity: bool) -> u32 {
+    sc.key(8)
+    sc.ku(x)
+    sc.kb.push_byte(if luminosity { 1 } else { 0 })
+    let fresh = false
+    let r = sc.hit(mut fresh)
+    if fresh {
+        sc.w.obj(r, CAT_MASKS)
+        sc.w.dict()
+        sc.w.kname("Type", "Mask")
+        sc.w.kname("S", if luminosity { "Luminosity" } else { "Alpha" })
+        sc.w.kref("G", x)
+        sc.w.end_dict()
+        sc.w.end()
+    }
+    r
+}
+
+fn Sc.shading_mask(mut sc: Sc, gi: u32, p: Props, bounds: Rect) -> u32 {
+    let sh = sc.shading(gi, p, true)
+    let b = Cb.new(Transform {}, true, sc.set.pretty)
+    b.cur.ctm = p.ts
+    b.begin()
+    b.emit_state(mut sc)
+    let i = b.res.sh.reg(sh)
+    b.c.rname(115, i)
+    b.c.op("sh")
+    b.end()
+    let s = Cb.finish(move b, mut sc)
+    let x = sc.xobject(mut s, false, true, .Some(bounds), false)
+    sc.mask_object(x, true)
+}
+
+fn Sc.tiling(mut sc: Sc, pi: u32, ctm: Transform, opacity: f32) -> u32 {
+    let p = pi.to_u64()
+    let sid = sc.pats[p].stream.to_u64()
+    let m = ctm.concat(sc.pats[p].ts)
+    let w = sc.pats[p].w
+    let h = sc.pats[p].h
+    let hk = sc.streams[sid].key()
+    sc.key(9)
+    sc.kb.push_u64_le(hk.a)
+    sc.kb.push_u64_le(hk.b)
+    sc.kf(opacity)
+    sc.kf(w)
+    sc.kf(h)
+    sc.kt(m)
+    let fresh = false
+    let r = sc.hit(mut fresh)
+    if !fresh { return r }
+    let s = std.mem.replace(mut sc.streams[sid], Stream.make([], Rect.ltrb(0.0, 0.0, 1.0, 1.0), false, Res.new(), false))
+    let data: Vec<u8> = []
+    let res: u32 = 0
+    if opacity == 1.0 {
+        data = s.content.clone()
+        res = sc.res_object(s.res)
+        if s.deep { sc.error_at(.TooHighQNestingLevel, 0) }
+    } else {
+        let b = Cb.new(Transform {}, true, sc.set.pretty)
+        b.draw_opacified(mut sc, opacity, mut s, true)
+        let o = Cb.finish(move b, mut sc)
+        res = sc.res_object(o.res)
+        data = std.mem.take(mut o.content)
+    }
+    sc.streams[sid] = move s
+    sc.w.stream(r, CAT_S_PATTERNS, move data, .Content)
+    sc.w.kname("Type", "Pattern")
+    sc.w.kint("PatternType", 1)
+    sc.w.filter_here()
+    sc.w.kres(res)
+    sc.w.kint("TilingType", 1)
+    sc.w.kint("PaintType", 1)
+    sc.w.krect("BBox", Rect.ltrb(0.0, 0.0, w, h))
+    sc.w.kmatrix("Matrix", m)
+    sc.w.kreal("XStep", w)
+    sc.w.kreal("YStep", h)
+    sc.w.end_stream()
+    r
+}

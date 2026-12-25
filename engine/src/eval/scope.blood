@@ -1,0 +1,338 @@
+namespace ty
+
+// Variables, library scopes and modules (typst-library/src/foundations/{scope,module}.rs, typst-eval/src/vm.rs).
+
+pub const SCOPE_EMOJI: u16 = 3
+pub const SCOPE_SYM: u16 = 4
+const NO_OVER: u64 = 18446744073709551615
+
+// ------------------------------------------------------------------ library
+
+// Definitions that only exist with a feature enabled.
+fn World.feature_missing(w: World, scope: u16, name: Sym) -> bool {
+    if scope == SCOPE_GLOBAL { name == K_HTML && !w.opts.html || name == K_ASSET && !w.opts.bundle }
+    else if SCOPES[scope.to_u64()].name == K_PDF.i { !w.opts.a11y && (name == K_TABLE_SUMMARY || name == K_HEADER_CELL || name == K_DATA_CELL) }
+    else { false }
+}
+fn World.ev_init(mut w: World) {
+    if w.x.eval.items.len() > 0 { return }
+    let n = SYMS.len() + 1
+    for _ in 0..n { w.x.eval.lib.push(0); w.x.eval.mlib.push(0) }
+    for _ in 0..SCOPE_ITEMS.len() { w.x.eval.items.push(.Unset) }
+    for _ in 0..SCOPES.len() { w.x.eval.scope_mods.push(0) }
+    for _ in 0..4096 { w.x.eval.item_index.push(0) }
+    for s in 0..SCOPES.len() {
+        let d = SCOPES[s]
+        for i in d.lo.to_u64()..d.lo.to_u64() + d.n.to_u64() {
+            let name = SCOPE_ITEMS[i].name
+            if w.feature_missing(s.to_u16(), Sym { i: name }) { continue }
+            let at = scope_slot(s.to_u16(), name)
+            while w.x.eval.item_index[at] != 0 { at = at + 1 & 4095 }
+            w.x.eval.item_index[at] = (i + 1).to_u32()
+            if s == SCOPE_GLOBAL.to_u64() { w.x.eval.lib[name.to_u64()] = (i + 1).to_u16() }
+            // Typst's test runner adds its own names to the global scope only.
+            if s == SCOPE_TEST.to_u64() && w.opts.test_mode { w.x.eval.lib[name.to_u64()] = (i + 1).to_u16() }
+            if s == SCOPE_MATH.to_u64() { w.x.eval.mlib[name.to_u64()] = (i + 1).to_u16() }
+        }
+    }
+}
+@inline fn scope_slot(scope: u16, name: u32) -> u64 { (name.to_u64() * 61 + scope.to_u64() * 977) & 4095 }
+
+// Index into SCOPE_ITEMS of a name in a library scope.
+pub fn World.scope_item(mut w: World, scope: u16, name: Sym) -> Option<u32> {
+    if scope == NO_SCOPE { return .None }
+    w.ev_init()
+    let d = SCOPES[scope.to_u64()]
+    let at = scope_slot(scope, name.i)
+    while w.x.eval.item_index[at] != 0 {
+        let i = w.x.eval.item_index[at] - 1
+        if SCOPE_ITEMS[i.to_u64()].name == name.i && i >= d.lo.to_u32() && i < d.lo.to_u32() + d.n.to_u32() { return .Some(i) }
+        at = at + 1 & 4095
+    }
+    .None
+}
+// The value of a library item.
+pub fn World.item_value(mut w: World, i: u32) -> Value {
+    w.ev_init()
+    let have = w.x.eval.items[i.to_u64()]
+    if !(have is .Unset) { return have }
+    let it = SCOPE_ITEMS[i.to_u64()]
+    let v: Value = match it.kind {
+        .Func => native(it.id.to_u32()),
+        .Elem => element(it.id),
+        .Type => .Type(it.id),
+        .Module => .Module(w.builtin_module(it.id)),
+        .Const => w.scope_const(it.id),
+    }
+    w.x.eval.items[i.to_u64()] = v
+    v
+}
+// Look up a name in a library scope, for associated functions and fields. The second part is the
+// deprecation (an index into the symbols, 0 = none).
+pub fn World.scope_get(mut w: World, scope: u16, name: Sym) -> Option<(Value, u32)> {
+    if w.scope_item(scope, name) is .Some(i) { let v = w.item_value(i); .Some((v, SCOPE_ITEMS[i.to_u64()].deprecated.to_u32())) } else { .None }
+}
+
+// The module object of a library scope; `sym` and `emoji` come from the found area.
+pub fn World.builtin_module(mut w: World, scope: u16) -> ModId {
+    w.ev_init()
+    let have = w.x.eval.scope_mods[scope.to_u64()]
+    if have != 0 { return ModId { i: have - 1 } }
+    let m = if scope == SCOPE_SYM { w.symbol_module(false) } else if scope == SCOPE_EMOJI { w.symbol_module(true) } else {
+        let d = SCOPES[scope.to_u64()]
+        let id = w.module_new(Sym { i: d.name }, EMPTY, 0)
+        w.x.eval.scope_mods[scope.to_u64()] = id.i + 1
+        for i in d.lo.to_u32()..d.lo.to_u32() + d.n.to_u32() {
+            let it = SCOPE_ITEMS[i.to_u64()]
+            if w.feature_missing(scope, Sym { i: it.name }) { continue }
+            let v = w.item_value(i)
+            w.module_bind(id, Sym { i: it.name }, Binding { val: v, mutable: false, deprecated: it.deprecated.to_u32() })
+        }
+        if d.name == SCOPES[SCOPE_MATH.to_u64()].name {
+            // math re-exports everything in `sym`.
+            let s = w.builtin_module(SCOPE_SYM)
+            for k in 0..w.modules[s.i.to_u64()].names.len() {
+                let name = w.modules[s.i.to_u64()].names[k]
+                let b = w.modules[s.i.to_u64()].binds[k]
+                if w.module_get(id, name) is .None { w.module_bind(id, name, b) }
+            }
+        }
+        id
+    }
+    w.x.eval.scope_mods[scope.to_u64()] = m.i + 1
+    m
+}
+
+// ------------------------------------------------------------------ modules
+
+pub fn World.module_new(mut w: World, name: Sym, content: Content, file: u32) -> ModId {
+    w.modules.push(Module { name, names: [], binds: [], index: Map.new(), content, file })
+    ModId { i: (w.modules.len() - 1).to_u32() }
+}
+pub fn World.module_bind(mut w: World, m: ModId, name: Sym, b: Binding) {
+    let k = m.i.to_u64()
+    if w.modules[k].index.lookup(name.i) is .Some(i) { w.modules[k].binds[i.to_u64()] = b; return }
+    let n = w.modules[k].names.len().to_u32()
+    w.modules[k].names.push(name)
+    w.modules[k].binds.push(b)
+    w.modules[k].index.insert(name.i, n)
+}
+pub fn World.module_get(w: World, m: ModId, name: Sym) -> Option<Binding> {
+    let k = m.i.to_u64()
+    if w.modules[k].index.lookup(name.i) is .Some(i) { .Some(w.modules[k].binds[i.to_u64()]) } else { .None }
+}
+pub fn World.module_content(w: World, m: ModId) -> Content { w.modules[m.i.to_u64()].content }
+
+// Where names can be imported from (Value::scope).
+@derive(Copy) enum Source_ { None, Scope(u16), Module(ModId) }
+fn World.ev_scope_of(w: World, v: Value) -> Source_ {
+    match v {
+        .Func(f) => { let s = w.func_scope(f); if s is .Some(k) { .Scope(k) } else { .None } },
+        .Type(t) => .Scope(TYPES[t.to_u64()].scope),
+        .Module(m) => .Module(m),
+        _ => .None,
+    }
+}
+fn World.ev_source_get(mut w: World, s: Source_, name: Sym) -> Option<Binding> {
+    match s {
+        .None => .None,
+        .Scope(k) => if w.scope_get(k, name) is .Some(r) { .Some(Binding { val: r.0, deprecated: r.1 }) } else { .None },
+        .Module(m) => w.module_get(m, name),
+    }
+}
+
+// Warn about the use of a deprecated item (Binding::read_checked).
+pub fn World.warn_deprecated(mut w: World, dep: u32, span: Span) {
+    if dep == 0 { return }
+    let text = w.name(Sym { i: dep }).to_owned()
+    let cut = text.find("\x01") catch { std.NotFound { .. } => text.len() }
+    let msg = text[0..cut].clone()
+    let hint = if cut + 1 < text.len() { "it will be removed in Typst ${text[cut + 1..text.len()]}" } else { "" }
+    w.warn_hint(span, msg, hint)
+}
+
+// ------------------------------------------------------------------ variables
+
+@inline fn World.ev_find(w: World, s: Sym) -> u32 {
+    if s.i.to_u64() >= w.x.eval.slots.len() { return 0 }
+    let k = w.x.eval.slots[s.i.to_u64()]
+    if k > w.x.eval.frame { k } else { 0 }
+}
+@cold fn World.ev_grow_slots(mut w: World, n: u64) {
+    let want = std.num.max(n + 1, w.syms.len() + 256)
+    while w.x.eval.slots.len() < want { w.x.eval.slots.push(0) }
+}
+fn World.ev_push_var(mut w: World, s: Sym, val: Value, span: Span, dep: u32, kind: u8) {
+    if s.i.to_u64() >= w.x.eval.slots.len() { w.ev_grow_slots(s.i.to_u64()) }
+    let prev = w.x.eval.slots[s.i.to_u64()]
+    w.x.eval.vars.push(Var { val, span, sym: s.i, prev, owner: 0, dep, kind })
+    w.x.eval.slots[s.i.to_u64()] = w.x.eval.vars.len().to_u32()
+}
+// Scope::bind in the innermost scope.
+fn World.ev_bind(mut w: World, s: Sym, val: Value, span: Span, dep: u32) {
+    let k = if s.i.to_u64() < w.x.eval.slots.len() { w.x.eval.slots[s.i.to_u64()] } else { 0 }
+    if k > w.x.eval.scope {
+        let i = (k - 1).to_u64()
+        w.x.eval.vars[i] = Var { val, span, sym: s.i, prev: w.x.eval.vars[i].prev, owner: 0, dep, kind: 0 }
+    } else { w.ev_push_var(s, val, span, dep, 0) }
+}
+// Vm::define
+fn World.ev_define(mut w: World, f: u32, ident: u32, val: Value) {
+    let s = w.ev_sym(f, ident)
+    let span = w.ev_span(f, ident)
+    w.ev_check_is(s, span)
+    w.ev_bind(s, val, span, 0)
+}
+fn World.ev_check_is(mut w: World, s: Sym, span: Span) {
+    if s != K_IS { return }
+    w.warn_hint(span, "`is` will likely become a keyword in future versions and will not be allowed as an identifier", "rename this variable to avoid future errors")
+    let n = w.warnings.len()
+    if n > 0 && w.warnings[n - 1].span == span && w.warnings[n - 1].hints.len() == 1 { w.warnings[n - 1].hints.push(Hint { msg: "try `is_` instead" }) }
+}
+fn World.ev_enter(mut w: World) -> u32 {
+    let old = w.x.eval.scope
+    w.x.eval.scope = w.x.eval.vars.len().to_u32()
+    old
+}
+fn World.ev_exit(mut w: World, old: u32) {
+    let to = w.x.eval.scope.to_u64()
+    w.ev_unwind(to)
+    w.x.eval.scope = old
+}
+fn World.ev_unwind(mut w: World, to: u64) {
+    let n = w.x.eval.vars.len()
+    while n > to {
+        n -= 1
+        let sym = w.x.eval.vars[n].sym
+        let prev = w.x.eval.vars[n].prev
+        w.x.eval.slots[sym.to_u64()] = prev
+    }
+    w.x.eval.vars.truncate(to)
+}
+
+fn World.ev_save(w: World) -> VmSave {
+    VmSave {
+        file: w.x.eval.file, frame: w.x.eval.frame, scope: w.x.eval.scope, vars: w.x.eval.vars.len().to_u32(), base: w.x.eval.base,
+        flow: w.x.eval.flow, cx: w.x.eval.cx, out: w.x.eval.out.len(), args: w.x.eval.args.len(), stack: w.stack.len(), route: w.route,
+    }
+}
+fn World.ev_restore(mut w: World, s: VmSave) {
+    w.ev_unwind(s.vars.to_u64())
+    w.x.eval.file = s.file
+    w.x.eval.frame = s.frame
+    w.x.eval.scope = s.scope
+    w.x.eval.base = s.base
+    w.x.eval.flow = s.flow
+    w.x.eval.cx = s.cx
+    w.x.eval.out.truncate(s.out)
+    w.x.eval.args.truncate(s.args)
+    w.stack.truncate(s.stack)
+    w.spans.truncate(s.stack)
+    w.route = s.route
+}
+// Start with an empty set of visible variables.
+fn World.ev_fresh(mut w: World, file: u32, base: u8, cx: Ctx) {
+    let n = w.x.eval.vars.len().to_u32()
+    w.x.eval.file = file
+    w.x.eval.frame = n
+    w.x.eval.scope = n
+    w.x.eval.base = base
+    w.x.eval.flow = EvFlow { }
+    w.x.eval.cx = cx
+}
+
+// A library name as seen by code or math (Scopes::get / get_in_math below the variables).
+fn World.ev_library(mut w: World, s: Sym, math: bool) -> Option<(Value, u32)> {
+    w.ev_init()
+    if s.i.to_u64() < w.x.eval.lib.len() {
+        let i = if math { w.x.eval.mlib[s.i.to_u64()] } else { w.x.eval.lib[s.i.to_u64()] }
+        if i != 0 { let v = w.item_value((i - 1).to_u32()); return .Some((v, SCOPE_ITEMS[(i - 1).to_u64()].deprecated.to_u32())) }
+    }
+    if math {
+        let m = w.builtin_module(SCOPE_SYM)
+        if w.module_get(m, s) is .Some(b) { return .Some((b.val, b.deprecated)) }
+    }
+    if w.opts.test_mode { if dev_const(w.name(s)) is .Some(v) { return .Some((v, 0)) } }
+    if s == K_STD { return .Some((Value.Module(w.builtin_module(SCOPE_GLOBAL)), 0)) }
+    .None
+}
+fn World.ev_in_global(mut w: World, s: Sym) -> bool { w.ev_init(); s.i.to_u64() < w.x.eval.lib.len() && w.x.eval.lib[s.i.to_u64()] != 0 }
+
+@cold fn World.ev_unknown<T>(mut w: World, s: Sym, span: Span) -> T fails { Err } {
+    let name = w.name(s).to_owned()
+    let count = 0u64
+    let bytes: [u8] = name
+    for b in bytes { if b == '-' { count += 1 } }
+    let msg = "unknown variable: ${name}"
+    if count == 0 { return w.bail(span, msg)? }
+    let fixed = name.replace("-", " - ")
+    let many = if count > 1 { "s" } else { "" }
+    w.hinted(span, msg, "if you meant to use subtraction, try adding spaces around the minus sign${many}: `${fixed}`")?
+}
+@cold fn World.ev_unknown_math<T>(mut w: World, s: Sym, span: Span) -> T fails { Err } {
+    let name = w.name(s).to_owned()
+    let hints: Vec<Hint> = []
+    if name == "none" || name == "auto" || name == "false" || name == "true" {
+        hints.push(Hint { msg: "if you meant to use a literal, try adding a hash before it: `#${name}`" })
+    } else if w.x.eval.base == 0 && w.ev_in_global(s) {
+        hints.push(Hint { msg: "`${name}` is not available directly in math, but is in the standard library" })
+        hints.push(Hint { msg: "to access `${name}` in code mode you can add a hash: `#${name}`" })
+        hints.push(Hint { msg: "or access `${name}` in math mode by using the `std` module: `std.${name}`" })
+    } else {
+        let spaced = ""
+        for i in 0..name.len() {
+            if !name.is_char_boundary(i) { continue }
+            let end = i + 1
+            while end < name.len() && !name.is_char_boundary(end) { end += 1 }
+            if i > 0 { spaced.push(" ") }
+            spaced.push(name[i..end])
+        }
+        hints.push(Hint { msg: "if you meant to display multiple letters as is, try adding spaces between each letter: `${spaced}`" })
+        hints.push(Hint { msg: "or if you meant to display this as text, try placing it in quotes: `\"${name}\"`" })
+    }
+    w.errs.push(Diag { severity: .Error, span, msg: "unknown variable: ${name}", hints: move hints, trace: [] })
+    fail Err { }
+}
+// vm.rs hint_if_shadowed_std: `mark` = errors before the failed cast.
+fn World.ev_hint_shadowed(mut w: World, f: u32, callee: u32, mark: u64) {
+    if !(w.tk(f, callee) is .Ident) || w.x.eval.base != 0 { return }
+    let s = w.ev_sym(f, callee)
+    if w.ev_find(s) == 0 || !w.ev_in_global(s) { return }
+    let name = w.name(s).to_owned()
+    w.hint(mark, "use `std.${name}` to access the shadowed standard library function")
+}
+
+// ------------------------------------------------------------------ syntax tree access
+
+@inline fn World.tk(w: World, f: u32, n: u32) -> syn.Kind { w.sources[f.to_u64()].tree.kind(n) }
+@inline fn World.tkids(w: World, f: u32, n: u32) -> (u32, u32) { w.sources[f.to_u64()].tree.children(n) }
+fn World.ev_text(w: World, f: u32, n: u32) -> str { w.sources[f.to_u64()].tree.text(n).to_owned() }
+@inline fn World.ev_span(w: World, f: u32, n: u32) -> Span {
+    if f.to_u64() < w.x.eval.over.len() && w.x.eval.over[f.to_u64()].v != NO_OVER { return w.x.eval.over[f.to_u64()] }
+    let x = w.sources[f.to_u64()].tree.node(n)
+    w.src_span(f, x.off, x.len)
+}
+// The interned text of an identifier token.
+@inline fn World.ev_sym(mut w: World, f: u32, n: u32) -> Sym {
+    let i = w.sources[f.to_u64()].syms[n.to_u64()]
+    if i != 0 { return Sym { i } }
+    w.ev_sym_slow(f, n)
+}
+@cold fn World.ev_sym_slow(mut w: World, f: u32, n: u32) -> Sym {
+    let text = w.ev_text(f, n)
+    let s = w.sym(text)
+    w.sources[f.to_u64()].syms[n.to_u64()] = s.i
+    s
+}
+// Prepare the per-node cache of a source.
+fn World.ev_prepare(mut w: World, f: u32, over: Span) {
+    let n = w.sources[f.to_u64()].tree.nodes.len()
+    if w.sources[f.to_u64()].syms.len() < n {
+        let v = Vec.with_capacity<u32>(n)
+        for _ in 0..n { v.push(0) }
+        w.sources[f.to_u64()].syms = move v
+        w.sources[f.to_u64()].tree.slim()
+    }
+    while w.x.eval.over.len() <= f.to_u64() { w.x.eval.over.push(Span { v: NO_OVER }) }
+    w.x.eval.over[f.to_u64()] = over
+}

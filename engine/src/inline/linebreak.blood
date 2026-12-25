@@ -1,0 +1,613 @@
+namespace ty
+
+// typst-layout/src/inline/linebreak.rs
+
+const INL_BOUND_EPS: f64 = 1.0e-3
+
+fn inl_linebreak(mut w: World, mut p: Prep, width: f64) needs { Io } {
+    inl_breakpoints(mut w, mut p)
+    if !p.cfg.optimized { inl_linebreak_simple(mut w, mut p, width); return }
+    let m = CostMetrics {
+        min_ratio: if p.cfg.justify { -1.0 } else { 0.0 }, min_approx_ratio: if p.cfg.justify { -0.5 } else { 0.0 },
+        approx_hyphen_width: em_at(0.33, p.cfg.font_size), hyph_cost: p.cfg.hyph_cost, runt_cost: p.cfg.runt_cost, font_size: p.cfg.font_size,
+    }
+    // Determines the exact costs of a likely good layout through Knuth-Plass with approximate metrics. We can use
+    // this cost as an upper bound to prune the search space in our proper optimization pass below.
+    let bound = inl_linebreak_approximate(mut w, mut p, width, m)
+    // Using the upper bound, perform exact optimized linebreaking.
+    if is_finite(width) && inl_cuts(mut w, mut p, true) {
+        if !inl_linebreak_measured(mut w, mut p, width, m, bound) { let _ = inl_linebreak_measured(mut w, mut p, width, m, INF) }
+        return
+    }
+    if !inl_linebreak_bounded(mut w, mut p, width, m, bound) { let _ = inl_linebreak_bounded(mut w, mut p, width, m, INF) }
+}
+
+// Performs line breaking in simple first-fit style. This means that we build lines greedily, taking the longest
+// possible line. This may lead to very unbalanced line, but is fast and simple.
+priv fn inl_linebreak_simple(mut w: World, mut p: Prep, width: f64) needs { Io } {
+    // Only the last line that fits is needed, so lines that certainly fit are not built before the next one doesn't.
+    let measured = inl_cuts(mut w, mut p, false)
+    let start: u64 = 0
+    let from: u64 = 0           // the cut at `start`
+    let has_last = false
+    let last_built = false
+    let last = Line { }
+    let last_at: u64 = 0        // the breakpoint of the last line that fits
+    let pred = Line { }
+    let i: u64 = 0
+    let limit = width + EPS
+    while i < p.bps.len() {
+        let bp = p.bps[i]
+        let end = bp.end.to_u64()
+        let over = false
+        if measured {
+            let g = p.cuts[i + 1].gauge(p.cuts[from])
+            let err = g.err + 1.0e-9
+            if g.ok && bp.kind != .Mandatory && g.width + err < limit {
+                has_last = true
+                last_built = false
+                last_at = i
+                i += 1
+                continue
+            }
+            over = g.ok && g.width - err > limit
+        }
+        // Compute the line and its size.
+        let attempt = Line { }
+        if !(over && has_last) {
+            attempt = inl_line(mut w, mut p, start, end, bp, pred)
+            over = !fits(width, attempt.width)
+        }
+        // If the line doesn't fit anymore, we push the last fitting attempt into the stack and rebuild the line from
+        // the attempt's end. The resulting line cannot be broken up further.
+        if over && has_last {
+            if !last_built { let q = p.bps[last_at]; last = inl_line(mut w, mut p, start, q.end.to_u64(), q, pred) }
+            p.lines.push(last)
+            pred = last
+            has_last = false
+            start = p.bps[last_at].end.to_u64()
+            from = last_at + 1
+            continue
+        }
+        // Finish the current line if there is a mandatory line break (i.e. due to "\n") or if the line doesn't fit
+        // horizontally already since then no shorter line will be possible.
+        if bp.kind == .Mandatory || over {
+            p.lines.push(attempt)
+            pred = attempt
+            start = end
+            from = i + 1
+            has_last = false
+        } else {
+            last = attempt
+            last_built = true
+            last_at = i
+            has_last = true
+        }
+        i += 1
+    }
+    if has_last {
+        if !last_built { let q = p.bps[last_at]; last = inl_line(mut w, mut p, start, q.end.to_u64(), q, pred) }
+        p.lines.push(last)
+    }
+}
+
+// Precomputed metrics for cost computation.
+@derive(Copy) struct CostMetrics { min_ratio: f64, min_approx_ratio: f64, approx_hyphen_width: f64, hyph_cost: f64, runt_cost: f64, font_size: f64 }
+
+// Knuth-Plass style line breaking with a dynamic program over exact lines, pruned with an upper bound on the cost.
+// Returns false if the bound cut off all solutions.
+priv fn inl_linebreak_bounded(mut w: World, mut p: Prep, width: f64, m: CostMetrics, bound: f64) -> bool needs { Io } {
+    p.exact.clear()
+    p.exact.push(ExactEntry { pred: 0, total: 0.0, line: Line { }, end: 0, cut: 0 })
+    let active: u64 = 0
+    let prev_end: u64 = 0
+    for i in 0..p.bps.len() {
+        let bp = p.bps[i]
+        let end = bp.end.to_u64()
+        // Find the optimal predecessor.
+        let has_best = false
+        let best = p.exact[0]
+        // A lower bound for the cost of all following line attempts.
+        let has_lower = false
+        let lower = 0.0
+        for k in active..p.exact.len() {
+            // If the minimum cost we've established for the line is already too much, skip this attempt.
+            let total0 = p.exact[k].total
+            if has_lower && total0 + lower > bound + INL_BOUND_EPS { continue }
+            let start = p.exact[k].end.to_u64()
+            let pred = p.exact[k].line
+            let unbreakable = prev_end == start
+
+            // Build the line and determine its cost.
+            let m0 = p.litems.len()
+            let m1 = p.texts.len()
+            let m2 = p.glyphs.len()
+            let attempt = inl_line(mut w, mut p, start, end, bp, pred)
+            let ratio = inl_raw_ratio(m, width, attempt.width, attempt.stretch, attempt.shrink, attempt.just)
+            let cost = inl_raw_cost(m, bp, ratio, attempt.justify, unbreakable, pred.dash != .None && attempt.dash != .None, false)
+
+            // If the line is overfull, we adjust the set of active candidate line starts. This is the case if
+            // - justification is enabled, but we'd need to shrink too much
+            // - justification is disabled and the line just doesn't fit
+            if ratio < m.min_ratio && active == k { active += 1 }
+
+            // The total cost of this line and its chain of predecessors.
+            let total = total0 + cost
+
+            // If the line is already underfull (`ratio > 0`), any shorter slice of the line will be even more underfull.
+            // So it'll only get worse from here and further attempts would also have a cost exceeding `bound`.
+            if ratio > 0.0 && !has_lower && !attempt.negative { has_lower = true; lower = cost }
+
+            // If the cost already exceeds the upper bound, we don't need to integrate this result into the table.
+            // If this attempt is better than what we had before, take it.
+            if total > bound + INL_BOUND_EPS || has_best && !(best.total >= total) {
+                p.litems.truncate(m0)
+                p.texts.truncate(m1)
+                p.glyphs.truncate(m2)
+                continue
+            }
+            best = ExactEntry { pred: k.to_u32(), total, line: attempt, end: bp.end, cut: i.to_u32() + 1 }
+            has_best = true
+        }
+        // If this is a mandatory break, all breakpoints before this one become inactive since no line can span over the
+        // mandatory break.
+        if bp.kind == .Mandatory { active = p.exact.len() }
+        if has_best { p.exact.push(best) }
+        prev_end = end
+    }
+
+    inl_retrace(mut p)
+}
+// Retrace the best path.
+fn inl_retrace(mut p: Prep) -> bool {
+    let idx = p.exact.len() - 1
+    // This should only happen if our bound was faulty. Which shouldn't happen!
+    if p.exact[idx].end.to_u64() != p.text.len() { return false }
+    p.lines.clear()
+    while idx != 0 {
+        p.lines.push(p.exact[idx].line)
+        idx = p.exact[idx].pred.to_u64()
+    }
+    p.lines.reverse()
+    true
+}
+
+// Runs the normal Knuth-Plass algorithm, but instead of building proper lines (which is costly) to determine costs, it
+// determines approximate costs using cumulative arrays. This results in a likely good paragraph layouts, for which we
+// then compute the exact cost.
+priv fn inl_linebreak_approximate(mut w: World, mut p: Prep, width: f64, m: CostMetrics) -> f64 needs { Io } {
+    let monotone = inl_estimates(w, mut p)
+    p.approx.clear()
+    p.approx.push(ApproxEntry { pred: 0, total: 0.0, before: Estimate { }, end: 0, bp: 0, unbreakable: false, hyphen: false })
+    // Costs are at least the square of 1 plus the penalties, unless there are bonuses.
+    let bonus = !(m.hyph_cost >= 0.0 && m.runt_cost >= 0.0)
+    // Entries from which a later line can start, without those that are followed by a cheaper one. The first one that is still
+    // active has the smallest total cost of all active ones.
+    p.path.clear()
+    p.path.push(0)
+    let cheapest: u64 = 0
+    let active: u64 = 0
+    let prev_end: u32 = 0
+    for i in 0..p.bps.len() {
+        let bp = p.bps[i]
+        let has_best = false
+        let best: u64 = 0
+        let best_total = 0.0
+        // We don't really know whether the line naturally ends with a dash here, so we can miss that case, but it's
+        // ok, since all of this just an estimate.
+        let justify = p.cfg.justify && bp.kind != .Mandatory
+        let hyphen = bp.kind == .Hyphen
+        let extra = if hyphen { m.approx_hyphen_width } else { 0.0 }
+        let e = p.estimates[i]
+        let least = if bonus { 0.0 } else { let t = inl_demerit(m, bp, 0.0, justify, false, false, true); t * t }
+        while cheapest + 1 < p.path.len() && p.path[cheapest].to_u64() < active { cheapest += 1 }
+        let floor = p.approx[p.path[cheapest].to_u64()].total
+        for k in active..p.approx.len() {
+            // An entry that is too expensive even if the line is perfect can't become the best one.
+            let total0 = p.approx[k].total
+            if has_best && k != active && total0 + least > best_total { continue }
+            let a = p.approx[k].before
+            // We don't want the trailing whitespace to be counted.
+            let z = if e.trimmed > p.approx[k].end { e.to } else { a }
+            // Estimate how much the line's spaces would need to be stretched to make it the desired width.
+            let ratio = inl_raw_ratio(m, width, z.width - a.width + extra, z.stretch - a.stretch, z.shrink - a.shrink, z.just - a.just)
+            // Estimate the line's cost.
+            let t = inl_demerit(m, bp, ratio, justify, prev_end == p.approx[k].end, p.approx[k].hyphen && hyphen, true)
+            // Adjust the set of active breakpoints.
+            if ratio < m.min_ratio && active == k { active += 1 }
+            let total = total0 + t * t
+            // If this attempt is better than what we had before, take it!
+            if !has_best || best_total >= total {
+                best = k
+                best_total = total
+                has_best = true
+            } else if ratio > 0.0 && monotone && !bonus {
+                // The following lines are shorter, so they have to be stretched at least as much (every step of the
+                // calculation is monotone, also with rounding). Stop if none of them can be cheap enough.
+                let s = inl_demerit(m, bp, ratio, justify, false, false, true)
+                if floor + s * s > best_total { break }
+            }
+        }
+        // If this is a mandatory break, all breakpoints before this one become inactive.
+        if bp.kind == .Mandatory { active = p.approx.len() }
+        if has_best {
+            while p.path.len() > cheapest && p.approx[p.path[p.path.len() - 1].to_u64()].total >= best_total { p.path.truncate(p.path.len() - 1) }
+            p.path.push(p.approx.len().to_u32())
+            p.approx.push(ApproxEntry { pred: best.to_u32(), total: best_total, before: e.at, end: bp.end, bp: i.to_u32(), unbreakable: prev_end == p.approx[best].end, hyphen })
+        }
+        prev_end = bp.end
+    }
+
+    // Retrace the best path.
+    p.path.clear()
+    p.ready.clear()
+    let idx = p.approx.len() - 1
+    while idx != 0 { p.path.push(idx.to_u32()); idx = p.approx[idx].pred.to_u64() }
+
+    let pred = Line { }
+    let start: u64 = 0
+    let exact = 0.0
+    // The cost that we optimized was only an approximate cost, so the layout we got here is only likely to be good, not
+    // guaranteed to be the best. We now computes its exact cost as that gives us a sound upper bound for the proper
+    // optimization pass.
+    let k = p.path.len()
+    while k > 0 {
+        k -= 1
+        let e = p.approx[p.path[k].to_u64()]
+        let end = e.end.to_u64()
+        let bp = p.bps[e.bp.to_u64()]
+        let attempt = inl_line(mut w, mut p, start, end, bp, pred)
+        let ratio = inl_raw_ratio(m, width, attempt.width, attempt.stretch, attempt.shrink, attempt.just)
+        let cost = inl_raw_cost(m, bp, ratio, attempt.justify, e.unbreakable, pred.dash != .None && attempt.dash != .None, false)
+        // If approximation produces a valid layout without too much shrinking, exact layout is guaranteed to find the
+        // same layout. If, however, the line is overfull, we do not have this guarantee. Then, our bound becomes useless
+        // and actively harmful (it could be lower than what optimal layout produces). Thus, we immediately bail with an
+        // infinite bound in this case.
+        if ratio < m.min_ratio { exact = INF; break }
+        p.ready.push(ReadyLine { start: start.to_u32(), bp: e.bp, dashed: pred.dash == .Hard, line: attempt })
+        pred = attempt
+        start = end
+        exact += cost
+    }
+    exact
+}
+
+// Compute the stretch ratio given raw metrics.
+@inline fn inl_raw_ratio(m: CostMetrics, available: f64, line_width: f64, stretch: f64, shrink: f64, just: u64) -> f64 {
+    // Determine how much the line's spaces would need to be stretched to make it the desired width.
+    let delta = available - line_width
+    // Avoid possible floating point errors in previous calculation.
+    if delta < EPS && delta > -EPS { delta = 0.0 }
+    // Determine how much stretch or shrink is natural.
+    let adjust = if delta >= 0.0 { stretch } else { shrink }
+    // Observations:
+    // - `delta` is negative for a line that is too long and positive for a line that is too short.
+    // - `adjust` must be non-negative to calculate a valid ratio.
+    let ratio = delta / (if adjust < 0.0 || adjust != adjust { 0.0 } else { adjust })
+    // The most likely cause of a NaN result is that `delta` was zero. This often happens with monospace fonts and CJK texts.
+    if ratio != ratio { ratio = 0.0 }
+    // The ratio exceeds 1. We should stretch the line further.
+    if ratio > 1.0 {
+        // We should stretch the line above its stretchability. Now calculate the extra amount. Also, don't divide by zero.
+        let extra = (delta - adjust) / (if just > 1 { just.to_f64() } else { 1.0 })
+        // Normalize the amount by half the em size.
+        ratio = 1.0 + extra / (m.font_size / 2.0)
+    }
+    // The min value must be < MIN_RATIO, but how much smaller doesn't matter since overfull lines have hard-coded huge
+    // costs anyway. The max value is clamped to 10 since it doesn't really matter whether a line is stretched 10x or 20x.
+    if ratio < -2.0 { -2.0 } else if ratio > 10.0 { 10.0 } else { ratio }
+}
+
+// Compute the cost of a line given raw metrics.
+fn inl_raw_cost(m: CostMetrics, bp: Breakpoint, ratio: f64, justify: bool, unbreakable: bool, consecutive_dash: bool, approx: bool) -> f64 {
+    let c = inl_demerit(m, bp, ratio, justify, unbreakable, consecutive_dash, approx)
+    c * c
+}
+@inline fn inl_demerit(m: CostMetrics, bp: Breakpoint, ratio: f64, justify: bool, unbreakable: bool, consecutive_dash: bool, approx: bool) -> f64 {
+    // Determine the stretch/shrink cost of the line.
+    let badness: f64 = 0.0
+    if ratio < (if approx { m.min_approx_ratio } else { m.min_ratio }) {
+        // Overfull line always has maximum cost.
+        badness = 1000000.0
+    } else if bp.kind != .Mandatory || justify || ratio < 0.0 {
+        // If the line shall be justified or needs shrinking, it has normal badness with cost 100|ratio|^3. We limit the
+        // ratio to 10 as to not get to close to our maximum cost.
+        let a = fabs(ratio)
+        badness = 100.0 * (a * (a * a))
+    }
+    // Compute penalties.
+    let penalty: f64 = 0.0
+    // Penalize runts (lone words before a mandatory break / at the end of a paragraph).
+    if unbreakable && bp.kind == .Mandatory { penalty += m.runt_cost }
+    // Penalize hyphenation.
+    if bp.kind == .Hyphen {
+        // We penalize hyphenations close to the edges of the word (< LIMIT chars) extra. For each step of distance from
+        // the limit, we add 15% to the cost.
+        let steps = (if bp.l < 5 { 5 - bp.l } else { 0u8 }) + (if bp.r < 5 { 5 - bp.r } else { 0u8 })
+        let extra = 0.15 * steps.to_f64()
+        penalty += (1.0 + extra) * m.hyph_cost
+    }
+    // Penalize two consecutive dashes extra (not necessarily hyphens).
+    if consecutive_dash { penalty += m.hyph_cost }
+    // From the TeXBook: 'The "demerits" of a line' (1 + badness + penalty)^2.
+    1.0 + badness + penalty
+}
+
+// Estimated line metrics: cumulative sums, before each breakpoint and before the whitespace in front of it. Rust has an array
+// with one entry per byte; only the entries at these positions are used.
+// Returns whether the sums never decrease.
+priv fn inl_estimates(w: World, mut p: Prep) -> bool {
+    p.estimates.clear()
+    for i in 0..p.bps.len() {
+        let b: [u8] = p.text
+        let k = p.bps[i].end.to_u64()
+        while k > 0 { let c = uni.decode_before(b, k); if !uni.is_whitespace(c.c) { break }; k = c.at }
+        p.estimates.push(BreakEstimate { trimmed: k.to_u32(), at: Estimate { }, to: Estimate { } })
+    }
+    let count = p.bps.len()
+    let a: u64 = 0       // the next breakpoint whose `to` is missing
+    let z: u64 = 0       // the next one whose `at` is missing
+    // Zero stands for the start of the text, where nothing is summed up yet.
+    while a < count && p.estimates[a].trimmed == 0 { a += 1 }
+    while z < count && p.bps[z].end == 0 { z += 1 }
+    let next = if a < count { p.estimates[a].trimmed } else { NEVER }
+    let total = Estimate { }
+    let monotone = true
+    for i in 0..p.items.len() {
+        let it = p.items[i]
+        if it.item is .Text(t) {
+            let x = p.texts[t.to_u64()]
+            // The bytes of a glyph have the sums that include it.
+            let covered = it.lo
+            for k in (x.g0 + x.k0).to_u64()..(x.g0 + x.k1).to_u64() {
+                let g = if x.own { p.glyphs[k] } else { w.x.inline.runs[k] }
+                if !(g.adv >= 0.0 && g.stretch >= 0.0 && g.size >= 0.0) { monotone = false }
+                total.width += em_at(g.adv, g.size)
+                total.stretch += em_at(g.stretch, g.size)
+                total.shrink += em_at(g.shl + g.shr, g.size)
+                if g.justifiable { total.just += 1 }
+                if g.hi > g.lo { covered += g.hi - g.lo }
+                if covered >= next { next = inl_estimated(mut p, total, if covered < it.hi { covered } else { it.hi }, mut a, mut z) }
+            }
+        } else {
+            let v = match it.item { .Absolute { v, .. } => v, .Frame(f) => w.fsize(f).x, _ => 0.0 }
+            if !(v >= 0.0) { monotone = false }
+            total.width += v
+        }
+        if it.hi >= next { next = inl_estimated(mut p, total, it.hi, mut a, mut z) }
+    }
+    monotone
+}
+priv const NEVER: u32 = 4294967295
+// Notes the sums for all positions up to `to` and returns the next position.
+priv fn inl_estimated(mut p: Prep, total: Estimate, to: u32, mut a: u64, mut z: u64) -> u32 {
+    let count = p.bps.len()
+    while a < count && p.estimates[a].trimmed <= to { p.estimates[a].to = total; a += 1 }
+    while z < count && p.bps[z].end <= to { p.estimates[z].at = total; z += 1 }
+    let next = if a < count { p.estimates[a].trimmed } else { NEVER }
+    if z < count && p.bps[z].end < next { next = p.bps[z].end }
+    next
+}
+
+// Collects all possible points in the text where lines can broken.
+//
+// This is an internal instead of an external iterator because it makes the code much simpler and the consumers of this
+// function don't need the composability and flexibility of external iteration anyway.
+fn inl_breakpoints(mut w: World, mut p: Prep) {
+    p.bps.clear()
+    let n = p.text.len()
+    // Single breakpoint at the end for empty text.
+    if n == 0 { p.bps.push(Breakpoint { end: 0, kind: .Mandatory }); return }
+    let hyphenate = p.cfg.hyphenate != 0
+    p.hy_lang = if hyphenate && !p.cfg.lang.is_none() { inl_lang_at(w, p, 0) } else { .None }
+    // Walk over all UAX #14 linebreak opportunities.
+    let cj = !p.cfg.lang.is_none() && (w.name(p.cfg.lang) == "zh" || w.name(p.cfg.lang) == "ja")
+    { let b: [u8] = p.text; p.bounds.clear(); uni.lines.segment(b, cj, mut p.bounds) }
+    let last: u64 = 0
+    let k: u64 = 0
+    while true {
+        // Special case for links. UAX #14 doesn't handle them well.
+        let link = {
+            let b: [u8] = p.text
+            last >= 3 && b[last - 1] == 47 && b[last - 2] == 47 && b[last - 3] == 58
+                || last + 4 <= n && b[last] == 119 && b[last + 1] == 119 && b[last + 2] == 119 && b[last + 3] == 46
+        }
+        if link {
+            let len = syn.link_prefix(p.text[last..n]).0
+            inl_linebreak_link(mut p, last, last + len)
+            last += len
+            while k < p.bounds.len() && p.bounds[k] < last { k += 1 }
+        }
+        // Get the UAX #14 linebreak opportunities.
+        if k >= p.bounds.len() { break }
+        let point = p.bounds[k]
+        k += 1
+        if point == 0 { continue }
+        // Find out whether the last break was mandatory by checking against rules LB4 and LB5, special-casing the end of
+        // text according to LB3.
+        let kind: BpKind = .Normal
+        {
+            let b: [u8] = p.text
+            let c = uni.decode_before(b, point)
+            if point == n || uni.lines.is_mandatory(c.c) { kind = .Mandatory }
+            // Fix for: https://github.com/unicode-org/icu4x/issues/4146
+            else if point + 3 <= n && b[point] == 0xEF && b[point + 1] == 0xBF && b[point + 2] == 0xBC && last == c.at
+                && uni.lines.class_of(c.c) == uni.lines.COMBINING_MARK { continue }
+        }
+        // Hyphenate between the last and current breakpoint.
+        if hyphenate { inl_hyphenate(mut w, mut p, last, point) }
+        // Call `f` for the UAX #14 break opportunity.
+        p.bps.push(Breakpoint { end: point.to_u32(), kind })
+        last = point
+    }
+}
+
+// Generate breakpoints for hyphenations between two breakpoints.
+priv fn inl_hyphenate(mut w: World, mut p: Prep, start: u64, end: u64) {
+    // With a uniform style, they only depend on the language and the text in between, which mostly is a word seen before.
+    let cached = p.cfg.hyphenate == 1 && p.hy_lang is .Some(_) && end - start <= 64
+    let lang: u8 = p.hy_lang ?? 0
+    let hash: u64 = 0
+    if cached {
+        let b: [u8] = p.text
+        hash = inl_hash(b[start..end], lang.to_u64())
+        let k = w.x.inline.hyphs.find(hash, lang, b[start..end])
+        if k != NEVER {
+            let e = w.x.inline.hyphs.entries[k.to_u64()]
+            for i in e.first..e.first + e.count {
+                let bp = w.x.inline.hyphs.breaks[i.to_u64()]
+                bp.end += start.to_u32()
+                p.bps.push(bp)
+            }
+            return
+        }
+    }
+    let from = p.bps.len()
+    let last = start
+    while last < end {
+        let next = { let b: [u8] = p.text; uni.seg.next_word(b[0..end], last) }
+        inl_hyphenations(w, mut p, last, next)
+        last = next
+    }
+    if cached {
+        let b: [u8] = p.text
+        w.x.inline.hyphs.add(hash, lang, b[start..end], p.bps[from..p.bps.len()], start.to_u32())
+    }
+}
+fn HyphCache.find(s: HyphCache, hash: u64, lang: u8, text: [u8]) -> u32 {
+    if s.table.is_empty() { return NEVER }
+    let mask = s.table.len() - 1
+    let k = hash & mask
+    while s.table[k] != 0 {
+        let i = s.table[k] - 1
+        let e = s.entries[i.to_u64()]
+        if e.hash == hash && e.lang == lang && e.len.to_u64() == text.len() {
+            let a = e.at.to_u64()
+            if s.text.view_of()[a..a + text.len()] == text { return i }
+        }
+        k = k + 1 & mask
+    }
+    NEVER
+}
+fn HyphCache.add(mut s: HyphCache, hash: u64, lang: u8, text: [u8], breaks: [Breakpoint], start: u32) {
+    // Half full at most, which also bounds the memory.
+    if s.table.is_empty() || s.entries.len() >= 16384 {
+        s.entries.clear(); s.text.clear(); s.breaks.clear(); s.table.clear()
+        for _ in 0..32768 { s.table.push(0) }
+    }
+    s.entries.push(HyphEntry { hash, at: s.text.len().to_u32(), len: text.len().to_u32(), lang, first: s.breaks.len().to_u32(), count: breaks.len().to_u32() })
+    s.text.push_bytes(text)
+    for x in breaks { let y = x; y.end -= start; s.breaks.push(y) }
+    let mask = s.table.len() - 1
+    let k = hash & mask
+    while s.table[k] != 0 { k = k + 1 & mask }
+    s.table[k] = s.entries.len().to_u32()
+}
+
+// Generate breakpoints for hyphenations within a word.
+priv fn inl_hyphenations(w: World, mut p: Prep, start: u64, end: u64) {
+    let count: u64 = 0
+    {
+        let b: [u8] = p.text
+        let i = start
+        while i < end {
+            let c = b[i].to_u32()
+            if c < 128 {
+                if !(c >= 97 && c <= 122 || c >= 65 && c <= 90) { return }
+                i += 1
+            } else {
+                let d = uni.decode(b, i)
+                if !uni.is_alphabetic(d.c) { return }
+                i = d.at
+            }
+            count += 1
+        }
+    }
+    if count == 0 { return }
+    let .Some(lang) = (if p.cfg.lang.is_none() { inl_lang_at(w, p, start) } else { p.hy_lang }) else { return }
+    p.syllables.clear()
+    { let b: [u8] = p.text; uni.hyph.hyphenate(b[start..end], lang, mut p.hyph, mut p.syllables) }
+    let chars: u64 = 0
+    let prev = start
+    for s in 0..p.syllables.len() {
+        let offset = start + p.syllables[s]
+        let b: [u8] = p.text
+        chars += uni.count_chars(b[prev..offset])
+        prev = offset
+        // Don't hyphenate after the final syllable.
+        if offset >= end { continue }
+        // Filter out hyphenation opportunities where hyphenation was actually disabled.
+        if p.cfg.hyphenate == 3 && !inl_hyphenate_at(w, p, offset) { continue }
+        // Filter out forbidden hyphenation opportunities.
+        let class = uni.lines.class_of(uni.decode_before(b, offset).c)
+        if class == uni.lines.GLUE || class == uni.lines.WORD_JOINER || class == uni.lines.ZWJ { continue }
+        // Determine the number of codepoints before and after the hyphenation.
+        let r = count - chars
+        p.bps.push(Breakpoint { end: offset.to_u32(), kind: .Hyphen, l: (if chars > 255 { 255 } else { chars }).to_u8(), r: (if r > 255 { 255 } else { r }).to_u8() })
+    }
+}
+// Returns whether hyphenation is enabled at the given offset.
+priv fn inl_hyphenate_at(w: World, p: Prep, offset: u64) -> bool {
+    let .Text(t) = p.items[inl_item_at(p, offset.to_u32())].item else { return false }
+    match w.x.inline.styles[p.texts[t.to_u64()].st.to_u64()].hyphenate { 0 => false, 1 => true, _ => p.cfg.justify }
+}
+// The text language at the given offset.
+priv fn inl_lang_at(w: World, p: Prep, offset: u64) -> Option<u8> {
+    let lang = p.cfg.lang
+    if lang.is_none() {
+        let .Text(t) = p.items[inl_item_at(p, offset.to_u32())].item else { return .None }
+        lang = w.x.inline.styles[p.texts[t.to_u64()].st.to_u64()].lang
+        if lang.is_none() { return .None }
+    }
+    let b: [u8] = w.name(lang)
+    if b.len() == 2 { uni.hyph.from_iso(b) } else { .None }
+}
+
+// Produce linebreak opportunities for a link.
+priv fn inl_linebreak_link(mut p: Prep, start: u64, end: u64) {
+    let offset = start
+    let prev: u8 = 3   // 0 = alphabetic, 1 = digit, 2 = open, 3 = other
+    let i = start
+    while i < end {
+        let d = { let b: [u8] = p.text; uni.decode(b, i) }
+        let class: u8 = if uni.is_alphabetic(d.c) { 0 } else if uni.is_numeric(d.c) { 1 } else if d.c == 40 || d.c == 91 { 2 } else { 3 }
+        // Emit opportunities when going from
+        // - other -> other
+        // - alphabetic -> numeric
+        // - numeric -> alphabetic
+        // Never before/after opening delimiters.
+        if i > start && prev != 2 && (if class == 3 { prev == 3 } else { class != prev }) {
+            if i - offset < 16 {
+                // For bearably long segments, emit them as one.
+                offset = i
+                p.bps.push(Breakpoint { end: offset.to_u32(), kind: .Normal })
+            } else {
+                // If it gets very long (e.g. a hash in the URL), just allow a break at every char.
+                while offset < i {
+                    offset = { let b: [u8] = p.text; uni.decode(b, offset).at }
+                    p.bps.push(Breakpoint { end: offset.to_u32(), kind: .Normal })
+                }
+            }
+        }
+        prev = class
+        i = d.at
+    }
+}
+
+test "inline link breaks" {
+    let p = Prep.new()
+    p.text = "example.com/a1"
+    inl_linebreak_link(mut p, 0, p.text.len())
+    let ends: Vec<u32> = []
+    for b in p.bps { ends.push(b.end) }
+    assert ends == [8, 12, 13]
+}
+test "inline raw cost" {
+    let m = CostMetrics { min_ratio: -1.0, min_approx_ratio: -0.5, approx_hyphen_width: 3.63, hyph_cost: 135.0, runt_cost: 100.0, font_size: 11.0 }
+    assert inl_raw_cost(m, Breakpoint { end: 0, kind: .Mandatory }, 0.5, false, false, false, false) == 1.0
+    assert inl_raw_cost(m, Breakpoint { end: 0, kind: .Normal }, 0.5, true, false, false, false) == 13.5 * 13.5
+    assert inl_raw_cost(m, Breakpoint { end: 0, kind: .Normal }, -0.6, true, false, false, true) == 1000001.0 * 1000001.0
+    assert inl_raw_ratio(m, 100.0, 100.0, 0.0, 0.0, 0) == 0.0
+    assert inl_raw_ratio(m, 100.0, 90.0, 5.0, 0.0, 1) == 1.0 + 5.0 / 5.5
+    assert inl_raw_ratio(m, 100.0, 120.0, 5.0, 10.0, 1) == -2.0
+}

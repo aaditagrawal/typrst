@@ -1,0 +1,210 @@
+namespace ty
+
+// Port of typst-pdf/src/paint.rs: solid colors, gradients and tilings.
+
+fn pdf_fill(mut w: World, mut g: PdfCx, paint: Paint, rule: FillRule, on_text: bool, state: PdfPlace, shape: Option<Shape>) -> pdfw.Fill fails { Err } {
+    let (p, a) = pdf_paint(mut w, mut g, paint, on_text, state, shape, false)?
+    pdfw.Fill { paint: p, opacity: a.to_f32() / 255.0, even_odd: rule == .EvenOdd }
+}
+fn pdf_stroke(mut w: World, mut g: PdfCx, stroke: u32, on_text: bool, state: PdfPlace, shape: Option<Shape>) -> pdfw.Stroke fails { Err } {
+    let k = stroke.to_u64()
+    let paint = w.x.strokes[k].paint
+    let (p, a) = pdf_paint(mut w, mut g, paint, on_text, state, shape, true)?
+    let dash: u32 = 0
+    if w.x.strokes[k].has_dash {
+        let array: Vec<f32> = []
+        for d in w.x.strokes[k].dash { array.push(d.to_f32()) }
+        dash = g.d.dash(array, w.x.strokes[k].dash_phase.to_f32())
+    }
+    pdfw.Stroke {
+        paint: p, width: w.x.strokes[k].thickness.to_f32(), miter_limit: w.x.strokes[k].miter_limit.to_f32(),
+        cap: match w.x.strokes[k].cap { .Butt => .Butt, .Round => .Round, .Square => .Square },
+        join: match w.x.strokes[k].join { .Miter => .Miter, .Round => .Round, .Bevel => .Bevel },
+        opacity: a.to_f32() / 255.0, dash,
+    }
+}
+
+priv fn pdf_paint(mut w: World, mut g: PdfCx, paint: Paint, on_text: bool, state: PdfPlace, shape: Option<Shape>, with_stroke: bool) -> (pdfw.Paint, u8) fails { Err } {
+    match paint {
+        .Solid(c) => { let (k, a) = pdf_solid(w, mut g, c); (pdfw.Paint.Solid(k), a) },
+        .Gradient(i) => {
+            let offset = pt(0.0, 0.0)
+            let size = pt(0.0, 0.0)
+            if shape is .Some(s) {
+                let (lo, hi) = w.shape_bbox(s, with_stroke)
+                offset = lo
+                size = hi.sub(lo)
+                // Mirrors gradients for rectangles with negative sizes.
+                if s.geometry is .Rect(r) {
+                    if r.x < 0.0 { offset.x += size.x; size.x = -size.x }
+                    if r.y < 0.0 { offset.y += size.y; size.y = -size.y }
+                }
+            }
+            if size.x == 0.0 { size.x = 1.0 }
+            if size.y == 0.0 { size.y = 1.0 }
+            (pdf_gradient(mut w, mut g, i, on_text, state, size, offset)?, 255)
+        },
+        .Tiling(t) => (pdf_tiling(mut w, mut g, t, on_text, state)?, 255),
+    }
+}
+
+// The color and its opacity.
+fn pdf_solid(w: World, mut g: PdfCx, c: Color) -> (pdfw.Color, u8) {
+    match c.space {
+        .Luma => { let v = color_vec4_u8(c); (pdfw.Color.Luma(v[0]), v[3]) },
+        .Cmyk => { let v = color_vec4_u8(c); (pdfw.Color.Cmyk(v[0], v[1], v[2], v[3]), 255) },
+        .Spot => {
+            let k = c.spot.to_u64()
+            let (fallback, _) = pdf_solid(w, mut g, w.x.spots[k].fallback)
+            let name: view str = w.x.spots[k].name
+            let id = g.d.spot(if name.is_empty() { "None" } else if name == "all" { "All" } else { name.to_owned() }, fallback)
+            (pdfw.Color.Spot(id, (spot_tint(c) * 255.0).round().to_u8()), 255)
+        },
+        _ => { let v = color_vec4_u8(w.color_to(c, .Rgb)); (pdfw.Color.Rgb(v[0], v[1], v[2]), v[3]) },
+    }
+}
+
+priv fn pdf_tiling(mut w: World, mut g: PdfCx, t: u32, on_text: bool, state: PdfPlace) -> pdfw.Paint fails { Err } {
+    let k = t.to_u64()
+    let relative = w.unwrap_relative(.Tiling(t), on_text)
+    let offset = w.x.tilings[k].offset
+    let ts = paint_transform(state, relative).pre_concat(Transform.translate(offset.x, offset.y))
+    let size = w.x.tilings[k].size
+    let spacing = w.x.tilings[k].spacing
+    let frame = w.x.tilings[k].frame
+    g.d.begin_stream()
+    let guard = pdf_tag_tiling(mut w, mut g, size)
+    let fc = PdfFrame.new(.None, w.fsize(frame))
+    pdf_frame(mut w, mut g, mut fc, frame, Sides { }, .None)?
+    pdf_tag_tiling_end(mut w, mut g, guard)
+    let stream = g.d.end_stream()
+    .Pattern(g.d.tiling(stream, pdf_ts(ts), (size.x + spacing.x).to_f32(), (size.y + spacing.y).to_f32()))
+}
+
+priv fn pdf_gradient(mut w: World, mut g: PdfCx, i: u32, on_text: bool, state: PdfPlace, size_in: Point, offset_in: Point) -> pdfw.Paint fails { Err } {
+    let k = i.to_u64()
+    let relative = w.unwrap_relative(.Gradient(i), on_text)
+    let size = size_in
+    let offset = offset_in
+    if relative == .Parent { size = state.size; offset = pt(0.0, 0.0) }
+    let angle = w.x.gradients[k].angle
+    let base = paint_transform(state, relative)
+    if !g.stops.contains(i) {
+        let s = gradient_stops(mut w, mut g, i)?
+        let _ = g.stops.insert(i, move s)
+    }
+    // Coordinates are normalized, so scale by the size.
+    let ts = base.pre_concat(Transform.translate(offset.x, offset.y)).pre_concat(Transform.scale(size.x.to_f32().to_f64(), size.y.to_f32().to_f64()))
+    let kind = match w.x.gradients[k].kind {
+        .Linear => {
+            let a = correct_aspect_ratio(angle, size.x / size.y)
+            let sin = ty.libm.sin(a)
+            let cos = ty.libm.cos(a)
+            // Scale to edges of unit square.
+            let factor = fabs(cos) + fabs(sin)
+            let deg = (a / (std.f64.PI / 180.0)).rem_euclid(360.0)
+            let x1: f32 = if deg > 90.0 && deg <= 270.0 { 1.0 } else { 0.0 }
+            let y1: f32 = if deg > 180.0 { 1.0 } else { 0.0 }
+            pdfw.GradKind.Linear(x1, y1, x1 + (cos * factor).to_f32(), y1 + (sin * factor).to_f32())
+        },
+        .Radial => {
+            let c = w.x.gradients[k].center
+            let f = w.x.gradients[k].focal_center
+            pdfw.GradKind.Radial(f.x.to_f32(), f.y.to_f32(), w.x.gradients[k].focal_radius.to_f32(), c.x.to_f32(), c.y.to_f32(), w.x.gradients[k].radius.to_f32())
+        },
+        .Conic => {
+            let cx = size.x.to_f32() * w.x.gradients[k].center.x.to_f32()
+            let cy = size.y.to_f32() * w.x.gradients[k].center.y.to_f32()
+            ts = base.pre_concat(pdf_rotate_at(angle + std.f64.PI, cx.to_f64(), cy.to_f64())).pre_concat(Transform.translate(offset.x, offset.y))
+            pdfw.GradKind.Sweep(cx, cy, 0.0, 360.0)
+        },
+    }
+    let stops: Vec<pdfw.Stop> = []
+    if g.stops.lookup(i) is .Some(s) { stops = s.clone() }
+    .Gradient(g.d.gradient(pdfw.Gradient { kind, ts: pdf_ts(ts), spread: .Pad, stops: move stops, aa: w.x.gradients[k].anti_alias }))
+}
+
+priv fn push_stop(w: World, mut g: PdfCx, mut out: Vec<pdfw.Stop>, c: Color, offset: f64) {
+    let (color, a) = pdf_solid(w, mut g, c)
+    out.push(pdfw.Stop { offset: offset.to_f32(), color, opacity: a.to_f32() / 255.0 })
+}
+priv fn is_hue_space(s: Space) -> bool { s == .Hsl || s == .Hsv || s == .Oklch }
+priv fn same_color(a: Color, b: Color) -> bool {
+    a.space == b.space && a.spot == b.spot && a.a == b.a && a.b == b.b && a.c == b.c && a.d == b.d
+}
+
+priv fn gradient_stops(mut w: World, mut g: PdfCx, i: u32) -> Vec<pdfw.Stop> fails { Err } {
+    let k = i.to_u64()
+    let out: Vec<pdfw.Stop> = []
+    let n = w.x.gradients[k].stops.len()
+    if n == 0 { return out }
+    let space = w.x.gradients[k].space
+    let conic = w.x.gradients[k].kind == .Conic
+    push_stop(w, mut g, mut out, w.x.gradients[k].stops[0].color, w.x.gradients[k].stops[0].offset)
+    for j in 1..n {
+        let c0 = w.x.gradients[k].stops[j - 1].color
+        let c1 = w.x.gradients[k].stops[j].color
+        let t0 = w.x.gradients[k].stops[j - 1].offset
+        let t1 = w.x.gradients[k].stops[j].offset
+        if !conic {
+            push_stop(w, mut g, mut out, c0, t0)
+            // More stops in between, because the viewer interpolates in a native color space.
+            if t1 > t0 && (is_hue_space(space) || space == .Oklab) {
+                for s in w.gradient_rgb_stops(i, Stop { color: c0, offset: t0 }, Stop { color: c1, offset: t1 }) {
+                    push_stop(w, mut g, mut out, s.color, s.offset)
+                }
+            }
+            continue
+        }
+        // Special casing for sharp gradients.
+        if t0 == t1 { push_stop(w, mut g, mut out, c1, t1); continue }
+        // A stop every 90 degrees on an even color, 200 for a hue-based space and 20 on any other.
+        let max_dt = if same_color(c0, c1) { 0.25 } else if is_hue_space(space) { 0.005 } else { 0.05 }
+        let dt = fmin(t1 - t0, max_dt)
+        let cs = gradient_space(w.x.gradients[k])
+        let x = t0
+        while x < t1 {
+            let next = fmin(x + dt, t1)
+            let p = (next - t0) / (t1 - t0)
+            let c = w.color_mix([WeightedColor { color: c0, weight: 1.0 - p }, WeightedColor { color: c1, weight: p }], .Some(cs))?
+            push_stop(w, mut g, mut out, c, next)
+            x = next
+        }
+        push_stop(w, mut g, mut out, c1, t1)
+    }
+    if !conic { push_stop(w, mut g, mut out, w.x.gradients[k].stops[n - 1].color, w.x.gradients[k].stops[n - 1].offset) }
+    out
+}
+
+// correct_transform. A paint inherits the transform of the shape, which is undone for paints relative to the parent.
+priv fn paint_transform(state: PdfPlace, relative: Relative) -> Transform {
+    if relative != .Parent { return Transform { } }
+    (pdf_invert(state.ts) ?? Transform { }).pre_concat(state.container)
+}
+
+// Transform::rotate, rotate_at and invert.
+pub fn pdf_rotate(angle: f64) -> Transform {
+    let c = ty.libm.cos(angle)
+    let s = ty.libm.sin(angle)
+    Transform { sx: c, ky: s, kx: -s, sy: c }
+}
+pub fn pdf_rotate_at(angle: f64, px: f64, py: f64) -> Transform {
+    let t = Transform.translate(px * RAW, py * RAW).pre_concat_raw(pdf_rotate(angle)).pre_concat_raw(Transform.translate(-px * RAW, -py * RAW))
+    Transform { sx: t.sx, ky: t.ky, kx: t.kx, sy: t.sy, tx: t.tx / RAW, ty: t.ty / RAW }
+}
+pub fn pdf_invert(t: Transform) -> Option<Transform> {
+    if t.is_identity() { return .Some(t) }
+    if t.kx == 0.0 && t.ky == 0.0 {
+        if t.sx == 0.0 || t.sy == 0.0 { return .Some(Transform.translate(-t.tx, -t.ty)) }
+        let ix = 1.0 / t.sx
+        let iy = 1.0 / t.sy
+        return .Some(Transform { sx: ix, sy: iy, tx: -t.tx * ix, ty: -t.ty * iy })
+    }
+    let det = t.sx * t.sy - t.kx * t.ky
+    if fabs(det) < 1.0e-12 { return .None }
+    let inv = 1.0 / det
+    .Some(Transform {
+        sx: t.sy * inv, ky: -t.ky * inv, kx: -t.kx * inv, sy: t.sx * inv,
+        tx: (t.kx * t.ty - t.sy * t.tx) * inv, ty: (t.ky * t.tx - t.sx * t.ty) * inv,
+    })
+}

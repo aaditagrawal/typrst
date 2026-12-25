@@ -1,0 +1,302 @@
+// Final assembly: file header, cross-reference table, trailer, limits.
+// Ports krilla/src/serialize.rs (finish), chunk_container.rs and pdf-writer/src/lib.rs (Pdf).
+namespace pdfw
+
+fn cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] != b[i] { return if a[i] < b[i] { .Less } else { .Greater } }
+    }
+    if a.len() == b.len() { return .Equal }
+    if a.len() < b.len() { .Less } else { .Greater }
+}
+
+/// `stable_hash_base64` of already serialized `Hash` input.
+fn hash_base64(d: [u8]) -> str { base64_of(sip128(d)) }
+
+fn base64_of(h: (u64, u64)) -> str {
+    let (lo, hi) = h
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(hi)
+    b.push_u64_be(lo)
+    std.enc.base64_str(b.view_of(), std.enc.Base64.Standard)
+}
+
+/// Writes the file. Every used font must have been embedded. The document must not be used afterwards.
+pub fn Doc.finish(mut d: Doc) -> Vec<u8> fails { PdfError } {
+    d.prepare()?
+    let o = d.encode_options()
+    d.sc.w.encode_all(o)
+    d.assemble_file()?
+}
+
+/// Like `finish`, but compresses the streams of larger documents on the task pool, at most `jobs` at once (0: as many as useful).
+pub fn Doc.finish_parallel(mut d: Doc, jobs: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { PdfError } {
+    d.prepare()?
+    let o = d.encode_options()
+    let c = std.mem.replace(mut d.flate, FlateCache {})
+    let next = c.fill(mut d.sc.w, o)
+    d.sc.w.encode_all_parallel(o, jobs)
+    c.keep(d.sc.w, move next)
+    d.flate = move c
+    d.assemble_file()?
+}
+
+/// For callers with threads: streams that can be compressed while pages are drawn. Every batch has to come back.
+pub fn Doc.take_batch(mut d: Doc) -> Option<Batch> {
+    let o = d.encode_options()
+    d.sc.w.take_batch(o)
+}
+pub fn Doc.put_batch(mut d: Doc, move b: Batch) { d.sc.w.put_batch(move b) }
+
+fn Doc.encode_options(d: Doc) -> EncodeOptions {
+    EncodeOptions { compress: d.sc.set.compress_content, ascii: d.sc.set.ascii, level: d.sc.set.level }
+}
+
+struct Roots { profiles: u32 = 0, labels: u32 = 0, outline: u32 = 0, tags: u32 = 0 }
+
+fn Doc.prepare(mut d: Doc) fails { PdfError } {
+    assert !d.in_page && d.outer.len() == 0 && d.roots.outline == 0
+    for i in 0..d.fonts.len() {
+        if d.font_used(i.to_u32()) && !d.fonts[i].embedded { fail .Usage { message: "font $i was not embedded" } }
+    }
+    for i in 0..d.pdfs.len() {
+        if d.pdfs[i].pages.len() > 0 { fail .Usage { message: "PDF $i was not embedded" } }
+    }
+    if d.pages.len() == 0 {
+        d.start_page(595.0, 842.0, PageBoxes {}, PageLabel {})
+        d.end_page()
+    }
+    d.roots.profiles = d.write_dest_profiles()
+    d.roots.labels = d.write_page_labels()
+    d.roots.outline = d.write_outline()
+    d.write_pages()?
+    d.write_xyz()?
+    d.roots.tags = d.write_tag_tree()?
+}
+
+fn Doc.assemble_file(mut d: Doc) -> Vec<u8> fails { PdfError } {
+    let ver = d.sc.version()
+    let v = d.sc.validators()
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-")
+    out.push_str(ver.number())
+    out.push_str("\n%")
+    if d.sc.set.ascii && !v.has_a() {
+        out.push_str("AAAA")
+    } else {
+        for _ in 0..4 { out.push_byte(0x80) }
+    }
+    out.push_str("\n\n")
+    let a = Assembled { ids: [], offsets: [] }
+    d.sc.w.assemble(mut out, mut a)
+
+    let meta = std.mem.replace(mut d.meta, .None)
+    let info: u32 = 0
+    let has_title = false
+    let language: Option<str> = .None
+    let direction: Option<TextDirection> = .None
+    let layout: Option<PageLayout> = .None
+    if meta is .Some(m) {
+        has_title = m.title.len() > 0
+        info = d.sc.write_info(m)
+        // The offset 0 marks a free object number.
+        if d.sc.info_is_free(m) { a.offsets.push(0) }
+        language = m.language.clone()
+        direction = m.direction
+        layout = m.layout
+    }
+    if !has_title { d.sc.error_at(.NoDocumentTitle, 0) }
+    if info != 0 { d.sc.w.assemble(mut out, mut a) }
+    // The `Hash` input of a byte string: its length and the bytes.
+    let instance = base64_of(sip128_after([out.len()], out.view_of()))
+    let document = instance.clone()
+    if meta is .Some(m) {
+        // The `Hash` input of (version, document_id) or (version, title, authors).
+        let k = std.bytes.Bytes.new()
+        k.push_str(ver.as_str())
+        k.push_byte(255)
+        if m.document_id is .Some(id) {
+            k.push_str(id)
+            k.push_byte(255)
+            document = hash_base64(k.view_of())
+        } else if m.title.len() > 0 && m.authors.len() > 0 {
+            k.push_u64_le(1)
+            k.push_str(m.title)
+            k.push_byte(255)
+            k.push_u64_le(1)
+            k.push_u64_le(m.authors.len())
+            for s in m.authors {
+                k.push_str(s)
+                k.push_byte(255)
+            }
+            document = hash_base64(k.view_of())
+        }
+    }
+    let xmp = d.sc.build_xmp(meta, d.pages.len(), instance, document)
+    let xmp_ref: u32 = 0
+    if d.sc.set.xmp {
+        xmp_ref = d.sc.w.new_ref()
+        d.sc.w.stream(xmp_ref, CAT_TAIL, move xmp, .Raw)
+        d.sc.w.kname("Type", "Metadata")
+        d.sc.w.kname("Subtype", "XML")
+        d.sc.w.end_stream()
+    }
+    if language.is_none() { d.sc.error_at(.NoDocumentLanguage, 0) }
+    let catalog = d.write_catalog(xmp_ref, language, direction, layout)
+    d.sc.w.assemble(mut out, mut a)
+
+    // Cross-reference table and trailer.
+    let xref = out.len()
+    let n = a.offsets.len() + 1
+    out.push_str("xref\n0 ")
+    out.push_u64(n)
+    let free: u64 = 0
+    for i in 0..a.offsets.len() { if a.offsets[i] == 0 { free = i + 1 } }
+    out.push_str("\n")
+    push_padded(mut out, free, 10)
+    out.push_str(" 65535 f\r\n")
+    for off in a.offsets {
+        push_padded(mut out, off, 10)
+        out.push_str(if off == 0 { " 00000 f\r\n" } else { " 00000 n\r\n" })
+    }
+    let nl = if d.sc.set.pretty { "\n  " } else { "" }
+    let sp = if d.sc.set.pretty { " " } else { "" }
+    out.push_str("trailer\n<<$nl/Size ")
+    out.push_u64(n)
+    out.push_str("$nl/Root ")
+    out.push_u64(a.ids[catalog.to_u64()].to_u64())
+    out.push_str(" 0 R")
+    if info != 0 {
+        out.push_str("$nl/Info ")
+        out.push_u64(a.ids[info.to_u64()].to_u64())
+        out.push_str(" 0 R")
+    }
+    out.push_str("$nl/ID$sp[($document)$sp($instance)]")
+    out.push_str(if d.sc.set.pretty { "\n>>\nstartxref\n" } else { ">>\nstartxref\n" })
+    out.push_u64(xref)
+    out.push_str("\n%%EOF")
+
+    d.sc.lim.merge(d.sc.w.lim)
+    d.check_limits(d.sc.w.next.to_u64())
+    if d.sc.errs.len() > 0 { fail .Validation { errors: dedupe(d.sc.errs) } }
+    if ver == .V14 {
+        let l = d.sc.lim
+        if l.real > MAX_FLOAT { fail .Limit { limit: .TooLargeFloat } }
+        if l.array > ARRAY_LEN { fail .Limit { limit: .TooLongArray } }
+        if l.dict > DICT_LEN { fail .Limit { limit: .TooLongDictionary } }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+const STR_LEN: u64 = 32767
+const NAME_LEN: u64 = 127
+const DICT_LEN: u64 = 4095
+const ARRAY_LEN: u64 = 8191
+const MAX_FLOAT: f32 = 32767.0
+
+fn Doc.check_limits(mut d: Doc, refs: u64) {
+    let l = d.sc.lim
+    if refs > 8388607 { d.sc.error_at(.TooManyIndirectObjects, 0) }
+    if l.strs > STR_LEN { d.sc.error_at(.TooLongString, 0) }
+    if l.name > NAME_LEN { d.sc.error_at(.TooLongName, 0) }
+    if l.real > MAX_FLOAT { d.sc.error_at(.TooLargeFloat, 0) }
+    if l.array > ARRAY_LEN { d.sc.error_at(.TooLongArray, 0) }
+    if l.dict > DICT_LEN { d.sc.error_at(.TooLongDictionary, 0) }
+}
+
+fn dedupe(e: [ValidationError]) -> Vec<ValidationError> {
+    let seen: Set<ValidationError> = Set.new()
+    let out: Vec<ValidationError> = []
+    for x in e {
+        if seen.contains(x) { continue }
+        seen.insert(x.clone())
+        out.push(x.clone())
+    }
+    out
+}
+
+fn Doc.write_catalog(
+    mut d: Doc, xmp: u32, language: Option<str>, direction: Option<TextDirection>, layout: Option<PageLayout>,
+) -> u32 {
+    let v = d.sc.validators()
+    let ver = d.sc.version()
+    let r = d.sc.w.new_ref()
+    d.sc.w.obj(r, CAT_TAIL)
+    d.sc.w.dict()
+    d.sc.w.kname("Type", "Catalog")
+    d.sc.w.kref("Pages", d.page_tree)
+    if xmp != 0 { d.sc.w.kref("Metadata", xmp) }
+    if d.roots.labels != 0 { d.sc.w.kref("PageLabels", d.roots.labels) }
+    if d.roots.profiles != 0 { d.sc.w.kref("OutputIntents", d.roots.profiles) }
+    if language is .Some(l) { d.sc.w.ktext("Lang", l) }
+    if d.roots.tags != 0 {
+        d.sc.w.kref("StructTreeRoot", d.roots.tags)
+        d.sc.w.key("MarkInfo")
+        d.sc.w.dict()
+        d.sc.w.kbool("Marked", true)
+        if ver.at_least(.V16) && !ver.at_least(.V20) { d.sc.w.kbool("Suspects", false) }
+        d.sc.w.end_dict()
+    }
+    if v.has_ua() || direction.is_some() {
+        d.sc.w.key("ViewerPreferences")
+        d.sc.w.dict()
+        if v.has_ua() { d.sc.w.kbool("DisplayDocTitle", true) }
+        if direction is .Some(x) { d.sc.w.kname("Direction", if x == .LeftToRight { "L2R" } else { "R2L" }) }
+        d.sc.w.end_dict()
+    }
+    if layout is .Some(l) {
+        if ver.at_least(.V15) || (l != .TwoPageLeft && l != .TwoPageRight) {
+            d.sc.w.kname("PageLayout", match l {
+                .SinglePage => "SinglePage"
+                .OneColumn => "OneColumn"
+                .TwoColumnLeft => "TwoColumnLeft"
+                .TwoColumnRight => "TwoColumnRight"
+                .TwoPageLeft => "TwoPageLeft"
+                .TwoPageRight => "TwoPageRight"
+            })
+        }
+    }
+    if d.roots.outline != 0 { d.sc.w.kref("Outlines", d.roots.outline) }
+    let write_files = d.files.len() > 0
+    if v.a is .Some(a) {
+        if a == .A4f { write_files = true }
+    }
+    let files: Vec<(str, u32)> = []
+    for i in 0..d.files.len() { files.push((d.files.keys_view()[i].clone(), d.files.values_view()[i])) }
+    files.sort_by(|a, b| cmp_bytes(a.0, b.0))
+    if d.named.len() > 0 || write_files {
+        d.sc.w.key("Names")
+        d.sc.w.dict()
+        if d.named.len() > 0 {
+            let names: Vec<(str, u32)> = []
+            for i in 0..d.named.len() { names.push((d.named.keys_view()[i].clone(), d.named.values_view()[i].r)) }
+            names.sort_by(|a, b| cmp_bytes(a.0, b.0))
+            d.sc.w.name_tree("Dests", names)
+        }
+        if write_files { d.sc.w.name_tree("EmbeddedFiles", files) }
+        d.sc.w.end_dict()
+    }
+    if files.len() > 0 && d.sc.associates_files() {
+        d.sc.w.key("AF")
+        d.sc.w.arr()
+        for i in 0..files.len() { d.sc.w.rf(files[i].1) }
+        d.sc.w.end_arr()
+    }
+    d.sc.w.end_dict()
+    d.sc.w.end()
+    r
+}
+
+fn Writer.name_tree(mut w: Writer, k: str, items: Vec<(str, u32)>) {
+    w.key(k)
+    w.dict()
+    w.key("Names")
+    w.arr()
+    for i in 0..items.len() {
+        w.bytes(items[i].0)
+        w.rf(items[i].1)
+    }
+    w.end_arr()
+    w.end_dict()
+}

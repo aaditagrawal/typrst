@@ -1,0 +1,95 @@
+/// Typst plugins: loading, the call protocol and transitions. Ports typst-library 0.15.1
+/// `foundations/plugin.rs`, error texts included.
+namespace wasm
+
+/// One plugin module with every state that transitions derived from it. State 0 is the freshly loaded plugin.
+pub struct Plugin {
+    module: Module,
+    code: Code,
+    linker: Linker,
+    states: Vec<PluginState> = Vec.new(),
+}
+
+/// `instance` is the pooled instance, gone after a failed call. A new one starts from `snapshot`, the memory after the
+/// transition that made this state.
+struct PluginState { instance: Option<Instance>, snapshot: Option<Vec<u8>> }
+
+pub fn Plugin.load(bytes: [u8]) -> Plugin fails { WasmError } {
+    let module: Module = Module.parse(bytes) catch { WasmError { msg, .. } => { fail WasmError { msg: "failed to load WebAssembly module ($msg)" } } }
+    let exported: bool = match module.export("memory") {
+        .Some(i) => module.exports[i.to_u64()].kind == .Memory,
+        .None => false,
+    }
+    if !exported { fail WasmError { msg: "plugin does not export its memory" } }
+    let code: Code = Code.new(module)
+    let linker: Linker = Linker.typst()
+    let instance: Instance = Instance.new(module, mut code, linker)?
+    let p = Plugin { module, code, linker }
+    p.states.push(PluginState { instance: .Some(instance), snapshot: .None })
+    p
+}
+
+/// The exported functions, in export order: the names a plugin module binds in Typst.
+pub fn Plugin.functions(p: Plugin) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for e in p.module.exports { if e.kind == .Func { out.push(e.name.clone()) } }
+    out
+}
+
+/// Calls the exported function `name` in `state` and returns its output.
+pub fn Plugin.call(mut p: Plugin, state: u32, name: str, move args: Vec<Vec<u8>>) -> Vec<u8> fails { WasmError } {
+    let s: Instance = p.acquire(state.to_u64())?
+    let out: Vec<u8> = s.call_protocol(p.module, mut p.code, name, move args)?
+    p.states[state.to_u64()].instance = .Some(s)
+    out
+}
+
+/// Calls `name` for its side effects and returns the state after it. The old state does not observe them.
+pub fn Plugin.transition(mut p: Plugin, state: u32, name: str, move args: Vec<Vec<u8>>) -> u32 fails { WasmError } {
+    let s: Instance = p.acquire(state.to_u64())?
+    let _ = s.call_protocol(p.module, mut p.code, name, move args)?
+    let memory: Vec<u8> = s.memories[s.memory].data.clone()
+    p.states.push(PluginState { instance: .Some(s), snapshot: .Some(memory) })
+    (p.states.len() - 1).to_u32()
+}
+
+priv fn Plugin.acquire(mut p: Plugin, i: u64) -> Instance fails { WasmError } {
+    let pooled: Option<Instance> = std.mem.replace(mut p.states[i].instance, .None)
+    if move pooled is .Some(s) { return s }
+    let s: Instance = Instance.new(p.module, mut p.code, p.linker)?
+    if p.states[i].snapshot is .Some(memory) {
+        let k: u64 = s.memory
+        if s.memories[k].data.len() < memory.len() { s.memories[k].data.resize_u8(memory.len(), 0) }
+        s.memories[k].data.copy_from_slice(0, memory, 0, memory.len())
+    }
+    s
+}
+
+/// One call by the plugin protocol: argument lengths in, output buffer and a status code back.
+pub fn Instance.call_protocol(mut s: Instance, m: Module, mut code: Code, name: str, move args: Vec<Vec<u8>>) -> Vec<u8> fails { WasmError } {
+    let f: u32 = m.export_func(name) ?? { fail WasmError { msg: "unknown plugin function `$name`" } }
+    let ty: u32 = m.funcs[f.to_u64()]
+    let params: [u8] = m.params(ty)
+    for t in params { if t != I32 { fail WasmError { msg: "plugin function `$name` has a parameter that is not a 32-bit integer" } } }
+    let results: [u8] = m.results(ty)
+    if results.len() != 1 || results[0] != I32 { fail WasmError { msg: "plugin function `$name` does not return exactly one 32-bit integer" } }
+    let expected: u64 = params.len()
+    let given: u64 = args.len()
+    if expected != given {
+        fail WasmError { msg: "plugin function takes $expected argument${if expected == 1 { "" } else { "s" }}, but $given ${if given == 1 { "was" } else { "were" }} given" }
+    }
+    let lens: Vec<u64> = Vec.new()
+    for a in args { lens.push(a.len() & 0xFFFF_FFFF) }
+    s.args = move args
+    let status: Vec<u64> = s.call(m, mut code, f, lens) catch { WasmError { msg, .. } => { fail WasmError { msg: "plugin panicked: $msg" } } }
+    let fault: Option<MemoryFault> = std.mem.replace(mut s.fault, .None)
+    if fault is .Some(e) {
+        let kind: str = if e.write { "write" } else { "read" }
+        fail WasmError { msg: "plugin tried to $kind out of bounds: pointer ${hex(e.offset.to_u64())} is out of bounds for $kind of length ${e.length}" }
+    }
+    let out: Vec<u8> = std.mem.take(mut s.output)
+    if status[0] == 0 { return out }
+    if status[0] != 1 { fail WasmError { msg: "plugin did not respect the protocol" } }
+    let text: str = out.to_str() catch { std.Malformed { .. } => { fail WasmError { msg: "plugin errored, but did not return a valid error message" } } }
+    fail WasmError { msg: "plugin errored with: $text" }
+}

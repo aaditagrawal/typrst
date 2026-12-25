@@ -1,0 +1,263 @@
+namespace ty
+
+// Port of typst-render/src/{lib,shape,image}.rs.
+
+@derive(Copy) pub struct RenderOptions { pixel_per_pt: f64 = 2.0, render_bleed: bool = false }
+
+// State. `mask` is 1 + an index into RenderState.masks, 0 for none.
+@derive(Copy) struct RenderAt {
+    transform: raster.Transform, container: raster.Transform, mask: u64 = 0, ppp: f32, size: Point,
+}
+fn RenderAt.new(size: Point, ts: raster.Transform, ppp: f32) -> RenderAt { RenderAt { transform: ts, container: ts, ppp, size } }
+fn RenderAt.pre_translate(s: RenderAt, p: Point) -> RenderAt { RenderAt { transform: s.transform.pre_translate(p.x.to_f32(), p.y.to_f32()), ..s } }
+fn RenderAt.pre_concat(s: RenderAt, t: raster.Transform) -> RenderAt { RenderAt { transform: s.transform.pre_concat(t), ..s } }
+fn RenderState.mask(rs: RenderState, at: RenderAt) -> Option<view raster.Mask> from { rs } {
+    if at.mask == 0 { return .None }
+    .Some(rs.masks[at.mask - 1])
+}
+fn RenderState.add_pixmap(mut rs: RenderState, key: RenderKey, move p: raster.Pixmap) -> u32 {
+    let i = rs.pixmaps.len().to_u32()
+    rs.pixmap_bytes += p.data.len()
+    rs.pixmaps.push(move p)
+    let _ = rs.pixmap_of.insert(key, i)
+    i
+}
+
+// ---------------------------------------------------------------- entry points
+// One page as an image with `ppi` pixels per inch.
+pub fn export_png(mut w: World, page: u64, ppi: f64) -> Vec<u8> fails { Err } {
+    let p = render(mut w, page, RenderOptions { pixel_per_pt: ppi / 72.0 })?
+    encode_pixmap(move p)
+}
+pub fn encode_pixmap(move p: raster.Pixmap) -> Vec<u8> {
+    let (width, height) = (p.width, p.height)
+    png_encode_level(width, height, p.take_demultiplied())
+}
+pub fn render(mut w: World, page: u64, opts: RenderOptions) -> raster.Pixmap fails { Err } {
+    let rs = std.mem.replace(mut w.x.render, RenderState.new())
+    if rs.pixmap_bytes > 268435456 { rs.pixmaps.clear(); rs.pixmap_of = Map.new(); rs.pixmap_bytes = 0 }
+    let out = render_page(mut w, mut rs, w.doc.pages[page], opts)?
+    w.x.render = move rs
+    out
+}
+// All pages below each other. `fill` is the color between them.
+pub fn render_merged(mut w: World, opts: RenderOptions, gap: f64, fill: Option<Color>) -> raster.Pixmap fails { Err } {
+    let pages: Vec<raster.Pixmap> = []
+    for i in 0..w.doc.pages.len() { let p = render(mut w, i, opts)?; pages.push(move p) }
+    let gap_px = render_px(opts.pixel_per_pt.to_f32() * gap.to_f32())
+    let pw: u32 = 0
+    let ph: u32 = 0
+    for i in 0..pages.len() {
+        pw = std.num.max(pw, pages[i].width)
+        ph += pages[i].height + (if i > 0 { gap_px } else { 0 })
+    }
+    let .Some(canvas) = raster.Pixmap.new(pw, ph) else { return w.err("failed to create an image of ${pw} x ${ph} pixels")? }
+    if fill is .Some(c) { canvas.fill(w.sk_color(c)) }
+    let y: u32 = 0
+    for i in 0..pages.len() {
+        canvas.draw_pixmap(0, y.to_i32(), pages[i].as_ref(), raster.PixmapPaint { }, raster.Transform.identity(), .None)
+        y += pages[i].height + gap_px
+    }
+    canvas
+}
+priv fn render_px(v: f32) -> u32 { let r = v.round(); if r > 0.0 { if r > 4.0e9 { 4000000000 } else { r.to_u32() } } else { 0 } }
+
+priv fn render_page(mut w: World, mut rs: RenderState, p: Page, opts: RenderOptions) -> raster.Pixmap fails { Err } {
+    let b = if opts.render_bleed { p.bleed } else { Sides { } }
+    let s = w.fsize(p.frame)
+    let size = pt(s.x + (b.left + b.right), s.y + (b.top + b.bottom))
+    let ppp = opts.pixel_per_pt.to_f32()
+    let pw = std.num.max(render_px(ppp * size.x.to_f32()), 1)
+    let ph = std.num.max(render_px(ppp * size.y.to_f32()), 1)
+    let at = RenderAt.new(size, raster.Transform.from_scale(ppp, ppp), ppp)
+    let .Some(canvas) = raster.Pixmap.new(pw, ph) else { return w.err("failed to create an image of ${pw} x ${ph} pixels")? }
+    match w.page_fill(p) {
+        .Some(.Solid(c)) => canvas.fill(w.sk_color(c)),
+        .Some(fill) => render_shape(mut w, mut rs, mut canvas, at, Shape { geometry: .Rect(size), fill: .Some(fill) })?,
+        .None => (),
+    }
+    render_frame(mut w, mut rs, mut canvas, at.pre_translate(pt(b.left, b.top)), p.frame)?
+    canvas
+}
+
+// ---------------------------------------------------------------- frames
+fn render_frame(mut w: World, mut rs: RenderState, mut canvas: raster.Pixmap, at: RenderAt, f: FrameId) fails { Err } {
+    for i in 0..w.fitems(f) {
+        let p = w.fitem(f, i)
+        match p.item {
+            .Group(g) => render_group(mut w, mut rs, mut canvas, at, p.pos, g)?,
+            .Text(t) => render_text(mut w, mut rs, mut canvas, at.pre_translate(p.pos), t)?,
+            .Shape { shape, .. } => render_shape(mut w, mut rs, mut canvas, at.pre_translate(p.pos), shape)?,
+            .Image { image, size, .. } => render_image(mut w, mut rs, mut canvas, at.pre_translate(p.pos), image, size)?,
+            .Link { .. } | .Tag(_) => (),
+        }
+    }
+}
+priv fn render_group(mut w: World, mut rs: RenderState, mut canvas: raster.Pixmap, old: RenderAt, pos: Point, g: Group) fails { Err } {
+    let t = raster.Transform.from_row(g.transform.sx.to_f32(), g.transform.ky.to_f32(), g.transform.kx.to_f32(), g.transform.sy.to_f32(), g.transform.tx.to_f32(), g.transform.ty.to_f32())
+    let at = old.pre_translate(pos).pre_concat(t)
+    if w.fr(g.frame).hard {
+        at.container = at.container.pre_concat(old.transform.post_concat(sk_invert(old.container)))
+            .pre_concat(raster.Transform.from_translate(pos.x.to_f32(), pos.y.to_f32()))
+            .pre_concat(t)
+        at.size = w.fsize(g.frame)
+    }
+    let depth = rs.masks.len()
+    if g.clip is .Some(c) {
+        let path = sk_curve(w.x.curves[c.to_u64()])
+        let placed: Option<raster.Path> = if path is .Some(p) { p.clone().transform(at.transform) } else { .None }
+        if placed is .Some(p) {
+            if at.mask != 0 {
+                let mask = rs.masks[at.mask - 1].clone()
+                mask.intersect_path(p, .Winding, true, raster.Transform.identity())
+                rs.masks.push(move mask)
+            } else {
+                let .Some(mask) = raster.Mask.new(canvas.width, canvas.height) else { return }
+                mask.fill_path(p, .Winding, true, raster.Transform.identity())
+                rs.masks.push(move mask)
+            }
+            at.mask = rs.masks.len()
+        }
+    }
+    render_frame(mut w, mut rs, mut canvas, at, g.frame)?
+    rs.masks.truncate(depth)
+}
+fn sk_invert(t: raster.Transform) -> raster.Transform { t.invert() ?? raster.Transform.identity() }
+
+// ---------------------------------------------------------------- shapes
+priv fn sk_curve(c: [CurveItem]) -> Option<raster.Path> {
+    let b = raster.PathBuilder.with_capacity(c.len(), c.len() * 2)
+    for item in c {
+        match item {
+            .Move(p) => b.move_to(p.x.to_f32(), p.y.to_f32()),
+            .Line(p) => b.line_to(p.x.to_f32(), p.y.to_f32()),
+            .Cubic { a, b: q, c } => b.cubic_to(a.x.to_f32(), a.y.to_f32(), q.x.to_f32(), q.y.to_f32(), c.x.to_f32(), c.y.to_f32()),
+            .Close => b.close(),
+        }
+    }
+    b.finish()
+}
+priv fn World.sk_geometry(w: World, g: Geometry) -> Option<raster.Path> {
+    match g {
+        .Line(p) => {
+            let b = raster.PathBuilder.new()
+            b.line_to(p.x.to_f32(), p.y.to_f32())
+            b.finish()
+        },
+        .Rect(size) => {
+            let x = size.x.to_f32()
+            let y = size.y.to_f32()
+            let .Some(r) = raster.Rect.from_xywh(0.0, 0.0, x.abs(), y.abs()) else { return .None }
+            if x < 0.0 || y < 0.0 {
+                let .Some(m) = r.transform(raster.Transform.from_scale(x.signum(), y.signum())) else { return .None }
+                r = m
+            }
+            .Some(raster.PathBuilder.from_rect(r))
+        },
+        .Curve(c) => sk_curve(w.x.curves[c.to_u64()]),
+    }
+}
+fn render_shape(mut w: World, mut rs: RenderState, mut canvas: raster.Pixmap, at: RenderAt, s: Shape) fails { Err } {
+    let .Some(path) = w.sk_geometry(s.geometry) else { return }
+    if s.fill is .Some(fill) {
+        let paint = sk_paint(mut w, mut rs, fill, at, false, .Some(s), false)?
+        if s.geometry is .Rect(_) { paint.anti_alias = false }
+        rs.draw(mut canvas, path, paint, if s.rule == .NonZero { raster.FillRule.Winding } else { raster.FillRule.EvenOdd }, .None, at.transform, at)
+    }
+    if s.stroke is .Some(k) {
+        let width = w.x.strokes[k.to_u64()].thickness.to_f32()
+        if width > 0.0 {
+            let p = w.x.strokes[k.to_u64()].paint
+            let paint = sk_paint(mut w, mut rs, p, at, false, .Some(s), p is .Gradient(_))?
+            rs.draw(mut canvas, path, paint, .Winding, .Some(w.sk_stroke(k, width)), at.transform, at)
+        }
+    }
+}
+fn World.sk_stroke(w: World, stroke: u32, width: f32) -> raster.Stroke {
+    let k = stroke.to_u64()
+    let dash: Option<raster.StrokeDash> = .None
+    if w.x.strokes[k].has_dash {
+        // Only patterns with an even number of elements are allowed.
+        let array: Vec<f32> = []
+        let n = w.x.strokes[k].dash.len()
+        for i in 0..(if n % 2 == 1 { 2 * n } else { n }) { array.push(w.x.strokes[k].dash[i % n].to_f32()) }
+        dash = raster.StrokeDash.new(move array, w.x.strokes[k].dash_phase.to_f32())
+    }
+    raster.Stroke {
+        width,
+        line_cap: match w.x.strokes[k].cap { .Butt => .Butt, .Round => .Round, .Square => .Square },
+        line_join: match w.x.strokes[k].join { .Miter => .Miter, .Round => .Round, .Bevel => .Bevel },
+        dash: move dash,
+        miter_limit: w.x.strokes[k].miter_limit.to_f32(),
+    }
+}
+
+// ---------------------------------------------------------------- images
+priv fn render_image(mut w: World, mut rs: RenderState, mut canvas: raster.Pixmap, at: RenderAt, image: u32, size: Point) fails { Err } {
+    let ts = at.transform
+    let vw = size.x.to_f32()
+    let vh = size.y.to_f32()
+    // Resize the image to its final size first, for better looking output.
+    let theta = ty.libm.atan2((-ts.kx).to_f64(), ts.sx.to_f64()).to_f32()
+    let sin = ty.libm.sin(theta.to_f64()).to_f32()
+    let cos = ty.libm.cos(theta.to_f64()).to_f32()
+    let scale_x = (if sin.abs() > 0.70710678 { ts.kx / sin } else { ts.sx / cos }).abs()
+    let im = w.x.image.images[image.to_u64()]
+    let aspect = im.width.to_f32() / im.height.to_f32()
+    let other = aspect * vh
+    let pw = (scale_x * (if vw > other { vw } else { other })).ceil()
+    if !(pw >= 1.0) || pw > 65535.0 * 64.0 { return }
+    let ph = (pw / aspect).ceil()
+    if !(ph >= 1.0) || ph > 65535.0 * 64.0 { return }
+    let .Some(i) = build_texture(mut w, mut rs, image, im, pw.to_u32(), ph.to_u32())? else { return }
+    let k = i.to_u64()
+    let .Some(rect) = raster.Rect.from_xywh(0.0, 0.0, vw, vh) else { return }
+    let to_view = raster.Transform.from_scale(vw / rs.pixmaps[k].width.to_f32(), vh / rs.pixmaps[k].height.to_f32())
+    let pattern = raster.Pattern.new(rs.pixmaps[k].as_ref(), .Pad, .Nearest, 1.0, to_view)
+    canvas.fill_rect(rect, raster.Paint { shader: raster.Shader.Pattern(pattern) }, ts, rs.mask(at))
+}
+priv fn build_texture(mut w: World, mut rs: RenderState, id: u32, im: Image, pw: u32, ph: u32) -> Option<u32> fails { Err } {
+    let key = RenderKey { a: 3 << 60 | id.to_u64(), b: pw.to_u64() << 32 | ph.to_u64() }
+    if rs.pixmap_of.lookup(key) is .Some(i) { return .Some(i) }
+    match im.kind {
+        .Raster => {
+            let p = w.image_pixels(id)?.to_u64()
+            let src = codec_pixels(mut w, p)
+            let made = raster.build_texture(src, pw, ph, im.scaling == .Pixelated)
+            // The samples were only borrowed.
+            if !w.x.image.pixels[p].sixteen { w.x.image.pixels[p].data = move src.data }
+            if made is .Some(_) { let .Some(t) = move made else { return .None }; return .Some(rs.add_pixmap(key, move t)) }
+            .None
+        },
+        .Svg => {
+            let .Some(t) = raster.Pixmap.new(pw, ph) else { return .None }
+            let k = im.data.to_u64()
+            let size = w.x.image.trees[k].size
+            w.x.image.trees[k].render(usvg.Transform.from_scale(pw.to_f32() / size.w, ph.to_f32() / size.h), mut t)
+            .Some(rs.add_pixmap(key, move t))
+        },
+        .Pdf => {
+            // build_pdf_texture; hayro counts pixels with 16 bits.
+            if pw > 65535 || ph > 65535 { return .None }
+            let (f, fonts) = w.pdf_copy(im)
+            let data = hayro.page_to_pixels(move f, move fonts, im.page, pw, ph, pw.to_f32() / im.width.to_f32(), ph.to_f32() / im.height.to_f32())
+            let .Some(t) = raster.Pixmap.from_vec(move data, pw, ph) else { return .None }
+            .Some(rs.add_pixmap(key, move t))
+        },
+    }
+}
+// Moves 8 bit samples out of the world.
+priv fn codec_pixels(mut w: World, p: u64) -> raster.codec.Pixels {
+    let pw = w.x.image.pixels[p].w
+    let ph = w.x.image.pixels[p].h
+    let n = w.x.image.pixels[p].channels
+    if w.x.image.pixels[p].sixteen {
+        let d: view Vec<u8> = w.x.image.pixels[p].data
+        let wide: Vec<u16> = Vec.with_capacity(d.len() / 2)
+        for i in 0..d.len() / 2 { wide.push(d[i * 2].to_u16() << 8 | d[i * 2 + 1].to_u16()) }
+        let color: raster.codec.ColorType = match n { 1 => .L16, 2 => .La16, 3 => .Rgb16, _ => .Rgba16 }
+        return raster.codec.Pixels.from_u16(pw, ph, color, move wide)
+    }
+    let color: raster.codec.ColorType = match n { 1 => .L8, 2 => .La8, 3 => .Rgb8, _ => .Rgba8 }
+    raster.codec.Pixels.from_u8(pw, ph, color, std.mem.take(mut w.x.image.pixels[p].data))
+}

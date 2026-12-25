@@ -1,0 +1,264 @@
+namespace ty
+
+// Raster images (visualize/image/raster.rs). load_raster reads only headers and metadata; the pixels are
+// decoded by World.image_pixels when an exporter needs them.
+
+const IMAGE_CAPS: image.Caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS, max_chunks: 1000000 }
+
+fn raster_name(f: ImageFormat) -> str { match f { .Png => "Png", .Jpg => "Jpeg", .Gif => "Gif", .Webp => "WebP", _ => "" } }
+// What the image crate reports for the wrong kind of file; None if the signature is right.
+fn raster_signature_error(d: [u8], f: ImageFormat) -> Option<str> {
+    match f {
+        .Png => if starts_at(d, 0, PNG_SIG) { .None } else if d.len() < 8 { .Some("unexpected end of file") } else { .Some("Invalid PNG signature.") },
+        .Jpg => if d.len() < 2 || (d[0] == 255 && d[1] == 216) { .None } else {
+            .Some("Error parsing image. Illegal start bytes:${hex_upper((d[0].to_u32() << 8) | d[1].to_u32())}")
+        },
+        .Gif => if d.len() < 6 { .Some("Unexpected End of File") } else if starts_at(d, 0, b"GIF87a") || starts_at(d, 0, b"GIF89a") { .None } else { .Some("malformed GIF header") },
+        .Webp => if d.len() < 4 { .Some("failed to fill whole buffer") } else if !starts_at(d, 0, b"RIFF") { .Some("Invalid Chunk header: [52, 49, 46, 46]") } else if d.len() < 12 { .Some("failed to fill whole buffer") } else if !starts_at(d, 8, b"WEBP") { .Some("Invalid WebP signature: [${hex_list(d[8..12])}]") } else { .None },
+        _ => .None,
+    }
+}
+fn hex_text(x: u32, digits: str) -> str {
+    let out = ""
+    let on = false
+    for i in 0..8 {
+        let v = (x >> ((7 - i) * 4).to_u32()) & 15
+        if v != 0 || on || i == 7 { on = true; out.push(digits[v.to_u64()..v.to_u64() + 1]) }
+    }
+    out
+}
+fn hex_upper(x: u32) -> str { hex_text(x, "0123456789ABCDEF") }
+fn hex_list(d: [u8]) -> str {
+    let out = ""
+    for i in 0..4 { if i < d.len() { if i > 0 { out.push(", ") }; out.push(hex_text(d[i].to_u32(), "0123456789abcdef")) } }
+    out
+}
+fn World.raster_error<T>(mut w: World, f: ImageFormat, what: str) -> T fails { Err } {
+    // Errors of reading are not wrapped by the image crate.
+    if what == "failed to fill whole buffer" || what == "unexpected end of file" { return w.err("failed to decode image (${what})")? }
+    w.err("failed to decode image (Format error decoding ${raster_name(f)}: ${what})")?
+}
+
+fn World.load_raster(mut w: World, bytes: BytesId, format: ImageFormat, x: u32, y: u32, icc: Option<BytesId>) -> Image fails { Err } {
+    let f = format
+    let b = bytes
+    let user_icc = icc
+    let channels: u64 = match f { .Rgb8 => 3, .Rgba8 => 4, .Luma8 => 1, .Lumaa8 => 2, _ => 0 }
+    if channels != 0 {
+        if x == 0 || y == 0 { return w.err("zero-sized images are not allowed")? }
+        let px = x.to_u64() * y.to_u64()
+        if px > 4294967295 || px * channels > 4294967295 { return w.err("pixel dimensions are too large")? }
+        if px * channels != w.bytes(b).len() { return w.err("pixel dimensions and pixel data do not match")? }
+        return Image { kind: .Raster, format: f, bytes: b, width: x.to_f64(), height: y.to_f64(), icc: user_icc }
+    }
+    if raster_signature_error(w.bytes(b), f) is .Some(e) { return w.raster_error(f, e)? }
+    let size: (u32, u32) = (0, 0)
+    try {
+        let head = image.inspect(w.bytes(b), IMAGE_CAPS)?
+        size = (head.w, head.h)
+    } catch {
+        // The limits of the image crate are on the decoded size: 512 MiB.
+        image.Error.PixelLimit { w: pw, h: ph } => {
+            if pw.to_u64() * ph.to_u64() > 178956970 { return w.err("file is too large")? }
+            return w.err("typrst: images with more than 67108864 pixels are not supported yet")?
+        },
+        image.Error.Unsupported => {
+            if f != .Jpg { return w.raster_error(f, "typrst: this variant of the format is not supported yet")? }
+            let p = w.lenient_pixels(b, f)?
+            size = (p.w, p.h)
+        },
+        image.Error.Malformed => { let p = w.lenient_pixels(b, f)?; size = (p.w, p.h) },
+    }
+    // The pixels are decoded later, but a file that ends early is an error for every exporter.
+    if ends_early(w.bytes(b), f) { let _ = w.lenient_pixels(b, f)? }
+    let exif = image_exif(w.bytes(b))
+    let rotation: u32 = if exif is .Some(e) { e.orientation ?? 0 } else { 0 }
+    let dpi = image_dpi(w.bytes(b), exif)
+    let profile = user_icc
+    if profile is .None {
+        let p = image_icc(w.bytes(b), f)
+        if !p.is_empty() { profile = .Some(w.blob(move p)) }
+    }
+    let turned = rotation >= 5 && rotation <= 8
+    let (iw, ih) = size
+    Image {
+        kind: .Raster, format: f, bytes: b, dpi, rotation, icc: profile,
+        width: (if turned { ih } else { iw }).to_f64(), height: (if turned { iw } else { ih }).to_f64(),
+    }
+}
+
+// The decoded pixels of a raster image: an index into World.x.image.pixels.
+pub fn World.image_pixels(mut w: World, id: u32) -> u32 fails { Err } {
+    let i = id
+    if w.x.image.pixels_of.lookup(i) is .Some(p) { return p }
+    let im = w.x.image.images[i.to_u64()]
+    let px = decode_pixels(w.bytes(im.bytes), im) catch { _ => orient_pixels(w.lenient_pixels(im.bytes, im.format)?, im.rotation) }
+    let p = w.x.image.pixels.len().to_u32()
+    w.x.image.pixels.push(move px)
+    let _ = w.x.image.pixels_of.insert(i, p)
+    p
+}
+// The decoded pixels for a single use: they are not kept.
+pub fn World.take_image_pixels(mut w: World, id: u32) -> Pixels fails { Err } {
+    let p = w.image_pixels(id)?
+    let _ = w.x.image.pixels_of.remove(id)
+    std.mem.replace(mut w.x.image.pixels[p.to_u64()], Pixels { w: 0, h: 0, channels: 0, sixteen: false, data: [] })
+}
+struct BadPixels { }
+// Decodes a damaged file like the image crate: what is missing at its end is often accepted, otherwise this says
+// what is wrong with it. Not turned yet.
+fn World.lenient_pixels(mut w: World, b: BytesId, f: ImageFormat) -> Pixels fails { Err } {
+    let kind: raster.codec.Format = match f { .Png => .Png, .Jpg => .Jpg, .Gif => .Gif, _ => .Webp }
+    if f == .Gif && gif_ends_early(w.bytes(b)) { return w.raster_error(f, "Unexpected End of File")? }
+    let got = raster.codec.decode_upright(w.bytes(b), kind) catch { e => { let why = e.text(); return w.err(why)? } }
+    let wide = got.color.is_wide()
+    let data = std.mem.take(mut got.data)
+    if wide {
+        data = Vec.with_capacity(got.wide.len() * 2)
+        for v in got.wide { data.push((v >> 8).to_u8()); data.push((v & 255).to_u8()) }
+    }
+    Pixels { w: got.width, h: got.height, channels: got.color.channels().to_u8(), sixteen: wide, data: move data }
+}
+fn ends_early(d: [u8], f: ImageFormat) -> bool {
+    if f == .Gif { return gif_ends_early(d) }
+    if f == .Jpg { return jpeg_ends_early(d) }
+    if f != .Png { return false }
+    let n = png_length(d)
+    n < 20 || std.bytes.load_u32_be(d, n - 8) != 0x49454E44
+}
+// Whether the file ends before its picture data starts.
+fn jpeg_ends_early(d: [u8]) -> bool {
+    let at: u64 = 2
+    while at + 4 <= d.len() {
+        if d[at] != 255 { at += 1; continue }
+        let m = d[at + 1]
+        if m == 0xda { return at + 2 + std.bytes.load_u16_be(d, at + 2).to_u64() >= d.len() }
+        // Fill bytes and markers without a body.
+        if m == 255 || m == 0 { at += 1; continue }
+        if m == 1 || (m >= 0xd0 && m <= 0xd9) { at += 2; continue }
+        at += 2 + std.bytes.load_u16_be(d, at + 2).to_u64()
+    }
+    true
+}
+// Whether the file ends before its first picture does.
+fn gif_ends_early(d: [u8]) -> bool {
+    if d.len() < 13 { return true }
+    let at: u64 = 13
+    if d[10] >= 128 { at += 3 * (2u64 << (d[10] & 7).to_u64()) }
+    while at < d.len() && (d[at] == 33 || d[at] == 44) {
+        let last = d[at] == 44
+        if last {
+            if at + 10 >= d.len() { return true }
+            let flags = d[at + 9]
+            at += 11 + (if flags >= 128 { 3 * (2u64 << (flags & 7).to_u64()) } else { 0 })
+        } else { at += 2 }
+        while at < d.len() && d[at] != 0 { at += 1 + d[at].to_u64() }
+        at += 1
+        if last { return at > d.len() }
+    }
+    at >= d.len()
+}
+// The length of a PNG file up to its last chunk. What follows is ignored.
+fn png_length(d: [u8]) -> u64 {
+    let at: u64 = 8
+    while at + 12 <= d.len() {
+        let next = at + 12 + std.bytes.load_u32_be(d, at).to_u64()
+        if next <= d.len() && std.bytes.load_u32_be(d, at + 4) == 0x49454E44 { return next }
+        at = next
+    }
+    d.len()
+}
+fn decode_pixels(file: [u8], im: Image) -> Pixels fails { BadPixels } {
+    let d = file[0..if im.format == .Png { png_length(file) } else { file.len() }]
+    let raw: u8 = match im.format { .Rgb8 => 3, .Rgba8 => 4, .Luma8 => 1, .Lumaa8 => 2, _ => 0 }
+    if raw != 0 { return Pixels { w: im.width.to_u32(), h: im.height.to_u32(), channels: raw, sixteen: false, data: d.to_vec() } }
+    // The image crate's JPEG decoder rounds differently from the standard library's: raster.codec does it like that.
+    if im.format == .Jpg { fail BadPixels { } }
+    if im.format == .Png && d[24] == 16 {
+        let p = pdfw.png_decode(d) catch { _ => fail BadPixels { } }
+        return orient_pixels(Pixels { w: p.w, h: p.h, channels: p.channels.to_u8(), sixteen: p.sixteen, data: std.mem.take(mut p.data) }, im.rotation)
+    }
+    let head = image.inspect(d, IMAGE_CAPS) catch { _ => fail BadPixels { } }
+    let out = image.decode(d, IMAGE_CAPS) catch { _ => fail BadPixels { } }
+    let channels: u64 = match im.format {
+        .Png => match d[25] { 0 => if head.has_alpha { 2 } else { 1 }, 2 | 3 => if head.has_alpha { 4 } else { 3 }, 4 => 2, _ => 4 },
+        .Gif => 4,
+        _ => if head.has_alpha { 4 } else { 3 },
+    }
+    let data = std.mem.take(mut out.pixels)
+    if channels != 4 {
+        let n = out.w.to_u64() * out.h.to_u64()
+        narrow_rgba(mut data, n, channels)
+        data.truncate(n * channels)
+    }
+    orient_pixels(Pixels { w: out.w, h: out.h, channels: channels.to_u8(), sixteen: false, data: move data }, im.rotation)
+}
+// Moves the wanted channels of n RGBA pixels to the front: images can be large, so there is no second buffer.
+fn narrow_rgba(mut d: [u8], n: u64, channels: u64) {
+    if d.len() < n * 4 { return }
+    // Four pixels at a time. A store ends before the next four pixels start, so nothing is overwritten unread.
+    let pick: [u8; 16] = match channels {
+        1 => [0, 4, 8, 12, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+        2 => [0, 3, 4, 7, 8, 11, 12, 15, 255, 255, 255, 255, 255, 255, 255, 255],
+        _ => [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255],
+    }
+    let order = std.simd.u8x16.from_array(pick)
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(d, i * 4), order), mut d, i * channels)
+        i += 4
+    }
+    while i < n {
+        for k in 0..channels { d[i * channels + k] = d[i * 4 + pick[k].to_u64()] }
+        i += 1
+    }
+}
+
+// apply_rotation
+fn orient_pixels(move p: Pixels, rotation: u32) -> Pixels {
+    if rotation < 2 || rotation > 8 { return p }
+    let bpp = p.channels.to_u64() * (if p.sixteen { 2 } else { 1 })
+    let turned = rotation >= 5 && rotation <= 8
+    let iw = p.w.to_u64()
+    let ih = p.h.to_u64()
+    let out = Pixels { w: if turned { p.h } else { p.w }, h: if turned { p.w } else { p.h }, channels: p.channels, sixteen: p.sixteen, data: [] }
+    out.data = Vec.filled(iw * ih * bpp, 0u8)
+    let ow = out.w.to_u64()
+    for y in 0..ih {
+        for x in 0..iw {
+            let (ox, oy) = match rotation {
+                2 => (iw - 1 - x, y),
+                3 => (iw - 1 - x, ih - 1 - y),
+                4 => (x, ih - 1 - y),
+                5 => (y, x),
+                6 => (ih - 1 - y, x),
+                7 => (ih - 1 - y, iw - 1 - x),
+                _ => (y, iw - 1 - x),
+            }
+            let from = (y * iw + x) * bpp
+            let to = (oy * ow + ox) * bpp
+            for k in 0..bpp { out.data[to + k] = p.data[from + k] }
+        }
+    }
+    out
+}
+
+// Straight 8 bit RGBA, like DynamicImage::to_rgba8.
+pub fn Pixels.rgba8(p: Pixels) -> Vec<u8> {
+    let c = p.channels.to_u64()
+    if c == 4 && !p.sixteen { return p.data.clone() }
+    let n = p.w.to_u64() * p.h.to_u64()
+    let out: Vec<u8> = Vec.filled(n * 4, 255u8)
+    for i in 0..n {
+        for k in 0..c {
+            let s = i * c + k
+            let v: u8 = if p.sixteen { ((be16(p.data, s * 2) + 128) / 257).to_u8() } else { p.data[s] }
+            if c < 3 && k == 0 { out[i * 4] = v; out[i * 4 + 1] = v; out[i * 4 + 2] = v } else if c == 2 { out[i * 4 + 3] = v } else { out[i * 4 + k] = v }
+        }
+    }
+    out
+}
+pub fn World.image_rgba8(mut w: World, id: u32) -> Vec<u8> fails { Err } {
+    let p = w.image_pixels(id)?
+    w.x.image.pixels[p.to_u64()].rgba8()
+}

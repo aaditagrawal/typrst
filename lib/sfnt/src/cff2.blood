@@ -1,0 +1,165 @@
+namespace sfnt
+
+// CFF version 2 outlines. Ports ttf-parser 0.25 src/tables/cff/cff2.rs.
+
+const MAX_SCALARS: u64 = 64
+
+/// A parsed CFF2 table; offsets are relative to `table`.
+@derive(Copy)
+struct Cff2 {
+    table: Span
+    global: CffIndex
+    local: CffIndex
+    chars: CffIndex
+    store: Option<VarStore>
+}
+
+fn Cff2.parse(data: [u8], table: Span) -> Cff2 fails { Bad } {
+    let d = table.of(data)
+    let major = u8_at(d, 0)?
+    let header = u8_at(d, 2)?.to_u64()
+    let top_len = off16_at(d, 3)?
+    if major != 2 { fail Bad {} }
+    let p: u64 = if header > 5 { header } else { 5 }
+    let top = cut(d, p, p + top_len)?
+    p += top_len
+    let chars_at: u64 = 0
+    let fonts_at = NONE
+    let store_at = NONE
+    let r = DictReader {}
+    loop {
+        let op = r.next(top)
+        if op == 0xffff { break }
+        match op {
+            17 => {
+                chars_at = r.offset(top)
+                if chars_at == NONE { fail Bad {} }
+            },
+            24 => { store_at = r.offset(top) },
+            1236 => { fonts_at = r.offset(top) },
+            _ => {},
+        }
+    }
+    if chars_at == 0 { fail Bad {} }
+    let c = Cff2 { table: table, global: CffIndex {}, local: CffIndex {}, chars: CffIndex {}, store: .None }
+    c.global = read_index(d, mut p, 4)?
+    c.chars = read_index(d, mut chars_at, 4)?
+    if store_at != NONE { c.store = .Some(VarStore.parse(data, table, store_at + 2)?) }
+    if fonts_at != NONE {
+        let fonts = read_index(d, mut fonts_at, 4)?
+        for i in 0..fonts.count {
+            let dict = fonts.get(d, i) catch { _ => break }
+            let q = DictReader {}
+            let op = q.next(dict)
+            while op != 0xffff && op != 18 { op = q.next(dict) }
+            if op != 18 { continue }
+            let .Some(range) = q.range(dict) else { continue }
+            let subrs = first_subrs_offset(cut(d, range.off, range.off + range.len)?)
+            if subrs == NONE { continue }
+            let at = range.off + subrs
+            c.local = read_index(d, mut at, 4)?
+            break
+        }
+    }
+    c
+}
+
+fn first_subrs_offset(d: [u8]) -> u64 {
+    let r = DictReader {}
+    loop {
+        let op = r.next(d)
+        if op == 0xffff { return NONE }
+        if op == 19 { return r.offset(d) }
+    }
+}
+
+fn Cff2.update_scalars(c: Cff2, data: [u8], index: u32, coords: [i16], mut s: Charstring) fails { Bad } {
+    s.scalars.clear()
+    let .Some(store) = c.store else { fail Bad {} }
+    let d = store.span.of(data)
+    if index >= store.outer_count { fail Bad {} }
+    let at = off32_at(d, 8 + index.to_u64() * 4)?
+    let n = off16_at(d, at + 4)?
+    need(d, at + 6, n * 2)?
+    if n > MAX_SCALARS { fail Bad {} }
+    for i in 0..n {
+        s.scalars.push(store.region_scalar(d, std.bytes.load_u16_be(d, at + 6 + i * 2).to_u64(), coords))
+    }
+}
+
+fn Cff2.outline(c: Cff2, data: [u8], coords: [i16], glyph: u16, mut o: Outliner) -> Rect fails { Bad } {
+    let d = c.table.of(data)
+    let code = c.chars.get(d, glyph.to_u32())?
+    let s = o.charstring(513)
+    let ok = true
+    c.update_scalars(data, 0, coords, mut s) catch { _ => { ok = false } }
+    if ok { c.run(data, d, code, coords, 0, mut s, mut o) catch { _ => { ok = false } } }
+    o.recycle(move s)
+    if !ok || o.bbox.is_default() { fail Bad {} }
+    o.bbox.to_rect()?
+}
+
+fn Cff2.run(c: Cff2, data: [u8], d: [u8], code: [u8], coords: [i16], depth: u32, mut s: Charstring, mut o: Outliner) fails { Bad } {
+    let p: u64 = 0
+    while p < code.len() {
+        let op = code[p]
+        p += 1
+        if op >= 32 || op == 28 {
+            s.number(op, code, mut p)?
+            continue
+        }
+        match op {
+            1 | 3 | 18 | 23 => {
+                s.stems += s.len / 2
+                s.len = 0
+            },
+            4 => s.vmove_to(0, mut o)?,
+            21 => s.move_to(0, mut o)?,
+            22 => s.hmove_to(0, mut o)?,
+            5 | 6 | 7 | 8 | 24 | 25 | 26 | 27 | 30 | 31 => s.path_op(op.to_u32(), mut o)?,
+            10 | 29 => {
+                if s.len == 0 || depth == SUBR_DEPTH { fail Bad {} }
+                let subrs = if op == 10 { c.local } else { c.global }
+                let i = s.subr_index(subrs.count)?
+                c.run(data, d, subrs.get(d, i)?, coords, depth + 1, mut s, mut o)?
+            },
+            12 => {
+                let op2 = rd_u8(code, mut p)?
+                s.flex_op(op2, mut o)?
+            },
+            15 => {
+                if s.had_blend || s.had_vsindex || s.len != 1 { fail Bad {} }
+                let index = f32_to_u16(s.pop()?)?
+                c.update_scalars(data, index.to_u32(), coords, mut s)?
+                s.had_vsindex = true
+                s.len = 0
+            },
+            16 => {
+                s.had_blend = true
+                let n = f32_to_u16(s.pop()?)?.to_u64()
+                let k = s.scalars.len()
+                let len = n * (k + 1)
+                if s.len < len { fail Bad {} }
+                let start = s.len - len
+                // Deltas are summed from the last region to the first.
+                for i in 0..n {
+                    let deltas = start + n + i * k
+                    let v = s.stack[start + i]
+                    let j = k
+                    while j > 0 {
+                        j -= 1
+                        v = v + s.stack[deltas + j] * s.scalars[j]
+                    }
+                    s.stack[start + i] = v
+                }
+                s.len = start + n
+            },
+            19 | 20 => {
+                s.stems += s.len / 2
+                p += (s.stems + 7) / 8
+                s.len = 0
+            },
+            _ => fail Bad {},
+        }
+    }
+}

@@ -1,0 +1,426 @@
+// Line-by-line highlighting. Ports syntect 5.3 parsing/parser.rs and the iterator of
+// highlighting/highlighter.rs. Where syntect searches the line with every regex and keeps the
+// earliest match, this tries the possible patterns of each position in order.
+namespace highlight
+
+const SCOPE_PUSH: u8 = 0
+const SCOPE_POP: u8 = 1
+const SCOPE_CLEAR: u8 = 2
+const SCOPE_RESTORE: u8 = 3
+
+/// Rounds without progress after which the rest of a line stays as it is. Some syntaxes send
+/// syntect into an endless loop here.
+const MAX_IDLE: u32 = 4096
+const MAX_DEPTH: u64 = 100
+
+/// A change of the scope stack before byte `at`.
+@derive(Copy)
+struct Op { at: u32, kind: u8, arg: u32 }
+
+/// The line and groups that back-references of a context refer to.
+struct Captured { line: str, slots: Vec<u32> }
+
+struct Level {
+    context: u32,
+    protos: Vec<u32>,
+    captured: Option<Captured>,
+    /// Patterns with their programs after substitution.
+    programs: Vec<(u32, u32)>,
+}
+
+@derive(Copy)
+struct Link { table: u64, level: u32, proto: bool }
+
+@derive(Copy)
+struct Hit { pattern: u32, prog: u32, plain: bool, proto: bool, start: u32, end: u32, origin: u64, loops: bool }
+
+/// The next match of a pattern with `\G`; `start` is `FAILED` if there is none.
+@derive(Copy)
+struct Found { pattern: u32, at: u32, start: u32, end: u32, origin: u64 }
+
+/// Styled text: bytes `start..end` of a line.
+@derive(Copy)
+pub struct Run { pub start: u32, pub end: u32, pub style: Style }
+
+/// The state between two lines of a document.
+pub struct State {
+    levels: Vec<Level>,
+    proto_starts: Vec<u64>,
+    first_line: bool,
+    styler: Styler,
+    work: Work,
+    ops: Vec<Op>,
+    chain: Vec<Link>,
+    /// Patterns that cannot match in the rest of the line.
+    dead: Vec<u32>,
+    origins: Vec<Found>,
+    /// Patterns that are ignored until the next match.
+    ignored: Vec<u32>,
+    slots: Vec<u32>,
+    stuck: bool,
+}
+
+/// Starts a document in `syntax`, an index into `set.syntaxes`. The state belongs to this set.
+pub fn State.new(mut set: SyntaxSet, syntax: u32, theme: Theme) -> State {
+    let styler = Styler.new(theme, mut set.scopes)
+    let start = set.resolve((syntax << 16) | set.syntaxes[syntax.to_u64()].start)
+    let st = State {
+        levels: Vec.new<Level>(), proto_starts: Vec.new<u64>(), first_line: true, styler, work: Work.new(), ops: Vec.new<Op>(),
+        chain: Vec.new<Link>(), dead: Vec.new<u32>(), origins: Vec.new<Found>(), ignored: Vec.new<u32>(), slots: Vec.new<u32>(), stuck: false,
+    }
+    st.levels.push(Level { context: start, protos: Vec.new<u32>(), captured: .None, programs: Vec.new<(u32, u32)>() })
+    st
+}
+
+/// Highlights one line, given without its line break, and appends the styled pieces to `runs`.
+/// Returns false if a rule refers to a context that does not exist. Such a line has no runs.
+pub fn State.line(mut st: State, mut set: SyntaxSet, line: str, mut runs: Vec<Run>) -> bool {
+    if !st.parse(mut set, line) { return false }
+    let pos: u32 = 0
+    let len = line.len().to_u32()
+    for i in 0..st.ops.len() {
+        let op = st.ops[i]
+        if op.at > pos {
+            runs.push(Run { start: pos, end: op.at, style: st.styler.style() })
+            pos = op.at
+        }
+        if !st.styler.apply(set.scopes, op) { return true }
+    }
+    if pos < len { runs.push(Run { start: pos, end: len, style: st.styler.style() }) }
+    true
+}
+
+/// Fills `st.ops` with the scope changes of a line.
+fn State.parse(mut st: State, mut set: SyntaxSet, line: str) -> bool {
+    st.ops.clear()
+    st.dead.clear()
+    st.work.live = 0
+    st.origins.clear()
+    st.stuck = false
+    if st.levels.is_empty() { return true }
+    if st.first_line {
+        st.first_line = false
+        let l = set.contexts[st.levels[st.levels.len() - 1].context.to_u64()].content.to_u64()
+        if set.lists[l] > 0 { st.ops.push(Op { at: 0, kind: SCOPE_PUSH, arg: set.lists[l + 1] }) }
+    }
+    let s: [u8] = line
+    let start: u64 = 0
+    // Position and depth of the last push that consumed nothing.
+    let push_at: u64 = 0
+    let push_depth: u64 = 0
+    let idle: u32 = 0
+    loop {
+        let depth = st.levels.len()
+        if depth == 0 { return true }
+        let check = push_at == start && push_depth == depth
+        while !st.proto_starts.is_empty() && st.proto_starts[st.proto_starts.len() - 1] >= depth {
+            st.proto_starts.truncate(st.proto_starts.len() - 1)
+        }
+        let .Some(hit) = st.find(mut set, s, start, check) else { return true }
+        if hit.loops {
+            if start >= s.len() { return true }
+            start = start + utf8_len(s[start])
+            if start >= s.len() { return true }
+            idle = 0
+            continue
+        }
+        let end = hit.end.to_u64()
+        idle = if end > start { 0 } else { idle + 1 }
+        if idle > MAX_IDLE {
+            st.stuck = true
+            return true
+        }
+        let p = set.patterns[hit.pattern.to_u64()]
+        if end <= start && p.op == DO_PUSH {
+            push_at = end
+            push_depth = depth + 1
+        }
+        start = end
+        if hit.proto { st.proto_starts.push(depth) }
+        if !st.execute(mut set, line, hit, p) { return false }
+    }
+}
+
+fn State.link(mut st: State, mut set: SyntaxSet, ctx: u32, level: u32, proto: bool) {
+    set.prepare(ctx)
+    st.chain.push(Link { table: set.contexts[ctx.to_u64()].table.to_u64(), level, proto })
+}
+
+/// The first match at or after `start`.
+fn State.find(mut st: State, mut set: SyntaxSet, s: [u8], start: u64, check: bool) -> Option<Hit> {
+    let depth = st.levels.len()
+    st.ignored.clear()
+    st.chain.clear()
+    let from = if st.proto_starts.is_empty() { 0 } else { st.proto_starts[st.proto_starts.len() - 1] }
+    for l in from..depth {
+        for i in 0..st.levels[l].protos.len() {
+            let ctx = st.levels[l].protos[i]
+            st.link(mut set, ctx, l.to_u32(), true)
+        }
+    }
+    let current = st.levels[depth - 1].context
+    let proto = set.contexts[current.to_u64()].proto
+    if proto != NONE_ID {
+        let ctx = set.resolve(proto)
+        st.link(mut set, ctx, NONE_ID, false)
+    }
+    st.link(mut set, current, (depth - 1).to_u32(), false)
+    let links = st.chain.len()
+    let pending: Option<Hit> = .None
+    let at = start
+    while at <= s.len() {
+        let b: u64 = if at < s.len() { s[at].to_u64() } else { 256 }
+        if (b & 0x1c0) == 0x80 {
+            at = at + 1
+            continue
+        }
+        for k in 0..links {
+            let l = set.tables[st.chain[k].table + b].to_u64()
+            if l == 0 { continue }
+            let link = st.chain[k]
+            for i in l + 1..l + 1 + set.lists[l].to_u64() {
+                let id = set.lists[i]
+                if !st.dead.is_empty() && st.dead.contains(id) { continue }
+                if !st.ignored.is_empty() && st.ignored.contains(id) { continue }
+                let p = set.patterns[id.to_u64()]
+                let plain = true
+                if set.regexes[p.regex.to_u64()].state == 0 { let _ = set.compile(p.regex) }
+                let prog = set.regexes[p.regex.to_u64()].prog
+                if p.refs {
+                    if link.level != NONE_ID && st.levels[link.level.to_u64()].captured.is_some() {
+                        plain = false
+                        prog = st.substituted(mut set, link.level.to_u64(), id)
+                        if prog == NONE_ID { continue }
+                    } else if set.regexes[p.regex.to_u64()].state != 1 { continue }
+                }
+                let q = set.progs[prog.to_u64()]
+                let e: u32 = 0
+                let m: u32 = 0
+                let origin = start
+                if q.cont {
+                    let c = st.search_origin(set.vm, q, s, id, start)
+                    if c.at != at.to_u32() { continue }
+                    m = c.start
+                    e = c.end
+                    origin = c.origin
+                } else {
+                    e = set.vm.run(mut st.work, q, s, at, start)
+                    if e == FAILED {
+                        if st.work.limit { st.dead.push(id) }
+                        continue
+                    }
+                    m = st.work.slots[0]
+                }
+                if (p.op == DO_NONE && m == e) || (p.op == DO_PUSH && depth >= MAX_DEPTH) {
+                    st.ignored.push(id)
+                    if q.cont { st.origins.retain(|c| c.pattern != id) }
+                    continue
+                }
+                let hit = Hit { pattern: id, prog, plain, proto: link.proto, start: m, end: e, origin, loops: false }
+                if check && p.op == DO_POP && e.to_u64() <= start {
+                    // Another pattern at this position may still avoid the loop.
+                    hit.loops = true
+                    pending = .Some(hit)
+                    continue
+                }
+                return .Some(hit)
+            }
+        }
+        if pending.is_some() { return pending }
+        at = at + 1
+    }
+    .None
+}
+
+/// The match of a pattern with `\G`. It depends on where the search began, so as in syntect a
+/// match is kept until the line has passed it, and a failure for the rest of the line.
+fn State.search_origin(mut st: State, vm: Vm, q: Prog, s: [u8], id: u32, start: u64) -> Found {
+    let k: u64 = 0
+    while k < st.origins.len() && st.origins[k].pattern != id { k = k + 1 }
+    if k < st.origins.len() && st.origins[k].start.to_u64() >= start { return st.origins[k] }
+    let f = Found { pattern: id, at: FAILED, start: FAILED, end: 0, origin: start }
+    for at in start..s.len() + 1 {
+        if at < s.len() && (s[at] & 0xc0) == 0x80 { continue }
+        let e = vm.run(mut st.work, q, s, at, start)
+        if e != FAILED {
+            f.at = at.to_u32()
+            f.start = st.work.slots[0]
+            f.end = e
+            break
+        }
+        if st.work.limit { break }
+    }
+    if k < st.origins.len() { st.origins[k] = f } else { st.origins.push(f) }
+    f
+}
+
+/// The program of a pattern whose back-references refer to the groups of `level`.
+fn State.substituted(mut st: State, mut set: SyntaxSet, level: u64, id: u32) -> u32 {
+    for x in st.levels[level].programs { if x.0 == id { return x.1 } }
+    let r = set.regexes[set.patterns[id.to_u64()].regex.to_u64()]
+    let source = Vec.new<u8>()
+    if st.levels[level].captured is .Some(c) {
+        let escaped = false
+        for i in r.start.to_u64()..(r.start + r.len).to_u64() {
+            let b = set.text[i]
+            if escaped && b >= '0' && b <= '9' {
+                let g = 2 * (b - 48).to_u64()
+                if g + 1 < c.slots.len() && c.slots[g] != FAILED && c.slots[g + 1] != FAILED {
+                    for k in c.slots[g].to_u64()..c.slots[g + 1].to_u64() {
+                        if is_meta(c.line.byte(k)) { source.push('\\') }
+                        source.push(c.line.byte(k))
+                    }
+                }
+            } else if escaped {
+                source.push('\\')
+                source.push(b)
+            } else if b != '\\' { source.push(b) }
+            escaped = b == '\\' && !escaped
+        }
+        if escaped { source.push('\\') }
+    }
+    let text = std.text.from_utf8_lossy(source)
+    let prog = set.dynamic_regex(text)
+    st.levels[level].programs.push((id, prog))
+    prog
+}
+
+fn is_meta(b: u8) -> bool {
+    match b {
+        '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&' | '-' | '~' => true,
+        _ => false,
+    }
+}
+
+fn State.push_scopes(mut st: State, set: SyntaxSet, list: u32, at: u32) {
+    let l = list.to_u64()
+    for i in l + 1..l + 1 + set.lists[l].to_u64() { st.ops.push(Op { at, kind: SCOPE_PUSH, arg: set.lists[i] }) }
+}
+
+/// Emits the scope changes of a match and changes the context stack; false if a context is missing.
+fn State.execute(mut st: State, mut set: SyntaxSet, line: str, hit: Hit, p: Pattern) -> bool {
+    let current = st.levels[st.levels.len() - 1].context.to_u64()
+    // Contexts that are entered, decoded before anything refers to them.
+    let targets = Vec.new<u32>()
+    let t = p.targets.to_u64()
+    for i in t + 1..t + 1 + set.lists[t].to_u64() {
+        let name = set.lists[i]
+        if name == NONE_ID { return false }
+        targets.push(set.resolve(name))
+    }
+    let with = if p.proto == NONE_ID { NONE_ID } else { set.resolve(p.proto) }
+    let keep = with != NONE_ID && set.contexts[with.to_u64()].refs
+    for c in targets { keep = keep || set.contexts[c.to_u64()].refs }
+    if p.op == DO_SET { for x in st.levels[st.levels.len() - 1].protos { keep = keep || set.contexts[x.to_u64()].refs } }
+    if p.captures != 0 || keep { st.capture(mut set, line, hit, p) }
+
+    st.meta_ops(set, true, hit.start, current, p.op, targets)
+    st.push_scopes(set, p.scope, hit.start)
+    if p.captures != 0 { st.capture_ops(set, p.captures.to_u64()) }
+    let n = set.lists[p.scope.to_u64()]
+    if n > 0 { st.ops.push(Op { at: hit.end, kind: SCOPE_POP, arg: n }) }
+    st.meta_ops(set, false, hit.end, current, p.op, targets)
+
+    if p.op == DO_NONE { return true }
+    let old = Vec.new<u32>()
+    if p.op != DO_PUSH {
+        if st.levels.try_pop() is .Some(level) { old = level.protos }
+    }
+    if p.op == DO_POP { return true }
+    for i in 0..targets.len() {
+        let protos = Vec.new<u32>()
+        if i == 0 { for x in old { protos.push(x) } }
+        if i + 1 == targets.len() && with != NONE_ID { protos.push(with) }
+        let refs = set.contexts[targets[i].to_u64()].refs
+        for x in protos { refs = refs || set.contexts[x.to_u64()].refs }
+        let captured: Option<Captured> = if refs { .Some(Captured { line: line.clone(), slots: st.slots.clone() }) } else { .None }
+        st.levels.push(Level { context: targets[i], protos, captured, programs: Vec.new<(u32, u32)>() })
+    }
+    true
+}
+
+/// Repeats the match with a program that records groups, into `st.slots`.
+fn State.capture(mut st: State, mut set: SyntaxSet, line: str, hit: Hit, p: Pattern) {
+    let prog = if hit.plain { set.capturing(p.regex) } else { hit.prog }
+    let q = set.progs[prog.to_u64()]
+    let e = set.vm.run(mut st.work, q, line, hit.start.to_u64(), hit.origin)
+    st.slots.clear()
+    if e == FAILED {
+        st.slots.push(hit.start)
+        st.slots.push(hit.end)
+        return
+    }
+    for i in 0..2 * (q.groups.to_u64() + 1) { st.slots.push(st.work.slots[i]) }
+}
+
+/// Groups can be listed in any order, but outer ones must be pushed first.
+fn State.capture_ops(mut st: State, set: SyntaxSet, list: u64) {
+    let ops = Vec.new<Op>()
+    let keys = Vec.new<i64>()
+    let i = list + 1
+    let end = i + set.lists[list].to_u64()
+    while i < end {
+        let g = 2 * set.lists[i].to_u64()
+        let n = set.lists[i + 1].to_u64()
+        i = i + 2 + n
+        if g + 1 >= st.slots.len() || st.slots[g] == FAILED || st.slots[g + 1] == FAILED { continue }
+        let a = st.slots[g]
+        let b = st.slots[g + 1]
+        if a == b { continue }
+        for k in i - n..i {
+            ops.push(Op { at: a, kind: SCOPE_PUSH, arg: set.lists[k] })
+            keys.push((b - a).to_i64() * -1)
+        }
+        ops.push(Op { at: b, kind: SCOPE_POP, arg: n.to_u32() })
+        keys.push(-0x8000_0000)
+    }
+    // Stable insertion sort by position and key.
+    for i in 1..ops.len() {
+        let k = i
+        while k > 0 && (ops[k].at < ops[k - 1].at || (ops[k].at == ops[k - 1].at && keys[k] < keys[k - 1])) {
+            ops.swap(k, k - 1)
+            keys.swap(k, k - 1)
+            k = k - 1
+        }
+    }
+    for o in ops { st.ops.push(o) }
+}
+
+/// Emits the changes for the meta scopes around a match.
+fn State.meta_ops(mut st: State, set: SyntaxSet, initial: bool, at: u32, current: u64, op: u8, targets: Vec<u32>) {
+    if op == DO_NONE { return }
+    let cur = set.contexts[current]
+    let meta = set.lists[cur.meta.to_u64()]
+    let content = set.lists[cur.content.to_u64()]
+    if op == DO_POP {
+        let n = if initial { content } else { meta }
+        if n > 0 { st.ops.push(Op { at, kind: SCOPE_POP, arg: n }) }
+        if !initial && cur.clear != 0 { st.ops.push(Op { at, kind: SCOPE_RESTORE, arg: 0 }) }
+        return
+    }
+    let is_set = op == DO_SET
+    if initial {
+        if is_set && cur.clear != 0 { st.ops.push(Op { at, kind: SCOPE_RESTORE, arg: 0 }) }
+        for t in targets {
+            let c = set.contexts[t.to_u64()]
+            if !is_set && c.clear != 0 { st.ops.push(Op { at, kind: SCOPE_CLEAR, arg: c.clear }) }
+            st.push_scopes(set, c.meta, at)
+        }
+        return
+    }
+    let again = is_set && (meta > 0 || content > 0)
+    let count: u32 = if is_set { meta + content } else { 0 }
+    for t in targets {
+        let c = set.contexts[t.to_u64()]
+        again = again || set.lists[c.content.to_u64()] > 0 || (c.clear != 0 && is_set)
+        count = count + set.lists[c.meta.to_u64()]
+    }
+    if !again { return }
+    if count > 0 { st.ops.push(Op { at, kind: SCOPE_POP, arg: count }) }
+    for t in targets {
+        let c = set.contexts[t.to_u64()]
+        if is_set && c.clear != 0 { st.ops.push(Op { at, kind: SCOPE_CLEAR, arg: c.clear }) }
+        st.push_scopes(set, c.meta, at)
+        st.push_scopes(set, c.content, at)
+    }
+}

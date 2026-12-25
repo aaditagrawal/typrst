@@ -1,0 +1,121 @@
+namespace ty
+
+// Port of typst-render/src/text.rs.
+
+fn render_text(mut w: World, mut rs: RenderState, mut canvas: raster.Pixmap, at: RenderAt, t: u32) fails { Err } {
+    let k = t.to_u64()
+    let font = w.texts[k].font
+    let size = w.texts[k].size
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    // The premultiplied color of glyphs without a gradient or tiling.
+    let solid: [u8; 4] = if w.texts[k].fill is .Solid(c) { w.sk_color_u8(c) } else { [0, 0, 0, 0] }
+    for i in 0..w.texts[k].gn {
+        let g = w.glyphs[w.texts[k].g0 + i]
+        let e = render_glyph_entry(mut w, mut rs, font, g.id)
+        let here = at.pre_translate(pt(x + g.x_offset * size, -(y + g.y_offset * size)))
+        match e.kind {
+            .Nothing => (),
+            .Outline => render_outline(mut w, mut rs, mut canvas, here, k, g.id, e.i, solid)?,
+            .Frame => {
+                let scale = (size / w.x.text.fonts[font.to_u64()].metrics.units_per_em).to_f32()
+                render_frame(mut w, mut rs, mut canvas, RenderAt { transform: here.transform.pre_scale(scale, scale), ..here }, FrameId { i: e.i })?
+            },
+        }
+        x += g.x_advance * size
+        y += g.y_advance * size
+    }
+}
+// How to draw a glyph. Outlines are loaded once.
+priv fn render_glyph_entry(mut w: World, mut rs: RenderState, font: u32, id: u16) -> RenderGlyph {
+    let key = font.to_u64() << 16 | id.to_u64()
+    if rs.glyphs.lookup(key) is .Some(e) { return e }
+    let e = RenderGlyph { kind: .Nothing }
+    if w.glyph_outlined(font, id) {
+        let segs: Vec<sfnt.Seg> = []
+        if w.x.text.fonts[font.to_u64()].hb.face.outline_glyph(w.font_data(font), id, mut segs) is .Some(b) {
+            let g = raster.GlyphBuilder.new()
+            for s in segs {
+                match s {
+                    .Move { x, y } => g.move_to(x, y),
+                    .Line { x, y } => g.line_to(x, y),
+                    .Quad { x1, y1, x, y } => g.quad_to(x1, y1, x, y),
+                    .Curve { x1, y1, x2, y2, x, y } => g.cubic_to(x1, y1, x2, y2, x, y),
+                    .Close => g.close(),
+                }
+            }
+            e = RenderGlyph { kind: .Outline, i: rs.outlines.len().to_u32() }
+            rs.outlines.push(g.finish(w.x.text.fonts[font.to_u64()].metrics.units_per_em.to_u16(), b.x_min, b.y_min, b.x_max, b.y_max))
+        }
+    } else if w.glyph_frame_frame(font, id) is .Some(f) { e = RenderGlyph { kind: .Frame, i: f.i } }
+    let _ = rs.glyphs.insert(key, e)
+    e
+}
+priv fn render_outline(mut w: World, mut rs: RenderState, mut canvas: raster.Pixmap, at: RenderAt, k: u64, id: u16, outline: u32, solid: [u8; 4]) fails { Err } {
+    let ts = at.transform
+    let ppem = w.texts[k].size.to_f32() * ts.sy
+    // Very large text and unusual transforms are drawn as paths.
+    if ppem > 100.0 || ppem < 0.0 || ts.kx != 0.0 || ts.ky != 0.0 || ts.sx != ts.sy || w.texts[k].stroke is .Some(_) {
+        render_glyph_path(mut w, mut rs, mut canvas, at, k, id)?
+        return
+    }
+    let bitmap = rs.outlines[outline.to_u64()].rasterize(ts.tx, ts.ty, ppem)
+    if bitmap.width == 0 || bitmap.height == 0 { return }
+    let fill = w.texts[k].fill
+    if fill is .Solid(_) { canvas.draw_bitmap(bitmap, solid, rs.mask(at)); return }
+    // The samplers: position in the canvas to position in the parent.
+    let to_parent = if w.unwrap_relative(fill, true) == .Parent { sk_invert(at.container) } else { raster.Transform.identity() }
+    match fill {
+        .Solid(_) => (),
+        .Gradient(g) => {
+            let size = if w.unwrap_relative(fill, true) == .Parent { at.size } else { Point { } }
+            let sw = size.x.to_f32()
+            let sh = size.y.to_f32()
+            canvas.draw_bitmap_with(bitmap, |x: u32, y: u32| -> u32 {
+                let p = to_parent.map(raster.Point.new(x.to_f32(), y.to_f32()))
+                raster.pack_rgba(w.sk_color_u8(w.gradient_sample_at(g, p.x, p.y, sw, sh)))
+            }, rs.mask(at))
+        },
+        .Tiling(t) => {
+            let i = tiling_pixmap(mut w, mut rs, at.ppp, t)?.to_u64()
+            let full = w.x.tilings[t.to_u64()].size.add(w.x.tilings[t.to_u64()].spacing)
+            let sw = (full.x * at.ppp.to_f64()).to_f32()
+            let sh = (full.y * at.ppp.to_f64()).to_f32()
+            let tile: view raster.Pixmap = rs.pixmaps[i]
+            canvas.draw_bitmap_with(bitmap, |x: u32, y: u32| -> u32 {
+                let p = to_parent.map(raster.Point.new(x.to_f32(), y.to_f32()))
+                let px = std.num.min((p.x * at.ppp).rem_euclid(sw).floor().to_u32(), tile.width - 1)
+                let py = std.num.min((p.y * at.ppp).rem_euclid(sh).floor().to_u32(), tile.height - 1)
+                std.bytes.load_u32_le(tile.data, (py.to_u64() * tile.width.to_u64() + px.to_u64()) * 4)
+            }, rs.mask(at))
+        },
+    }
+}
+priv fn render_glyph_path(mut w: World, mut rs: RenderState, mut canvas: raster.Pixmap, at: RenderAt, k: u64, id: u16) fails { Err } {
+    let font = w.texts[k].font.to_u64()
+    let segs: Vec<sfnt.Seg> = []
+    let made = w.x.text.fonts[font].hb.face.outline_glyph(w.font_data(w.texts[k].font), id, mut segs)
+    if made is .None { return }
+    let b = raster.PathBuilder.with_capacity(segs.len(), segs.len() * 2)
+    for s in segs {
+        match s {
+            .Move { x, y } => b.move_to(x, y),
+            .Line { x, y } => b.line_to(x, y),
+            .Quad { x1, y1, x, y } => b.quad_to(x1, y1, x, y),
+            .Curve { x1, y1, x2, y2, x, y } => b.cubic_to(x1, y1, x2, y2, x, y),
+            .Close => b.close(),
+        }
+    }
+    let .Some(path) = b.finish() else { return }
+    let scale = w.texts[k].size.to_f32() / w.x.text.fonts[font].metrics.units_per_em.to_f32()
+    // Fonts are y-up.
+    let flipped = RenderAt { transform: at.transform.pre_scale(scale, -scale), ..at }
+    let fill = sk_paint(mut w, mut rs, w.texts[k].fill, flipped, true, .None, false)?
+    rs.draw(mut canvas, path, fill, .Winding, .None, flipped.transform, at)
+    if w.texts[k].stroke is .Some(s) {
+        let thickness = w.x.strokes[s.to_u64()].thickness.to_f32()
+        if !(thickness > 0.0) { return }
+        let paint = sk_paint(mut w, mut rs, w.x.strokes[s.to_u64()].paint, flipped, true, .None, false)?
+        rs.draw(mut canvas, path, paint, .Winding, .Some(w.sk_stroke(s, thickness / scale)), flipped.transform, at)
+    }
+}

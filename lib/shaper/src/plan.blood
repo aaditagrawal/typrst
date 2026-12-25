@@ -1,0 +1,312 @@
+namespace shaper
+
+// Port of rustybuzz `hb/ot_shape_plan.rs`, `hb/ot_shaper.rs` and the planner of `hb/ot_shape.rs`.
+
+pub const SH_DEFAULT: u32 = 0
+pub const SH_DUMBER: u32 = 1
+pub const SH_ARABIC: u32 = 2
+pub const SH_HANGUL: u32 = 3
+pub const SH_HEBREW: u32 = 4
+pub const SH_THAI: u32 = 5
+pub const SH_INDIC: u32 = 6
+pub const SH_KHMER: u32 = 7
+pub const SH_MYANMAR: u32 = 8
+pub const SH_ZAWGYI: u32 = 9
+pub const SH_USE: u32 = 10
+
+pub const P_NONE: u32 = 0
+pub const P_STCH: u32 = 1
+pub const P_CLEAR_SYLLABLES: u32 = 2
+pub const P_CLEAR_SUBSTITUTED: u32 = 3
+pub const P_INDIC_SYLLABLES: u32 = 4
+pub const P_INDIC_INITIAL: u32 = 5
+pub const P_INDIC_FINAL: u32 = 6
+pub const P_KHMER_SYLLABLES: u32 = 7
+pub const P_KHMER_REORDER: u32 = 8
+pub const P_MYANMAR_SYLLABLES: u32 = 9
+pub const P_MYANMAR_REORDER: u32 = 10
+pub const P_USE_SYLLABLES: u32 = 11
+pub const P_USE_RPHF: u32 = 12
+pub const P_USE_PREF: u32 = 13
+pub const P_USE_REORDER: u32 = 14
+
+const ZERO_NONE: u32 = 0
+const ZERO_EARLY: u32 = 1
+const ZERO_LATE: u32 = 2
+
+/// What a font does to a run of text with one script, language and feature list.
+pub struct Plan {
+    dir: Dir
+    script: u32
+    shaper: u32
+    map: OtMap
+    aat: AatMap
+    frac_mask: u32 = 0
+    numr_mask: u32 = 0
+    dnom_mask: u32 = 0
+    rtlm_mask: u32 = 0
+    kern_mask: u32 = 0
+    requested_kerning: bool = false
+    has_frac: bool = false
+    has_vert: bool = false
+    has_gpos_mark: bool = false
+    zero_marks: bool = false
+    fallback_glyph_classes: bool = false
+    fallback_marks: bool = false
+    adjust_marks: bool = false
+    apply_gpos: bool = false
+    apply_kern: bool = false
+    apply_kerx: bool = false
+    apply_morx: bool = false
+    /// Masks of the shaper's own features.
+    masks: [u32; 17] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    has_stch: bool = false
+    /// Universal shaper: the script joins like Arabic.
+    joins: bool = false
+    indic: IndicPlan = IndicPlan {}
+}
+
+fn zero_width_marks(shaper: u32) -> u32 {
+    match shaper {
+        0 | 2 | 4 | 5 => ZERO_LATE
+        8 | 10 => ZERO_EARLY
+        _ => ZERO_NONE
+    }
+}
+
+fn fallback_position(shaper: u32) -> bool {
+    shaper == SH_DEFAULT || shaper == SH_ARABIC || shaper == SH_HEBREW
+}
+
+const INDIC_SCRIPTS: str = "BengDevaGujrGuruKndaMlymOryaTamlTelu"
+
+const USE_SCRIPTS: str = "TibtMongSinhBuhdHanoTglgTagbLimbTaleBugiKharSyloTfngBaliNkooPhagChamKaliLepcRjngSaurSundEgypJavaKthiMteiLanaTavtBatkBrahMandCakmPlrdShrdTakrDuplGranKhojSindMahjManiModiHmngPhlpSiddTirhAhomMultAdlmBhksMarcNewaGonmSoyoZanbDogrGongRohgMakaMedfSogoSogdElymNandHmnpWchoChrsDiakKitsYeziCpmnOugrTnsaTotoVithKawiNagmGaraGukhKraiOnaoSunuTodrTutg"
+
+/// `hb_ot_shape_complex_categorize`; `gsub` is the chosen GSUB script or zero.
+fn choose_shaper(script: u32, dir: Dir, gsub: u32) -> u32 {
+    let arab = tag("Arab")
+    let plain = gsub == DFLT || gsub == tag("latn")
+    if script == arab || script == tag("Syrc") {
+        return if (gsub != DFLT || script == arab) && dir.horizontal() { SH_ARABIC } else { SH_DEFAULT }
+    }
+    if script == tag("Thai") || script == tag("Laoo") {
+        return SH_THAI
+    }
+    if script == tag("Hang") {
+        return SH_HANGUL
+    }
+    if script == tag("Hebr") {
+        return SH_HEBREW
+    }
+    if has_tag(INDIC_SCRIPTS, script) {
+        return if plain { SH_DEFAULT } else if gsub & 255 == 0x33 { SH_USE } else { SH_INDIC }
+    }
+    if script == tag("Khmr") {
+        return SH_KHMER
+    }
+    if script == tag("Mymr") {
+        return if plain || gsub == tag("mymr") { SH_DEFAULT } else { SH_MYANMAR }
+    }
+    if script == tag("Qaag") {
+        return SH_ZAWGYI
+    }
+    if has_tag(USE_SCRIPTS, script) {
+        return if plain { SH_DEFAULT } else { SH_USE }
+    }
+    SH_DEFAULT
+}
+
+/// Plans shaping. `script` is an ISO 15924 tag (zero for none), `lang` a BCP 47 language or empty.
+pub fn Plan.new(font: Font, data: [u8], dir: Dir, script: u32, lang: str, features: [Feature]) -> Plan {
+    let d = data
+    let sc = normalize_script(script)
+    let b = MapBuilder.new(font, d, sc, lang)
+    let shaper = if sc == 0 { SH_DEFAULT } else { choose_shaper(sc, dir, b.chosen[0]) }
+    let script_zero_marks = zero_width_marks(shaper) != ZERO_NONE
+    let script_fallback = fallback_position(shaper)
+    let apply_morx = font.aat.has_morx && (dir.horizontal() || !font.gsub.present())
+    if apply_morx {
+        // Upstream compares addresses of constants, which differ in release builds (typst's own
+        // too), so the default shaper is replaced as well.
+        shaper = SH_DUMBER
+
+    }
+    collect_features(mut b, font, d, dir, sc, shaper, features)
+    let map = b.compile(font, d)
+    let horizontal = dir.horizontal()
+    let kern_tag = tag(if horizontal { "kern" } else { "vkrn" })
+    let p = Plan {
+        dir
+        script: sc
+        shaper
+        frac_mask: map.one_mask(tag("frac"))
+        numr_mask: map.one_mask(tag("numr"))
+        dnom_mask: map.one_mask(tag("dnom"))
+        rtlm_mask: map.one_mask(tag("rtlm"))
+        kern_mask: map.mask(kern_tag)
+        has_vert: map.one_mask(tag("vert")) != 0
+        has_gpos_mark: map.one_mask(tag("mark")) != 0
+        fallback_glyph_classes: font.gdef.classes == 0
+        apply_morx
+        aat: if apply_morx { compile_aat_map(font, d, features) } else { AatMap { first: Vec.new(), last: Vec.new(), flags: Vec.new() } }
+        map
+    }
+    p.has_frac = p.frac_mask != 0 || (p.numr_mask != 0 && p.dnom_mask != 0)
+    p.requested_kerning = p.kern_mask != 0
+    let has_gpos_kern = p.map.feature_index(1, kern_tag) >= 0
+    let disable_gpos = shaper == SH_HEBREW && p.map.chosen[1] != tag("hebr")
+    let has_gsub = !apply_morx && font.gsub.present()
+    let has_gpos = !disable_gpos && font.gpos.present()
+    if font.aat.has_kerx && !(has_gsub && has_gpos) {
+        p.apply_kerx = true
+    } else if has_gpos {
+        p.apply_gpos = true
+    }
+    if !p.apply_kerx && (!has_gpos_kern || !p.apply_gpos) {
+        if font.aat.has_kerx {
+            p.apply_kerx = true
+        } else if font.aat.has_kern {
+            p.apply_kern = true
+        }
+    }
+    p.zero_marks = script_zero_marks && !p.apply_kerx && (!p.apply_kern || !font.aat.kern_with(true))
+    p.adjust_marks = !p.apply_gpos && !p.apply_kerx && (!p.apply_kern || !font.aat.kern_with(false))
+
+    p.fallback_marks = p.adjust_marks && script_fallback
+    if apply_morx {
+        p.adjust_marks = false
+    }
+    match shaper {
+        2 => p.plan_arabic()
+        3 => {
+            p.masks[1] = p.map.one_mask(tag("ljmo"))
+            p.masks[2] = p.map.one_mask(tag("vjmo"))
+            p.masks[3] = p.map.one_mask(tag("tjmo"))
+        }
+        6 => p.plan_indic()
+        7 => p.plan_khmer()
+        10 => p.plan_use()
+        _ => {}
+    }
+    p
+}
+
+fn add_all(mut b: MapBuilder, list: str, flags: u32) {
+    let t: [u8] = list
+    for i in 0..t.len() / 4 {
+        b.add(be32(t, i * 4), flags, 1)
+    }
+}
+
+fn collect_features(mut b: MapBuilder, font: Font, d: [u8], dir: Dir, script: u32, shaper: u32, features: [Feature]) {
+    b.simple = true
+    b.enable(tag("rvrn"), F_NONE, 1)
+    b.gsub_pause(P_NONE)
+    match dir {
+        .Ltr => add_all(mut b, "ltraltrm", F_GLOBAL)
+        .Rtl => {
+            b.enable(tag("rtla"), F_NONE, 1)
+            b.add(tag("rtlm"), F_NONE, 1)
+        }
+        _ => {}
+    }
+    add_all(mut b, "fracnumrdnom", F_NONE)
+    b.enable(tag("rand"), F_RANDOM, 255)
+    b.enable(tag("trak"), F_HAS_FALLBACK, 1)
+    add_all(mut b, "HarfHARF", F_GLOBAL)
+    b.simple = false
+    match shaper {
+        2 => features_arabic(mut b, font, d, script)
+        3 => add_all(mut b, "ljmovjmotjmo", F_NONE)
+        6 => features_indic(mut b)
+        7 => features_khmer(mut b)
+        8 => features_myanmar(mut b)
+        10 => features_use(mut b)
+        _ => {
+            b.simple = true
+        }
+    }
+    add_all(mut b, "BuzzBUZZabvmblwmccmplocl", F_GLOBAL)
+    add_all(mut b, "markmkmk", F_GLOBAL | F_MANUAL_JOINERS)
+    add_all(mut b, "rlig", F_GLOBAL)
+    if dir.horizontal() {
+        add_all(mut b, "caltcligcursdist", F_GLOBAL)
+        b.enable(tag("kern"), F_HAS_FALLBACK, 1)
+        add_all(mut b, "ligarclt", F_GLOBAL)
+    } else {
+        b.enable(tag("vert"), F_GLOBAL_SEARCH, 1)
+    }
+    if features.len() > 0 {
+        b.simple = false
+    }
+    for f in features {
+        b.add(f.tag, if f.is_global() { F_GLOBAL } else { F_NONE }, f.value)
+    }
+    match shaper {
+        3 => b.disable(tag("calt"))
+        6 => {
+            b.disable(tag("liga"))
+            b.gsub_pause(P_CLEAR_SYLLABLES)
+        }
+        7 => {
+            b.enable(tag("clig"), F_NONE, 1)
+            b.disable(tag("liga"))
+        }
+        _ => {}
+    }
+}
+
+pub fn Feature.is_global(f: Feature) -> bool {
+    f.start == 0 && f.end == std.u32.MAX
+}
+
+/// Runs a pause function; the result tells whether glyphs changed.
+fn run_pause(p: Plan, font: Font, d: [u8], mut b: Buf, id: u32) -> bool {
+    match id {
+        1 => p.record_stch(mut b)
+        2 => {
+            for i in 0..b.info.len() {
+                b.info[i].syl = 0
+            }
+            false
+        }
+        3 => {
+            for i in 0..b.len {
+                b.info[i].gprops &= ~(GP_SUBSTITUTED.to_u16())
+            }
+            false
+        }
+        4 => {
+            find_syllables_indic(mut b)
+            break_syllables(mut b)
+            false
+        }
+        5 => p.indic_initial(font, d, mut b)
+        6 => {
+            p.indic_final(font, d, mut b)
+            false
+        }
+        7 => {
+            find_syllables_khmer(mut b)
+            break_syllables(mut b)
+            false
+        }
+        8 => p.khmer_reorder(font, d, mut b)
+        9 => {
+            find_syllables_myanmar(mut b)
+            break_syllables(mut b)
+            false
+        }
+        10 => myanmar_reorder(font, d, mut b)
+        11 => {
+            find_syllables_use(mut b)
+            break_syllables(mut b)
+            p.use_masks(mut b)
+            false
+        }
+        12 => p.use_record_rphf(mut b)
+        13 => use_record_pref(mut b)
+        14 => use_reorder(font, d, mut b)
+        _ => false
+    }
+}

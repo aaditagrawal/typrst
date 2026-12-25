@@ -1,0 +1,203 @@
+namespace ty
+
+// Port of typst-kit/src/packages.rs for the `preview` namespace: download, unpack into the cache, find versions.
+
+const UNIVERSE: str = "https://packages.typst.org"
+
+// The engine has no access to the network. World.fetch_package notes what is missing and fails; the command
+// line then downloads it and compiles again (CliFetches.run).
+pub fn World.note_package(mut w: World, spec: str, dir: str) -> str {
+    if !w.x.cli.active { return "package not found (searched for ${spec})" }
+    for f in w.x.cli.fetches { if f.spec == spec { return if f.done && f.err.is_empty() { "" } else { f.err.clone() } } }
+    let f = CliFetch { spec: spec.clone(), dir: dir.clone(), err: "failed to download package (${spec})" }
+    w.x.cli.fetches.push(move f)
+    "failed to download package (${spec})"
+}
+// Downloads what the last run missed. True if there was something: run again with the same CliState.fetches.
+pub fn cli_download(mut list: Vec<CliFetch>, t: Term, cert: str) -> bool needs { CliIo } {
+    let any = false
+    for i in 0..list.len() {
+        if list[i].done { continue }
+        any = true
+        list[i].err = fetch_into(t, cert, list[i].spec, list[i].dir)
+        list[i].done = true
+    }
+    any
+}
+struct FetchErr { msg: str }
+fn fetch_into(t: Term, cert: str, spec: str, dir: str) -> str needs { HttpIo, std.sys.Stdio } {
+    let bare = spec[9..spec.len()].clone()
+    let colon = cli_at(bare, ":") ?? bare.len()
+    let name = bare[0..colon].clone()
+    let version = bare[std.num.min(colon + 1, bare.len())..bare.len()].clone()
+    let data = http_get("${UNIVERSE}/preview/${name}-${version}.tar.gz", cert, t, spec) catch { e => {
+        if !e.missing { return "failed to download package (${e.msg})" }
+        let last = latest_preview(t, cert, name) catch { _ => return "package not found (searched for ${spec})" }
+        return "package found, but version ${version} does not exist (latest is ${last})"
+    } }
+    let tar = std.compress.gzip.decompress(data, 2147483648) catch { _ => return "failed to decompress package (archive malformed)" }
+    let base = path_parent(dir)
+    let temp = "${base}/.tmp-${version}-${std.sys.Clock.now() % 4294967296}"
+    std.sys.Fs.make_dir_all(temp) catch { e => return "failed to load package (failed to create temporary package directory: ${io_text(e)})" }
+    let bad = ""
+    tar_unpack(tar, temp) catch { FetchErr { msg } => { bad = msg } }
+    if bad.is_empty() {
+        std.sys.Fs.rename(temp, dir) catch { e => {
+            // Another process may have been faster.
+            if !path_exists(dir) { bad = "failed to load package (failed to move downloaded package directory: ${io_text(e)})" }
+            std.sys.Fs.remove_tree(temp) catch { _ => () }
+        } }
+        return bad
+    }
+    std.sys.Fs.remove_tree(temp) catch { _ => () }
+    "failed to decompress package (${bad})"
+}
+// Newest version of a package in the index of the preview namespace.
+fn latest_preview(t: Term, cert: str, name: str) -> str needs { HttpIo, std.sys.Stdio } fails { FetchErr } {
+    let data = http_get("${UNIVERSE}/preview/index.json", cert, t, "") catch { e => {
+        fail FetchErr { msg: if e.missing { "failed to fetch package index (not found)" } else { "failed to fetch package index (${e.msg})" } }
+    } }
+    let best: Option<(u64, u64, u64)> = .None
+    try {
+        let list = std.json.Cursor.new(data)
+        loop {
+            let .Some(e) = list.next_elem()? else { break }
+            if (e.opt_str("name")? ?? "") != name { continue }
+            if package_version(e.opt_str("version")? ?? "") is .Some(x) { if best is .Some(b) { if version_less(b, x) { best = .Some(x) } } else { best = .Some(x) } }
+        }
+    } catch { _ => fail FetchErr { msg: "failed to parse package index" } }
+    let .Some(b) = best else { fail FetchErr { msg: "failed to find package @preview/${name}" } }
+    "${b.0}.${b.1}.${b.2}"
+}
+fn version_less(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool { a.0 < b.0 || a.0 == b.0 && (a.1 < b.1 || a.1 == b.1 && a.2 < b.2) }
+pub fn package_version(s: str) -> Option<(u64, u64, u64)> {
+    let n: Vec<u64> = Vec.new()
+    for p in s.split(".") { let x = cli_parse_int(p, 0, 0xffff_ffff) catch { CliBad { .. } => return .None }; n.push(x.1) }
+    if n.len() == 3 { .Some((n[0], n[1], n[2])) } else { .None }
+}
+
+// SystemPackages::latest_version, for `typst init`.
+pub fn latest_version(args: CliArgs, t: Term, data_dir: str, ns: str, name: str) -> str needs { CliIo } fails { CliErr } {
+    if ns == "preview" {
+        let msg = ""
+        let v = latest_preview(t, args.cert, name) catch { FetchErr { msg: m } => { msg = m; "" } }
+        if v.is_empty() { fail CliErr { msg: msg } }
+        return v
+    }
+    let best: Option<(u64, u64, u64)> = .None
+    if !data_dir.is_empty() {
+        let list = std.sys.Fs.list("${data_dir}/${ns}/${name}") catch { _ => Vec.new() }
+        for e in list {
+            if package_version(e.name) is .Some(x) { if best is .Some(b) { if version_less(b, x) { best = .Some(x) } } else { best = .Some(x) } }
+        }
+    }
+    let .Some(b) = best else { fail CliErr { msg: "please specify the desired version" } }
+    "${b.0}.${b.1}.${b.2}"
+}
+
+// ---------------------------------------------------------------------------- tar
+fn tar_text(b: [u8], from: u64, len: u64) -> str {
+    let end = from
+    while end < from + len && b[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(b[from..end])
+}
+fn tar_number(b: [u8], from: u64, len: u64) -> u64 {
+    if b[from] & 0x80 != 0 {
+        let n: u64 = (b[from] & 0x7f).to_u64()
+        for i in from + 1..from + len { n = (n & 0xff_ffff_ffff_ffff) << 8 | b[i].to_u64() }
+        return n
+    }
+    let n: u64 = 0
+    for i in from..from + len { if b[i] >= '0' && b[i] <= '7' { n = n * 8 + (b[i] - '0').to_u64() } else if n > 0 { break } }
+    n
+}
+pub struct TarEntry { path: str, kind: u8, at: u64, len: u64 }
+// The files and directories of an archive (ustar, GNU long names, pax paths).
+pub fn tar_entries(b: [u8]) -> Vec<TarEntry> fails { FetchErr } {
+    let out: Vec<TarEntry> = Vec.new()
+    let at: u64 = 0
+    let long = ""
+    while at + 512 <= b.len() {
+        let sum: u64 = 0
+        for i in 0..512 { sum += if i >= 148 && i < 156 { 32 } else { b[at + i].to_u64() } }
+        // Blocks of zeros end the archive.
+        if sum == 256 { break }
+        if sum != tar_number(b, at + 148, 8) { fail FetchErr { msg: "archive header checksum mismatch" } }
+        let len = tar_number(b, at + 124, 12)
+        let kind = b[at + 156]
+        let from = at + 512
+        if len > b.len() - from || (len + 511) / 512 * 512 > b.len() - from { fail FetchErr { msg: "unexpected end of file" } }
+        at = std.num.min(b.len(), from + (len + 511) / 512 * 512)
+        if kind == 'L' { long = tar_text(b, from, len); continue }
+        if kind == 'x' {
+            // `<length> key=value\n` records
+            let i = from
+            while i < from + len {
+                let n: u64 = 0
+                let k = i
+                while k < from + len && n <= len && b[k] >= '0' && b[k] <= '9' { n = n * 10 + (b[k] - '0').to_u64(); k += 1 }
+                if n == 0 || i + n > from + len || k + 1 > i + n { break }
+                let rec = std.text.from_utf8_lossy(b[k + 1..i + n - 1])
+                if rec.starts_with("path=") { long = rec[5..rec.len()].clone() }
+                i += n
+            }
+            continue
+        }
+        if kind == 'g' || kind == 'K' { continue }
+        let path = std.mem.replace(mut long, "")
+        if path.is_empty() {
+            let head = from - 512
+            path = tar_text(b, head, 100)
+            let prefix = if tar_text(b, head + 257, 5) == "ustar" && b[head + 262] == 0 { tar_text(b, head + 345, 155) } else { "" }
+            if !prefix.is_empty() { path = "${prefix}/${path}" }
+        }
+        out.push(TarEntry { path: path, kind: if kind == 0 || kind == '7' { '0' } else { kind }, at: from, len: len })
+    }
+    if at < b.len() && b.len() - at < 512 { fail FetchErr { msg: "unexpected end of file" } }
+    out
+}
+fn tar_unpack(b: [u8], dir: str) needs { std.sys.Fs } fails { FetchErr } {
+    let made: Map<str, bool> = Map.new()
+    for e in tar_entries(b)? {
+        // Like the tar crate: absolute paths become relative, entries that leave the directory are skipped.
+        let rel = ""
+        let outside = false
+        for part in e.path.split("/") {
+            if part.is_empty() || part == "." { continue }
+            if part == ".." { outside = true }
+            if !rel.is_empty() { rel.push("/") }
+            rel.push(part)
+        }
+        if outside || rel.is_empty() { continue }
+        let path = "${dir}/${rel}"
+        let folder = path.clone()
+        if e.kind != '5' { folder = path_parent(path) }
+        if made.lookup(folder).is_none() {
+            std.sys.Fs.make_dir_all(folder) catch { x => fail FetchErr { msg: "failed to unpack `${rel}`: ${io_text(x)}" } }
+            made.insert(folder.clone(), true)
+        }
+        if e.kind == '5' { continue }
+        if e.kind != '0' { fail FetchErr { msg: "typrst: links in package archives are not supported yet: ${rel}" } }
+        write_file(path, b[e.at..e.at + e.len]) catch { x => fail FetchErr { msg: "failed to unpack `${rel}`: ${io_text(x)}" } }
+    }
+}
+
+test "cli: tar" {
+    let b: Vec<u8> = Vec.new()
+    for _ in 0..2048 { b.push(0) }
+    let put = "lib/a.typ"
+    for i in 0..put.len() { b[i] = std.text.byte(put, i) }
+    let size = "00000000003"
+    for i in 0..size.len() { b[124 + i] = std.text.byte(size, i) }
+    b[156] = '0'
+    b[512] = 'a'
+    b[513] = 'b'
+    b[514] = 'c'
+    let sum: u64 = 256
+    for i in 0..512 { sum += b[i].to_u64() }
+    let k: u64 = 6
+    while k > 0 { k -= 1; b[148 + k] = '0' + (sum % 8).to_u8(); sum = sum / 8 }
+    let list = tar_entries(b)?
+    assert list.len() == 1 && list[0].path == "lib/a.typ" && list[0].len == 3 && b[list[0].at] == 'a'
+    assert package_version("0.12.3") == .Some((0, 12, 3)) && package_version("0.1") == .None
+}

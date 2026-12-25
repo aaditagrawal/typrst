@@ -1,5 +1,9 @@
 # Lists and terms
 
+> This page describes the small renderer, `--engine native`. The default engine
+> compiles these documents like Typst 0.15.1 does. Where the page says that a
+> document is delegated to Typst, the small renderer refuses it.
+
 The native renderer groups adjacent items of the same kind, including
 continuations indented under their item. A blank line can turn a tight
 list into a loose one. Nested lists use their own markers and columns.

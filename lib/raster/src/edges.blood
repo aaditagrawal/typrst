@@ -1,0 +1,368 @@
+// Ports tiny-skia 0.12: fixed_point.rs, edge.rs and edge_builder.rs.
+namespace raster
+
+// Hot part of every edge; curves keep their forward-difference state in `EdgeSet.curves`.
+@derive(Copy)
+struct Edge { x: i32, dx: i32, first_y: i32, last_y: i32, prev: u32, next: u32, winding: i32, curve: u32 }
+
+@derive(Copy)
+struct CurveEdge {
+    is_cubic: bool, count: i32, shift: i32, dshift: i32,
+    x: i32, y: i32, dx: i32, dy: i32, ddx: i32, ddy: i32, dddx: i32, dddy: i32, last_x: i32, last_y: i32,
+}
+
+struct EdgeSet { edges: Vec<Edge>, curves: Vec<CurveEdge>, shift: i32 }
+
+@inline(always) @overflow(wrap)
+fn fdot6_round(n: i32) -> i32 { (n + 32) >> 6 }
+@inline(always) @overflow(wrap)
+fn fdot6_to_16(n: i32) -> i32 { n << 10 }
+@inline(always)
+fn fdot16_mul(a: i32, b: i32) -> i32 { ((a.to_i64() * b.to_i64()) >> 16).to_i32() }
+@overflow(wrap)
+fn fdot16_div(a: i32, b: i32) -> i32 {
+    let v = (a.to_i64() << 16) / b.to_i64()
+    if v > 2147483647 { 2147483647 } else if v < -2147483648 { -2147483648 } else { v.to_i32() }
+}
+@inline @overflow(wrap)
+fn fdot6_div(a: i32, b: i32) -> i32 {
+    if a >= -32768 && a <= 32767 { (a << 16) / b } else { fdot16_div(a, b) }
+}
+
+// Sets the edge to the segment given in FDot6; false when it covers no scanline centre.
+@inline @overflow(wrap)
+fn Edge.set_line6(mut e: Edge, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    let top = fdot6_round(y0)
+    let bottom = fdot6_round(y1)
+    if top == bottom { return false }
+    let slope = fdot6_div(x1 - x0, y1 - y0)
+    let dy = (top << 6) + 32 - y0
+    e.x = fdot6_to_16(x0 + fdot16_mul(slope, dy))
+    e.dx = slope
+    e.first_y = top
+    e.last_y = bottom - 1
+    true
+}
+
+const EMPTY_EDGE: Edge = Edge { x: 0, dx: 0, first_y: 0, last_y: 0, prev: 0, next: 0, winding: 1, curve: 0 }
+
+@overflow(wrap)
+fn edge_scale(shift: i32) -> f32 { (1i32 << (shift + 6)).to_f32() }
+
+@overflow(wrap)
+fn EdgeSet.push_line(mut s: EdgeSet, p0: Point, p1: Point) {
+    let scale = edge_scale(s.shift)
+    let x0 = (p0.x * scale).to_i32()
+    let y0 = (p0.y * scale).to_i32()
+    let x1 = (p1.x * scale).to_i32()
+    let y1 = (p1.y * scale).to_i32()
+    let e = EMPTY_EDGE
+    if y0 > y1 {
+        e.winding = -1
+        if !e.set_line6(x1, y1, x0, y0) { return }
+    } else if !e.set_line6(x0, y0, x1, y1) { return }
+    let n = s.edges.len()
+    if e.dx == 0 && n > 0 && s.edges[n - 1].curve == 0 {
+        let last = s.edges[n - 1]
+        let c = combine_vertical(e, mut last)
+        if c == 2 {
+            let _ = s.edges.try_pop()
+            return
+        }
+        if c == 1 {
+            s.edges[n - 1] = last
+            return
+        }
+    }
+    s.edges.push(e)
+}
+
+// 0: keep both, 1: merged into `last`, 2: they cancel out.
+@overflow(wrap)
+fn combine_vertical(edge: Edge, mut last: Edge) -> i32 {
+    if last.dx != 0 || edge.x != last.x { return 0 }
+    if edge.winding == last.winding {
+        if edge.last_y + 1 == last.first_y { last.first_y = edge.first_y; return 1 }
+        if edge.first_y == last.last_y + 1 { last.last_y = edge.last_y; return 1 }
+        return 0
+    }
+    if edge.first_y == last.first_y {
+        if edge.last_y == last.last_y { return 2 }
+        if edge.last_y < last.last_y { last.first_y = edge.last_y + 1; return 1 }
+        last.first_y = last.last_y + 1
+        last.last_y = edge.last_y
+        last.winding = edge.winding
+        return 1
+    }
+    if edge.last_y == last.last_y {
+        if edge.first_y > last.first_y {
+            last.last_y = edge.first_y - 1
+        } else {
+            last.last_y = last.first_y - 1
+            last.first_y = edge.first_y
+            last.winding = edge.winding
+        }
+        return 1
+    }
+    0
+}
+
+@overflow(wrap)
+fn cheap_distance(a: i32, b: i32) -> i32 {
+    let dx = if a < 0 { 0 - a } else { a }
+    let dy = if b < 0 { 0 - b } else { b }
+    if dx > dy { dx + (dy >> 1) } else { dy + (dx >> 1) }
+}
+@overflow(wrap)
+fn diff_to_shift(dx: i32, dy: i32, shift_aa: i32) -> i32 {
+    let dist = (cheap_distance(dx, dy) + (1i32 << (2 + shift_aa))) >> (3 + shift_aa)
+    (32 - leading_zeros_i32(dist)) >> 1
+}
+@inline(always)
+fn leading_zeros_i32(v: i32) -> i32 { v.to_u32().leading_zeros().to_i32() }
+
+@overflow(wrap)
+fn EdgeSet.push_quad(mut s: EdgeSet, p0: Point, p1: Point, p2: Point) {
+    let scale = edge_scale(s.shift)
+    let x0 = (p0.x * scale).to_i32()
+    let y0 = (p0.y * scale).to_i32()
+    let x1 = (p1.x * scale).to_i32()
+    let y1 = (p1.y * scale).to_i32()
+    let x2 = (p2.x * scale).to_i32()
+    let y2 = (p2.y * scale).to_i32()
+    let e = EMPTY_EDGE
+    if y0 > y2 {
+        let tx = x0
+        let ty = y0
+        x0 = x2
+        y0 = y2
+        x2 = tx
+        y2 = ty
+        e.winding = -1
+    }
+    if fdot6_round(y0) == fdot6_round(y2) { return }
+    let shift = diff_to_shift(((x1 << 1) - x0 - x2) >> 2, ((y1 << 1) - y0 - y2) >> 2, s.shift)
+    if shift == 0 { shift = 1 } else if shift > 6 { shift = 6 }
+    let ax = (x0 - x1 - x1 + x2) << 9
+    let bx = fdot6_to_16(x1 - x0)
+    let ay = (y0 - y1 - y1 + y2) << 9
+    let by = fdot6_to_16(y1 - y0)
+    let c = CurveEdge {
+        is_cubic: false, count: 1i32 << shift, shift: shift - 1, dshift: 0,
+        x: fdot6_to_16(x0), y: fdot6_to_16(y0), dx: bx + (ax >> shift), dy: by + (ay >> shift),
+        ddx: ax >> (shift - 1), ddy: ay >> (shift - 1), dddx: 0, dddy: 0,
+        last_x: fdot6_to_16(x2), last_y: fdot6_to_16(y2),
+    }
+    if !update_quad(mut c, mut e) { return }
+    s.curves.push(c)
+    e.curve = s.curves.len().to_u32()
+    s.edges.push(e)
+}
+
+@inline @overflow(wrap)
+fn Edge.set_line16(mut e: Edge, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    e.set_line6(x0 >> 10, y0 >> 10, x1 >> 10, y1 >> 10)
+}
+
+@overflow(wrap)
+fn update_quad(mut c: CurveEdge, mut e: Edge) -> bool {
+    let count = c.count
+    let ox = c.x
+    let oy = c.y
+    let dx = c.dx
+    let dy = c.dy
+    let is_ok = false
+    while true {
+        count -= 1
+        let nx = c.last_x
+        let ny = c.last_y
+        if count > 0 {
+            nx = ox + (dx >> c.shift)
+            dx = dx + c.ddx
+            ny = oy + (dy >> c.shift)
+            dy = dy + c.ddy
+        }
+        is_ok = e.set_line16(ox, oy, nx, ny)
+        ox = nx
+        oy = ny
+        if count == 0 || is_ok { break }
+    }
+    c.x = ox
+    c.y = oy
+    c.dx = dx
+    c.dy = dy
+    c.count = count
+    is_ok
+}
+
+@overflow(wrap)
+fn cubic_delta_from_line(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let t1 = ((a * 8 - b * 15 + 6 * c + d) * 19) >> 9
+    let t2 = ((a + 6 * b - c * 15 + d * 8) * 19) >> 9
+    let u1 = if t1 < 0 { 0 - t1 } else { t1 }
+    let u2 = if t2 < 0 { 0 - t2 } else { t2 }
+    if u1 > u2 { u1 } else { u2 }
+}
+
+@overflow(wrap)
+fn EdgeSet.push_cubic(mut s: EdgeSet, p0: Point, p1: Point, p2: Point, p3: Point) {
+    let scale = edge_scale(s.shift)
+    let x0 = (p0.x * scale).to_i32()
+    let y0 = (p0.y * scale).to_i32()
+    let x1 = (p1.x * scale).to_i32()
+    let y1 = (p1.y * scale).to_i32()
+    let x2 = (p2.x * scale).to_i32()
+    let y2 = (p2.y * scale).to_i32()
+    let x3 = (p3.x * scale).to_i32()
+    let y3 = (p3.y * scale).to_i32()
+    let e = EMPTY_EDGE
+    if y0 > y3 {
+        let t = x0; x0 = x3; x3 = t
+        t = x1; x1 = x2; x2 = t
+        t = y0; y0 = y3; y3 = t
+        t = y1; y1 = y2; y2 = t
+        e.winding = -1
+    }
+    if fdot6_round(y0) == fdot6_round(y3) { return }
+    let shift = diff_to_shift(cubic_delta_from_line(x0, x1, x2, x3), cubic_delta_from_line(y0, y1, y2, y3), 2) + 1
+    if shift > 6 { shift = 6 }
+    let up: i32 = 6
+    let down = shift + up - 10
+    if down < 0 {
+        down = 0
+        up = 10 - shift
+    }
+    let bx = (3 * (x1 - x0)) << up
+    let cx = (3 * (x0 - x1 - x1 + x2)) << up
+    let dx = (x3 + 3 * (x1 - x2) - x0) << up
+    let by = (3 * (y1 - y0)) << up
+    let cy = (3 * (y0 - y1 - y1 + y2)) << up
+    let dy = (y3 + 3 * (y1 - y2) - y0) << up
+    let c = CurveEdge {
+        is_cubic: true, count: 0 - (1i32 << shift), shift, dshift: down,
+        x: fdot6_to_16(x0), y: fdot6_to_16(y0),
+        dx: bx + (cx >> shift) + (dx >> (2 * shift)), dy: by + (cy >> shift) + (dy >> (2 * shift)),
+        ddx: 2 * cx + ((3 * dx) >> (shift - 1)), ddy: 2 * cy + ((3 * dy) >> (shift - 1)),
+        dddx: (3 * dx) >> (shift - 1), dddy: (3 * dy) >> (shift - 1),
+        last_x: fdot6_to_16(x3), last_y: fdot6_to_16(y3),
+    }
+    if !update_cubic(mut c, mut e) { return }
+    s.curves.push(c)
+    e.curve = s.curves.len().to_u32()
+    s.edges.push(e)
+}
+
+@overflow(wrap)
+fn update_cubic(mut c: CurveEdge, mut e: Edge) -> bool {
+    let count = c.count
+    let ox = c.x
+    let oy = c.y
+    let is_ok = false
+    while true {
+        count += 1
+        let nx = c.last_x
+        let ny = c.last_y
+        if count < 0 {
+            nx = ox + (c.dx >> c.dshift)
+            c.dx = c.dx + (c.ddx >> c.shift)
+            c.ddx = c.ddx + c.dddx
+            ny = oy + (c.dy >> c.dshift)
+            c.dy = c.dy + (c.ddy >> c.shift)
+            c.ddy = c.ddy + c.dddy
+        }
+        if ny < oy { ny = oy }
+        is_ok = e.set_line16(ox, oy, nx, ny)
+        ox = nx
+        oy = ny
+        if count == 0 || is_ok { break }
+    }
+    c.x = ox
+    c.y = oy
+    c.count = count
+    is_ok
+}
+
+// Walks lines and curves, closing every contour with an implicit line.
+@derive(Copy)
+struct EdgeIter { verb: u64, at: u64, move_to: Point, needs_close: bool }
+
+@derive(Copy)
+enum PathEdge { Line(Point, Point), Quad(Point, Point, Point), Cubic(Point, Point, Point, Point) }
+
+fn EdgeIter.close_line(mut it: EdgeIter, path: Path) -> PathEdge {
+    it.needs_close = false
+    PathEdge.Line(path.points[it.at - 1], it.move_to)
+}
+
+fn EdgeIter.next(mut it: EdgeIter, path: Path) -> Option<PathEdge> {
+    while it.verb < path.verbs.len() {
+        let v = path.verbs[it.verb]
+        it.verb += 1
+        let i = it.at
+        match v {
+            .Move => {
+                if it.needs_close {
+                    let e = it.close_line(path)
+                    it.move_to = path.points[i]
+                    it.at += 1
+                    return .Some(e)
+                }
+                it.move_to = path.points[i]
+                it.at += 1
+            }
+            .Close => { if it.needs_close { return .Some(it.close_line(path)) } }
+            .Line => {
+                it.needs_close = true
+                it.at += 1
+                return .Some(PathEdge.Line(path.points[i - 1], path.points[i]))
+            }
+            .Quad => {
+                it.needs_close = true
+                it.at += 2
+                return .Some(PathEdge.Quad(path.points[i - 1], path.points[i], path.points[i + 1]))
+            }
+            .Cubic => {
+                it.needs_close = true
+                it.at += 3
+                return .Some(PathEdge.Cubic(path.points[i - 1], path.points[i], path.points[i + 1], path.points[i + 2]))
+            }
+        }
+    }
+    if it.needs_close { return .Some(it.close_line(path)) }
+    .None
+}
+
+// `.None` when a clipped segment is not finite or fewer than two edges remain.
+fn build_edges(path: Path, clip: Option<Rect>, shift: i32) -> Option<EdgeSet> {
+    let s = EdgeSet { edges: Vec.with_capacity(path.verbs.len() + 16), curves: Vec.new(), shift }
+    let it = EdgeIter { verb: 0, at: 0, move_to: Point.zero(), needs_close: false }
+    if clip is .Some(c) {
+        while true {
+            let .Some(e) = it.next(path) else { break }
+            let is_ok = match e {
+                .Line(a, b) => clip_line_edges(mut s, c, a, b),
+                .Quad(p0, p1, p2) => clip_quad_edges(mut s, c, [p0, p1, p2]),
+                .Cubic(p0, p1, p2, p3) => clip_cubic_edges(mut s, c, [p0, p1, p2, p3]),
+            }
+            if !is_ok { return .None }
+        }
+    } else {
+        while true {
+            let .Some(e) = it.next(path) else { break }
+            match e {
+                .Line(a, b) => { s.push_line(a, b) }
+                .Quad(p0, p1, p2) => {
+                    let (n, m) = chop_quad_at_extrema([p0, p1, p2], false)
+                    s.push_quad(m[0], m[1], m[2])
+                    if n > 0 { s.push_quad(m[2], m[3], m[4]) }
+                }
+                .Cubic(p0, p1, p2, p3) => {
+                    let (n, m) = chop_cubic_at_extrema([p0, p1, p2, p3], false)
+                    for i in 0..n + 1 { s.push_cubic(m[3 * i], m[3 * i + 1], m[3 * i + 2], m[3 * i + 3]) }
+                }
+            }
+        }
+    }
+    if s.edges.len() < 2 { return .None }
+    .Some(move s)
+}

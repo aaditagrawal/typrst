@@ -1,0 +1,180 @@
+// Ports zune-jpeg 0.5: idct/scalar.rs, upsampler/scalar.rs, color_convert/scalar.rs and worker.rs.
+// The SIMD variants upstream give the same integers. Whole planes replace its row carry-over.
+namespace raster.codec
+
+@inline(always) @overflow(wrap)
+fn idct_pass(v: [simd<i32, 8>; 8], bias: i32, shift: u32) -> [simd<i32, 8>; 8] {
+    let k = std.simd.i32x8.splat(bias)
+    let p1 = (v[2] + v[6]) * std.simd.i32x8.splat(2217)
+    let t2 = p1 + v[6] * std.simd.i32x8.splat(-7567)
+    let t3 = p1 + v[2] * std.simd.i32x8.splat(3135)
+    let twelve = std.simd.i32x8.splat(4096)
+    let t0 = (v[0] + v[4]) * twelve
+    let t1 = (v[0] - v[4]) * twelve
+    let x0 = t0 + t3 + k
+    let x3 = t0 - t3 + k
+    let x1 = t1 + t2 + k
+    let x2 = t1 - t2 + k
+    let p3 = v[7] + v[3]
+    let p4 = v[5] + v[1]
+    let q1 = v[7] + v[1]
+    let q2 = v[5] + v[3]
+    let p5 = (p3 + p4) * std.simd.i32x8.splat(4816)
+    let a1 = p5 + q1 * std.simd.i32x8.splat(-3685)
+    let a2 = p5 + q2 * std.simd.i32x8.splat(-10497)
+    let a3 = p3 * std.simd.i32x8.splat(-8034)
+    let a4 = p4 * std.simd.i32x8.splat(-1597)
+    let o3 = v[1] * std.simd.i32x8.splat(6149) + a1 + a4
+    let o2 = v[3] * std.simd.i32x8.splat(12586) + a2 + a3
+    let o1 = v[5] * std.simd.i32x8.splat(8410) + a2 + a4
+    let o0 = v[7] * std.simd.i32x8.splat(1223) + a1 + a3
+    let s = std.simd.i32x8.splat(shift.to_i32())
+    [(x0 + o3) >> s, (x1 + o2) >> s, (x2 + o1) >> s, (x3 + o0) >> s, (x3 - o0) >> s, (x2 - o1) >> s, (x1 - o2) >> s, (x0 - o3) >> s]
+}
+
+// Sixteen lanes already within 0..=255 as bytes.
+@inline(always) @overflow(wrap)
+fn pack16(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<u8, 16> {
+    let buf = [0u8; 32]
+    std.simd.i32x8.store(a | (b << std.simd.i32x8.splat(8)), mut buf, 0)
+    std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 0), std.simd.u8x16.from_array([0, 4, 8, 12, 16, 16, 16, 16, 1, 5, 9, 13, 16, 16, 16, 16]))
+        | std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 16), std.simd.u8x16.from_array([16, 16, 16, 16, 0, 4, 8, 12, 16, 16, 16, 16, 1, 5, 9, 13]))
+}
+
+// Transforms dequantized coefficients into 8 rows of 8 samples at `at`.
+@overflow(wrap)
+fn idct_block(c: [i32], is_dc_only: bool, mut out: [u8], at: u64, stride: u64) {
+    if is_dc_only {
+        let v = (c[0] + 4 + 1024) >> 3
+        let b = (if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_u8()
+        for y in 0..8 { std.bytes.store_u64_le_slice(mut out, at + y * stride, b.to_u64() * 72340172838076673) }
+        return
+    }
+    let v = [std.simd.i32x8.splat(0); 8]
+    for i in 0..8 { v[i] = std.simd.i32x8.load_slice(c, i * 8) }
+    let w = image.transpose8(idct_pass(image.transpose8(idct_pass(v, 512, 10)), 16843264, 17))
+    let lo = std.simd.i32x8.splat(0)
+    let hi = std.simd.i32x8.splat(255)
+    for k in 0..4 {
+        let y = k * 2
+        let two = [0u8; 16]
+        let p = pack16(std.simd.i32x8.min(std.simd.i32x8.max(w[y], lo), hi), std.simd.i32x8.min(std.simd.i32x8.max(w[y + 1], lo), hi))
+        std.simd.u8x16.store(p, mut two, 0)
+        std.bytes.store_u64_le_slice(mut out, at + y * stride, std.bytes.load_u64_le(two, 0))
+        std.bytes.store_u64_le_slice(mut out, at + (y + 1) * stride, std.bytes.load_u64_le(two, 8))
+    }
+}
+
+// (3 * near + far + 2) / 4 for whole rows.
+@overflow(wrap)
+fn upsample_rows(near: [u8], far: [u8], mut out: [u8]) {
+    let n = near.len()
+    let i: u64 = 0
+    let three = std.simd.i32x8.splat(3)
+    let two = std.simd.i32x8.splat(2)
+    while i + 16 <= n {
+        let a = (image.expand8(near, i) * three + image.expand8(far, i) + two) >> two
+        let b = (image.expand8(near, i + 8) * three + image.expand8(far, i + 8) + two) >> two
+        std.simd.u8x16.store(pack16(a, b), mut out, i)
+        i += 16
+    }
+    while i < n { out[i] = ((near[i].to_u32() * 3 + far[i].to_u32() + 2) >> 2).to_u8(); i += 1 }
+}
+
+@overflow(wrap)
+fn upsample_width(src: [u8], mut out: [u8]) {
+    let n = src.len()
+    out[0] = src[0]
+    out[1] = ((src[0].to_u32() * 3 + src[1].to_u32() + 2) >> 2).to_u8()
+    let i: u64 = 1
+    let two = std.simd.i32x8.splat(2)
+    while i + 9 <= n {
+        let s = image.expand8(src, i) * std.simd.i32x8.splat(3) + two
+        let even = (s + image.expand8(src, i - 1)) >> two
+        let odd = (s + image.expand8(src, i + 1)) >> two
+        let buf = [0u8; 32]
+        std.simd.i32x8.store(even | (odd << std.simd.i32x8.splat(8)), mut buf, 0)
+        let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 0), std.simd.u8x16.from_array([0, 1, 4, 5, 8, 9, 12, 13, 16, 16, 16, 16, 16, 16, 16, 16]))
+            | std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 16), std.simd.u8x16.from_array([16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 4, 5, 8, 9, 12, 13]))
+        std.simd.u8x16.store(v, mut out, i * 2)
+        i += 8
+    }
+    let a = src[i - 1].to_u32()
+    let b = src[i].to_u32()
+    while i < n - 1 {
+        let c = src[i + 1].to_u32()
+        let s = 3 * b + 2
+        out[2 * i] = ((s + a) >> 2).to_u8()
+        out[2 * i + 1] = ((s + c) >> 2).to_u8()
+        a = b
+        b = c
+        i += 1
+    }
+    out[2 * n - 2] = ((3 * b + a + 2) >> 2).to_u8()
+    out[2 * n - 1] = src[n - 1]
+}
+
+// Writes full-resolution row `y` of a component subsampled by (hs, vs).
+fn component_row(plane: [u8], stride: u64, rows: u64, hs: u64, vs: u64, y: u64, mut tmp: [u8], mut out: [u8]) {
+    let sy = y / vs
+    let near = plane[sy * stride..(sy + 1) * stride]
+    if hs == 1 && vs == 1 {
+        let _ = out.copy_from(near)
+    } else if hs == 2 && vs == 1 {
+        upsample_width(near, mut out)
+    } else if vs == 2 && hs <= 2 {
+        let up = y % 2 == 0
+        let fy = if up { if sy == 0 { 0 } else { sy - 1 } } else if sy + 1 == rows { sy } else { sy + 1 }
+        let far = plane[fy * stride..(fy + 1) * stride]
+        if hs == 1 {
+            upsample_rows(near, far, mut out)
+        } else {
+            upsample_rows(near, far, mut tmp)
+            upsample_width(tmp[0..stride], mut out)
+        }
+    } else {
+        for x in 0..stride { for k in 0..hs { out[x * hs + k] = near[x] } }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn blinn(v: u8, y: u8) -> u8 {
+    let t = v.to_u32() * y.to_u32() + 128
+    ((t + (t >> 8)) >> 8).to_u8()
+}
+
+@inline(always)
+fn clamp_u8(v: i32) -> u8 { (if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_u8() }
+
+@overflow(wrap)
+fn ycc_row(y: [u8], cb: [u8], cr: [u8], w: u64, mut out: [u8]) {
+    let i: u64 = 0
+    let lo = std.simd.i32x8.splat(0)
+    let hi = std.simd.i32x8.splat(255)
+    let mid = std.simd.i32x8.splat(128)
+    let s = std.simd.i32x8.splat(14)
+    let rgb = std.simd.u8x16.from_array([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16])
+    // Each store writes four bytes more than its pixels.
+    while i + 8 <= w && i * 3 + 28 <= out.len() {
+        let b = image.expand8(cb, i) - mid
+        let r = image.expand8(cr, i) - mid
+        let l = image.expand8(y, i) * std.simd.i32x8.splat(16384) + std.simd.i32x8.splat(8191)
+        let rv = std.simd.i32x8.min(std.simd.i32x8.max((l + r * std.simd.i32x8.splat(22970)) >> s, lo), hi)
+        let gv = std.simd.i32x8.min(std.simd.i32x8.max((l + r * std.simd.i32x8.splat(-11700) + b * std.simd.i32x8.splat(-5638)) >> s, lo), hi)
+        let bv = std.simd.i32x8.min(std.simd.i32x8.max((l + b * std.simd.i32x8.splat(29032)) >> s, lo), hi)
+        let buf = [0u8; 32]
+        std.simd.i32x8.store(rv | (gv << std.simd.i32x8.splat(8)) | (bv << std.simd.i32x8.splat(16)), mut buf, 0)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 0), rgb), mut out, i * 3)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 16), rgb), mut out, i * 3 + 12)
+        i += 8
+    }
+    while i < w {
+        let b = cb[i].to_i32() - 128
+        let r = cr[i].to_i32() - 128
+        let l = y[i].to_i32() * 16384 + 8191
+        out[i * 3] = clamp_u8((l + r * 22970) >> 14)
+        out[i * 3 + 1] = clamp_u8((l - r * 11700 - b * 5638) >> 14)
+        out[i * 3 + 2] = clamp_u8((l + b * 29032) >> 14)
+        i += 1
+    }
+}

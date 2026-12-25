@@ -1,0 +1,474 @@
+namespace ty
+
+// Casting values and parsing arguments (foundations/{cast,args,value}.rs and the parsers that
+// typst-macros generates). Driven by CASTS / INFOS / PARAMS / FIELDS in gen/.
+//
+// A cast turns a user value into the canonical value of a Rust type:
+//   Option<T>: none or T.   Smart<T>: auto or T.   Vec<T>, OneOrMultiple<T>: array of T.
+//   Sides/Corners<Option<T>>: .Sides/.Corners quads, `.Unset` where not given.
+//   Axes<T>: array of two.  Celled<T>: function, array of T, or T.
+//   Derived<S, D>: .Opaque quad (a = source value, b.. = derived data).
+//   Everything else is a leaf: checked against its cast info, with a hand-written
+//   `cl_<leaf>(mut w, v, c)` where the type converts or validates.
+
+pub fn World.type_of(w: World, v: Value) -> u16 {
+    match v {
+        .None => T_NONE, .Auto => T_AUTO, .Bool(_) => T_BOOL, .Int(_) => T_INT, .Float(_) => T_FLOAT,
+        .Length(_) => T_LENGTH, .Angle(_) => T_ANGLE, .Ratio(_) => T_RATIO, .Relative(_) => T_RELATIVE, .Fraction(_) => T_FRACTION,
+        .Color(c) => if c.space == .Spot && c.d < 0.0 { T_SPOT } else { T_COLOR },  // see viz/color.blood
+        .Gradient(_) => T_GRADIENT, .Tiling(_) => T_TILING, .Symbol(_) => T_SYMBOL, .Version(_) => T_VERSION,
+        .Str(_) => T_STR, .Bytes(_) => T_BYTES, .Label(_) => T_LABEL,
+        .Datetime(_) => T_DATETIME, .Decimal(_) => T_DECIMAL, .Duration(_) => T_DURATION,
+        .Content(_) => T_CONTENT, .Styles(_) => T_STYLES, .Array(_) => T_ARRAY, .Dict(_) => T_DICTIONARY,
+        .Func(_) => T_FUNCTION, .Args(_) => T_ARGUMENTS, .Type(_) => T_TYPE, .Module(_) => T_MODULE,
+        .Alignment(_) => T_ALIGNMENT, .Dir(_) => T_DIRECTION, .Stroke(_) => T_STROKE, .Selector(_) => T_SELECTOR, .Regex(_) => T_REGEX,
+        .Location(_) => T_LOCATION, .Counter(_) => T_COUNTER, .State(_) => T_STATE, .Path(_) => T_PATH,
+        .Sides(_) | .Corners(_) => T_DICTIONARY, .Opaque(q) => w.type_of(w.quads[q.to_u64()].a), .Unset => T_NONE,
+    }
+}
+pub fn type_name(t: u16) -> str { SYMS[TYPES[t.to_u64()].name.to_u64() - 1] }
+pub fn type_long(t: u16) -> str { SYMS[TYPES[t.to_u64()].long.to_u64() - 1] }
+pub fn World.ty_long(w: World, v: Value) -> str { type_long(w.type_of(v)) }
+
+pub fn World.quad(mut w: World, q: Quad) -> u32 { w.quads.push(q); (w.quads.len() - 1).to_u32() }
+pub fn World.sides(mut w: World, left: Value, top: Value, right: Value, bottom: Value) -> Value {
+    .Sides(w.quad(Quad { a: left, b: top, c: right, d: bottom }))
+}
+pub fn World.quad_at(w: World, i: u32) -> Quad { w.quads[i.to_u64()] }
+// A string value's keyword, to compare with K_* constants (none if it was never interned).
+pub fn World.kw(w: World, v: Value) -> Sym {
+    match v { .Str(s) => w.find_sym(w.s(s)) ?? NO_SYM, _ => NO_SYM }
+}
+
+// The value of a Spacing: a length or a ratio if the other part is zero.
+pub fn spacing_value(r: Rel) -> Value {
+    if r.rel == 0.0 { .Length(Length { abs: r.abs, em: r.em }) } else if r.abs == 0.0 && r.em == 0.0 { .Ratio(r.rel) } else { .Relative(r) }
+}
+
+// Turn an internal field value into what users see (IntoValue).
+pub fn World.expose(mut w: World, v: Value) -> Value {
+    match v {
+        .Unset => .None,
+        .Opaque(q) => { let a = w.quads[q.to_u64()].a; w.expose(a) },
+        .Sides(q) => { let s = w.quads[q.to_u64()]; w.expose_quad(s, [K_LEFT, K_TOP, K_RIGHT, K_BOTTOM]) },
+        .Corners(q) => { let s = w.quads[q.to_u64()]; w.expose_quad(s, [K_TOP_LEFT, K_TOP_RIGHT, K_BOTTOM_RIGHT, K_BOTTOM_LEFT]) },
+        .Array(a) => {
+            // Arrays can hold typed values (Vec<Derived<..>>, Celled<Sides<..>>).
+            let typed = false
+            for x in w.items(a) { if x is .Sides(_) || x is .Corners(_) || x is .Opaque(_) || x is .Unset { typed = true } }
+            if !typed { return v }
+            let out: Vec<Value> = []
+            for i in 0..w.alen(a) { let x = w.aget(a, i); let y = w.expose(x); out.push(y) }
+            w.arr(out)
+        },
+        _ => v,
+    }
+}
+fn World.expose_quad(mut w: World, q: Quad, keys: [Sym]) -> Value {
+    let vals = [q.a, q.b, q.c, q.d]
+    if w.same(q.a, q.b) && w.same(q.b, q.c) && w.same(q.c, q.d) && !(q.a is .Unset) { return w.expose(q.a) }
+    let d = w.dict_new()
+    for i in 0u64..4 { if !(vals[i] is .Unset) { let x = w.expose(vals[i]); w.dict_put(d, keys[i], x) } }
+    .Dict(d)
+}
+fn World.same(mut w: World, a: Value, b: Value) -> bool {
+    if a is .Unset || b is .Unset { return a is .Unset && b is .Unset }
+    w.type_of(a) == w.type_of(b) && w.typed_eq(a, b)
+}
+
+// ------------------------------------------------------------------- casting
+
+// Type tests of the `primitive!` impls, including their implicit conversions.
+fn World.fits_type(w: World, v: Value, ty: u16) -> bool {
+    if w.type_of(v) == ty { return true }
+    match v {
+        .Int(_) => ty == T_FLOAT,
+        .Length(_) | .Ratio(_) => ty == T_RELATIVE,
+        .Symbol(_) => ty == T_STR || ty == T_CONTENT || ty == T_FUNCTION,
+        .None | .Str(_) => ty == T_CONTENT,
+        .Type(_) => ty == T_FUNCTION,
+        _ => false,
+    }
+}
+fn World.fits_info(w: World, v: Value, lo: u16, n: u16) -> bool {
+    for i in lo.to_u64()..lo.to_u64() + n.to_u64() {
+        let it = INFOS[i]
+        match it.kind {
+            .Any => return true,
+            .Type => if w.fits_type(v, it.ty) { return true },
+            .Value => if w.is_literal(v, SYMS[it.text.to_u64() - 1]) { return true },
+        }
+    }
+    false
+}
+// `text` is the repr of a literal in a cast! block: a quoted string, none or auto.
+fn World.is_literal(w: World, v: Value, text: str) -> bool {
+    match v {
+        .Str(s) => { let n = text.len(); s.len.to_u64() + 2 == n && text.starts_with("\"") && w.s(s) == text[1..n - 1] },
+        .None => text == "none",
+        .Auto => text == "auto",
+        _ => false,
+    }
+}
+// T::castable
+pub fn World.castable(w: World, v: Value, c: u16) -> bool {
+    let d = CASTS[c.to_u64()]
+    match d.op {
+        .Leaf => if d.n == 0 { d.a != L_NEVER } else { castable_leaf(w, v, d.a) ?? w.fits_info(v, d.lo, d.n) },
+        .Opt => v is .None || w.castable(v, d.a),
+        .Smart => v is .Auto || w.castable(v, d.a),
+        .Vec | .Axes => v is .Array(_),
+        .OneOrMultiple => v is .Array(_) || w.castable(v, d.a),
+        .Sides | .Corners => v is .Dict(_) || w.castable(v, d.a),
+        .Celled => v is .Array(_) || v is .Func(_) || v is .Type(_) || v is .Symbol(_) || w.castable(v, d.a),
+    }
+}
+// T::from_value. Errors have no span yet.
+pub fn World.cast(mut w: World, v: Value, c: u16) -> Value fails { Err } {
+    let d = CASTS[c.to_u64()]
+    match d.op {
+        .Leaf => if d.a == 0 { v } else { cast_leaf(mut w, v, d.a, c)? },
+        .Opt => if v is .None { v } else if w.castable(v, d.a) { w.cast(v, d.a)? } else { w.mismatch(v, c)? },
+        .Smart => if v is .Auto { v } else if w.castable(v, d.a) { w.cast(v, d.a)? } else { w.mismatch(v, c)? },
+        .Vec => if v is .Array(a) { w.cast_items(a, d.a)? } else { w.mismatch(v, c)? },
+        .OneOrMultiple => {
+            if w.castable(v, d.a) { let x = w.cast(v, d.a)?; return w.arr([x]) }
+            if v is .Array(a) { w.cast_items(a, d.a)? } else { w.mismatch(v, c)? }
+        },
+        .Axes => {
+            let .Array(a) = v else { return w.mismatch(v, c)? }
+            if w.alen(a) != 2 {
+                return w.hinted(NO_SPAN, "array must contain exactly two items",
+                    "the first item determines the value for the X axis and the second item the value for the Y axis")?
+            }
+            w.cast_items(a, d.a)?
+        },
+        .Sides => w.cast_quad(v, c, d.a, false)?,
+        .Corners => w.cast_quad(v, c, d.a, true)?,
+        .Celled => {
+            if v is .Func(_) { return v }
+            if v is .Array(a) { return w.cast_items(a, d.a)? }
+            if w.castable(v, d.a) { w.cast(v, d.a)? } else { w.mismatch(v, c)? }
+        },
+    }
+}
+// A default given as its repr, for fields of sides or corners.
+fn World.quad_default(mut w: World, v: Value, c: u16) -> Value { try { w.cast(v, c)? } catch { Err { .. } => v } }
+fn World.cast_items(mut w: World, a: Array, c: u16) -> Value fails { Err } {
+    if c == 0 { return .Array(a) }
+    let out: Vec<Value> = []
+    for i in 0..w.alen(a) { let x = w.aget(a, i); let y = w.cast(x, c)?; out.push(y) }
+    w.arr(out)
+}
+fn World.cast_quad(mut w: World, v: Value, c: u16, inner: u16, corners: bool) -> Value fails { Err } {
+    let sides = [K_LEFT, K_TOP, K_RIGHT, K_BOTTOM, K_X, K_Y, K_REST]
+    let corns = [K_TOP_LEFT, K_TOP_RIGHT, K_BOTTOM_RIGHT, K_BOTTOM_LEFT, K_LEFT, K_TOP, K_RIGHT, K_BOTTOM, K_REST]
+    let keys: Vec<Sym> = if corners { corns.to_vec() } else { sides.to_vec() }
+    if v is .Dict(d) {
+        let hit = w.dlen(d) == 0
+        for k in keys { if w.dget(d, k) is .Some(_) { hit = true } }
+        if hit {
+            let got: Vec<Value> = []
+            for k in keys { got.push(if w.dget(d, k) is .Some(x) { w.cast(x, inner)? } else { Value.Unset }) }
+            w.only_keys(d, keys)?
+            return if corners {
+                let rest = got[8]
+                let left = got[4].given(rest); let top = got[5].given(rest); let right = got[6].given(rest); let bottom = got[7].given(rest)
+                Value.Corners(w.quad(Quad {
+                    a: got[0].given(top).given(left), b: got[1].given(top).given(right),
+                    c: got[2].given(bottom).given(right), d: got[3].given(bottom).given(left),
+                }))
+            } else {
+                let x = got[4].given(got[6]); let y = got[5].given(got[6])
+                w.sides(got[0].given(x), got[1].given(y), got[2].given(x), got[3].given(y))
+            }
+        }
+    }
+    if w.castable(v, inner) {
+        let x = w.cast(v, inner)?
+        let q = Quad { a: x, b: x, c: x, d: x }
+        return if corners { Value.Corners(w.quad(q)) } else { Value.Sides(w.quad(q)) }
+    }
+    if v is .Dict(d) { return w.unexpected_keys(d, [])? }
+    w.mismatch(v, c)?
+}
+// Option::or for .Unset.
+pub fn Value.given(v: Value, other: Value) -> Value { if v is .Unset { other } else { v } }
+
+// Dict::finish
+pub fn World.only_keys(mut w: World, d: Dict, expected: [Sym]) fails { Err } {
+    let extra: Vec<Entry> = []
+    for i in 0..w.dlen(d) {
+        let e = w.dent(d, i)
+        let known = false
+        for k in expected { if k == e.key { known = true } }
+        if !known { extra.push(e) }
+    }
+    if extra.is_empty() { return }
+    let rest = w.dict(extra)
+    w.unexpected_keys(rest, expected)?
+}
+// Dict::unexpected_keys
+pub fn World.unexpected_keys<T>(mut w: World, d: Dict, expected: [Sym]) -> T fails { Err } {
+    let msg = if w.dlen(d) == 1 { "unexpected key " } else { "unexpected keys " }
+    let names: Vec<str> = []
+    for i in 0..w.dlen(d) { let n = w.name(w.dent(d, i).key).to_owned(); names.push(str_repr(n)) }
+    msg.push(separated_list(names, "and"))
+    if !expected.is_empty() {
+        msg.push(", valid keys are ")
+        let valid: Vec<str> = []
+        for k in expected { let n = w.name(k).to_owned(); valid.push(str_repr(n)) }
+        msg.push(separated_list(valid, "and"))
+    }
+    w.err(msg)?
+}
+// repr::separated_list
+pub fn separated_list(items: [str], sep: str) -> str {
+    let out = ""
+    let n = items.len()
+    for i in 0..n {
+        if n > 2 && i == n - 1 { out.push(", "); out.push(sep); out.push(" ") }
+        else if i > 0 && n == 2 { out.push(" "); out.push(sep); out.push(" ") }
+        else if i > 0 { out.push(", ") }
+        out.push(items[i])
+    }
+    out
+}
+
+// CastInfo::error
+pub fn World.mismatch<T>(mut w: World, v: Value, c: u16) -> T fails { Err } {
+    let d = CASTS[c.to_u64()]
+    w.expected(v, d.lo, d.n)?
+}
+fn World.expected<T>(mut w: World, v: Value, lo: u16, n: u16) -> T fails { Err } {
+    let parts: Vec<str> = []
+    let matching = false
+    let found = w.type_of(v)
+    for i in lo.to_u64()..lo.to_u64() + n.to_u64() {
+        let it = INFOS[i]
+        match it.kind {
+            .Any => parts.push("anything"),
+            .Type => parts.push(type_long(it.ty)),
+            .Value => {
+                let text = SYMS[it.text.to_u64() - 1]
+                let lit = if text.starts_with("\"") { T_STR } else if text == "none" { T_NONE } else if text == "auto" { T_AUTO } else { T_INT }
+                if lit == found { matching = true }
+                parts.push(text)
+            },
+        }
+    }
+    let msg = "expected "
+    if parts.is_empty() { msg.push(" nothing") }
+    msg.push(separated_list(parts, "or"))
+    if !matching { msg.push(", found "); msg.push(type_long(found)) }
+    let hint = ""
+    if !matching {
+        match v {
+            .Int(i) => if contains_str(parts, "length") { hint = "a length needs a unit - did you mean ${i}pt?" },
+            .Str(s) => if contains_str(parts, "label") {
+                let t = w.owned(s)
+                let r = str_repr(t)
+                hint = if is_label_id(t) { "use `<${t}>` or `label(${r})` to create a label" } else { "use `label(${r})` to create a label" }
+            },
+            .Decimal(_) => if contains_str(parts, "float") { hint = "if loss of precision is acceptable, explicitly cast the decimal to a float with `float(value)`" },
+            _ => (),
+        }
+    }
+    if hint.is_empty() { w.err(msg)? } else { w.hinted(NO_SPAN, msg, hint)? }
+}
+
+pub fn contains_str(items: [str], s: str) -> bool { for x in items { if x == s { return true } }; false }
+
+// The default for leaves: check against the cast info and apply the implicit
+// conversions of the primitive types.
+pub fn World.cast_info(mut w: World, v: Value, c: u16) -> Value fails { Err } {
+    let d = CASTS[c.to_u64()]
+    let t = w.type_of(v)
+    let to: Option<u16> = .None
+    for i in d.lo.to_u64()..d.lo.to_u64() + d.n.to_u64() {
+        let it = INFOS[i]
+        match it.kind {
+            .Any => return v,
+            .Type => { if it.ty == t { return v }; if to is .None && w.fits_type(v, it.ty) { to = .Some(it.ty) } },
+            .Value => if w.is_literal(v, SYMS[it.text.to_u64() - 1]) { return v },
+        }
+    }
+    let .Some(ty) = to else { return w.mismatch(v, c)? }
+    w.convert(v, ty)?
+}
+// Implicit conversion to a primitive type (see primitive! in value.rs).
+pub fn World.convert(mut w: World, v: Value, ty: u16) -> Value fails { Err } {
+    match v {
+        .Int(i) => .Float(i.to_f64()),
+        .Length(_) | .Ratio(_) => .Relative(to_rel(v)),
+        .None => .Content(EMPTY),
+        .Str(s) => .Content(w.text_str(s)),
+        .Symbol(s) => if ty == T_STR { .Str(w.symbol_text(s)) } else if ty == T_CONTENT { .Content(w.symbol_content(s)) } else { w.symbol_func(s)? },
+        .Type(t) => w.type_ctor(t)?,
+        _ => v,
+    }
+}
+pub fn World.type_ctor(mut w: World, t: u16) -> Value fails { Err } {
+    let k = TYPES[t.to_u64()].ctor
+    if k < 0 { return w.err("type ${type_long(t)} does not have a constructor")? }
+    native(k.to_u32())
+}
+pub fn World.cast_at(mut w: World, v: Value, c: u16, span: Span) -> Value fails { Err } {
+    let mark = w.errs.len()
+    try { w.cast(v, c)? } catch { Err { .. } => w.at(mark, span)? }
+}
+// The value as content (Value::cast::<Content>), spanless error.
+pub fn World.to_content(mut w: World, v: Value) -> Content fails { Err } {
+    match v { .Content(c) => c, _ => if w.fits_type(v, T_CONTENT) { if w.convert(v, T_CONTENT)? is .Content(c) { c } else { EMPTY } } else { w.err("expected content, found ${w.ty_long(v)}")? } }
+}
+
+// --------------------------------------------------------- argument parsing
+
+fn World.arg_all(mut w: World, a: Args, c: u16) -> Value fails { Err } {
+    let out: Vec<Value> = []
+    let mark = w.errs.len()
+    while w.args_eat(a) is .Some(it) {
+        try { let x = w.cast_at(it.val, c, it.vspan)?; out.push(x) } catch { Err { .. } => () }
+    }
+    if w.errs.len() > mark { fail Err { } }
+    w.arr(out)
+}
+pub fn World.arg_named(mut w: World, a: Args, name: Sym, c: u16) -> Option<Arg> fails { Err } {
+    if w.args_named(a, name) is .Some(it) { let v = w.cast_at(it.val, c, it.vspan)?; it.val = v; .Some(it) } else { .None }
+}
+pub fn World.arg_eat(mut w: World, a: Args, c: u16) -> Option<Arg> fails { Err } {
+    if w.args_eat(a) is .Some(it) { let v = w.cast_at(it.val, c, it.vspan)?; it.val = v; .Some(it) } else { .None }
+}
+pub fn World.arg_expect(mut w: World, a: Args, what: str, c: u16) -> Arg fails { Err } {
+    let it = w.args_expect(a, what)?
+    let v = w.cast_at(it.val, c, it.vspan)?
+    it.val = v
+    it
+}
+// Args::find: the first castable positional argument.
+pub fn World.arg_find(mut w: World, a: Args, c: u16) -> Option<Arg> fails { Err } {
+    let o = w.args[a.i.to_u64()]
+    for i in o.lo.to_u64()..(o.lo + o.n).to_u64() {
+        let it = w.arg_items[i]
+        if !it.taken && it.name.i == 0 && w.castable(it.val, c) {
+            w.arg_items[i].taken = true
+            let v = w.cast_at(it.val, c, it.vspan)?
+            it.val = v
+            return .Some(it)
+        }
+    }
+    .None
+}
+
+// Parse the arguments of a native function. The value of parameter i (in
+// declaration order, `external` ones included but .Unset) is
+// w.stack[base + i], its span w.spans[base + i].
+pub fn World.parse_params(mut w: World, id: u32, a: Args) -> u64 fails { Err } {
+    let f = FUNCS[id.to_u64()]
+    let base = w.stack.len()
+    for k in 0..f.n {
+        let i = f.first + k
+        let p = PARAMS[i.to_u64()]
+        let v: Value = .Unset
+        let span = NO_SPAN
+        if p.flags & P_EXTERNAL != 0 { }
+        else if p.flags & P_VARIADIC != 0 { v = w.arg_all(a, p.cast)? }
+        else {
+            let got = if p.flags & P_NAMED != 0 { w.arg_named(a, Sym { i: p.name }, p.cast)? }
+                else if p.flags & P_REQUIRED == 0 { w.arg_eat(a, p.cast)? }
+                else { let n = SYMS[p.name.to_u64() - 1]; Option.Some(w.arg_expect(a, n, p.cast)?) }
+            if got is .Some(it) { v = it.val; span = it.vspan } else { v = w.param_default(p.default) }
+        }
+        w.stack.push(v)
+        w.spans.push(span)
+    }
+    base
+}
+
+fn World.field_arg(mut w: World, slot: u64, a: Args) -> Option<Value> needs { Io } fails { Err } {
+    let f = FIELDS[slot]
+    if f.flags & PARSE != 0 { return parse_field(mut w, slot, a)? }
+    if f.flags & VARIADIC != 0 { return .Some(w.arg_all(a, f.cast)?) }
+    if f.flags & REQUIRED != 0 { let n = SYMS[f.name.to_u64() - 1]; return .Some(w.arg_expect(a, n, f.cast)?.val) }
+    let got = if f.flags & POSITIONAL != 0 { w.arg_find(a, f.cast)? } else { w.arg_named(a, Sym { i: f.name }, f.cast)? }
+    if got is .Some(it) { .Some(it.val) } else { .None }
+}
+fn is_construct_field(flags: u16) -> bool { flags & PARSE != 0 || flags & (SYNTHESIZED | INTERNAL) == 0 }
+
+// Construct::construct
+pub fn World.construct(mut w: World, e: u16, a: Args) -> Content needs { Io } fails { Err } {
+    if construct_elem(mut w, a, e)? is .Some(c) { return c }
+    w.construct_generic(e, a)?
+}
+pub fn World.construct_generic(mut w: World, e: u16, a: Args) -> Content needs { Io } fails { Err } {
+    let d = ELEMS[e.to_u64()]
+    let out: Vec<FieldVal> = []
+    for i in 0..d.n {
+        let slot = (d.slot + i).to_u64()
+        if !is_construct_field(FIELDS[slot].flags) || FIELDS[slot].name == 0 { continue }
+        if w.field_arg(slot, a)? is .Some(v) { if FIELDS[slot].flags & GHOST == 0 { out.push(FieldVal { id: i.to_u8(), val: v }) } }
+    }
+    w.elem(e, NO_SPAN, out)
+}
+// Set::set
+pub fn World.set_rule(mut w: World, e: u16, a: Args) -> Styles needs { Io } fails { Err } {
+    let d = ELEMS[e.to_u64()]
+    let out: Vec<Style> = []
+    for i in 0..d.n {
+        let slot = (d.slot + i).to_u64()
+        let fl = FIELDS[slot].flags
+        if !is_construct_field(fl) || fl & REQUIRED != 0 || FIELDS[slot].name == 0 { continue }
+        if w.field_arg(slot, a)? is .Some(v) { out.push(Style { kind: .Prop, elem: e, id: i.to_u8(), val: v }) }
+    }
+    w.styles_of(out)
+}
+
+// ------------------------------------------------------------------- folding
+
+// The `Fold` impl of a field's type: inner folded with outer.
+pub fn World.fold(mut w: World, slot: u64, inner: Value, outer: Value) -> Value { w.fold_cast(FIELDS[slot].cast, inner, outer) }
+pub fn World.fold_cast(mut w: World, c: u16, inner: Value, outer: Value) -> Value {
+    if inner is .Unset { return outer }
+    if outer is .Unset { return inner }
+    let d = CASTS[c.to_u64()]
+    match d.op {
+        .Leaf => fold_leaf(mut w, inner, outer, d.a) ?? inner,
+        .Opt => if inner is .None || outer is .None { inner } else { w.fold_cast(d.a, inner, outer) },
+        .Smart => if inner is .Auto || outer is .Auto { inner } else { w.fold_cast(d.a, inner, outer) },
+        .Sides | .Corners => {
+            let (.Sides(x) | .Corners(x)) = inner else { return inner }
+            let (.Sides(y) | .Corners(y)) = outer else { return inner }
+            if x == y { return inner }
+            let p = w.quads[x.to_u64()]
+            let q = w.quads[y.to_u64()]
+            let r = Quad { a: w.fold_cast(d.a, p.a, q.a), b: w.fold_cast(d.a, p.b, q.b), c: w.fold_cast(d.a, p.c, q.c), d: w.fold_cast(d.a, p.d, q.d) }
+            if d.op == .Sides { Value.Sides(w.quad(r)) } else { Value.Corners(w.quad(r)) }
+        },
+        .Axes => {
+            let .Array(x) = inner else { return inner }
+            let .Array(y) = outer else { return inner }
+            let p = [w.aget(x, 0), w.aget(x, 1), w.aget(y, 0), w.aget(y, 1)]
+            let r = [w.fold_cast(d.a, p[0], p[2]), w.fold_cast(d.a, p[1], p[3])]
+            w.arr(r)
+        },
+        .Celled => if inner is .Array(_) || inner is .Func(_) || outer is .Array(_) || outer is .Func(_) { inner } else { w.fold_cast(d.a, inner, outer) },
+        // Vec, SmallVec and OneOrMultiple append.
+        .Vec | .OneOrMultiple => {
+            let .Array(x) = inner else { return inner }
+            let .Array(y) = outer else { return inner }
+            if w.alen(x) == 0 { return outer }
+            let out: Vec<Value> = []
+            for v in w.items(y) { out.push(v) }
+            for v in w.items(x) { out.push(v) }
+            w.arr(out)
+        },
+    }
+}
+pub fn cl_spacing(mut w: World, v: Value, c: u16) -> Value fails { Err } {
+    let x = w.cast_info(v, c)?
+    if x is .Relative(r) { spacing_value(r) } else { x }
+}
+pub fn cl_stack_child(mut w: World, v: Value, c: u16) -> Value fails { Err } {
+    let x = w.cast_info(v, c)?
+    if x is .Relative(r) { spacing_value(r) } else { x }
+}

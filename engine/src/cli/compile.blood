@@ -1,0 +1,516 @@
+namespace ty
+
+// Port of typst-cli/src/compile.rs and typst-kit/src/timer.rs (one event per phase).
+
+// CompileConfig
+pub struct CliJob {
+    args: CliArgs, term: Term, workdir: str,
+    input: str, output: str, to_stdout: bool = false,
+    format: str = "pdf", pretty: bool = false,
+    pages: Option<Vec<(u64, u64)>> = Option.None,
+    standards: Vec<PdfStandard> = Vec.new(), tagged: bool = true,
+    stamp: Option<i64> = Option.None, ppi: f64 = 144.0,
+    short: bool = false, open: bool = false, viewer: str = "",
+    deps: str = "", deps_stdout: bool = false, deps_format: str = "json",
+    warnings: Vec<Diag> = Vec.new(),
+    watching: bool = false,
+    // --jobs, 0: as many as the machine has cores.
+    jobs: u64 = 0,
+    // Nobody reads standard output any more.
+    closed: bool = false,
+    // None or one.
+    server: Vec<LiveServer> = Vec.new(),
+    timings: str = "", runs: u64 = 0,
+}
+
+pub fn new_job(args: CliArgs, t: Term, watch: bool) -> CliJob needs { CliIo } fails { CliErr } {
+    let j = CliJob { args: args.clone(), term: t, workdir: work_dir(), input: args.get("input"), output: args.get("output") }
+    let given = args.has("output")
+    if args.has("format") { j.format = args.get("format") } else if given && j.output != "-" {
+        let ext = std.text.ascii_lower_str(path_extension(j.output))
+        match ext {
+            "pdf" | "png" | "svg" | "html" => j.format = ext,
+            _ => fail CliErr { msg: "could not infer output format for path ${j.output}.\nconsider providing the format manually with `--format/-f`" },
+        }
+    }
+    if !given { j.output = path_with_extension(j.input, if j.format == "bundle" { "" } else { j.format }) }
+    else if j.output == "-" { j.to_stdout = true }
+
+    let no_tags = args.flag("no-pdf-tags")
+    if args.has("pages") {
+        let list: Vec<(u64, u64)> = Vec.new()
+        for p in args.all("pages") { list.push(cli_page_range(p) catch { CliBad { .. } => (0u64, 0u64) }) }
+        j.pages = .Some(list)
+        if j.format == "pdf" && !no_tags {
+            j.warnings.push(plain_diag(false, "using --pages implies --no-pdf-tags", ["the resulting PDF will be inaccessible", "add --no-pdf-tags to silence this warning"]))
+        }
+    }
+    j.tagged = !no_tags && !args.has("pages")
+    let names = args.all("pdf-standard")
+    if !j.tagged {
+        for (id, name) in [("a-1a", "PDF/A-1a"), ("a-2a", "PDF/A-2a"), ("a-3a", "PDF/A-3a"), ("ua-1", "PDF/UA-1")] {
+            if !cli_in(names, id) { continue }
+            let e = CliErr { msg: "cannot disable PDF tags when exporting a ${name} document" }
+            if !no_tags { e.hints.push("using --pages implies --no-pdf-tags") }
+            fail e
+        }
+    }
+    for n in names { if pdf_standard(n) is .Some(s) { j.standards.push(s) } }
+    if !names.is_empty() {
+        let w = World.new()
+        let _ = pdf_standards(mut w, j.standards) catch { Err { .. } => { fail w.as_cli_err() } }
+    }
+    j.pretty = args.flag("pretty")
+    if watch && !args.flag("no-serve") && (j.format == "html" || j.format == "bundle") {
+        let port = args.get("port")
+        let n = cli_parse_int(port, 0, 65535) catch { CliBad { .. } => (false, 0u64) }
+        let server = LiveServer.open(if port.is_empty() { 0 } else { n.1.to_u16() }, !port.is_empty(), !args.flag("no-reload"), if j.input == "-" { "stdin" } else { j.input })?
+        j.server.push(move server)
+    }
+    if args.has("deps") { j.deps = args.get("deps"); j.deps_stdout = j.deps == "-" }
+    j.deps_format = args.get("deps-format")
+    if args.has("make-deps") && !args.has("deps") {
+        j.deps = args.get("make-deps")
+        j.deps_format = "make"
+        j.warnings.push(plain_diag(false, "--make-deps is deprecated, use --deps and --deps-format instead", []))
+    }
+    if j.to_stdout && watch { fail CliErr { msg: "cannot write document to stdout in watch mode" } }
+    if j.deps_stdout && watch { fail CliErr { msg: "cannot write dependencies to stdout in watch mode" } }
+    if j.to_stdout && j.deps_stdout { fail CliErr { msg: "cannot write both output and dependencies to stdout" } }
+    let stamp = args.get("creation-timestamp")
+    if !stamp.is_empty() {
+        j.stamp = .Some(stamp_of(stamp))
+        if Datetime.from_timestamp(stamp_of(stamp)).is_none() { fail CliErr { msg: "creation timestamp is out of range" } }
+    }
+    j.ppi = cli_parse_float(args.get("ppi")) catch { CliBad { .. } => 144.0 }
+    j.jobs = (cli_parse_int(args.get("jobs"), 0, 0xffff_ffff_ffff_ffff) catch { CliBad { .. } => (false, 0u64) }).1
+    j.short = args.get("diagnostic-format") == "short"
+    j.open = args.has("open")
+    j.viewer = args.get("open")
+    j.timings = args.get("timings")
+    j.watching = watch
+    j
+}
+
+// `typst compile`: true if the document compiled.
+pub fn run_compile(args: CliArgs, t: Term) -> bool needs { CliIo } fails { CliErr } {
+    let j = new_job(args, t, false)?
+    let p = open_project(args, j.input, j.workdir) catch { CliGone { msg, .. } => fail CliErr { msg: msg }, e => fail e }
+    let fonts = cli_fonts()
+    let kept: Vec<World> = Vec.new()
+    let done = j.compile_once(mut p, mut fonts, mut kept)?
+    done.ok
+}
+
+pub struct Compiled { ok: bool, deps: Vec<str> }
+
+// compile_once: compile, export, report. kept: none or the World of the last compilation, see core/keep.
+pub fn CliJob.compile_once(mut j: CliJob, mut p: Project, mut fonts: TextState, mut kept: Vec<World>) -> Compiled needs { CliIo } fails { CliErr } {
+    let start = std.sys.Clock.now()
+    if j.watching { j.status("compiling ...", 0) }
+    let record = j.timings_path()?
+    let clock = Timings { on: !j.timings.is_empty(), start: start }
+    clock.begin("compile once")
+    let ok = false
+    let outputs: Vec<str> = Vec.new()
+    let fetches: Vec<CliFetch> = Vec.new()
+    let w = j.next_world(mut p, mut fonts, mut kept)
+    loop {
+        w.x.keep.on = j.watching && j.format != "html" && j.format != "bundle" && j.input != "-"
+        w.x.cli.fetches = move fetches
+        w.opts.target = match j.format { "html" => .Html, "bundle" => .Bundle, _ => .Paged }
+        clock.begin("compile")
+        let main: Option<u32> = try { .Some(w.load_source(p.main, 0)?) } catch { Err { .. } => { w.hint_main(p.main); .None } }
+        let done = if main is .Some(file) { try { w.compile(file)?; true } catch { Err { .. } => false } } else { false }
+        clock.end("compile")
+        fetches = std.mem.take(mut w.x.cli.fetches)
+        if cli_download(mut fetches, j.term, j.args.cert) {
+            w = p.world(j.args, std.mem.replace(mut w.x.text, TextState.new()))
+            continue
+        }
+        ok = done
+        break
+    }
+    if ok && w.reads_one_of(j.args.guard) { fail CliErr { msg: "an output would replace an input file", code: 2 } }
+    if ok {
+        clock.begin("export")
+        ok = try { outputs = j.export(mut w)?; true } catch { Err { .. } => false }
+        clock.end("export")
+        if j.closed { return Compiled { ok: false, deps: Vec.new() } }
+    }
+    let warnings = std.mem.take(mut w.warnings)
+    for x in j.warnings { warnings.push(x.clone()) }
+    if j.watching {
+        let ms = (std.sys.Clock.now() - start)
+        if !ok { j.status("compiled with errors", 2) }
+        else if warnings.is_empty() { j.status("compiled successfully in ${duration_text(ms)}", 0) }
+        else { j.status("compiled with warnings in ${duration_text(ms)}", 1) }
+    }
+    w.print_diags(j.term, j.workdir, w.errs[0..(if ok { 0 } else { w.errs.len() })], warnings, j.short)
+    if ok { j.open_output()? }
+    let deps = w.dependencies()
+    if !j.deps.is_empty() {
+        j.write_deps(w, deps, ok, outputs) catch { CliErr { msg, .. } => fail CliErr { msg: if j.closed { "" } else { "failed to create dependency file (${msg})" } } }
+    }
+    clock.end("compile once")
+    j.write_timings(clock, record)?
+    // Everything is written. Freeing a large document piece by piece would take a few percent of the whole run.
+    // An instrumented build (make optimized) writes its profile only at a regular end.
+    if j.args.last && !j.watching && std.sys.Env.var("LLVM_PROFILE_FILE") is .None { std.sys.Process.exit(if ok { 0 } else { 1 }) }
+    if w.keepable(ok) { kept.push(move w) } else { fonts = std.mem.replace(mut w.x.text, TextState.new()) }
+    Compiled { ok: ok, deps: deps }
+}
+
+// The World of the last compilation if it can be used again, or a new one.
+fn CliJob.next_world(j: CliJob, mut p: Project, mut fonts: TextState, mut kept: Vec<World>) -> World needs { CliIo } {
+    if kept.try_pop() is .Some(last) {
+        if last.renew() { last.set_clock(j.args); return last }
+        fonts = std.mem.replace(mut last.x.text, TextState.new())
+    }
+    p.world(j.args, std.mem.replace(mut fonts, TextState.new()))
+}
+
+// hint_invalid_main_file: perhaps the name of another file was given.
+fn World.hint_main(mut w: World, main: str) needs { CliIo } {
+    if w.errs.is_empty() || w.errs[0].msg != "file is not valid UTF-8" { return }
+    let ext = path_extension(main)
+    if ext == "typ" { return }
+    w.errs[0].hints.push(Hint { msg: if ext.is_empty() { "a file without an extension is not usually a Typst file" } else { "a file with the `.${ext}` extension is not usually a Typst file" } })
+    let mark = w.errs.len()
+    let other = try { let _ = w.load_source(path_with_extension(main, "typ"), 0)?; true } catch { Err { .. } => false }
+    w.errs.truncate(mark)
+    if other { w.errs[0].hints.push(Hint { msg: "check if you meant to use the `.typ` extension instead" }) }
+}
+
+fn World.reads_one_of(w: World, guard: [str]) -> bool needs { CliIo } {
+    if guard.is_empty() { return false }
+    let ids: Vec<std.sys.FileId> = Vec.new()
+    for g in guard {
+        if g.is_empty() || g == "-" { continue }
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(g)) catch { _ => continue }
+        if st.file_id() is .Some(id) { ids.push(id) }
+    }
+    if ids.is_empty() { return false }
+    for d in w.dependencies() {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(d)) catch { _ => continue }
+        if st.file_id() is .Some(id) { for x in ids { if x == id { return true } } }
+    }
+    false
+}
+
+// Files the last compilation asked for, as absolute paths.
+pub fn World.dependencies(w: World) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for f in w.x.data.files {
+        let dir = if f.pkg == 0 { w.opts.root.clone() } else { w.x.data.pkgs[f.pkg.to_u64()].dir.clone() }
+        if f.pkg != 0 && dir.is_empty() { continue }
+        out.push(syn.VirtualPath { path: f.path.clone() }.realize(dir))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------- export
+fn CliJob.put(mut j: CliJob, path: str, stdout: bool, data: [u8]) needs { CliIo } fails { std.sys.IoError } {
+    if stdout { std.sys.Stdio.write_out(data) catch { e => { j.closed = e.kind == .BrokenPipe; fail e } } } else { write_file(path, data)? }
+}
+fn CliJob.export(mut j: CliJob, mut w: World) -> Vec<str> needs { CliIo } fails { Err } {
+    match j.format {
+        "pdf" => {
+            let bytes = export_pdf(mut w, j.pdf_opts(mut w)?)?
+            j.put(j.output, j.to_stdout, bytes) catch { e => return w.err("failed to write PDF file (${io_text(e)})")? }
+            [j.output.clone()]
+        },
+        "png" | "svg" => j.export_images(mut w)?,
+        "html" => {
+            let text = export_html(mut w, j.pretty)?
+            let failed = ""
+            j.put(j.output, j.to_stdout, text) catch { e => { failed = io_text(e) } }
+            if !j.server.is_empty() { j.server[0].set_html(text) }
+            if !failed.is_empty() { return w.err("failed to write HTML file (${failed})")? }
+            [j.output.clone()]
+        },
+        _ => {
+            let opts = BundleOptions { pretty: j.pretty, pdf: j.pdf_opts(mut w)?, png: RenderOptions { pixel_per_pt: j.ppi / 72.0 }, svg: SvgOptions { pretty: j.pretty } }
+            let files = export_bundle(mut w, opts)?
+            if j.to_stdout { return w.err("cannot write bundle to standard output")? }
+            std.sys.Fs.make_dir_all(j.output) catch { e => return w.err("failed to create output directory (${io_text(e)})")? }
+            let out: Vec<str> = Vec.new()
+            for f in files {
+                let path = path_join(j.output, f.path)
+                std.sys.Fs.make_dir_all(path_parent(path)) catch { e => return w.err("failed to create directory (${io_text(e)})")? }
+                write_file(path, f.data) catch { e => return w.err("failed to write file (${io_text(e)})")? }
+                out.push(path)
+            }
+            if !j.server.is_empty() { j.server[0].set_files(move files) }
+            out
+        },
+    }
+}
+fn CliJob.pdf_opts(j: CliJob, mut w: World) -> PdfOpts needs { CliIo } fails { Err } {
+    let o = PdfOpts { tagged: j.tagged, pretty: j.pretty, jobs: j.jobs }
+    let c = pdf_standards(mut w, j.standards)?
+    o.validators = c.validators
+    o.version = c.version
+    if j.pages is .Some(list) {
+        let r: Vec<PageRange> = Vec.new()
+        for p in list { r.push(PageRange { start: std.num.min(p.0, 0xffff_ffff).to_u32(), end: std.num.min(p.1, 0xffff_ffff).to_u32() }) }
+        o.page_ranges = .Some(r)
+    }
+    if j.stamp is .Some(s) {
+        if Datetime.from_timestamp(s) is .Some(d) { o.timestamp = .Some(PdfTimestamp { at: d }) }
+    } else {
+        let now = std.sys.Clock.wall()
+        let east = std.sys.Clock.zone_offset(now) catch { _ => 0 }
+        let minutes = east / 60
+        if Datetime.from_timestamp(now.ns / 1000000000 + east) is .Some(d) {
+            let part = minutes % 60
+            o.timestamp = .Some(PdfTimestamp { at: d, offset_hour: (minutes / 60).to_i8(), offset_minute: (if part < 0 { -part } else { part }).to_u8() })
+        }
+    }
+    o
+}
+fn CliJob.export_images(mut j: CliJob, mut w: World) -> Vec<str> needs { CliIo } fails { Err } {
+    let template = !j.to_stdout && has_page_template(j.output)
+    let total = w.doc.pages.len()
+    let chosen: Vec<u64> = Vec.new()
+    for i in 0..total { if j.wants_page(i + 1) { chosen.push(i) } }
+    if !template && chosen.len() > 1 {
+        return w.err("cannot export multiple images ${if j.to_stdout { "to stdout" } else { "without a page number template ({p}, {0p}) in the output path" }}")?
+    }
+    let out: Vec<str> = Vec.new()
+    for i in chosen { out.push(if template { page_path(j.output, i + 1, total) } else { j.output.clone() }) }
+    // Several processes draw the pages, see native/pages.c. What one of them can't do is done again here, which also reports the error.
+    let shares: u64 = 1
+    let per: u64 = if j.format == "png" { 1 } else { 12 }
+    if !j.to_stdout && !j.watching && chosen.len() > per {
+        shares = PageShares.cores().to_u64()
+        if j.jobs > 0 && j.jobs < shares { shares = j.jobs }
+        if shares * per > chosen.len() { shares = chosen.len() / per }
+        if shares == 0 { shares = 1 }
+    }
+    if shares == 1 {
+        for k in 0..chosen.len() { j.export_image(mut w, chosen[k], out[k])? }
+        return out
+    }
+    if j.format == "svg" { w.svg_hash_fonts() }
+    let me = PageShares.start(shares.to_i32(), chosen.len().to_i64())
+    let errors = w.errs.len()
+    loop {
+        let k = PageShares.next()
+        if k < 0 { break }
+        let i = k.to_u64()
+        try { j.export_image(mut w, chosen[i], out[i])?; PageShares.done(k) } catch { Err { .. } => { w.errs.truncate(errors) } }
+    }
+    if me > 0 { PageShares.end() }
+    PageShares.join()
+    let missing: Vec<u64> = Vec.new()
+    for k in 0..chosen.len() { if PageShares.is_done(k.to_i64()) == 0 { missing.push(k) } }
+    PageShares.free()
+    for k in missing { j.export_image(mut w, chosen[k], out[k])? }
+    out
+}
+pub extern service PageShares {
+    fn cores() -> i32 = "typrst_share_cores";
+    fn start(n: i32, pages: i64) -> i32 = "typrst_share";
+    fn next() -> i64 = "typrst_share_next";
+    fn done(k: i64) = "typrst_share_done";
+    fn is_done(k: i64) -> i32 = "typrst_share_is_done";
+    fn join() = "typrst_share_join";
+    fn end() = "typrst_share_end";
+    fn free() = "typrst_share_free";
+}
+fn CliJob.export_image(mut j: CliJob, mut w: World, page: u64, path: str) needs { CliIo } fails { Err } {
+    let key: u64 = 0
+    if w.x.keep.on {
+        key = w.page_key(page, path)
+        while w.x.keep.pages.len() <= page { w.x.keep.pages.push(0) }
+        if w.x.keep.pages[page] == key && (std.sys.Fs.exists(path) catch { _ => false }) { return }
+        w.x.keep.pages[page] = 0
+    }
+    let warned = w.warnings.len()
+    let failed = ""
+    if j.format == "png" {
+        let data = export_png(mut w, page, j.ppi)?
+        j.put(path, j.to_stdout, data) catch { e => { failed = io_text(e) } }
+    } else {
+        let text = export_svg(mut w, page, SvgOptions { pretty: j.pretty })?
+        j.put(path, j.to_stdout, text) catch { e => { failed = io_text(e) } }
+    }
+    if !failed.is_empty() { return w.err("failed to write ${if j.format == "png" { "PNG" } else { "SVG" }} file (${failed})")? }
+    if w.x.keep.on && w.warnings.len() == warned { w.x.keep.pages[page] = key }
+}
+fn CliJob.wants_page(j: CliJob, n: u64) -> bool {
+    if j.pages is .Some(list) {
+        for r in list { if n >= r.0 && (r.1 == 0 || n <= r.1) { return true } }
+        return false
+    }
+    true
+}
+pub fn has_page_template(path: str) -> bool { path.contains("{p}") || path.contains("{0p}") || path.contains("{n}") }
+pub fn page_path(path: str, page: u64, total: u64) -> str {
+    let n = "${page}"
+    let wide = "${total}".len()
+    let padded = if n.len() < wide { "${std.text.repeat("0", wide - n.len())}${n}" } else { n.clone() }
+    path.replace("{p}", n).replace("{0p}", padded).replace("{n}", padded).replace("{t}", "${total}")
+}
+
+// ---------------------------------------------------------------------------- --open
+pub fn CliJob.open_output(mut j: CliJob) needs { CliIo } fails { CliErr } {
+    if !j.open { return }
+    j.open = false
+    let target = ""
+    if !j.server.is_empty() { target = "http://${j.server[0].addr()}" } else {
+        if j.to_stdout { return }
+        target = path_real(j.output) catch { e => fail CliErr { msg: "failed to canonicalize path (${io_text(e)})" } }
+    }
+    let mac = std.os.target() is .MacOs
+    let tries: Vec<Vec<str>> = Vec.new()
+    if !j.viewer.is_empty() {
+        if mac { tries.push(["/usr/bin/open", target.clone(), "-a", j.viewer.clone()]) } else { tries.push([j.viewer.clone(), target.clone()]) }
+    } else if mac { tries.push(["/usr/bin/open", target.clone()]) } else {
+        for p in ["xdg-open", "gio", "gnome-open", "kde-open"] { tries.push(if p == "gio" { [p.clone(), "open", target.clone()] } else { [p.clone(), target.clone()] }) }
+    }
+    let last = ""
+    let names = ""
+    for t in tries {
+        let cmd = std.sys.command(t[0])
+        for i in 1..t.len() { cmd.args.push(t[i].clone()) }
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        if !names.is_empty() { names.push(", ") }
+        names.push(t[0])
+        let ran = true
+        let _ = std.sys.Process.run_status(cmd) catch { e => { last = io_text(e); ran = false; continue } }
+        if ran { return }
+    }
+    if !j.viewer.is_empty() { fail CliErr { msg: "failed to open file with ${j.viewer} (${last})" } }
+    fail CliErr { msg: "failed to open file with any of these resource openers: ${names} (${last})" }
+}
+
+// ---------------------------------------------------------------------------- --deps
+fn CliJob.write_deps(mut j: CliJob, w: World, files: [str], ok: bool, outputs: [str]) needs { CliIo } fails { CliErr } {
+    // Inputs relative to the working directory.
+    let root = w.opts.root.clone()
+    let base = path_diff(root, j.workdir)
+    let inputs: Vec<str> = Vec.new()
+    for f in files {
+        if root != "/" && f.starts_with("${root}/") { inputs.push(path_join(base, f[root.len() + 1..f.len()].clone())) } else { inputs.push(f.clone()) }
+    }
+    let out = ""
+    match j.deps_format {
+        "zero" => for i in inputs { out.push(i); out.push("\u{0}") },
+        "make" => {
+            if !ok { return }
+            let first = true
+            for o in outputs {
+                if j.to_stdout { fail CliErr { msg: "make dependencies contain the output path, but the output was stdout" } }
+                if !first { out.push(" ") }
+                first = false
+                out.push(make_munge(o))
+            }
+            out.push(":")
+            for i in inputs { out.push(" "); out.push(make_munge(i)) }
+            out.push("\n")
+        },
+        _ => {
+            out.push("{\"inputs\":[")
+            for i in 0..inputs.len() { if i > 0 { out.push(",") }; out.push(json_quote(inputs[i])) }
+            out.push("],\"outputs\":")
+            if ok {
+                out.push("[")
+                if !j.to_stdout { for i in 0..outputs.len() { if i > 0 { out.push(",") }; out.push(json_quote(outputs[i])) } }
+                out.push("]}")
+            } else { out.push("null}") }
+        },
+    }
+    j.put(j.deps, j.deps_stdout, out) catch { e => fail CliErr { msg: io_text(e) } }
+}
+// Escapes a path for a Makefile (from Cargo and rustc).
+pub fn make_munge(s: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let slashes: u64 = 0
+    let b: [u8] = s
+    for c in b {
+        match c {
+            '\\' => slashes += 1,
+            '$' => { out.push('$'); slashes = 0 },
+            ':' | '#' => { out.push('\\'); slashes = 0 },
+            ' ' | '\t' => { for _ in 0..slashes + 1 { out.push('\\') }; slashes = 0 },
+            _ => slashes = 0,
+        }
+        out.push(c)
+    }
+    std.text.from_utf8_lossy(out)
+}
+pub fn json_quote(s: str) -> str {
+    let out = "\""
+    let from: u64 = 0
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 0x20 && c != '"' && c != '\\' { continue }
+        out.push(s[from..i])
+        from = i + 1
+        match c {
+            '"' => out.push("\\\""), '\\' => out.push("\\\\"), '\n' => out.push("\\n"), '\r' => out.push("\\r"), '\t' => out.push("\\t"),
+            8 => out.push("\\b"), 12 => out.push("\\f"),
+            _ => { out.push("\\u00"); out.push(if c >= 16 { "1" } else { "0" }); out.push("0123456789abcdef"[(c & 15).to_u64()..(c & 15).to_u64() + 1]) },
+        }
+    }
+    out.push(s[from..b.len()])
+    out.push("\"")
+    out
+}
+
+// ---------------------------------------------------------------------------- --timings
+struct Timings { on: bool, start: u64, text: str = "" }
+fn Timings.event(mut t: Timings, name: str, kind: str) needs { std.sys.Clock } {
+    if !t.on { return }
+    if !t.text.is_empty() { t.text.push(",") }
+    let ns = std.sys.Clock.now() - t.start
+    t.text.push("{\"name\":${json_quote(name)},\"cat\":\"typst\",\"ph\":\"${kind}\",\"ts\":${ns / 1000}.0,\"pid\":1,\"tid\":1,\"args\":null}")
+}
+fn Timings.begin(mut t: Timings, name: str) needs { std.sys.Clock } { t.event(name, "B") }
+fn Timings.end(mut t: Timings, name: str) needs { std.sys.Clock } { t.event(name, "E") }
+// Timer::record: where the recording of the next run goes.
+fn CliJob.timings_path(j: CliJob) -> str fails { CliErr } {
+    if !j.timings.contains("{n}") && j.runs > 0 { fail CliErr { msg: "cannot export multiple recordings without `{n}` in path" } }
+    j.timings.replace("{n}", "${j.runs}")
+}
+fn CliJob.write_timings(mut j: CliJob, t: Timings, path: str) needs { CliIo } fails { CliErr } {
+    if !t.on { return }
+    j.runs += 1
+    let text = "[${t.text}]"
+    write_file(path, text) catch { e => fail CliErr { msg: "failed to create file: ${io_text(e)}" } }
+}
+// typst_utils::format_duration
+pub fn duration_text(ns: u64) -> str {
+    let secs = ns / 1000000000
+    let out = ""
+    let days = secs / 86400
+    let hours = secs / 3600 % 24
+    let mins = secs / 60 % 60
+    if days > 0 { out.push("${days} d ") }
+    if hours > 0 { out.push("${hours} h ") }
+    if mins > 0 { out.push("${mins} min ") }
+    if days > 0 || hours > 0 { return std.text.trim_end(out) }
+    let rest = secs % 60 * 1000000000 + ns % 1000000000
+    if rest == 0 || ns > 1000000000 { out.push(if ns > 300000000000 { "${rest / 1000000000} s" } else { "${fixed2(rest, 1000000000)} s" }) }
+    else if ns > 1000000 { out.push("${fixed2(rest, 1000000)} ms") }
+    else if ns > 1000 { out.push("${fixed2(rest, 1000)} µs") }
+    else { out.push("${rest} ns") }
+    out
+}
+fn fixed2(n: u64, unit: u64) -> str {
+    let c = (n * 100 + unit / 2) / unit
+    let r = c % 100
+    if r == 0 { "${c / 100}" } else if r % 10 == 0 { "${c / 100}.${r / 10}" } else { "${c / 100}.${if r < 10 { "0" } else { "" }}${r}" }
+}
+
+test "cli: output names and make escapes" {
+    assert page_path("a-{0p}-of-{t}-{p}.png", 3, 12) == "a-03-of-12-3.png"
+    assert has_page_template("x{n}") && !has_page_template("x{t}")
+    assert duration_text(1234567890) == "1.23 s" && duration_text(56700000) == "56.7 ms" && duration_text(62000000000) == "1 min 2 s"
+    assert make_munge("a b:c#d$$e\\ f") == "a\\ b\\:c\\#d$$$$e\\\\\\ f"
+    assert json_quote("a\"\n\u{1}ü") == "\"a\\\"\\n\\u0001ü\""
+}

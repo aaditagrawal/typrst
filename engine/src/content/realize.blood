@@ -1,0 +1,362 @@
+namespace ty
+
+// Realization (typst-realize/src/lib.rs): applies show rules and turns content into a flat list of (element, styles) pairs.
+// Grouping rules are in group.blood.
+
+pub struct Realizer {
+    kind: RealizeKind,
+    sink: Vec<Pair>,
+    groups: Vec<Grouping>,
+    outside: bool,
+    may_attach: bool = false,
+    saw_parbreak: bool = false,
+    frag: FragmentKind = .Block,
+}
+fn Realizer.in_math(s: Realizer) -> bool { s.kind == .Math }
+fn Realizer.is_document(s: Realizer) -> bool { s.kind == .Document || s.kind == .HtmlDocument }
+fn Realizer.is_fragment(s: Realizer) -> bool { s.kind == .Fragment || s.kind == .HtmlFragment }
+
+// Document info of .Document/.HtmlDocument goes to w.doc.info.
+pub fn World.realize(mut w: World, kind: RealizeKind, mut loc: SplitLocator, c: Content, st: Chain) -> Realized needs { Io } fails { Err } {
+    let s = Realizer { kind, sink: [], groups: [], outside: kind == .Document || kind == .HtmlDocument }
+    rz_visit(mut w, mut s, mut loc, c, st)?
+    rz_finish(mut w, mut s, mut loc)?
+    let Realizer { sink, frag, .. } = move s
+    Realized { pairs: move sink, kind: frag }
+}
+
+fn rz_visit(mut w: World, mut s: Realizer, mut l: SplitLocator, c: Content, st: Chain) needs { Io } fails { Err } {
+    let e = w.node(c).elem
+    if e == E_TAG { s.sink.push(Pair { c, st }); return }
+    if rz_kind_rules(mut w, mut s, mut l, c, st)? { return }
+    if rz_show_rules(mut w, mut s, mut l, c, st)? { return }
+    if e == E_SEQUENCE {
+        if w.own(c, SEQUENCE_CHILDREN) is .Some(.Array(a)) {
+            for i in 0..w.alen(a) { if w.aget(a, i) is .Content(x) { rz_visit(mut w, mut s, mut l, x, st)? } }
+        }
+        return
+    }
+    if e == E_STYLED {
+        let styles = if w.own(c, STYLED_STYLES) is .Some(.Styles(x)) { x } else { Styles { } }
+        let child = w.body(c, STYLED_CHILD)
+        rz_styled(mut w, mut s, mut l, child, styles, st)?
+        return
+    }
+    if rz_grouping_rules(mut w, mut s, mut l, c, st)? { return }
+    if rz_filter_rules(mut w, mut s, c, st) { return }
+    s.sink.push(Pair { c, st })
+}
+
+// visit_kind_rules
+fn rz_kind_rules(mut w: World, mut s: Realizer, mut l: SplitLocator, c: Content, st: Chain) -> bool needs { Io } fails { Err } {
+    let n = w.node(c)
+    let e = n.elem
+    if s.in_math() {
+        if e == E_EQUATION {
+            let body = w.body(c, EQUATION_BODY)
+            rz_visit(mut w, mut s, mut l, body, st)?
+            return true
+        }
+        if e == E_SYMBOL || e == E_TEXT {
+            if !w.has_regex_recipes(st) { return false }
+            let text = w.textual_str(c)
+            if w.find_regex_in_str(text, st) is .Some(m) {
+                rz_regex_match(mut w, mut s, mut l, [Pair { c, st }], m, text[m.start..m.end].clone())?
+                return true
+            }
+        }
+        return false
+    }
+    if elem_can(e, CAP_MATHY) && e != E_EQUATION {
+        let eq = w.elem(E_EQUATION, n.span, [fv(EQUATION_BODY, .Content(c))])
+        rz_visit(mut w, mut s, mut l, eq, st)?
+        return true
+    }
+    if e == E_SYMBOL {
+        let text = w.elem(E_TEXT, n.span, [fv(TEXT_TEXT, w.get(c, SYMBOL_TEXT))])
+        if n.label.i != 0 { text = w.labelled(text, n.label) }
+        rz_visit(mut w, mut s, mut l, text, st)?
+        return true
+    }
+    false
+}
+fn World.textual_str(w: World, c: Content) -> str {
+    let v = if w.is(c, E_SYMBOL) { w.get(c, SYMBOL_TEXT) } else { w.get(c, TEXT_TEXT) }
+    if v is .Str(x) { w.owned(x) } else { "" }
+}
+
+// ---------------------------------------------------------------- show rules
+
+@derive(Copy, Eq) priv enum ShowStep { Nothing, Recipe, Builtin }
+@derive(Copy) priv struct Verdict { prepared: bool, map: Styles, step: ShowStep, recipe: u32 = 0, index: u32 = 0 }
+
+// The active target: `target` on the chain. Only World.compile and the documents of a bundle set it, so that things laid out
+// with the library's own styles (tilings) are paged.
+pub fn World.target_of(w: World, st: Chain) -> Target {
+    if !w.x.content.unpaged { return .Paged }     // saves the way to the outermost link, for each element
+    if w.find_prop(st, TARGET_TARGET) is .Some(v) {
+        let k = w.kw(v)
+        if k == K_PAGED { return .Paged }
+        if k == K_HTML { return .Html }
+        if k == K_BUNDLE { return .Bundle }
+    }
+    .Paged
+}
+// Whether the target has a built-in show rule for the element (rules.rs of typst-layout and typst-html).
+fn has_builtin(e: u16, t: Target) -> bool {
+    if e == E_CONTEXT || e == E_COUNTER_DISPLAY || is_introspection_only(e) { return true }
+    if e == E_ASSET || e == E_DOCUMENT { return t != .Bundle }
+    match t {
+        .Paged => match e {
+            E_STRONG | E_EMPH | E_LIST | E_ENUM | E_TERMS | E_LINK_MARKER | E_LINK | E_DIRECT_LINK | E_DIVIDER | E_TITLE | E_HEADING | E_FIGURE
+            | E_FIGURE_CAPTION | E_QUOTE | E_FOOTNOTE | E_FOOTNOTE_ENTRY | E_OUTLINE | E_OUTLINE_ENTRY | E_REF | E_CITE_GROUP | E_BIBLIOGRAPHY
+            | E_CSL_LIGHT | E_CSL_INDENT | E_TABLE | E_TABLE_CELL | E_SUB | E_SUPER | E_UNDERLINE | E_OVERLINE | E_STRIKE | E_HIGHLIGHT
+            | E_SMALLCAPS | E_RAW | E_RAW_LINE | E_ALIGN | E_PAD | E_COLUMNS | E_STACK | E_GRID | E_GRID_CELL | E_MOVE | E_SCALE | E_ROTATE
+            | E_SKEW | E_REPEAT | E_HIDE | E_LAYOUT | E_IMAGE | E_LINE | E_RECT | E_SQUARE | E_ELLIPSE | E_CIRCLE | E_POLYGON | E_CURVE
+            | E_EQUATION | E_ATTACH | E_ARTIFACT | E_PDF_MARKER_TAG | E_FRAME => true,
+            _ => false,
+        },
+        .Html => match e {
+            E_PAR | E_STRONG | E_EMPH | E_LIST | E_ENUM | E_TERMS | E_LINK | E_DIRECT_LINK | E_DIVIDER | E_TITLE | E_HEADING | E_FIGURE
+            | E_FIGURE_CAPTION | E_QUOTE | E_FOOTNOTE | E_FOOTNOTE_MARKER | E_FOOTNOTE_CONTAINER | E_FOOTNOTE_ENTRY | E_OUTLINE
+            | E_OUTLINE_ENTRY | E_REF | E_CITE_GROUP | E_BIBLIOGRAPHY | E_CSL_LIGHT | E_CSL_INDENT | E_TABLE | E_TABLE_CELL | E_SUB | E_SUPER
+            | E_UNDERLINE | E_OVERLINE | E_STRIKE | E_HIGHLIGHT | E_SMALLCAPS | E_RAW | E_RAW_LINE | E_IMAGE | E_EQUATION => true,
+            _ => false,
+        },
+        .Bundle => false,
+    }
+}
+// Elements whose built-in rule produces nothing on all targets.
+fn is_introspection_only(e: u16) -> bool { e == E_COUNTER_UPDATE || e == E_STATE_UPDATE || e == E_METADATA || e == E_PREFIX_INFO }
+priv const NEEDS_PREPARATION: u32 = CAP_SHOW_SET | CAP_LOCATABLE | CAP_TAGGED | CAP_SYNTHESIZE
+
+fn World.verdict(mut w: World, c: Content, st: Chain) -> Option<Verdict> needs { Io } {
+    let n = w.node(c)
+    let caps = ELEMS[n.elem.to_u64()].caps
+    let prepared = n.flags & PREPARED != 0
+    let prepare = !prepared && (n.label.i != 0 || n.loc.v != 0 || caps & NEEDS_PREPARATION != 0)
+    let map = Styles { }
+    let step = ShowStep.Nothing
+    let recipe: u32 = 0
+    let index: u32 = 0
+    if w.links[st.i.to_u64()].mask & RECIPE_BIT != 0 {
+        let r = w.recipe_cands(st, n.elem)
+        let probe = c
+        // Pre-synthesis, so that recipes can match on synthesized fields.
+        if !prepared && caps & CAP_SYNTHESIZE != 0 {
+            let needed = false
+            for i in r.lo..r.lo + r.n { if w.x.content.cands[i.to_u64()].fields { needed = true } }
+            if needed {
+                let mark = w.errs.len()
+                probe = try { synthesize_elem(mut w, c, st, n.elem)? ?? c } catch { Err { .. } => { w.errs.truncate(mark); c } }
+            }
+        }
+        for i in r.lo..r.lo + r.n {
+            let x = w.x.content.cands[i.to_u64()]
+            if !w.matches(x.selector, probe, st) { continue }
+            if x.style {
+                if !prepared && w.recipes[x.recipe.to_u64()].val is .Styles(t) { map = w.styles_join(t, map) }
+                continue
+            }
+            if step != .Nothing || w.is_guarded(c, x.index) { continue }
+            step = .Recipe
+            recipe = x.recipe
+            index = x.index
+            if prepared { break }
+        }
+    }
+    if step == .Nothing && has_builtin(n.elem, w.target_of(st)) { step = .Builtin }
+    if step == .Nothing && map.n == 0 && !prepare { return .None }
+    .Some(Verdict { prepared, map, step, recipe, index })
+}
+
+// visit_show_rules
+fn rz_show_rules(mut w: World, mut s: Realizer, mut l: SplitLocator, c: Content, st: Chain) -> bool needs { Io } fails { Err } {
+    let .Some(v) = w.verdict(c, st) else { return false }
+    let out = c
+    let map = v.map
+    let tags: Option<(Tag, Tag)> = .None
+    if !v.prepared {
+        let p = rz_prepare(mut w, mut l, c, map, st)?
+        out = p.c
+        map = p.map
+        tags = p.tags
+    }
+    if v.step != .Nothing {
+        let chained = w.chain(st, map)
+        let mark = w.errs.len()
+        let route = w.route
+        let depth = w.stack.len()
+        out = try { rz_apply(mut w, out, v, chained)? } catch {
+            Err { .. } => {
+                w.route = route
+                w.stack.truncate(depth)
+                w.spans.truncate(depth)
+                w.delay(mark)
+                EMPTY
+            }
+        }
+    }
+    if tags is .Some(t) { rz_push_tag(mut w, mut s, t.0, st) }
+    let prev_outside = s.outside
+    s.outside = s.outside && w.is(c, E_CONTEXT)
+    w.route.shows += 1
+    w.check_show_depth(w.span_of(c))?
+    rz_styled(mut w, mut s, mut l, out, map, st)?
+    s.outside = prev_outside
+    w.route.shows -= 1
+    if tags is .Some(t) { rz_push_tag(mut w, mut s, t.1, st) }
+    true
+}
+fn rz_push_tag(mut w: World, mut s: Realizer, t: Tag, st: Chain) {
+    let c = w.tag_elem(t)
+    s.sink.push(Pair { c, st })
+}
+// TagElem::packed. The tag is an .Opaque quad: a = the start tag's element or none, b = location, c = key, d = flags
+// (1 introspectable, 2 tagged). Keys have 63 bits (rz_prepare).
+pub fn World.tag_elem(mut w: World, t: Tag) -> Content {
+    let flags: i64 = (if t.introspectable { 1i64 } else { 0 }) + (if t.tagged { 2i64 } else { 0 })
+    let key = (t.key & 9223372036854775807).to_i64()
+    let q = w.quad(Quad { a: if t.start { Value.Content(t.content) } else { Value.None }, b: .Location(t.loc), c: .Int(key), d: .Int(flags) })
+    let c = w.elem(E_TAG, NO_SPAN, [fv(TAG_TAG, .Opaque(q))])
+    w.nodes[c.i.to_u64()].flags = PREPARED
+    c
+}
+// The tag of a TagElem.
+pub fn World.tag_of(w: World, c: Content) -> Tag {
+    let .Some(.Opaque(q)) = w.own(c, TAG_TAG) else { return Tag { start: false, loc: Loc { } } }
+    let x = w.quad_at(q)
+    let flags = if x.d is .Int(i) { i } else { 0i64 }
+    Tag {
+        start: x.a is .Content(_), content: if x.a is .Content(e) { e } else { EMPTY }, loc: if x.b is .Location(l) { l } else { Loc { } },
+        key: if x.c is .Int(k) { k.to_u64() } else { 0u64 }, introspectable: flags % 2 == 1, tagged: flags >= 2,
+    }
+}
+// Route::check_show_depth. The nesting counters of all kinds add up, as in Rust.
+pub fn World.check_show_depth(mut w: World, span: Span) fails { Err } {
+    let r = w.route
+    if r.shows + r.layouts + r.calls + r.html <= 64 { return }
+    let mark = w.errs.len()
+    try { w.hinted<()>(span, "maximum show rule depth exceeded", "maybe a show rule matches its own output")? } catch {
+        Err { .. } => { w.hint(mark, "maybe there are too deeply nested elements"); fail Err { } }
+    }
+}
+fn rz_apply(mut w: World, c: Content, v: Verdict, st: Chain) -> Content needs { Io } fails { Err } {
+    let n = w.node(c)
+    if v.step == .Recipe {
+        let x = w.guarded(c, v.index)
+        return w.apply_recipe(v.recipe, Ctx { loc: n.loc, styles: st, known: true }, x)?
+    }
+    if is_introspection_only(n.elem) { return w.new_node(Node { elem: E_SEQUENCE, span: n.span }) }
+    if n.elem == E_FRAME { return w.spanned(w.body(c, FRAME_BODY), n.span) }
+    let got = if w.target_of(st) == .Html { html_show_rule(mut w, c, st)? } else { show_rule(mut w, c, st)? }
+    let .Some(out) = got else { return w.bail(n.span, "typrst: showing ${elem_name(n.elem)} is not supported yet")? }
+    w.spanned(out, n.span)
+}
+
+@derive(Copy) priv struct Prepared { c: Content, map: Styles, tags: Option<(Tag, Tag)> }
+
+fn rz_prepare(mut w: World, mut l: SplitLocator, c: Content, user: Styles, st: Chain) -> Prepared needs { Io } fails { Err } {
+    let n = w.node(c)
+    let caps = ELEMS[n.elem.to_u64()].caps
+    let out = c
+    let map = user
+    let introspectable = caps & CAP_LOCATABLE != 0 || n.label.i != 0 || n.loc.v != 0
+    let tagged = caps & CAP_TAGGED != 0
+    let key: u64 = 0
+    if introspectable || tagged {
+        key = w.content_key(c) >> 1
+        if n.loc.v == 0 {
+            let loc = w.next_location(mut l, key, n.span)
+            out = w.located(c, loc)
+        }
+    }
+    if caps & CAP_SHOW_SET != 0 {
+        if show_set_elem(mut w, out, st, n.elem)? is .Some(x) { map = w.styles_join(x, map) }
+    }
+    let chained = w.chain(st, map)
+    if caps & CAP_SYNTHESIZE != 0 { out = synthesize_elem(mut w, out, chained, n.elem)? ?? out }
+    out = w.materialize(out, chained)
+    let tags: Option<(Tag, Tag)> = .None
+    let loc = w.node(out).loc
+    if loc.v != 0 {
+        tags = .Some((Tag { start: true, content: out, loc, key, introspectable, tagged }, Tag { start: false, loc, key, introspectable, tagged }))
+    }
+    Prepared { c: w.prepared(out), map, tags }
+}
+
+// ---------------------------------------------------------------- styled elements
+
+// visit_styled
+fn rz_styled(mut w: World, mut s: Realizer, mut l: SplitLocator, c: Content, styles: Styles, outer: Chain) needs { Io } fails { Err } {
+    if styles.n == 0 { rz_visit(mut w, mut s, mut l, c, outer)?; return }
+    let local = styles
+    let pagebreak = false
+    let last_page: u32 = 0
+    for i in 0..local.n {
+        let x = w.styles[(local.lo + i).to_u64()]
+        let .Some(e) = w.style_element(x) else { continue }
+        if e == E_DOCUMENT {
+            if s.is_document() { w.populate_info(local) }
+            else if s.kind != .Bundle { w.bail<()>(x.span, "document set rules are not allowed inside of containers")? }
+            if s.kind != .Bundle && w.styles_get(local, DOCUMENT_FORMAT) is .Some(_) {
+                w.bail<()>(x.span, "setting the document format is only supported in the bundle target")?
+            }
+        } else if e == E_TEXT {
+            if s.is_document() { w.populate_locale(local) }
+        } else if e == E_PAGE {
+            last_page = i + 1
+            if s.kind == .Bundle { continue }
+            if !s.is_document() { w.bail<()>(x.span, "page configuration is not allowed inside of containers")? }
+            match w.target_of(outer) {
+                .Paged => { pagebreak = true; s.outside = true },
+                .Html => w.warn(x.span, "page set rule was ignored during HTML export"),
+                .Bundle => (),
+            }
+        }
+    }
+    if s.outside { local = w.styles_outside(local) }
+    if pagebreak {
+        let chained = w.chain(outer, Styles { lo: local.lo, n: last_page })
+        let weak = w.elem(E_PAGEBREAK, NO_SPAN, [fv(PAGEBREAK_WEAK, .Bool(true))])
+        rz_visit(mut w, mut s, mut l, weak, chained)?
+    }
+    rz_interrupted(mut w, mut s, mut l, local)?
+    let inner = w.chain_fresh(outer, local)
+    rz_visit(mut w, mut s, mut l, c, inner)?
+    rz_interrupted(mut w, mut s, mut l, local)?
+    if pagebreak {
+        let boundary = w.elem(E_PAGEBREAK, NO_SPAN, [fv(PAGEBREAK_WEAK, .Bool(true)), fv(PAGEBREAK_BOUNDARY, .Bool(true))])
+        rz_visit(mut w, mut s, mut l, boundary, outer)?
+    }
+}
+
+// DocumentInfo::populate
+pub fn World.populate_info(mut w: World, s: Styles) {
+    if w.styles_get(s, DOCUMENT_TITLE) is .Some(v) { let x = w.plain_value_str(v); w.doc.info.title = x }
+    if w.styles_get(s, DOCUMENT_AUTHOR) is .Some(v) { let x = w.info_strs(v); w.doc.info.author = move x }
+    if w.styles_get(s, DOCUMENT_DESCRIPTION) is .Some(v) { let x = w.plain_value_str(v); w.doc.info.description = x }
+    if w.styles_get(s, DOCUMENT_KEYWORDS) is .Some(v) { let x = w.info_strs(v); w.doc.info.keywords = move x }
+    if w.styles_get(s, DOCUMENT_DATE) is .Some(v) { w.doc.info.date = v }
+}
+// DocumentInfo::populate_locale
+pub fn World.populate_locale(mut w: World, s: Styles) {
+    if w.doc.info.lang.i != 0 { return }
+    let lang = w.styles_get(s, TEXT_LANG)
+    let country = w.styles_get(s, TEXT_REGION)
+    if lang is .None && country is .None { return }
+    w.doc.info.lang = if lang is .Some(.Str(x)) { w.sym_of(x) } else { w.sym("en") }
+    if country is .Some(.Str(x)) { let r = w.sym_of(x); w.doc.info.country = r }
+}
+fn World.plain_value_str(mut w: World, v: Value) -> Value {
+    if v is .Content(c) { let t = w.plain_text(c); w.sv(t) } else if v is .Str(_) { v } else { Value.None }
+}
+fn World.info_strs(w: World, v: Value) -> Vec<Str> {
+    let out: Vec<Str> = []
+    match v {
+        .Str(s) => out.push(s),
+        .Array(a) => for x in w.items(a) { if x is .Str(s) { out.push(s) } },
+        _ => (),
+    }
+    out
+}

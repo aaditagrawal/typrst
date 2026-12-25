@@ -1,0 +1,239 @@
+namespace ty
+
+// `dump --manifest FILE --out DIR [--shard i/n]`: compile many cases in one process and write what came
+// out as text (tools/oracle/FORMAT.md). Development tool for scripts/conform.
+
+@derive(std.Json) pub struct DevCase {
+    name: str, kind: str = "cli", target: str = "paged", root: str = ".", main: str = "main.typ",
+    source: Option<str> = Option.None, code: str = "", inputs: std.json.Value = std.json.Value.Null,
+    features: Vec<str> = Vec.new(), packages: Vec<str> = Vec.new(), fonts: Vec<str> = Vec.new(),
+    assets: str = "", timestamp: i64 = 43200, pdf: Option<Vec<str>> = Option.None,
+}
+
+fn dev_num(s: str) -> u64 { let n: u64 = 0; let b: [u8] = s; for c in b { n = n * 10 + (c - '0').to_u64() }; n }
+
+pub fn dev_main(args: [str]) -> u8 needs { Io, std.sys.Stdio, std.tasks.Tasks, assets.Blob } fails { std.sys.IoError } {
+    let manifest = ""
+    let out = ""
+    let export = ""
+    let shard: u64 = 0
+    let shards: u64 = 1
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        match args[i] {
+            "--manifest" => manifest = args[i + 1].clone(),
+            "--out" => out = args[i + 1].clone(),
+            "--export" => export = args[i + 1].clone(),
+            "--shard" => {
+                let s = args[i + 1].clone()
+                let k = s.find("/") ?? s.len()
+                shard = dev_num(s[0..k])
+                shards = dev_num(s[k + 1..s.len()])
+            },
+            _ => { std.sys.Stdio.eprintln("unknown argument ${args[i]}"); return 2 },
+        }
+        i += 2
+    }
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(manifest)?)
+    let k: u64 = 0
+    let start = World.new()
+    start.text_init()
+    let fonts = std.mem.replace(mut start.x.text, TextState.new())
+    for line in text.split("\n") {
+        if line.trim().is_empty() { continue }
+        if k % shards == shard {
+            let case = try { std.json.decode<DevCase>(line)? } catch { std.json.Bad { .. } => { std.sys.Stdio.eprintln("bad manifest line ${k}"); return 2 } }
+            std.sys.Stdio.write_out("BEGIN ${k} ${case.name}\n")?
+            let w = World.new()
+            w.x.text = std.mem.replace(mut fonts, TextState.new())
+            let result = dev_case(mut w, case, export)
+            std.sys.Fs.write_atomic("${out}/${case.name}.dump", result)?
+            fonts = std.mem.replace(mut w.x.text, TextState.new())
+            fonts.forget_world()
+            std.sys.Stdio.write_out("END ${k}\n")?
+        }
+        k += 1
+    }
+    0
+}
+
+fn dev_case(mut w: World, case: DevCase, export: str) -> str needs { Io, std.tasks.Tasks } {
+    let suite = case.kind == "suite"
+    w.opts.root = case.root.clone()
+    w.opts.test_mode = suite
+    w.opts.html = suite || case.features.contains("html")
+    w.opts.bundle = suite || case.features.contains("bundle")
+    w.opts.a11y = suite || case.features.contains("a11y-extras")
+    w.opts.assets = case.assets.clone()
+    w.opts.main_text = case.source.clone()
+    for p in case.packages { w.opts.package_dirs.push(p.clone()) }
+    for p in case.fonts { w.opts.font_paths.push(p.clone()) }
+    if suite { w.opts.font_paths = ["${case.assets}/fonts"]; w.dev_defaults() }
+    if case.inputs is .Object { keys, values } {
+        for i in 0..keys.len() { if values[i] is .Str { value } { w.opts.inputs.push((keys[i].clone(), value.clone())) } }
+    }
+    w.opts.now = datetime_from_unix(case.timestamp)
+    w.x.data.has_clock = true
+    w.x.data.clock_fixed = true
+    w.x.data.clock_utc = case.timestamp
+    let out = "DUMP 1\nCASE ${djson(case.name)} ${case.target}\n"
+    match case.target {
+        "html" => w.opts.target = .Html,
+        "bundle" => w.opts.target = .Bundle,
+        _ => (),
+    }
+    let body = ""
+    let ok = try {
+        match case.target {
+            "repr" => {
+                let v = w.eval_text(case.code, NO_SPAN, .Code, w.dict_new())?
+                body.push("R ${djson(w.repr(v))}\n")
+            },
+            "eval" => {
+                let c = w.compile_main(w.load_source(case.main, 0)?)?
+                body.push(if w.dev_empty(c) { "E empty\n" } else { "E content\n" })
+            },
+            "html" => {
+                w.compile(w.load_source(case.main, 0)?)?
+                let html = export_html(mut w, true)?
+                w.dinfo(w.doc.info.clone(), mut body)
+                if !export.is_empty() { dev_write("${export}/${case.name}.html", html) }
+                dhtml(html, mut body)
+            },
+            "bundle" => {
+                w.compile(w.load_source(case.main, 0)?)?
+                w.dev_bundle(case, mut body)?
+            },
+            _ => {
+                w.compile(w.load_source(case.main, 0)?)?
+                w.dinfo(w.doc.info.clone(), mut body)
+                w.dpages(w.doc.pages.clone(), mut body)
+                w.dev_export(case, export, mut body)
+            },
+        }
+        true
+    } catch { Err { .. } => { w.dedup_errs(); false } }
+    if ok { out.push("RESULT ok\n") } else {
+        out.push("RESULT error\n")
+        w.ddiags(w.errs.view_of(), mut out)
+    }
+    w.ddiags(w.warnings.view_of(), mut out)
+    if ok { out.push(body) }
+    out
+}
+fn World.dev_empty(w: World, c: Content) -> bool {
+    let n = w.node(c)
+    if n.elem == E_SPACE || n.elem == E_PARBREAK { return true }
+    if n.elem != E_SEQUENCE { return false }
+    for v in w.children(c) { if v is .Content(k) { if !w.dev_empty(k) { return false } } }
+    true
+}
+
+// ------------------------------------------------- what the dump needs to know from other areas
+pub fn World.dposition(w: World, l: Loc) -> Option<(u32, Point)> { let p = w.position(l); if p.0 == 0 { .None } else { .Some(p) } }
+// PostScript name and variations.
+pub fn World.font_label(w: World, id: u32) -> str {
+    let name = w.font_postscript_name(id) ?? w.font_family(id).to_owned()
+    let vars = ""
+    for v in w.font(id).variations {
+        if !vars.is_empty() { vars.push(",") }
+        for k in 0..4 { vars.push(std.text.from_utf8_lossy([(v.tag >> (24 - 8 * k).to_u32() & 255).to_u8()])) }
+        vars.push("=${dnum(v.value.to_f64())}")
+    }
+    "${djson(name)} ${if vars.is_empty() { "-" } else { vars }}"
+}
+pub fn World.image_label(w: World, id: u32, size: Point, matrix: str) -> str {
+    let m = w.x.image.images[id.to_u64()]
+    let kind = match m.format {
+        .Png => "png", .Jpg => "jpg", .Gif => "gif", .Webp => "webp", .Rgb8 => "rgb8", .Rgba8 => "rgba8",
+        .Luma8 => "luma8", .Lumaa8 => "lumaa8", .Svg => "svg", .Pdf => "pdf:${m.page}",
+    }
+    let scaling = match m.scaling { .Auto => "auto", .Smooth => "smooth", .Pixelated => "pixelated" }
+    let alt = if m.alt is .Some(a) { djson(w.s(a)) } else { "-" }
+    let data = w.bytes(m.bytes)
+    "${kind} ${dnum(size.x)} ${dnum(size.y)} ${matrix} ${dnum(m.width)} ${dnum(m.height)} ${scaling} ${data.len()} ${dhash(data)} ${alt}"
+}
+pub fn World.file_label(w: World, f: u32) -> str {
+    let p = w.sources[f.to_u64()].path.clone()
+    let name = if p.starts_with("/") { p[1..p.len()].clone() } else { p }
+    let pkg = w.sources[f.to_u64()].pkg
+    if pkg == 0 { name } else { "${w.package_spec(pkg)}/${name}" }
+}
+pub fn World.dev_bundle(mut w: World, case: DevCase, mut out: str) needs { Io, std.tasks.Tasks } fails { Err } {
+    let o = BundleOptions { pretty: true }
+    if case.pdf is .Some(names) {
+        let list: Vec<PdfStandard> = []
+        for n in names { if pdf_standard(n) is .Some(s) { list.push(s) } }
+        let c = pdf_standards(mut w, list)?
+        o.pdf.validators = c.validators
+        o.pdf.version = c.version
+    }
+    let files = export_bundle(mut w, o)?
+    let k: u64 = 0
+    for i in 0..w.x.html.items.len() {
+        let it = w.x.html.items[i]
+        if it.body is .Tag(_) { continue }
+        let name = djson(files[k].path)
+        match it.body {
+            .Asset(_) => out.push("F ${name} asset ${files[k].data.len()} ${dhash(files[k].data)}\n"),
+            .Html(d) => {
+                out.push("F ${name} html - -\n")
+                w.dinfo(w.x.html.docs[d.to_u64()].info.clone(), mut out)
+                dhtml(std.text.from_utf8_lossy(files[k].data), mut out)
+            },
+            .Paged(d) => {
+                out.push("F ${name} ${match it.format { .Png => "png", .Svg => "svg", _ => "pdf" }} - -\n")
+                w.dinfo(w.x.html.paged[d.to_u64()].info.clone(), mut out)
+                // The positions of links are those in the document itself.
+                let bundle = w.x.intro.cur
+                w.doc = std.mem.replace(mut w.x.html.paged[d.to_u64()], Document.new())
+                w.x.intro.cur = w.intro_paged()
+                w.dpages(w.doc.pages.clone(), mut out)
+                let _ = w.x.intro.specs.try_pop()
+                w.x.intro.cur = bundle
+                w.x.html.paged[d.to_u64()] = std.mem.replace(mut w.doc, Document.new())
+            },
+            _ => (),
+        }
+        k += 1
+    }
+}
+
+fn dev_write(path: str, data: [u8]) needs { Io } {
+    try { std.sys.Fs.write_atomic(path, data)? } catch { std.sys.IoError { .. } => { assert false } }
+}
+// PDF diagnostics if the case asks for them; with --export also the files.
+fn World.dev_export(mut w: World, case: DevCase, dir: str, mut out: str) needs { Io, std.tasks.Tasks } {
+    if case.pdf.is_none() && dir.is_empty() { return }
+    let suite = case.kind == "suite"
+    if suite && w.doc.info.title is .None { w.doc.info.title = w.sv(case.name) }
+    let o = PdfOpts { }
+    if suite { o.creator_auto = false; o.creator = .Some("Typst Test Runner") }
+    let errs = std.mem.take(mut w.errs)
+    let warnings = w.warnings.len()
+    let pdf: Option<Vec<u8>> = try {
+        let list: Vec<PdfStandard> = []
+        if case.pdf is .Some(names) { for n in names { if pdf_standard(n) is .Some(s) { list.push(s) } } }
+        let c = pdf_standards(mut w, list)?
+        o.validators = c.validators
+        o.version = c.version
+        .Some(export_pdf(mut w, o)?)
+    } catch { Err { .. } => .None }
+    if case.pdf.is_some() {
+        out.push(if pdf.is_some() { "PDF ok\n" } else { "PDF error\n" })
+        if pdf.is_none() { w.ddiags(w.errs.view_of(), mut out) }
+    }
+    w.warnings.truncate(warnings)
+    if !dir.is_empty() {
+        if pdf is .Some(data) { dev_write("${dir}/${case.name}.pdf", data) }
+        try { let s = export_svg_merged(mut w, SvgOptions { pretty: true }, 1.0)?; dev_write("${dir}/${case.name}.svg", s) } catch { Err { .. } => () }
+        for i in 0..w.doc.pages.len() {
+            try {
+                let p = render(mut w, i, RenderOptions { })?
+                let png = encode_pixmap(move p)
+                dev_write("${dir}/${case.name}-${i + 1}.png", png)
+            } catch { Err { .. } => () }
+        }
+    }
+    w.errs = move errs
+}

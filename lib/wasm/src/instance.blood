@@ -1,0 +1,466 @@
+/// Instantiation, calls and the driver around the interpreter loop. Follows wasmi 1.0.9
+/// `module/instantiate/mod.rs`, `linker.rs` and `engine/executor`, error texts included.
+namespace wasm
+
+pub struct Memory { data: Vec<u8>, ty: MemoryType }
+/// Elements are 0 for null, else a function index plus 1 (or an opaque host value for externref).
+pub struct Table { elems: Vec<u64>, ty: TableType }
+
+/// What a host function does. `Ignore` returns zeros.
+@derive(Copy, Eq)
+pub enum HostAction { SendResult, WriteArgs, Ignore }
+
+pub struct HostFunc { module: str, name: str, params: Vec<u8>, results: Vec<u8>, action: HostAction }
+pub struct HostGlobal { module: str, name: str, ty: GlobalType, lo: u64, hi: u64 = 0 }
+pub struct HostTable { module: str, name: str, ty: TableType }
+pub struct HostMemory { module: str, name: str, ty: MemoryType }
+
+/// The definitions a module can import. Every instance gets its own copy of imported state.
+pub struct Linker {
+    funcs: Vec<HostFunc> = Vec.new(),
+    globals: Vec<HostGlobal> = Vec.new(),
+    tables: Vec<HostTable> = Vec.new(),
+    memories: Vec<HostMemory> = Vec.new(),
+}
+
+/// The two functions of Typst's plugin protocol.
+pub fn Linker.typst() -> Linker {
+    let l = Linker {}
+    l.funcs.push(HostFunc { module: "typst_env", name: "wasm_minimal_protocol_send_result_to_host", params: b"\x7f\x7f".to_vec(), results: Vec.new(), action: .SendResult })
+    l.funcs.push(HostFunc { module: "typst_env", name: "wasm_minimal_protocol_write_args_to_buffer", params: b"\x7f".to_vec(), results: Vec.new(), action: .WriteArgs })
+    l
+}
+
+/// Compiled code and the value stack, shared by all instances of one module.
+pub struct Code {
+    words: Vec<u64>,
+    /// Per function: canonical signature in the high half, entry point (0 if not compiled) in the low half.
+    info: Vec<u64>,
+    /// The value stack in segments, allocated when first needed, and the segment in use.
+    regs: Vec<Regs>,
+    seg: u64,
+    /// The callers waiting in the segments below the one in use.
+    waiting: Vec<Waiting>,
+    t: Translator,
+}
+/// A frame that called `func` with arguments at `at`, where they did not fit its segment any more.
+@derive(Copy)
+struct Waiting { used: u64, pc: u64, depth: u64, base: u64, at: u64, func: u64 }
+pub struct Regs { r: Vec<u64> }
+
+priv fn Code.use_segment(mut c: Code, k: u64) {
+    if c.regs.len() <= k { c.add_segment() }
+    c.seg = k
+}
+
+priv fn Code.add_segment(mut c: Code) { c.regs.push(Regs { r: std.Vec.filled<u64>(SEGMENT, 0) }) }
+
+/// Copies `n` slots at `at` of segment `k` to the start of the next one, or back.
+priv fn Code.carry(mut c: Code, k: u64, at: u64, n: u64, back: bool) {
+    for i in 0..n { if back { c.regs[k].r[at + i] = c.regs[k + 1].r[i] } else { c.regs[k + 1].r[i] = c.regs[k].r[at + i] } }
+}
+
+pub fn Code.new(m: Module) -> Code {
+    let info: Vec<u64> = Vec.with_capacity<u64>(m.funcs.len())
+    for t in m.funcs { info.push(m.types[t.to_u64()].canon.to_u64() << 32) }
+    let words: Vec<u64> = Vec.new()
+    // Entry 0 stands for a function without code. Its impossible frame size sends calls to the driver.
+    words.push(OP_HALT | 0xFFFF_FFFF_0000_0000)
+    Code { words, info, regs: Vec.new(), seg: 0, waiting: Vec.new(), t: Translator {} }
+}
+
+/// An access outside the memory by a protocol function.
+@derive(Copy)
+pub struct MemoryFault { offset: u32, length: u32, write: bool }
+
+pub struct Instance {
+    /// Never empty: a module without memories or tables gets an unused empty one.
+    memories: Vec<Memory> = Vec.new(),
+    tables: Vec<Table> = Vec.new(),
+    globals: Vec<u64> = Vec.new(),
+    dropped_elems: Vec<bool> = Vec.new(),
+    dropped_datas: Vec<bool> = Vec.new(),
+    /// One per imported function.
+    host: Vec<HostAction> = Vec.new(),
+    /// Index of the memory exported as "memory", which the protocol functions use.
+    memory: u64 = 0,
+    args: Vec<Vec<u8>> = Vec.new(),
+    output: Vec<u8> = Vec.new(),
+    fault: Option<MemoryFault> = .None,
+}
+
+priv fn debug_type(t: u8) -> str {
+    match t { 0x7F => "I32", 0x7E => "I64", 0x7D => "F32", 0x7C => "F64", 0x7B => "V128", 0x70 => "FuncRef", _ => "ExternRef" }
+}
+
+priv fn debug_types(ts: [u8]) -> str {
+    let s: str = "["
+    for i in 0..ts.len() {
+        if i > 0 { s.push(", ") }
+        s.push(debug_type(ts[i]))
+    }
+    s.push("]")
+    s
+}
+
+priv fn debug_max(has: bool, max: u64) -> str { if has { "Some($max)" } else { "None" } }
+priv fn debug_index(is64: bool) -> str { if is64 { "I64" } else { "I32" } }
+priv fn debug_memory(t: MemoryType) -> str {
+    "MemoryType { core: MemoryType { inner: MemoryTypeInner { minimum: ${t.min}, maximum: ${debug_max(t.has_max, t.max)}, page_size_log2: 16, index_type: ${debug_index(t.is64)} } } }"
+}
+priv fn debug_table(t: TableType) -> str {
+    "TableType { core: TableType { element: ${debug_type(t.elem)}, min: ${t.min}, max: ${debug_max(t.has_max, t.max)}, index_ty: ${debug_index(t.is64)} } }"
+}
+priv fn debug_global(t: GlobalType) -> str { "GlobalType { content: ${debug_type(t.ty)}, mutability: ${if t.mutable { "Var" } else { "Const" }} }" }
+priv fn debug_func(params: [u8], results: [u8]) -> str { "FuncType { core: FuncType { params: ${debug_types(params)}, results: ${debug_types(results)} } }" }
+
+/// The `Debug` text of an import's type, as wasmi prints it.
+priv fn debug_import(m: Module, x: Import) -> str {
+    let i: u64 = x.index.to_u64()
+    match x.kind {
+        .Func => "Func(${debug_func(m.params(m.funcs[i]), m.results(m.funcs[i]))})",
+        .Table => "Table(${debug_table(m.tables[i])})",
+        .Memory => "Memory(${debug_memory(m.memories[i])})",
+        .Global => "Global(${debug_global(m.globals[i])})",
+    }
+}
+
+/// The definition a linker holds under a name.
+@derive(Copy)
+enum Found { Func { i: u64 }, Global { i: u64 }, Table { i: u64 }, Memory { i: u64 }, Nothing }
+
+priv fn Linker.find(l: Linker, module: str, name: str) -> Found {
+    for i in 0..l.funcs.len() { if l.funcs[i].module == module && l.funcs[i].name == name { return .Func { i } } }
+    for i in 0..l.globals.len() { if l.globals[i].module == module && l.globals[i].name == name { return .Global { i } } }
+    for i in 0..l.tables.len() { if l.tables[i].module == module && l.tables[i].name == name { return .Table { i } } }
+    for i in 0..l.memories.len() { if l.memories[i].module == module && l.memories[i].name == name { return .Memory { i } } }
+    .Nothing
+}
+
+priv fn error(move msg: str) -> WasmError { WasmError { msg } }
+
+/// `limits` is within `want` as wasmi's `is_subtype_of` sees it.
+priv fn limits_ok(min: u64, has_max: bool, max: u64, want_min: u64, want_has: bool, want_max: u64) -> bool {
+    min >= want_min && (!want_has || (has_max && max <= want_max))
+}
+
+priv fn Instance.link(mut s: Instance, m: Module, l: Linker) fails { WasmError } {
+    // wasmi keeps imports grouped by kind. All names resolve and have the right kind before any type is compared.
+    let order: Vec<u64> = Vec.new()
+    for kind in [ExternKind.Func, ExternKind.Table, ExternKind.Memory, ExternKind.Global] {
+        for i in 0..m.imports.len() { if m.imports[i].kind == kind { order.push(i) } }
+    }
+    let found: Vec<Found> = Vec.new()
+    for i in order {
+        let x: Import = m.imports[i]
+        let f: Found = l.find(x.module, x.name)
+        let same: bool = match f {
+            .Func { .. } => x.kind == .Func,
+            .Global { .. } => x.kind == .Global,
+            .Table { .. } => x.kind == .Table,
+            .Memory { .. } => x.kind == .Memory,
+            .Nothing => { fail error("cannot find definition for import ${x.module}::${x.name} with type ${debug_import(m, x)}") }
+        }
+        if !same {
+            let actual: str = match f {
+                .Func { i } => "Func(${debug_func(l.funcs[i].params, l.funcs[i].results)})",
+                .Global { i } => "Global(${debug_global(l.globals[i].ty)})",
+                .Table { i } => "Table(${debug_table(l.tables[i].ty)})",
+                .Memory { i } => "Memory(${debug_memory(l.memories[i].ty)})",
+                .Nothing => "",
+            }
+            fail error("found definition for import ${x.module}::${x.name} with type ${debug_import(m, x)} but found type $actual")
+        }
+        found.push(f)
+    }
+    for k in 0..order.len() {
+        let j: u64 = m.imports[order[k]].index.to_u64()
+        match found[k] {
+            .Func { i } => {
+                let t: u32 = m.funcs[j]
+                if !(m.params(t) == l.funcs[i].params.view_of() && m.results(t) == l.funcs[i].results.view_of()) {
+                    fail error("imported function type mismatch. expected ${debug_func(m.params(t), m.results(t))} but found ${debug_func(l.funcs[i].params, l.funcs[i].results)}")
+                }
+                s.host.push(l.funcs[i].action)
+            }
+            .Global { i } => {
+                let want: GlobalType = m.globals[j]
+                let have: GlobalType = l.globals[i].ty
+                if want.ty != have.ty || want.mutable != have.mutable { fail error("imported global type mismatch. expected ${debug_global(want)} but found ${debug_global(have)}") }
+                s.globals.push(l.globals[i].lo)
+                if want.ty == V128 { s.globals.push(l.globals[i].hi) }
+            }
+            .Table { i } => {
+                let want: TableType = m.tables[j]
+                let have: TableType = l.tables[i].ty
+                if want.elem != have.elem || want.is64 != have.is64 || !limits_ok(have.min, have.has_max, have.max, want.min, want.has_max, want.max) {
+                    fail error("imported table type mismatch. expected ${debug_table(want)} but found ${debug_table(have)}")
+                }
+                s.tables.push(Table { elems: std.Vec.filled<u64>(have.min, 0), ty: have })
+            }
+            .Memory { i } => {
+                let want: MemoryType = m.memories[j]
+                let have: MemoryType = l.memories[i].ty
+                if want.is64 != have.is64 || !limits_ok(have.min, have.has_max, have.max, want.min, want.has_max, want.max) {
+                    fail error("imported memory type mismatch. expected ${debug_memory(want)} but found ${debug_memory(have)}")
+                }
+                s.memories.push(Memory { data: std.Vec.zeroed_u8(have.min << 16), ty: have })
+            }
+            .Nothing => {}
+        }
+    }
+}
+
+/// Tables and memories beyond this many entries or pages fail to allocate.
+pub const MAX_TABLE: u64 = 0x800_0000
+pub const MAX_PAGES: u64 = 65536
+
+/// Instantiates a module and runs its start function.
+pub fn Instance.new(m: Module, mut code: Code, l: Linker) -> Instance fails { WasmError } {
+    let s = Instance {}
+    s.link(m, l)?
+    for i in m.imported_tables.to_u64()..m.tables.len() {
+        let ty: TableType = m.tables[i]
+        if ty.min > MAX_TABLE { fail error("failed to instantiate table: tried to allocate more virtual memory than available on the system") }
+        s.tables.push(Table { elems: std.Vec.filled<u64>(ty.min, 0), ty })
+    }
+    for i in m.imported_memories.to_u64()..m.memories.len() {
+        let ty: MemoryType = m.memories[i]
+        if ty.min >= 0x1_0000_0000_0000 { fail error("failed to instantiate memory: the minimum size of the memory type overflows the system index type") }
+        if ty.min > MAX_PAGES { fail error("failed to instantiate memory: tried to allocate more virtual memory than available on the system") }
+        s.memories.push(Memory { data: std.Vec.zeroed_u8(ty.min << 16), ty })
+    }
+    for i in m.imported_globals.to_u64()..m.globals.len() {
+        let v: (u64, u64) = s.eval(m, m.global_inits[i - m.imported_globals.to_u64()])
+        s.globals.push(v.0)
+        if m.globals[i].ty == V128 { s.globals.push(v.1) }
+    }
+    if s.tables.len() == 0 { s.tables.push(Table { elems: Vec.new(), ty: TableType { elem: FUNCREF, is64: false, has_max: true, min: 0, max: 0 } }) }
+    if s.memories.len() == 0 { s.memories.push(Memory { data: Vec.new(), ty: MemoryType { is64: false, has_max: true, min: 0, max: 0 } }) }
+    if m.export("memory") is .Some(e) {
+        if m.exports[e.to_u64()].kind == .Memory { s.memory = m.exports[e.to_u64()].index.to_u64() }
+    }
+    for e in m.elems {
+        if e.mode == .Active {
+            let at: u64 = s.eval(m, e.offset).0
+            let n: u64 = e.to - e.from
+            let len: u64 = s.tables[e.table.to_u64()].elems.len()
+            if at > len || n > len - at {
+                fail error("out of bounds table access: Table(GuardedEntity { guard_idx: StoreIdx(0), entity_idx: TableIdx(${e.table}) }) does not fit $n elements starting from offset $at")
+            }
+            s.fill_table(m, e.table.to_u64(), e, at, 0, n)
+        }
+        s.dropped_elems.push(e.mode != .Passive)
+    }
+    for x in m.datas {
+        if x.mode == .Active {
+            let at: u64 = s.eval(m, x.offset).0
+            let n: u64 = x.end - x.at
+            let len: u64 = s.memories[x.memory.to_u64()].data.len()
+            if at > len || n > len - at { fail error("out of bounds memory access") }
+            s.memories[x.memory.to_u64()].data.copy_from_slice(at, m.bytes, x.at, n)
+        }
+        s.dropped_datas.push(x.mode != .Passive)
+    }
+    if m.start is .Some(f) { s.run(m, mut code, f)? }
+    s
+}
+
+pub fn Instance.fill_table(mut s: Instance, m: Module, table: u64, e: Elem, at: u64, from: u64, n: u64) {
+    for i in 0..n {
+        let item: u64 = m.elem_items[e.from + from + i]
+        let v: u64 = if item & ELEM_EXPR != 0 { s.eval(m, ConstExpr { at: item ^ ELEM_EXPR, end: m.bytes.len() }).0 } else { item + 1 }
+        s.tables[table].elems[at + i] = v
+    }
+}
+
+/// Evaluates a validated constant expression; the second half is only set for a v128.
+@overflow(wrap)
+priv fn Instance.eval(s: Instance, m: Module, e: ConstExpr) -> (u64, u64) {
+    let stack: Vec<(u64, u64)> = Vec.new()
+    let d: [u8] = m.bytes
+    let p: u64 = e.at
+    let end: u64 = m.bytes.len()
+    // The expression was validated, so none of the readers can fail.
+    try {
+        while p < end {
+            let op: u8 = d[p]
+            p += 1
+            match op {
+                0x0B => { break }
+                0x41 => stack.push((rd_i32(d, mut p, end)?.to_u32().to_u64(), 0)),
+                0x42 => stack.push((rd_i64(d, mut p, end)?.to_u64(), 0)),
+                0x43 => {
+                    stack.push((std.bytes.load_u32_le(d, p).to_u64(), 0))
+                    p += 4
+                }
+                0x44 => {
+                    stack.push((std.bytes.load_u64_le(d, p), 0))
+                    p += 8
+                }
+                0x23 => {
+                    let g: u64 = rd_u32(d, mut p, end)?.to_u64()
+                    let at: u64 = m.global_slot(g)
+                    stack.push((s.globals[at], if m.globals[g].ty == V128 { s.globals[at + 1] } else { 0 }))
+                }
+                0xD0 => {
+                    rd_heap_type(d, mut p, end, 0)?
+                    stack.push((0, 0))
+                }
+                0xD2 => stack.push((rd_u32(d, mut p, end)?.to_u64() + 1, 0)),
+                0xFD => {
+                    rd_u32(d, mut p, end)?
+                    stack.push((std.bytes.load_u64_le(d, p), std.bytes.load_u64_le(d, p + 8)))
+                    p += 16
+                }
+                _ => {
+                    let n: u64 = stack.len()
+                    let y: u64 = stack[n - 1].0
+                    let x: u64 = stack[n - 2].0
+                    stack.truncate(n - 2)
+                    let narrow: bool = op < 0x70
+                    let v: u64 = match op { 0x6A | 0x7C => x + y, 0x6B | 0x7D => x - y, _ => x * y }
+                    stack.push((if narrow { v & 0xFFFF_FFFF } else { v }, 0))
+                }
+            }
+        }
+    } catch { WasmError { .. } => {} }
+    if stack.len() == 0 { (0, 0) } else { stack[stack.len() - 1] }
+}
+
+pub fn trap_text(t: u64) -> str {
+    match t {
+        1 => "wasm `unreachable` instruction executed",
+        2 => "out of bounds memory access",
+        3 => "undefined element: out of bounds table access",
+        4 => "uninitialized element 2",
+        5 => "integer divide by zero",
+        6 => "integer overflow",
+        7 => "invalid conversion to integer",
+        8 => "call stack exhausted",
+        T_COPY => "out of bounds table access: `table.copy`",
+        T_INIT => "out of bounds table access: `table.init`",
+        T_FILL => "out of bounds table access: `table.fill`",
+        _ => "indirect call type mismatch",
+    }
+}
+
+/// Calls function `f`. `args` holds one slot per value (two for a v128, floats as bits, i32 zero-extended);
+/// the results come back in the same form.
+pub fn Instance.call(mut s: Instance, m: Module, mut code: Code, f: u32, args: [u64]) -> Vec<u64> fails { WasmError } {
+    code.use_segment(0)
+    for i in 0..args.len() { code.regs[code.seg].r[i] = args[i] }
+    s.run(m, mut code, f)?
+    let n: u64 = m.types[m.funcs[f.to_u64()].to_u64()].sr.to_u64()
+    code.regs[code.seg].r[0..n].to_vec()
+}
+
+/// Runs `f` on arguments that already sit at the bottom of the stack.
+priv fn Instance.run(mut s: Instance, m: Module, mut code: Code, f: u32) fails { WasmError } {
+    code.use_segment(0)
+    code.waiting.clear()
+    let t: u64 = s.drive(m, mut code, Frame {}, f.to_u64())?
+    if t != 0 { fail error(trap_text(t)) }
+}
+
+/// Runs `f` on arguments at the bottom of the current stack segment. Returns a trap code or 0.
+priv fn Instance.drive(mut s: Instance, m: Module, mut code: Code, move st: Frame, f: u64) -> u64 fails { WasmError } {
+    let first: u64 = s.enter(m, mut code, mut st, f)?
+    if first != 0 || st.pc == 0 { return first }
+    while true {
+        let x: u64 = exec(code.words, mut code.regs[code.seg].r, mut s.memories[0].data, mut s.globals, code.info, s.tables[0].elems, mut st)
+        if x == X_DONE {
+            if code.waiting.len() == 0 { return 0 }
+            let n: u64 = code.waiting.len() - 1
+            let w: Waiting = code.waiting[n]
+            code.waiting.truncate(n)
+            code.seg = n
+            code.carry(n, w.at, m.types[m.funcs[w.func].to_u64()].sr.to_u64(), true)
+            st = Frame { used: w.used, pc: w.pc, fp: w.at - w.base, depth: w.depth }
+            continue
+        }
+        let at: u64 = st.pc - 1
+        let f: u64 = st.func
+        let t: u64 = if x == X_CALL || x == X_LINK { s.enter(m, mut code, mut st, f)? } else if x == X_MISC { s.misc(m, mut code, mut st)? } else { x }
+        if t != 0 { return t }
+        if x == X_LINK && f >= m.imported_funcs.to_u64() {
+            // The function has code now, so the next time the call can go there without the driver.
+            let w: u64 = code.words[at]
+            code.words[at] = (w & 0xFFFF_FE00) + (if w & 0x1FF == OP_CALL { OP_ENTER } else { OP_ENTER1 }) + (code.info[f] << 32)
+        }
+    }
+    0
+}
+
+/// Enters `f`, whose arguments start at `st.fp`, returning to `st.pc` and `st.base` slots back. An imported
+/// function completes at once. Returns a trap code or 0.
+pub fn Instance.enter(mut s: Instance, m: Module, mut code: Code, mut st: Frame, f: u64) -> u64 fails { WasmError } {
+    if f < m.imported_funcs.to_u64() {
+        s.host_call(m, mut code, st.fp, f)
+        st.fp -= st.base
+        return 0
+    }
+    let hdr: u64 = m.types[m.funcs[f].to_u64()].sp.to_u64()
+    if st.fp >= FRAME_LIMIT {
+        let k: u64 = code.seg
+        let at: u64 = st.fp
+        code.waiting.push(Waiting { used: st.used, pc: st.pc, depth: st.depth, base: st.base, at, func: f })
+        code.use_segment(k + 1)
+        code.carry(k, at, hdr, false)
+        st = Frame { used: st.used + at, depth: st.depth }
+    }
+    let back: u64 = (st.pc << 32) | st.base
+    s.start(m, mut code, mut st, f, hdr, back)?
+}
+
+/// Sets up the frame of `f` at `st.fp`, with `back` as its header.
+pub fn Instance.start(mut s: Instance, m: Module, mut code: Code, mut st: Frame, f: u64, hdr: u64, back: u64) -> u64 fails { WasmError } {
+    if code.info[f] & 0xFFFF_FFFF == 0 {
+        // The word before a function's code tells its index.
+        code.words.push(f)
+        let base: u64 = code.words.len()
+        translate(m, mut code.t, f - m.imported_funcs.to_u64(), base)?
+        code.words.append_copy(code.t.out)
+        code.info[f] = code.info[f] | base
+    }
+    let e: u64 = code.info[f] & 0xFFFF_FFFF
+    let h: u64 = code.words[e]
+    if st.used + st.fp + (h >> 32) > STACK_LIMIT || st.depth >= MAX_DEPTH { return T_STACK }
+    code.regs[code.seg].r[st.fp + hdr] = back
+    for i in 0..(h >> 16) & 0xFFFF { code.regs[code.seg].r[st.fp + hdr + 1 + i] = 0 }
+    st.pc = e + 1
+    st.depth += 1
+    0
+}
+
+priv fn Instance.host_call(mut s: Instance, m: Module, mut code: Code, fp: u64, f: u64) {
+    match s.host[f] {
+        .SendResult => {
+            let ptr: u64 = code.regs[code.seg].r[fp]
+            let len: u64 = code.regs[code.seg].r[fp + 1]
+            let mem: Vec<u8> = std.mem.take(mut s.memories[s.memory].data)
+            s.output.clear()
+            if ptr + len > mem.len() { s.fault = .Some(MemoryFault { offset: ptr.to_u32(), length: len.to_u32(), write: false }) } else {
+                s.output.push_bytes(mem[ptr..ptr + len])
+            }
+            s.memories[s.memory].data = move mem
+        }
+        .WriteArgs => {
+            let at: u64 = code.regs[code.seg].r[fp]
+            let args: Vec<Vec<u8>> = std.mem.take(mut s.args)
+            for a in args {
+                let size: u64 = s.memories[s.memory].data.len()
+                if at > size || a.len() > size - at {
+                    s.fault = .Some(MemoryFault { offset: at.to_u32(), length: a.len().to_u32(), write: true })
+                    return
+                }
+                s.memories[s.memory].data.copy_from_slice(at, a, 0, a.len())
+                at += a.len()
+            }
+        }
+        .Ignore => {
+            let n: u64 = m.types[m.funcs[f].to_u64()].sr.to_u64()
+            for i in 0..n { code.regs[code.seg].r[fp + i] = 0 }
+        }
+    }
+}

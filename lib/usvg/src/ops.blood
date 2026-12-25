@@ -1,0 +1,472 @@
+// Ports krilla-svg 0.8.1: the walk that turns a tree into drawing operations for a PDF surface.
+// Operations refer to the arenas of the `Tree` they were made from.
+namespace usvg
+
+@derive(Copy)
+pub struct SvgSettings {
+    pub embed_text: bool = true
+    // Resolution factor for groups with filters, which are drawn as images.
+    pub filter_scale: f32 = 4.0
+}
+
+@derive(Copy)
+pub enum OpPaint {
+    // Colours with equal components become gray.
+    Luma(u8)
+    Rgb(Color)
+    // Index into `Tree.linear` / `Tree.radial`; use this transform instead of the gradient's own.
+    // Radial gradients are drawn without their focal radius.
+    Linear { index: u32, transform: Transform }
+    Radial { index: u32, transform: Transform }
+    Pattern { stream: u32, transform: Transform, width: f32, height: f32 }
+}
+
+@derive(Copy)
+pub struct OpFill {
+    pub paint: OpPaint
+    pub opacity: f32 = 1.0
+    pub rule: FillRule = .NonZero
+}
+
+// `join` is never `MiterClip`. Dashes are `Tree.dashes[dash_a..dash_b]`.
+@derive(Copy)
+pub struct OpStroke {
+    pub paint: OpPaint
+    pub opacity: f32
+    pub width: f32
+    pub miter_limit: f32
+    pub cap: LineCap
+    pub join: LineJoin
+    pub dash_a: u32
+    pub dash_b: u32
+    pub dash_offset: f32
+}
+
+@derive(Copy)
+pub enum SvgOp {
+    PushTransform(Transform)
+    // Index into `SvgOps.clips`.
+    PushClip { path: u32, rule: FillRule }
+    PushBlend(BlendMode)
+    PushOpacity(f32)
+    PushIsolated
+    // Soft mask from another stream.
+    PushMask { stream: u32, luminance: bool }
+    Pop
+    // Index into `Tree.geoms`.
+    Path { geom: u32, fill: Option<OpFill>, stroke: Option<OpStroke> }
+    // One glyph (`Tree.glyphs`) of a span (`Tree.spans`) at the origin with size `size`. With
+    // `outlined` it must be drawn as a path instead of text.
+    Glyph { glyph: u32, span: u32, size: f32, fill: Option<OpFill>, stroke: Option<OpStroke>, outlined: bool }
+    // Encoded raster image `Tree.blobs[blob]` in the box (0, 0, size).
+    Image { blob: u32, kind: ImageKind, size: Size }
+    // Rasterised group: `SvgOps.pixels[index]` in the box (0, 0, size).
+    Pixels { index: u32, size: Size }
+}
+
+// Straight alpha RGBA.
+pub struct RgbaImage {
+    pub width: u32
+    pub height: u32
+    pub data: Vec<u8>
+}
+
+pub struct SvgOps {
+    // `streams[0]` is the main content, the others are used by masks and patterns.
+    pub streams: Vec<Vec<SvgOp>> = []
+    pub clips: Vec<Path> = []
+    pub pixels: Vec<RgbaImage> = []
+}
+
+struct Walk {
+    out: SvgOps
+    set: SvgSettings
+    patterns: Map<u32, u32>
+    masks: Map<u32, u32>
+    clip_masks: Map<u32, u32>
+}
+
+fn new_walk(set: SvgSettings) -> Walk {
+    Walk { out: SvgOps { streams: [[]] }, set: set, patterns: Map.new(), masks: Map.new(), clip_masks: Map.new() }
+}
+
+/// Operations drawing the tree in the box (0, 0, width, height). `ctm` is the transform in effect at
+/// the point of insertion within the current content stream; it only selects the resolution of filters.
+pub fn Tree.emit(t: Tree, width: f32, height: f32, ctm: Transform, set: SvgSettings) -> SvgOps {
+    let w = new_walk(set)
+    let ops: Vec<SvgOp> = []
+    let ts = Transform.from_scale(width / t.size.w, height / t.size.h)
+    ops.push(.PushTransform(ts))
+    w.clip(mut ops, rect_path_of(Rect { left: 0.0, top: 0.0, right: t.size.w, bottom: t.size.h }), .NonZero)
+    w.group(t, mut ops, t.root, ctm.pre_concat(ts))
+    ops.push(.Pop)
+    ops.push(.Pop)
+    w.out.streams[0] = ops
+    w.out
+}
+
+/// A glyph of an OpenType SVG table. `upem` is the size of the em square, which is the coordinate
+/// system of the result.
+pub struct SvgGlyph {
+    pub tree: Tree
+    pub ops: SvgOps
+}
+
+/// render_svg_glyph of krilla-svg.
+pub fn glyph_ops(data: [u8], glyph: u32, context: Color, upem: f32, ctm: Transform) -> Option<SvgGlyph> {
+    let raw: Vec<u8> = []
+    let zipped = data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b
+    if zipped { raw = (try std.compress.gzip.decompress(data, 1 << 32)).ok()? }
+    let text = (if zipped { (try to_text(raw)).ok() } else { (try to_text(data)).ok() })?
+    let has_box = text.contains("viewBox")
+    let opt = Options {
+        default_size: Size { w: upem, h: upem }
+        style_sheet: "svg { color: rgb(${context.r}, ${context.g}, ${context.b}) }"
+    }
+    let t = (try parse_env(text, opt, FontSet { by_name: Map.new() }, false)).ok()?
+    t.flatten_svgs()
+    let w = new_walk(SvgSettings {})
+    let ops: Vec<SvgOp> = []
+    let scaled = has_box && (t.size.w != upem || t.size.h != upem)
+    let cur = ctm
+    if scaled {
+        let a = upem / t.size.w
+        let b = upem / t.size.h
+        let s = if a < b { a } else { b }
+        ops.push(.PushTransform(Transform.from_scale(s, s)))
+        cur = cur.pre_concat(Transform.from_scale(s, s))
+    }
+    match t.node_by_id("glyph$glyph") {
+        .Some(n) => w.node(t, mut ops, n, cur)
+        .None => w.group(t, mut ops, t.root, cur)
+    }
+    if scaled { ops.push(.Pop) }
+    w.out.streams[0] = ops
+    .Some(SvgGlyph { tree: t, ops: w.out })
+}
+
+/// Variation coordinates of a span for a font with the given axis tags.
+pub fn Tree.span_variations(t: Tree, s: TextSpan, axes: [u32]) -> Vec<Variation> {
+    let out: Vec<Variation> = []
+    let opsz = sfnt.tag("opsz")
+    let has_opsz = false
+    for a in axes { if a == opsz { has_opsz = true } }
+    for i in s.var_a..s.var_b {
+        let v = t.variations[i.to_u64()]
+        for a in axes {
+            if a != v.tag { continue }
+            out.push(v)
+            if a == opsz { has_opsz = false }
+            break
+        }
+    }
+    if s.optical_sizing && has_opsz { out.push(Variation { tag: opsz, value: s.font_size }) }
+    out
+}
+
+fn rect_path_of(r: Rect) -> Path {
+    let b = PathBuilder.new()
+    b.move_to(r.left, r.top)
+    b.line_to(r.right, r.top)
+    b.line_to(r.right, r.bottom)
+    b.line_to(r.left, r.bottom)
+    b.close()
+    Path { verbs: b.verbs, points: b.points, bounds: r }
+}
+
+fn Walk.clip(mut w: Walk, mut ops: Vec<SvgOp>, move p: Path, rule: FillRule) {
+    ops.push(.PushClip { path: w.out.clips.len().to_u32(), rule: rule })
+    w.out.clips.push(p)
+}
+
+fn Walk.stream(mut w: Walk, move ops: Vec<SvgOp>) -> u32 {
+    w.out.streams.push(ops)
+    (w.out.streams.len() - 1).to_u32()
+}
+
+fn Walk.group(mut w: Walk, t: Tree, mut ops: Vec<SvgOp>, gi: u32, ctm: Transform) {
+    let g: view Group = t.groups[gi.to_u64()]
+    if g.filters.len() > 0 {
+        let _ = w.filtered(t, mut ops, gi, ctm)
+        return
+    }
+    let cur = ctm.pre_concat(g.transform)
+    ops.push(.PushTransform(g.transform))
+    let pops: u64 = 3
+    if g.clip_path != NIL { pops += w.clip_path(t, mut ops, g.clip_path, mut cur) }
+    if g.mask != NIL {
+        ops.push(.PushMask { stream: w.mask(t, g.mask), luminance: t.masks[g.mask.to_u64()].kind == .Luminance })
+        cur = Transform {}
+        pops += 1
+    }
+    ops.push(.PushBlend(g.blend))
+    ops.push(.PushOpacity(g.opacity))
+    if g.opacity != 1.0 { cur = Transform {} }
+    if g.isolate || g.opacity != 1.0 || g.mask != NIL || g.blend != .Normal {
+        ops.push(.PushIsolated)
+        cur = Transform {}
+        pops += 1
+    }
+    for c in g.children { w.node(t, mut ops, c, cur) }
+    for _ in 0..pops { ops.push(.Pop) }
+}
+
+fn Walk.node(mut w: Walk, t: Tree, mut ops: Vec<SvgOp>, n: NodeRef, ctm: Transform) {
+    match n.kind {
+        .Group => w.group(t, mut ops, n.idx, ctm)
+        .Path => w.path(t, mut ops, n.idx)
+        .Text => w.text(t, mut ops, t.texts[n.idx.to_u64()])
+        .Image => {
+            let m = t.images[n.idx.to_u64()]
+            if !m.visible { return }
+            if m.kind != .Svg {
+                ops.push(.Image { blob: m.data, kind: m.kind, size: m.size })
+                return
+            }
+            w.clip(mut ops, rect_path_of(Rect { left: 0.0, top: 0.0, right: m.size.w, bottom: m.size.h }), .NonZero)
+            w.group(t, mut ops, m.data, ctm)
+            ops.push(.Pop)
+        }
+    }
+}
+
+// Clip paths. Only simple ones can be expressed with the clip operators of PDF.
+
+fn Walk.clip_path(mut w: Walk, t: Tree, mut ops: Vec<SvgOp>, ci: u32, mut cur: Transform) -> u64 {
+    let c = t.clip_paths[ci.to_u64()]
+    let rules: Vec<FillRule> = []
+    if t.simple_clip(c.root) {
+        t.clip_rules(c.root, mut rules)
+        let odd: u64 = 0
+        for r in rules { if r == .EvenOdd { odd += 1 } }
+        // Overlapping even-odd shapes would render differently as one path.
+        if odd == 0 || (odd == 1 && rules.len() == 1) {
+            return w.simple_clips(t, mut ops, ci, if rules.len() > 0 { rules[0] } else { .NonZero })
+        }
+    }
+    let known = w.clip_masks.lookup(ci)
+    let stream = match known {
+        .Some(s) => s
+        .None => {
+            let sub: Vec<SvgOp> = []
+            let ts = Transform {}
+            let pops: u64 = 1
+            if c.clip_path != NIL { pops += w.clip_path(t, mut sub, c.clip_path, mut ts) }
+            sub.push(.PushTransform(c.transform))
+            w.group(t, mut sub, c.root, ts.pre_concat(c.transform))
+            for _ in 0..pops { sub.push(.Pop) }
+            let s = w.stream(sub)
+            let _ = w.clip_masks.insert(ci, s)
+            s
+        }
+    }
+    ops.push(.PushMask { stream: stream, luminance: false })
+    cur = Transform {}
+    1
+}
+
+fn Walk.simple_clips(mut w: Walk, t: Tree, mut ops: Vec<SvgOp>, ci: u32, rule: FillRule) -> u64 {
+    let c = t.clip_paths[ci.to_u64()]
+    let n: u64 = 1
+    if c.clip_path != NIL { n += w.simple_clips(t, mut ops, c.clip_path, rule) }
+    let b = PathBuilder.new()
+    // Applies the clip even when there are only hidden children.
+    b.move_to(0.0, 0.0)
+    t.clip_segments(c.root, c.transform, mut b)
+    let path = b.finish() ?? Path { verbs: [VERB_MOVE, VERB_LINE], points: [Point {}, Point {}], bounds: Rect {} }
+    w.clip(mut ops, path, rule)
+    n
+}
+
+fn Tree.clip_segments(t: Tree, g: u32, ts: Transform, mut b: PathBuilder) {
+    for c in t.groups[g.to_u64()].children {
+        let i = c.idx.to_u64()
+        match c.kind {
+            .Path => if t.paths[i].visible { b.push_mapped(t.geoms[t.paths[i].geom.to_u64()], ts) }
+            .Group => t.clip_segments(c.idx, ts.pre_concat(t.groups[i].transform), mut b)
+            .Text => t.clip_segments(t.texts[i].flattened, ts, mut b)
+            .Image => {}
+        }
+    }
+}
+
+fn PathBuilder.push_mapped(mut b: PathBuilder, p: Path, ts: Transform) {
+    let k: u64 = 0
+    for v in p.verbs {
+        match v {
+            VERB_MOVE => {
+                let q = ts.map(p.points[k])
+                b.move_to(q.x, q.y)
+                k += 1
+            }
+            VERB_LINE => {
+                let q = ts.map(p.points[k])
+                b.line_to(q.x, q.y)
+                k += 1
+            }
+            VERB_QUAD => {
+                let q = ts.map(p.points[k])
+                let r = ts.map(p.points[k + 1])
+                b.quad_to(q.x, q.y, r.x, r.y)
+                k += 2
+            }
+            VERB_CUBIC => {
+                let q = ts.map(p.points[k])
+                let r = ts.map(p.points[k + 1])
+                let s = ts.map(p.points[k + 2])
+                b.cubic_to(q.x, q.y, r.x, r.y, s.x, s.y)
+                k += 3
+            }
+            _ => b.close()
+        }
+    }
+}
+
+fn Tree.simple_clip(t: Tree, g: u32) -> bool {
+    for c in t.groups[g.to_u64()].children {
+        if c.kind == .Group && (t.groups[c.idx.to_u64()].clip_path != NIL || !t.simple_clip(c.idx)) { return false }
+    }
+    true
+}
+
+fn Tree.clip_rules(t: Tree, g: u32, mut out: Vec<FillRule>) {
+    for c in t.groups[g.to_u64()].children {
+        let i = c.idx.to_u64()
+        match c.kind {
+            .Path => if t.paths[i].fill is .Some(f) { out.push(f.rule) }
+            .Group => t.clip_rules(c.idx, mut out)
+            .Text => t.clip_rules(t.texts[i].flattened, mut out)
+            .Image => {}
+        }
+    }
+}
+
+fn Walk.mask(mut w: Walk, t: Tree, mi: u32) -> u32 {
+    if w.masks.lookup(mi) is .Some(s) { return s }
+    let m = t.masks[mi.to_u64()]
+    let sub: Vec<SvgOp> = []
+    let cur = Transform {}
+    if m.mask != NIL {
+        sub.push(.PushMask { stream: w.mask(t, m.mask), luminance: t.masks[m.mask.to_u64()].kind == .Luminance })
+    }
+    w.clip(mut sub, rect_path_of(m.rect), .NonZero)
+    w.group(t, mut sub, m.root, cur)
+    sub.push(.Pop)
+    if m.mask != NIL { sub.push(.Pop) }
+    let s = w.stream(sub)
+    let _ = w.masks.insert(mi, s)
+    s
+}
+
+// Paint. `extra` undoes the transform of a glyph.
+
+fn Walk.paint(mut w: Walk, t: Tree, p: Paint, extra: Transform) -> OpPaint {
+    match p {
+        .Color(c) => if c.r == c.g && c.g == c.b { .Luma(c.r) } else { .Rgb(c) }
+        .Linear(i) => .Linear { index: i, transform: extra.pre_concat(t.linear[i.to_u64()].transform) }
+        .Radial(i) => .Radial { index: i, transform: extra.pre_concat(t.radial[i.to_u64()].transform) }
+        .Pattern(i) => {
+            let pt = t.patterns[i.to_u64()]
+            let known = w.patterns.lookup(i)
+            let stream = match known {
+                .Some(s) => s
+                .None => {
+                    let sub: Vec<SvgOp> = []
+                    w.group(t, mut sub, pt.root, Transform {})
+                    let s = w.stream(sub)
+                    let _ = w.patterns.insert(i, s)
+                    s
+                }
+            }
+            let ts = extra.pre_concat(pt.transform).pre_concat(Transform.from_translate(pt.rect.x(), pt.rect.y()))
+            .Pattern { stream: stream, transform: ts, width: pt.rect.width(), height: pt.rect.height() }
+        }
+    }
+}
+
+fn Walk.fill(mut w: Walk, t: Tree, f: Option<Fill>, extra: Transform) -> Option<OpFill> {
+    let x = f?
+    .Some(OpFill { paint: w.paint(t, x.paint, extra), opacity: x.opacity, rule: x.rule })
+}
+
+fn Walk.stroke(mut w: Walk, t: Tree, s: Option<Stroke>, extra: Transform) -> Option<OpStroke> {
+    let x = s?
+    .Some(OpStroke {
+        paint: w.paint(t, x.paint, extra), opacity: x.opacity, width: x.width, miter_limit: x.miter_limit, cap: x.cap
+        join: if x.join == .MiterClip { .Miter } else { x.join }
+        dash_a: x.dash_a, dash_b: x.dash_b, dash_offset: x.dash_offset
+    })
+}
+
+fn Walk.path(mut w: Walk, t: Tree, mut ops: Vec<SvgOp>, i: u32) {
+    let p = t.paths[i.to_u64()]
+    if !p.visible || (p.fill is .None && p.stroke is .None) { return }
+    let id = Transform {}
+    if p.paint_order == .FillStroke {
+        let f = w.fill(t, p.fill, id)
+        let s = w.stroke(t, p.stroke, id)
+        ops.push(.Path { geom: p.geom, fill: f, stroke: s })
+        return
+    }
+    if p.stroke is .Some(_) { ops.push(.Path { geom: p.geom, fill: .None, stroke: w.stroke(t, p.stroke, id) }) }
+    if p.fill is .Some(_) { ops.push(.Path { geom: p.geom, fill: w.fill(t, p.fill, id), stroke: .None }) }
+}
+
+fn Walk.text(mut w: Walk, t: Tree, mut ops: Vec<SvgOp>, n: TextNode) {
+    let embed = w.set.embed_text
+    for si in n.span_a..n.span_b {
+        let s = t.spans[si.to_u64()]
+        if !s.visible { continue }
+        if s.overline != NIL { w.path(t, mut ops, s.overline) }
+        if s.underline != NIL { w.path(t, mut ops, s.underline) }
+        for gi in s.glyph_a..s.glyph_b {
+            let g = t.glyphs[gi.to_u64()]
+            let k = g.units_per_em / s.font_size
+            let ts = g.transform.pre_concat(Transform.from_scale(k, k))
+            let .Some(inv) = ts.invert() else { continue }
+            let f = w.fill(t, s.fill, inv)
+            let st = w.stroke(t, s.stroke, inv)
+            ops.push(.PushTransform(ts))
+            if f is .None && st is .None {
+                // Invisible text stays selectable.
+                let hidden = OpFill { paint: .Rgb(Color { r: 0, g: 0, b: 0 }), opacity: 0.0 }
+                ops.push(.Glyph { glyph: gi, span: si, size: s.font_size, fill: .Some(hidden), stroke: .None, outlined: !embed })
+            } else if s.paint_order == .FillStroke || f is .None || st is .None {
+                ops.push(.Glyph { glyph: gi, span: si, size: s.font_size, fill: f, stroke: st, outlined: !embed })
+            } else {
+                // The stroke is outlined so that the text is not embedded twice.
+                ops.push(.Glyph { glyph: gi, span: si, size: s.font_size, fill: .None, stroke: st, outlined: true })
+                ops.push(.Glyph { glyph: gi, span: si, size: s.font_size, fill: f, stroke: .None, outlined: !embed })
+            }
+            ops.push(.Pop)
+        }
+        if s.line_through != NIL { w.path(t, mut ops, s.line_through) }
+    }
+}
+
+// Groups with filters are rasterised.
+fn Walk.filtered(mut w: Walk, t: Tree, mut ops: Vec<SvgOp>, gi: u32, ctm: Transform) -> Option<bool> {
+    let g: view Group = t.groups[gi.to_u64()]
+    let bb = g.layer_bbox.nz_transform(g.transform)?
+    let actual = g.layer_bbox.nz_transform(ctm)?.nz_transform(g.transform)?
+    let ax = actual.width() / bb.width()
+    let ay = actual.height() / bb.height()
+    let scale = (if ax > ay { ax } else { ay }) * w.set.filter_scale
+    // At most 5000 pixels in either direction.
+    let mx = 5000.0 / bb.width()
+    let my = 5000.0 / bb.height()
+    let top = if mx < my { mx } else { my }
+    if top < scale { scale = top }
+    let pw = (bb.width() * scale).round().to_u32()
+    let ph = (bb.height() * scale).round().to_u32()
+    let px = raster.Pixmap.new(pw, ph)?
+    let ts = Transform.from_scale(scale, scale).pre_concat(Transform.from_translate(-bb.x(), -bb.y()))
+        .pre_concat(Transform.from_translate(g.abs_layer_bbox.x(), g.abs_layer_bbox.y()))
+    t.render_group_at(gi, ts, mut px)
+    let i = w.out.pixels.len().to_u32()
+    w.out.pixels.push(RgbaImage { width: pw, height: ph, data: px.take_demultiplied() })
+    ops.push(.PushTransform(Transform.from_translate(bb.x(), bb.y())))
+    ops.push(.Pixels { index: i, size: Size { w: bb.width(), h: bb.height() } })
+    ops.push(.Pop)
+    .Some(true)
+}

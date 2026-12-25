@@ -1,0 +1,231 @@
+namespace ty
+
+// The image element (visualize/image/mod.rs, typst-layout/src/image.rs) and pdf.attach (pdf/attach.rs).
+//
+// IMAGE_SOURCE is `.Opaque(q)`: a = the source as given, b = .Bytes(data), c = .Location(span of the source).
+// IMAGE_ICC is `.Auto` or `.Opaque(q)` with a = source, b = .Bytes(profile).
+// ATTACH_PATH is `.Opaque(q)`: a = the path as given, b = .Str(resolved path without leading slash).
+
+// ------------------------------------------------------------ arguments
+fn World.load_data_source(mut w: World, v: Value, span: Span) -> Value needs { Io } fails { Err } {
+    let s = v
+    let at = span
+    let data = w.load_bytes(s, at)?
+    .Opaque(w.quad(Quad { a: s, b: .Bytes(data), c: .Location(Loc { v: at.v }), d: .None }))
+}
+pub fn pf_image_source(mut w: World, a: Args) -> Option<Value> needs { Io } fails { Err } {
+    let it = w.arg_expect(a, "source", C_DATA_SOURCE)?
+    .Some(w.load_data_source(it.val, it.vspan)?)
+}
+pub fn pf_image_icc(mut w: World, a: Args) -> Option<Value> needs { Io } fails { Err } {
+    let .Some(it) = w.args_named(a, K_ICC) else { return .None }
+    if it.val is .Auto { return .Some(.Auto) }
+    let v = w.cast_at(it.val, C_DATA_SOURCE, it.vspan)?
+    .Some(w.load_data_source(v, it.vspan)?)
+}
+pub fn synthesize_image(mut w: World, c: Content, st: Chain) -> Content needs { Io } fails { Err } {
+    let lang = w.prop(st, TEXT_LANG)
+    let country = w.prop(st, TEXT_REGION)
+    // Locale: (lang, region or none), like equations and figures.
+    let locale = w.arr([lang, country])
+    w.with_field(c, IMAGE_LOCALE, locale)
+}
+
+fn World.pixel_encoding(w: World, v: Value) -> Option<ImageFormat> {
+    let .Str(s) = v else { return .None }
+    match w.s(s) { "rgb8" => .Some(.Rgb8), "rgba8" => .Some(.Rgba8), "luma8" => .Some(.Luma8), "lumaa8" => .Some(.Lumaa8), _ => .None }
+}
+fn World.format_entry(mut w: World, d: Dict, key: Sym) -> Value fails { Err } {
+    if w.dget(d, key) is .Some(v) { return v }
+    let name = w.name(key).to_owned()
+    w.err("dictionary does not contain key ${str_repr(name)}")?
+}
+pub fn cl_image_format(mut w: World, v: Value, c: u16) -> Value fails { Err } {
+    let .Dict(d) = v else { return w.cast_info(v, c)? }
+    let e = w.format_entry(d, K_ENCODING)?
+    if w.pixel_encoding(e) is .None {
+        let msg = "expected \"rgb8\", \"rgba8\", \"luma8\", or \"lumaa8\""
+        if !(e is .Str(_)) { msg.push(", found "); msg.push(w.ty_long(e)) }
+        return w.err(msg)?
+    }
+    let x = w.format_entry(d, K_WIDTH)?
+    w.cast(x, C_U32)?
+    let y = w.format_entry(d, K_HEIGHT)?
+    w.cast(y, C_U32)?
+    w.only_keys(d, [K_ENCODING, K_WIDTH, K_HEIGHT])?
+    v
+}
+pub fn cl_image_fit(mut w: World, v: Value, c: u16) -> Value fails { Err } { w.cast_info(v, c)? }
+pub fn cl_image_scaling(mut w: World, v: Value, c: u16) -> Value fails { Err } { w.cast_info(v, c)? }
+pub fn cl_attached_file_relationship(mut w: World, v: Value, c: u16) -> Value fails { Err } { w.cast_info(v, c)? }
+pub fn cl_asset_data(mut w: World, v: Value, c: u16) -> Value fails { Err } {
+    let .Str(s) = v else { return w.cast_info(v, c)? }
+    .Bytes(w.blob(std.bytes.of_str(w.s(s))))
+}
+
+pub fn pf_attach_path(mut w: World, a: Args) -> Option<Value> needs { Io } fails { Err } {
+    let it = w.arg_expect(a, "path", C_PATH_OR_STR)?
+    let i: u32 = match it.val {
+        .Path(p) => p,
+        .Str(s) => { let path = w.owned(s); w.resolve_path(it.vspan, path)? },
+        _ => return w.mismatch(it.val, C_PATH_OR_STR)?,
+    }
+    let full = w.x.paths[i.to_u64()].path.clone()
+    let shown = w.sv(if full.starts_with("/") { full[1..full.len()].clone() } else { full })
+    w.scratch.push(.Path(i))
+    w.scratch.push(.Location(Loc { v: it.vspan.v }))
+    .Some(.Opaque(w.quad(Quad { a: it.val, b: shown, c: .None, d: .None })))
+}
+pub fn pf_attach_data(mut w: World, a: Args) -> Option<Value> needs { Io } fails { Err } {
+    let span = if w.scratch.try_pop() is .Some(.Location(l)) { Span { v: l.v } } else { NO_SPAN }
+    let path = w.scratch.try_pop() ?? Value.None
+    if w.arg_eat(a, C_BYTES)? is .Some(it) { return .Some(it.val) }
+    .Some(.Bytes(w.load_bytes(path, span)?))
+}
+
+// ------------------------------------------------- files and load errors
+// The package and path of a source, or None for bytes and paths that do not resolve.
+fn World.image_file(mut w: World, v: Value, span: Span) -> Option<(u32, str)> {
+    let mark = w.errs.len()
+    let got = (try w.source_file(v, span)).ok() ?? Option.None
+    while w.errs.len() > mark { let _ = w.errs.try_pop() }
+    got
+}
+fn World.source_span(w: World, q: Quad, elem_span: Span) -> Span { if q.c is .Location(l) { Span { v: l.v } } else { elem_span } }
+fn World.binary_failure<T>(mut w: World, q: Quad, elem_span: Span, msg: str, hints: [str]) -> T fails { Err } {
+    let mark = w.errs.len()
+    let span = w.source_span(q, elem_span)
+    try { w.load_error_binary(q.a, span, msg)? } catch {
+        Err { .. } => {
+            for h in hints { w.hint(mark, h) }
+            fail Err { }
+        }
+    }
+}
+fn World.warn_two(mut w: World, span: Span, msg: str, first: str, second: str) {
+    let n = w.warnings.len()
+    w.warn_hint(span, msg, first)
+    if w.warnings.len() > n { w.warnings[n].hints.push(Hint { msg: second.clone() }) }
+}
+
+// ------------------------------------------------------------- decoding
+fn World.image_format(mut w: World, elem: Content, st: Chain, q: Quad, span: Span) -> (ImageFormat, u32, u32) fails { Err } {
+    let v = w.field(elem, IMAGE_FORMAT, st)
+    if v is .Dict(d) {
+        let f = if w.dget(d, K_ENCODING) is .Some(e) { w.pixel_encoding(e) ?? ImageFormat.Rgb8 } else { ImageFormat.Rgb8 }
+        let x: u32 = if w.dget(d, K_WIDTH) is .Some(.Int(i)) { i.to_u32() } else { 0 }
+        let y: u32 = if w.dget(d, K_HEIGHT) is .Some(.Int(i)) { i.to_u32() } else { 0 }
+        return (f, x, y)
+    }
+    if v is .Str(s) {
+        match w.s(s) {
+            "png" => return (.Png, 0, 0), "jpg" => return (.Jpg, 0, 0), "gif" => return (.Gif, 0, 0), "webp" => return (.Webp, 0, 0),
+            "svg" => return (.Svg, 0, 0), "pdf" => return (.Pdf, 0, 0), _ => {},
+        }
+    }
+    if !(q.a is .Bytes(_)) {
+        if w.image_file(q.a, span) is .Some((_, path)) { if image_format_of_path(path) is .Some(f) { return (f, 0, 0) } }
+    }
+    if q.b is .Bytes(b) { if detect_image_format(w.bytes(b)) is .Some(f) { return (f, 0, 0) } }
+    w.bail(span, "unknown image format")?
+}
+
+// Packed<ImageElem>::decode: the index into World.x.image.images.
+pub fn World.decode_image(mut w: World, elem: Content, st: Chain) -> u32 needs { Io } fails { Err } {
+    let e = elem
+    let span = w.span_of(e)
+    let .Opaque(qi) = w.get(e, IMAGE_SOURCE) else { return w.bail(span, "image source is missing")? }
+    let q = w.quad_at(qi)
+    let .Bytes(data) = q.b else { return w.bail(span, "image source is missing")? }
+    let (format, x, y) = w.image_format(e, st, q, span)?
+    let alt: Option<Str> = if w.field(e, IMAGE_ALT, st) is .Str(s) { .Some(s) } else { .None }
+    let scaling: ImageScaling = match w.field(e, IMAGE_SCALING, st) {
+        .Str(s) => if w.s(s) == "pixelated" { .Pixelated } else { .Smooth },
+        _ => .Auto,
+    }
+    let icc: Option<BytesId> = .None
+    if w.field(e, IMAGE_ICC, st) is .Opaque(i) { if w.quad_at(i).b is .Bytes(b) { icc = .Some(b) } }
+    let page: u64 = if w.field(e, IMAGE_PAGE, st) is .Int(i) { (i - 1).to_u64() } else { 0 }
+
+    let key = mix(mix(7, data.i.to_u64()), format.index() << 32 | x.to_u64())
+    key = mix(mix(key, y.to_u64()), page)
+    key = mix(key, (if icc is .Some(b) { b.i.to_u64() + 1 } else { 0 }) << 8 | (match scaling { .Auto => 0u64, .Smooth => 1, .Pixelated => 2 }))
+    key = mix(key, if alt is .Some(s) { hash_bytes(w.s(s)).to_u64() + 1 } else { 0 })
+    let within: u32 = span.file()
+    if format == .Svg {
+        // The result depends on the fonts and the location of the SVG.
+        for f in w.text_families(st) { key = mix(key, hash_bytes(w.s(f.name)).to_u64()) }
+        if q.a is .Bytes(_) { key = mix(key, within.to_u64()) } else {
+            if w.image_file(q.a, span) is .Some((pkg, path)) { key = mix(mix(key, pkg.to_u64()), hash_bytes(path).to_u64()) }
+        }
+    }
+    // Warnings are raised even if the image is known already; the same warning is recorded once.
+    if format == .Svg && find_bytes(w.bytes(data), b"<foreignObject", 18446744073709551615) {
+        w.warn_two(span, "image contains foreign object", "SVG images with foreign objects might render incorrectly in Typst",
+            "see https://github.com/typst/typst/issues/1421 for more information")
+    }
+    if format == .Pdf {
+        let doc = w.load_pdf(q, data, span)?
+        if w.x.image.pdfs[doc.to_u64()].has_ocgs {
+            w.warn_two(span, "PDF contains optional content groups", "the image might display incorrectly in PDF export",
+                "preprocess the PDF to flatten or remove optional content groups")
+        }
+    }
+    if w.x.image.decoded.lookup(key) is .Some(i) { return i }
+    let im = match format {
+        .Svg => w.load_svg(q, data, st, span)?,
+        .Pdf => w.load_pdf_page(q, data, page, span)?,
+        _ => {
+            let mark = w.errs.len()
+            try { w.load_raster(data, format, x, y, icc)? } catch { Err { .. } => return w.at(mark, span)? }
+        },
+    }
+    im.alt = alt
+    im.scaling = scaling
+    let id = w.x.image.images.len().to_u32()
+    w.x.image.images.push(im)
+    let _ = w.x.image.decoded.insert(key, id)
+    id
+}
+pub fn ImageFormat.index(f: ImageFormat) -> u64 {
+    match f { .Png => 0, .Jpg => 1, .Gif => 2, .Webp => 3, .Rgb8 => 4, .Rgba8 => 5, .Luma8 => 6, .Lumaa8 => 7, .Svg => 8, .Pdf => 9 }
+}
+
+// --------------------------------------------------------------- layout
+pub fn layout_image(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Region) -> FrameId needs { Io } fails { Err } {
+    let e = elem
+    let image = w.decode_image(e, st)?
+    let im = w.x.image.images[image.to_u64()]
+    // In raw units, like all lengths in Rust.
+    let size = pt(reg.size.x * RAW, reg.size.y * RAW)
+    let px_ratio = im.width / im.height
+    let region_ratio = size.x / size.y
+    let wide = px_ratio > region_ratio
+    let target = if reg.expand.x && reg.expand.y { size } else if reg.expand.x {
+        pt(size.x, fmin(size.y, flow_nz(size.x / px_ratio)))
+    } else if reg.expand.y {
+        pt(fmin(size.x, flow_nz(size.y * px_ratio)), size.y)
+    } else {
+        // The natural size at the image's density, bounded by the available space.
+        let dpi = im.dpi ?? 72.0
+        let nx = im.width / dpi * (72.0 * RAW)
+        let ny = im.height / dpi * (72.0 * RAW)
+        pt(fmin(fmin(nx, size.x), flow_nz(size.y * px_ratio)), fmin(fmin(ny, size.y), flow_nz(size.x / px_ratio)))
+    }
+    let fit = w.kw(w.field(e, IMAGE_FIT, st))
+    let fitted = if fit == K_STRETCH { target } else if wide == (fit == K_CONTAIN) {
+        pt(target.x, flow_nz(target.x / px_ratio))
+    } else {
+        pt(flow_nz(target.y * px_ratio), target.y)
+    }
+    fitted = pt(fitted.x / RAW, fitted.y / RAW)
+    target = pt(target.x / RAW, target.y / RAW)
+    let frame = w.soft(fitted)
+    w.fpush(frame, pt(0.0, 0.0), .Image { image, size: fitted, span: w.span_of(e) })
+    w.fresize(frame, target, .Center, .Center)
+    if fit == K_COVER && !(fits(target.x, fitted.x) && fits(target.y, fitted.y)) {
+        let clip = w.curve_rect(w.fsize(frame))
+        w.fclip(frame, clip)
+    }
+    frame
+}

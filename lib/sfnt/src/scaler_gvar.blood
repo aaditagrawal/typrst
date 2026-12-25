@@ -1,0 +1,467 @@
+namespace sfnt
+
+// Glyph variation deltas in 16.16, with FreeType's rounding. Ports read-fonts 0.39
+// src/tables/{gvar,variations}.rs and skrifa 0.42 src/outline/glyf/deltas.rs.
+
+/// Packed point numbers: the runs start at `at`; `count` 0 means all points.
+@derive(Copy)
+struct PointSet {
+    at: u64 = 0
+    end: u64 = 0
+    count: u64 = 0
+}
+
+/// Reads the point numbers at `p` and moves `p` behind them (to `end` when they are cut off).
+fn PointSet.read(d: [u8], mut p: u64, end: u64) -> PointSet {
+    let count: u64 = 0
+    let q = p + 1
+    if p < end { count = d[p].to_u64() }
+    if count > 127 {
+        q += 1
+        count = if p + 2 <= end { std.bytes.load_u16_be(d, p).to_u64() & 0x7fff } else { 0 }
+    }
+    let r = PointSet { at: q, end: end, count: count }
+    let seen: u64 = 0
+    while seen < count {
+        if q >= end { break }
+        let c = d[q].to_u64()
+        let run = (c & 0x7f) + 1
+        q += 1 + (if (c & 0x80) != 0 { run * 2 } else { run })
+        seen += run
+    }
+    p = if q > end { end } else { q }
+    r
+}
+
+@derive(Copy)
+struct PointIter {
+    p: u64
+    end: u64
+    count: u64
+    seen: u64 = 0
+    last: u64 = 0
+    left: u64 = 0
+    wide: bool = false
+}
+
+fn PointSet.iter(s: PointSet) -> PointIter { PointIter { p: s.at, end: s.end, count: s.count } }
+
+/// The next point number, `NONE` at the end.
+fn PointIter.next(mut i: PointIter, d: [u8]) -> u64 {
+    if i.count == 0 {
+        i.last += 1
+        return if i.last > 0xffff { NONE } else { i.last - 1 }
+    }
+    if i.seen == i.count { return NONE }
+    i.seen += 1
+    if i.left == 0 {
+        if i.p >= i.end { return NONE }
+        let c = d[i.p]
+        i.p += 1
+        i.wide = (c & 0x80u8) != 0
+        i.left = (c & 0x7fu8).to_u64() + 1
+    }
+    i.left -= 1
+    if i.wide {
+        if i.p + 2 > i.end { return NONE }
+        i.last += std.bytes.load_u16_be(d, i.p).to_u64()
+        i.p += 2
+    } else {
+        if i.p >= i.end { return NONE }
+        i.last += d[i.p].to_u64()
+        i.p += 1
+    }
+    if i.last > 0xffff { NONE } else { i.last }
+}
+
+/// Bytes per value of a delta run.
+@inline
+fn delta_width(control: u8) -> u64 {
+    match control >> 6 {
+        0 => 1,
+        1 => 2,
+        2 => 0,
+        _ => 4,
+    }
+}
+
+@inline
+fn delta_value(d: [u8], p: u64, width: u64) -> i32 {
+    match width {
+        0 => 0,
+        1 => d[p].to_i8().to_i32(),
+        2 => std.bytes.load_u16_be(d, p).to_i16().to_i32(),
+        _ => std.bytes.load_u32_be(d, p).to_i32(),
+    }
+}
+
+/// Reads packed deltas one by one.
+@derive(Copy)
+struct DeltaIter {
+    p: u64
+    end: u64
+    limit: u64
+    left: u64 = 0
+    width: u64 = 0
+}
+
+fn DeltaIter.next(mut i: DeltaIter, d: [u8], mut v: i32) -> bool {
+    if i.limit == 0 { return false }
+    i.limit -= 1
+    if i.left == 0 {
+        if i.p >= i.end { return false }
+        i.left = (d[i.p] & 0x3fu8).to_u64() + 1
+        i.width = delta_width(d[i.p])
+        i.p += 1
+    }
+    i.left -= 1
+    if i.p + i.width > i.end { return false }
+    v = delta_value(d, i.p, i.width)
+    i.p += i.width
+    true
+}
+
+fn DeltaIter.skip(mut i: DeltaIter, d: [u8], n: u64) {
+    let v: i32 = 0
+    for _ in 0..n {
+        if !i.next(d, mut v) {
+            i.limit = 0
+            return
+        }
+    }
+}
+
+/// An active tuple variation of a glyph.
+@derive(Copy)
+struct FixedTuple {
+    scalar: i32
+    points: PointSet
+    /// Whether every point has a delta.
+    dense: bool
+    p: u64
+    end: u64
+}
+
+/// Walks over the tuples of a glyph that contribute at a location.
+@derive(Copy)
+struct TupleIter {
+    header: u64 = 0
+    left: u64 = 0
+    /// Where the data of the next tuple starts.
+    data: u64 = 0
+    end: u64 = 0
+    axes: u64 = 0
+    shared_tuples: u64 = 0
+    shared_count: u64 = 0
+    shared: PointSet = PointSet {}
+    has_shared: bool = false
+}
+
+/// `d` is the gvar table. Glyphs without variations have no tuples.
+fn TupleIter.new(d: [u8], glyph: u16) -> TupleIter fails { Bad } {
+    let axes = off16_at(d, 4)?
+    let count = off16_at(d, 6)?
+    let tuples = off32_at(d, 8)?
+    let glyphs = off16_at(d, 12)?
+    let long = (u16_at(d, 14)? & 1u16) != 0
+    let base = off32_at(d, 16)?
+    need(d, tuples, count * axes * 2)?
+    let g = glyph.to_u64()
+    if g >= glyphs { fail Bad {} }
+    let a: u64 = if long { off32_at(d, 20 + g * 4)? } else { off16_at(d, 20 + g * 2)? * 2 }
+    let b: u64 = if long { off32_at(d, 24 + g * 4)? } else { off16_at(d, 22 + g * 2)? * 2 }
+    if b <= a { return TupleIter {} }
+    a += base
+    b += base
+    if b > d.len() { fail Bad {} }
+    let raw = off16_at(d, a)?
+    let data = off16_at(d, a + 2)?
+    if data == 0 || a + data > b { fail Bad {} }
+    let t = TupleIter { header: a + 4, left: raw & 0x0fff, data: a + data, end: b, axes: axes, shared_tuples: tuples, shared_count: count }
+    if (raw & 0x8000) != 0 {
+        t.has_shared = true
+        t.shared = PointSet.read(d, mut t.data, b)
+    }
+    t
+}
+
+fn TupleIter.next(mut t: TupleIter, d: [u8], coords: [i16]) -> Option<FixedTuple> {
+    while t.left > 0 {
+        t.left -= 1
+        let h = t.header
+        if h + 4 > t.end { return .None }
+        let size = std.bytes.load_u16_be(d, h).to_u64()
+        let index = std.bytes.load_u16_be(d, h + 2)
+        let embedded = (index & 0x8000u16) != 0
+        let regional = (index & 0x4000u16) != 0
+        let len = t.axes * 2
+        let mid = h + 4 + (if embedded { len } else { 0 })
+        t.header = mid + (if regional { len * 2 } else { 0 })
+        if t.header > t.end { return .None }
+        let start = t.data
+        t.data += size
+        let peak = h + 4
+        if !embedded {
+            let k = (index & 0x0fffu16).to_u64()
+            if k >= t.shared_count { continue }
+            peak = t.shared_tuples + k * len
+        }
+        let scalar = tuple_scalar(d, peak, if regional { mid } else { NONE }, t.axes, coords)
+        if scalar == 0 { continue }
+        if t.data > t.end { return .None }
+        let r = FixedTuple { scalar: scalar, points: t.shared, dense: t.has_shared && t.shared.count == 0, p: start, end: t.data }
+        if (index & 0x2000u16) != 0 {
+            r.points = PointSet.read(d, mut r.p, r.end)
+            r.dense = r.points.count == 0
+        }
+        return .Some(r)
+    }
+    .None
+}
+
+/// 0 when the tuple does not apply. `mid` is the offset of the intermediate region or `NONE`.
+fn tuple_scalar(d: [u8], at: u64, mid: u64, axes: u64, coords: [i16]) -> i32 {
+    let v = FX_ONE
+    for i in 0..axes {
+        let peak = std.bytes.load_u16_be(d, at + i * 2).to_i16().to_i32()
+        if peak == 0 { continue }
+        let c: i32 = if i < coords.len() { coords[i].to_i32() } else { 0 }
+        if c == 0 { return 0 }
+        if c == peak { continue }
+        if mid != NONE {
+            let start = std.bytes.load_u16_be(d, mid + i * 2).to_i16().to_i32()
+            let end = std.bytes.load_u16_be(d, mid + (axes + i) * 2).to_i16().to_i32()
+            if c <= start || c >= end { return 0 }
+            if c < peak {
+                v = fx_mul_div(v, (c - start) * 4, (peak - start) * 4)
+            } else {
+                v = fx_mul_div(v, (end - c) * 4, (end - peak) * 4)
+            }
+        } else {
+            if (peak < 0 && (c < peak || c > 0)) || (peak > 0 && (c < 0 || c > peak)) { return 0 }
+            v = fx_mul_div(v, c * 4, peak * 4)
+        }
+    }
+    v
+}
+
+/// Pairs of point numbers and deltas in ascending point order.
+@derive(Copy)
+struct PointDeltas {
+    x: i32 = 0
+    y: i32 = 0
+    position: u64 = 0
+    cur: u64 = 0
+    target: u64
+    points: PointIter
+    xs: DeltaIter
+    ys: DeltaIter
+}
+
+fn FixedTuple.points_and_deltas(t: FixedTuple, d: [u8]) -> PointDeltas {
+    let n = t.points.count
+    if n == 0 {
+        let total: u64 = 0
+        let p = t.p
+        while p < t.end {
+            let run = (d[p] & 0x3fu8).to_u64() + 1
+            total += run
+            p += run * delta_width(d[p]) + 1
+        }
+        n = total / 2
+    }
+    let it = t.points.iter()
+    let first = it.next(d)
+    let ys = DeltaIter { p: t.p, end: t.end, limit: n * 2 }
+    ys.skip(d, n)
+    PointDeltas { target: if first == NONE { 0 } else { first }, points: it, xs: DeltaIter { p: t.p, end: t.end, limit: n }, ys: ys }
+}
+
+fn PointDeltas.next(mut i: PointDeltas, d: [u8]) -> bool {
+    loop {
+        if i.cur > i.target {
+            i.target = i.points.next(d)
+            if i.target == NONE { return false }
+        }
+        i.cur += 1
+        if i.target == i.cur - 1 { break }
+    }
+    i.position = i.target
+    i.xs.next(d, mut i.x) && i.ys.next(d, mut i.y)
+}
+
+/// Adds the deltas of every point, scaled, to `out[0..n]`; `p` moves behind them.
+fn add_dense(d: [u8], mut p: u64, end: u64, scalar: i32, n: u64, mut out: Vec<i32>) fails { Bad } {
+    let i: u64 = 0
+    while i < n {
+        if p >= end { fail Bad {} }
+        let width = delta_width(d[p])
+        let run = (d[p] & 0x3fu8).to_u64() + 1
+        p += 1
+        if i + run > n || p + run * width > end { fail Bad {} }
+        if width > 0 {
+            for k in 0..run {
+                let v = fx_from_int(delta_value(d, p + k * width, width))
+                out[i + k] = fx_add(out[i + k], if scalar == FX_ONE { v } else { fx_mul(v, scalar) })
+            }
+        }
+        p += run * width
+        i += run
+    }
+}
+
+/// Adds the deltas of the listed points; marks the points when `flags` starts at `mark`.
+fn add_sparse(d: [u8], mut p: u64, t: FixedTuple, limit: u64, mark: u64, mut out: Vec<i32>, mut flags: Vec<u8>) fails { Bad } {
+    let points = t.points.iter()
+    let i: u64 = 0
+    while i < t.points.count {
+        if p >= t.end { fail Bad {} }
+        let width = delta_width(d[p])
+        let run = (d[p] & 0x3fu8).to_u64() + 1
+        p += 1
+        if p + run * width > t.end { fail Bad {} }
+        for k in 0..run {
+            let at = points.next(d)
+            if at == NONE {
+                if width == 0 { fail Bad {} }
+                break
+            }
+            if at >= limit { continue }
+            let v = fx_from_int(delta_value(d, p + k * width, width))
+            out[at] = fx_add(out[at], if t.scalar == FX_ONE { v } else { fx_mul(v, t.scalar) })
+            if mark != NONE { flags[mark + at] = flags[mark + at] | POINT_DELTA }
+        }
+        p += run * width
+        i += run
+    }
+}
+
+fn zero_fill(mut v: Vec<i32>, n: u64) {
+    v.clear()
+    for _ in 0..n { v.push(0) }
+}
+
+/// Fills `dx` and `dy` for the points `base..base + n` and four phantom points behind them.
+fn GlyfBuf.simple_deltas(mut g: GlyfBuf, d: [u8], glyph: u16, coords: [i16], base: u64, n: u64, first_end: u64) fails { Bad } {
+    let total = n + 4
+    zero_fill(mut g.dx, total)
+    zero_fill(mut g.dy, total)
+    let t: TupleIter = TupleIter.new(d, glyph) catch { _ => return }
+    loop {
+        let .Some(v) = t.next(d, coords) else { break }
+        let p = v.p
+        if v.dense {
+            add_dense(d, mut p, v.end, v.scalar, total, mut g.dx)?
+            add_dense(d, mut p, v.end, v.scalar, total, mut g.dy)?
+            continue
+        }
+        g.ix.clear()
+        g.iy.clear()
+        for i in base..base + total {
+            g.ix.push(fx_from_int(g.px[i]))
+            g.iy.push(fx_from_int(g.py[i]))
+            g.pf[i] = g.pf[i] & POINT_ON
+        }
+        add_sparse(d, mut p, v, total, base, mut g.ix, mut g.pf)?
+        add_sparse(d, mut p, v, total, NONE, mut g.iy, mut g.pf)?
+        g.interpolate(base, first_end)
+        for i in 0..total {
+            g.dx[i] = fx_add(g.dx[i], fx_sub(g.ix[i], fx_from_int(g.px[base + i])))
+            g.dy[i] = fx_add(g.dy[i], fx_sub(g.iy[i], fx_from_int(g.py[base + i])))
+        }
+    }
+}
+
+/// Appends the deltas of `n` components and four phantom points to `cx` and `cy`.
+fn GlyfBuf.composite_deltas(mut g: GlyfBuf, d: [u8], glyph: u16, coords: [i16], n: u64) fails { Bad } {
+    let base = g.cx.len()
+    for _ in 0..n + 4 {
+        g.cx.push(0)
+        g.cy.push(0)
+    }
+    let t: TupleIter = TupleIter.new(d, glyph) catch { _ => return }
+    loop {
+        let .Some(v) = t.next(d, coords) else { break }
+        if v.dense {
+            zero_fill(mut g.dx, n + 4)
+            zero_fill(mut g.dy, n + 4)
+            let p = v.p
+            add_dense(d, mut p, v.end, v.scalar, n + 4, mut g.dx)?
+            add_dense(d, mut p, v.end, v.scalar, n + 4, mut g.dy)?
+            for i in 0..n + 4 {
+                g.cx[base + i] = fx_add(g.cx[base + i], g.dx[i])
+                g.cy[base + i] = fx_add(g.cy[base + i], g.dy[i])
+            }
+            continue
+        }
+        let it = v.points_and_deltas(d)
+        while it.next(d) {
+            if it.position >= n + 4 { continue }
+            let k = base + it.position
+            g.cx[k] = fx_add(g.cx[k], fx_mul(fx_from_int(it.x), v.scalar))
+            g.cy[k] = fx_add(g.cy[k], fx_mul(fx_from_int(it.y), v.scalar))
+        }
+    }
+}
+
+/// Moves the points without a delta along with their neighbours.
+fn GlyfBuf.interpolate(mut g: GlyfBuf, base: u64, first_end: u64) {
+    let i: u64 = 0
+    for c in first_end..g.ends.len() {
+        let end = g.ends[c] - base
+        let first = i
+        while i <= end && (g.pf[base + i] & POINT_DELTA) == 0 { i += 1 }
+        if i > end { continue }
+        let first_delta = i
+        let cur = i
+        i += 1
+        while i <= end {
+            if (g.pf[base + i] & POINT_DELTA) != 0 {
+                g.interpolate_range(base, cur + 1, i, cur, i)
+                cur = i
+            }
+            i += 1
+        }
+        if cur == first_delta {
+            let x = fx_sub(g.ix[cur], fx_from_int(g.px[base + cur]))
+            let y = fx_sub(g.iy[cur], fx_from_int(g.py[base + cur]))
+            if x == 0 && y == 0 { continue }
+            for k in first..end + 1 {
+                if k == cur { continue }
+                g.ix[k] = fx_add(g.ix[k], x)
+                g.iy[k] = fx_add(g.iy[k], y)
+            }
+        } else {
+            g.interpolate_range(base, cur + 1, end + 1, cur, first_delta)
+            g.interpolate_range(base, first, first_delta, cur, first_delta)
+        }
+    }
+}
+
+@inline
+fn GlyfBuf.interpolate_range(mut g: GlyfBuf, base: u64, a: u64, b: u64, r1: u64, r2: u64) {
+    if a >= b { return }
+    interpolate_axis(g.px.view_of(), mut g.ix, base, a, b, r1, r2)
+    interpolate_axis(g.py.view_of(), mut g.iy, base, a, b, r1, r2)
+}
+
+fn interpolate_axis(points: [i32], mut out: Vec<i32>, base: u64, a: u64, b: u64, ref1: u64, ref2: u64) {
+    let r1 = ref1
+    let r2 = ref2
+    if points[base + r1] > points[base + r2] {
+        r1 = ref2
+        r2 = ref1
+    }
+    let in1 = fx_from_int(points[base + r1])
+    let in2 = fx_from_int(points[base + r2])
+    let out1 = out[r1]
+    let out2 = out[r2]
+    if in1 == in2 && out1 != out2 { return }
+    let scale: i32 = if in1 != in2 { fx_div(fx_sub(out2, out1), fx_sub(in2, in1)) } else { 0 }
+    let d1 = fx_sub(out1, in1)
+    let d2 = fx_sub(out2, in2)
+    for i in a..b {
+        let v = fx_from_int(points[base + i])
+        out[i] = if v <= in1 { fx_add(v, d1) } else if v >= in2 { fx_add(v, d2) } else { fx_add(out1, fx_mul(fx_sub(v, in1), scale)) }
+    }
+}

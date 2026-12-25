@@ -1,0 +1,367 @@
+namespace ty
+
+// Evaluation of markup and math (typst-eval/src/{markup,math}.rs and math calls of call.rs).
+
+fn World.ev_markup(mut w: World, f: u32, n: u32) -> Content needs { Io } fails { Err } {
+    if n == syn.MISSING { return EMPTY }
+    let (lo, hi) = w.tkids(f, n)
+    w.ev_markup_from(f, lo, hi, false)?
+}
+// eval_markup: the nodes among the siblings lo .. hi. A space directly after a statement is dropped.
+fn World.ev_markup_from(mut w: World, f: u32, lo: u32, hi: u32, after_stmt: bool) -> Content needs { Io } fails { Err } {
+    let outer = w.x.eval.flow
+    w.x.eval.flow = EvFlow { }
+    let base = w.x.eval.out.len()
+    let was_stmt = after_stmt
+    let c = lo
+    while c < hi {
+        let i = c
+        c += 1
+        let k = w.tk(f, i)
+        let skip = was_stmt
+        was_stmt = k.is_stmt()
+        if k is .Space { if skip { continue } } else if !syn.is_expr(k) { continue }
+        if k is .SetRule {
+            let styles = w.ev_set_rule(f, i)?
+            if w.ev_flowing() { break }
+            let tail = w.ev_markup_from(f, c, hi, true)?
+            c = hi
+            let v = w.styled(tail, styles)
+            w.x.eval.out.push(.Content(v))
+        } else if k is .ShowRule {
+            let recipe = w.ev_show_rule(f, i)?
+            if w.ev_flowing() { break }
+            let tail = w.ev_markup_from(f, c, hi, true)?
+            c = hi
+            let cx = w.x.eval.cx
+            let v = w.styled_with_recipe(tail, cx, recipe)?
+            w.x.eval.out.push(.Content(v))
+        } else {
+            let v = w.ev(f, i)?
+            if v is .Label(label) { w.ev_attach_label(f, i, base, label) } else {
+                let d = w.ev_displayed(f, i, v)
+                w.x.eval.out.push(.Content(d))
+            }
+        }
+        if w.ev_flowing() { break }
+    }
+    if outer.kind != .None { w.x.eval.flow = outer }
+    w.ev_out_sequence(base)
+}
+// Content::sequence of the output stack from `base` on.
+fn World.ev_out_sequence(mut w: World, base: u64) -> Content {
+    let n = w.x.eval.out.len() - base
+    if n == 0 { return EMPTY }
+    if n == 1 {
+        let v = w.x.eval.out[base]
+        w.x.eval.out.truncate(base)
+        if v is .Content(c) { return c }
+        return EMPTY
+    }
+    let a = w.ev_out_array(base)
+    w.elem(E_SEQUENCE, NO_SPAN, [fv(SEQUENCE_CHILDREN, .Array(a))])
+}
+// value.display().spanned(span)
+@inline fn World.ev_displayed(mut w: World, f: u32, n: u32, v: Value) -> Content {
+    let c = match v {
+        .Content(c) => c,
+        .Symbol(s) => w.symbol_content(s),
+        .None => EMPTY,
+        _ => w.display(v),
+    }
+    if w.span_of(c).v != 0 { return c }
+    let span = w.ev_span(f, n)
+    w.spanned(c, span)
+}
+fn World.ev_attach_label(mut w: World, f: u32, n: u32, base: u64, label: Sym) {
+    let i = w.x.eval.out.len()
+    while i > base {
+        i -= 1
+        let .Content(c) = w.x.eval.out[i] else { continue }
+        if ELEMS[w.node(c).elem.to_u64()].caps & CAP_UNLABELLABLE != 0 { continue }
+        if w.node(c).label.i != 0 { w.warn_hint(w.span_of(c), "content labelled multiple times", "only the last label is used, the rest are ignored") }
+        let d = w.labelled(c, label)
+        w.x.eval.out[i] = .Content(d)
+        return
+    }
+    let span = w.ev_span(f, n)
+    let r = w.repr(.Label(label))
+    w.warn(span, "label `${r}` is not attached to anything")
+}
+
+fn World.ev_raw(mut w: World, f: u32, n: u32, span: Span) -> Value {
+    let nodes = syn.raw_lines(w.sources[f.to_u64()].tree, n)
+    let lines: Vec<RawPiece> = []
+    for l in nodes { let s = w.ev_text(f, l); let text = w.str(s); let at = w.ev_span(f, l); lines.push(RawPiece { text, span: at }) }
+    let text = w.raw_lines(lines)
+    let block = syn.raw_is_block(w.sources[f.to_u64()].tree, n)
+    let lang: str = if syn.raw_lang_tag(w.sources[f.to_u64()].tree, n) is .Some(t) { t.to_owned() } else { "" }
+    let fields: Vec<FieldVal> = [fv(RAW_TEXT, text), fv(RAW_BLOCK, .Bool(block))]
+    if !lang.is_empty() { let l = w.sv(lang); fields.push(fv(RAW_LANG, l)) }
+    .Content(w.elem(E_RAW, span, fields))
+}
+fn World.ev_link(mut w: World, f: u32, n: u32, span: Span) -> Content fails { Err } {
+    let url = w.ev_text(f, n)
+    if url.len() > 8000 { return w.bail(span, "URL is too long")? }
+    if url.is_empty() { return w.bail(span, "URL must not be empty")? }
+    // body_from_url
+    let shown: str = if url.starts_with("mailto:") { url[7..url.len()].clone() } else if url.starts_with("tel:") { url[4..url.len()].clone() } else { url.clone() }
+    let body = w.text(shown)
+    let dest = w.sv(url)
+    w.elem(E_LINK, span, [fv(LINK_DEST, dest), fv(LINK_BODY, .Content(body))])
+}
+
+// Markup and math nodes that always produce content.
+fn World.ev_element(mut w: World, f: u32, n: u32) -> Content needs { Io } fails { Err } {
+    let span = w.ev_span(f, n)
+    match w.tk(f, n) {
+        .Strong => { let c = w.ev_body(f, n)?; w.elem(E_STRONG, span, [fv(STRONG_BODY, .Content(c))]) },
+        .Emph => { let c = w.ev_body(f, n)?; w.elem(E_EMPH, span, [fv(EMPH_BODY, .Content(c))]) },
+        .Heading => {
+            let depth = syn.heading_depth(w.sources[f.to_u64()].tree, n)
+            let c = w.ev_body(f, n)?
+            w.elem(E_HEADING, span, [fv(HEADING_DEPTH, .Int(depth.to_i64())), fv(HEADING_BODY, .Content(c))])
+        },
+        .ListItem => { let c = w.ev_body(f, n)?; w.elem(E_LIST_ITEM, span, [fv(LIST_ITEM_BODY, .Content(c))]) },
+        .EnumItem => {
+            let c = w.ev_body(f, n)?
+            if syn.enum_number(w.sources[f.to_u64()].tree, n) is .Some(k) {
+                return w.elem(E_ENUM_ITEM, span, [fv(ENUM_ITEM_NUMBER, .Int(if k > 9223372036854775807 { 9223372036854775807 } else { k.to_i64() })), fv(ENUM_ITEM_BODY, .Content(c))])
+            }
+            w.elem(E_ENUM_ITEM, span, [fv(ENUM_ITEM_BODY, .Content(c))])
+        },
+        .TermItem => {
+            let (term, desc) = syn.term_parts(w.sources[f.to_u64()].tree, n)
+            let a = w.ev_markup(f, term)?
+            let b = w.ev_markup(f, desc)?
+            w.elem(E_TERM_ITEM, span, [fv(TERM_ITEM_TERM, .Content(a)), fv(TERM_ITEM_DESCRIPTION, .Content(b))])
+        },
+        .Ref => {
+            let name = syn.ref_target(w.sources[f.to_u64()].tree, n).to_owned()
+            let target = w.sym(name)
+            if syn.ref_supplement(w.sources[f.to_u64()].tree, n) is .Some(s) {
+                let c = w.ev_content_block(f, s)?
+                return w.elem(E_REF, span, [fv(REF_TARGET, .Label(target)), fv(REF_SUPPLEMENT, .Content(c))])
+            }
+            w.elem(E_REF, span, [fv(REF_TARGET, .Label(target))])
+        },
+        .Equation => {
+            let block = syn.equation_is_block(w.sources[f.to_u64()].tree, n)
+            let c = w.ev_body(f, n)?
+            w.elem(E_EQUATION, span, [fv(EQUATION_BLOCK, .Bool(block)), fv(EQUATION_BODY, .Content(c))])
+        },
+        .Math => { let c = w.ev_math(f, n)?; w.spanned(c, span) },
+        .MathDelimited => {
+            let (open, body, close) = syn.delimited_parts(w.sources[f.to_u64()].tree, n)
+            let a = w.ev_show(f, open)?
+            let b = w.ev_math(f, body)?
+            let c = w.ev_show(f, close)?
+            let ab = w.add_content(a, b)
+            let all = w.add_content(ab, c)
+            w.elem(E_LR, span, [fv(LR_BODY, .Content(all))])
+        },
+        .MathAttach => w.ev_attach(f, n, span)?,
+        .MathFrac => {
+            let (num, denom) = syn.frac_parts(w.sources[f.to_u64()].tree, n)
+            let a = w.ev_show(f, num)?
+            let b = w.ev_show(f, denom)?
+            let a_de = w.tk(f, num) is .Math && syn.was_deparenthesized(w.sources[f.to_u64()].tree, num)
+            let b_de = w.tk(f, denom) is .Math && syn.was_deparenthesized(w.sources[f.to_u64()].tree, denom)
+            w.elem(E_FRAC, span, [fv(FRAC_NUM, .Content(a)), fv(FRAC_DENOM, .Content(b)), fv(FRAC_NUM_DEPARENTHESIZED, .Bool(a_de)), fv(FRAC_DENOM_DEPARENTHESIZED, .Bool(b_de))])
+        },
+        .MathRoot => {
+            let index: Value = if syn.root_index(w.sources[f.to_u64()].tree, n) is .Some(i) { .Content(w.text("${i}")) } else { .None }
+            let e = syn.root_radicand(w.sources[f.to_u64()].tree, n)
+            let c = w.ev_show(f, e)?
+            w.elem(E_ROOT, span, [fv(ROOT_INDEX, index), fv(ROOT_RADICAND, .Content(c))])
+        },
+        _ => w.bail(span, "typrst: cannot evaluate this syntax")?,
+    }
+}
+// The body markup or math of a node.
+fn World.ev_body(mut w: World, f: u32, n: u32) -> Content needs { Io } fails { Err } {
+    let b = syn.body(w.sources[f.to_u64()].tree, n)
+    if b != syn.MISSING && w.tk(f, b) is .Math { return w.ev_math(f, b)? }
+    w.ev_markup(f, b)?
+}
+
+// ------------------------------------------------------------------ math
+
+// ExprExt::eval_display
+fn World.ev_show(mut w: World, f: u32, n: u32) -> Content needs { Io } fails { Err } {
+    let v = w.ev(f, n)?
+    w.ev_displayed(f, n, v)
+}
+fn World.ev_math(mut w: World, f: u32, n: u32) -> Content needs { Io } fails { Err } {
+    if n == syn.MISSING { return EMPTY }
+    let (lo, hi) = w.tkids(f, n)
+    let base = w.x.eval.out.len()
+    for c in lo..hi {
+        let k = w.tk(f, c)
+        if !(k is .Space) && !syn.is_expr(k) { continue }
+        let v = w.ev_show(f, c)?
+        w.x.eval.out.push(.Content(v))
+    }
+    w.ev_out_sequence(base)
+}
+fn World.ev_attach(mut w: World, f: u32, n: u32, span: Span) -> Content needs { Io } fails { Err } {
+    let top = syn.attach_top(w.sources[f.to_u64()].tree, n)
+    let bottom = syn.attach_bottom(w.sources[f.to_u64()].tree, n)
+    let primes = syn.attach_primes(w.sources[f.to_u64()].tree, n)
+    let e = syn.attach_base(w.sources[f.to_u64()].tree, n)
+    let base = w.ev_show(f, e)?
+    let fields: Vec<FieldVal> = [fv(MATH_ATTACH_BASE, .Content(base))]
+    if top is .Some(x) { let c = w.ev_show(f, x)?; fields.push(fv(MATH_ATTACH_T, .Content(c))) }
+    // Always attach primes in scripts style (not limits style), i.e. at the top-right corner.
+    if primes is .Some(x) { let v = w.ev(f, x)?; fields.push(fv(MATH_ATTACH_TR, v)) }
+    if bottom is .Some(x) { let c = w.ev_show(f, x)?; fields.push(fv(MATH_ATTACH_B, .Content(c))) }
+    fields.sort_by({ (a: FieldVal, b: FieldVal) -> Ordering => a.id.cmp(b.id) })
+    w.elem(MATH_ATTACH_BASE.e, span, fields)
+}
+fn World.ev_math_ident(mut w: World, f: u32, n: u32) -> Value fails { Err } {
+    let s = w.ev_sym(f, n)
+    let k = w.ev_find(s)
+    let span = w.ev_span(f, n)
+    if k != 0 {
+        let x = w.x.eval.vars[(k - 1).to_u64()].val
+        w.warn_deprecated(w.x.eval.vars[(k - 1).to_u64()].dep, span)
+        w.ev_release(x)
+        return w.ev_spanned(x, f, n)
+    }
+    let .Some(r) = w.ev_library(s, true) else { return w.ev_unknown_math(s, span)? }
+    w.warn_deprecated(r.1, span)
+    w.ev_spanned(r.0, f, n)
+}
+// A MathAccess: the target of a field access or the callee of a call.
+fn World.ev_math_access(mut w: World, f: u32, n: u32) -> Value fails { Err } {
+    if w.tk(f, n) is .MathIdent { w.ev_math_ident(f, n)? } else { w.ev_math_field_access(f, n)? }
+}
+fn World.ev_math_field_access(mut w: World, f: u32, n: u32) -> Value fails { Err } {
+    let target = syn.math_access(w.sources[f.to_u64()].tree, n)
+    let field = syn.math_field(w.sources[f.to_u64()].tree, n)
+    let v = w.ev_math_access(f, target)?
+    let name = w.ev_sym(f, field)
+    let r = w.ev_access_field(v, name, w.ev_span(f, field))?
+    w.ev_release(r)
+    w.ev_spanned(r, f, n)
+}
+// eval_math_call
+fn World.ev_math_call(mut w: World, f: u32, n: u32) -> Value needs { Io } fails { Err } {
+    let span = w.ev_span(f, n)
+    w.ev_check_depth(span)?
+    let callee = syn.math_access(w.sources[f.to_u64()].tree, n)
+    let args = syn.math_call_args(w.sources[f.to_u64()].tree, n)
+    let r: Callee = if w.tk(f, callee) is .MathIdent {
+        let v = w.ev_math_ident(f, callee)?
+        if w.ev_as_func(v) is .Some(x) { .Func(x) } else { .NonFunc(v) }
+    } else {
+        let target = syn.math_access(w.sources[f.to_u64()].tree, callee)
+        let field = syn.math_field(w.sources[f.to_u64()].tree, callee)
+        let name = w.ev_sym(f, field)
+        let v = w.ev_math_access(f, target)?
+        if (v is .Array(_) | .Dict(_)) && is_mutating(name) {
+            let text = w.ev_text(f, n)
+            return w.hinted(span, "cannot call mutating methods in math", "try using code mode to call the method: `#${text}`")?
+        }
+        w.ev_field_callee(f, callee, name, w.ev_span(f, field), v, true)?
+    }
+    match r {
+        .Func(x) => { let a = w.ev_math_args(f, args, span, .Unset, NO_SPAN)?; w.ev_call_func(x, a, span)? },
+        .Method(x, v) => {
+            let target = syn.math_access(w.sources[f.to_u64()].tree, callee)
+            let at = w.ev_span(f, target)
+            let a = w.ev_math_args(f, args, span, v, at)?
+            w.ev_call_func(x, a, span)?
+        },
+        .NonFunc(v) => {
+            let parens = w.ev_unparse(f, args, callee)?
+            let head = w.ev_displayed(f, callee, v)
+            .Content(w.add_content(head, parens))
+        },
+    }
+}
+// ast::MathArgs: named arguments first, semicolons group positional ones into arrays.
+fn World.ev_math_args(mut w: World, f: u32, n: u32, span: Span, first: Value, first_span: Span) -> Args needs { Io } fails { Err } {
+    let whole = w.ev_span(f, n)
+    let named: Vec<Arg> = []
+    let pos: Vec<Arg> = []
+    let two_dim: Option<u64> = .None
+    let items = syn.math_arg_items(w.sources[f.to_u64()].tree, n)
+    for it in items {
+        let c = it.node
+        let at = w.ev_span(f, c)
+        let k = w.tk(f, c)
+        if k is .Named {
+            let ident = syn.first_child(w.sources[f.to_u64()].tree, c, .Ident)
+            let e = syn.last_expr(w.sources[f.to_u64()].tree, c)
+            let name = w.ev_sym(f, ident)
+            let v = w.ev(f, e)?
+            named.push(Arg { span: at, name, val: v, vspan: w.ev_span(f, e) })
+        } else if k is .Spread {
+            let e = syn.first_expr(w.sources[f.to_u64()].tree, c)
+            let v = w.ev(f, e)?
+            match v {
+                .None => (),
+                .Array(a) => for i in 0..w.alen(a) { pos.push(Arg { span: at, val: w.aget(a, i), vspan: at }) },
+                .Dict(d) => for i in 0..w.dlen(d) { let x = w.dent(d, i); named.push(Arg { span: at, name: x.key, val: x.val, vspan: at }) },
+                .Args(a) => for x in w.args_items(a) { if x.name.i == 0 { pos.push(x) } else { named.push(x) } },
+                _ => return w.bail(at, "cannot spread ${w.ty_long(v)}")?,
+            }
+        } else {
+            let v = w.ev(f, c)?
+            pos.push(Arg { span: at, val: v, vspan: at })
+        }
+        if it.ends_in_semicolon {
+            w.ev_drain(mut pos, two_dim ?? 0, whole)
+            two_dim = .Some(pos.len())
+        }
+    }
+    if two_dim is .Some(start) { if start != pos.len() { w.ev_drain(mut pos, start, whole) } }
+    let lo = w.arg_items.len().to_u32()
+    if !(first is .Unset) { w.arg_items.push(Arg { span, val: first, vspan: first_span }) }
+    for a in named { w.arg_items.push(a) }
+    for a in pos { w.arg_items.push(a) }
+    w.args.push(ArgsObj { span, lo, n: w.arg_items.len().to_u32() - lo })
+    Args { i: (w.args.len() - 1).to_u32() }
+}
+fn World.ev_drain(mut w: World, mut pos: Vec<Arg>, start: u64, span: Span) {
+    let vals: Vec<Value> = []
+    for i in start..pos.len() { vals.push(pos[i].val) }
+    pos.truncate(start)
+    pos.push(Arg { span, val: w.arr(vals), vspan: span })
+}
+// unparse_math_args: for non-functions, the arguments and punctuation become content in an LrElem.
+fn World.ev_unparse(mut w: World, f: u32, n: u32, callee: u32) -> Content needs { Io } fails { Err } {
+    let items = syn.math_content_items(w.sources[f.to_u64()].tree, n)
+    let base = w.x.eval.out.len()
+    let mark = w.errs.len()
+    for c in items {
+        let span = w.ev_span(f, c)
+        match w.tk(f, c) {
+            .Comma | .Semicolon | .LeftParen | .RightParen => {
+                let s = w.ev_text(f, c)
+                let t = w.sv(s)
+                let e = w.elem(E_SYMBOL, span, [fv(SYMBOL_TEXT, t)])
+                w.x.eval.out.push(.Content(e))
+            },
+            .Named | .Spread => {
+                let name = w.ev_text(f, callee)
+                let text = w.ev_text(f, c)
+                let is_named = w.tk(f, c) is .Named
+                let msg = if is_named { "named-argument syntax can only be used with functions" } else { "spread-argument syntax can only be used with functions" }
+                let hint = if is_named { "to render the colon as text, escape it: `${replace_first(text, ":", "\\:")}`" } else { "to render the dots as text, add a space: `${replace_first(text, "..", ".. ")}`" }
+                let at = w.ev_span(f, callee)
+                w.errs.push(Diag { severity: .Error, span, msg, hints: [Hint { msg: "`${name}` is not a function", span: at }, Hint { msg: hint }], trace: [] })
+            },
+            _ => { let v = w.ev_show(f, c)?; w.x.eval.out.push(.Content(v)) },
+        }
+    }
+    if w.errs.len() > mark { fail Err { } }
+    let a = w.ev_out_array(base)
+    let body = w.elem(E_SEQUENCE, NO_SPAN, [fv(SEQUENCE_CHILDREN, .Array(a))])
+    w.elem(E_LR, w.ev_span(f, n), [fv(LR_BODY, .Content(body))])
+}
+fn replace_first(s: str, from: str, to: str) -> str {
+    let i = s.find(from) catch { std.NotFound { .. } => { return s.clone() } }
+    "${s[0..i]}${to}${s[i + from.len()..s.len()]}"
+}

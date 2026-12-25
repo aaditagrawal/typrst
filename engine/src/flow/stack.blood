@@ -1,0 +1,208 @@
+namespace ty
+
+// typst-layout/src/stack.rs
+//
+// `layout_stack_internal` with custom layouters (used by lists) is this sequence:
+//   let s = StackLayouter.new(span, dir, loc, st, regions)
+//   per child: s.before_block(mut w, spacing); s.make_room(mut w)?; let fr = <layout into s.regions>; s.add_custom(mut w, fr)?
+//   s.finish(mut w)?
+
+@derive(Copy) pub enum StackItem {
+    // Absolute spacing between other items.
+    Absolute { v: f64 },
+    // Fractional spacing between other items.
+    Fractional { fr: f64 },
+    // A frame for a layouted block.
+    Frame { f: FrameId, align: FixedAxes },
+}
+
+// Performs stack layout.
+pub struct StackLayouter {
+    // The span to raise errors at during layout.
+    span: Span,
+    // The stacking direction and whether its axis is vertical.
+    dir: Dir, vertical: bool,
+    // Provides unique locations to the stack's children.
+    locator: SplitLocator,
+    st: Chain,
+    // The regions to layout children into.
+    regions: Regions,
+    // Whether the stack itself should expand to fill the region.
+    expand: Expand,
+    // The initial size of the current region before we started subtracting.
+    initial: Point,
+    // The generic size used by the frames for the current region.
+    used_main: f64 = 0.0, used_cross: f64 = 0.0,
+    // The sum of fractions in the current region.
+    fr: f64 = 0.0,
+    // Already layouted items whose exact positions are not yet known due to
+    // fractional spacing.
+    items: Vec<StackItem>,
+    // Finished frames for previous regions.
+    finished: Vec<FrameId>,
+    // Whether the last child was a block, so that `spacing` applies.
+    deferred: bool = false,
+}
+
+pub fn layout_stack(mut w: World, elem: Content, loc: Locator, st: Chain, regions: Regions) -> Vec<FrameId> needs { Io } fails { Err } {
+    let dv = w.field(elem, STACK_DIR, st)
+    let dir: Dir = if dv is .Dir(d) { d } else { .Ttb }
+    let spacing = w.field(elem, STACK_SPACING, st)
+    let s = StackLayouter.new(w.span_of(elem), dir, loc, st, regions)
+    let .Array(children) = w.get(elem, STACK_CHILDREN) else { return s.finish(mut w)? }
+    for i in 0..w.alen(children) {
+        let child = w.aget(children, i)
+        if child is .Content(block) {
+            let e = w.node(block).elem
+            // Transparently handle `h` and `v`.
+            if !s.vertical && e == E_H { s.add_spacing(mut w, w.get(block, H_AMOUNT)); continue }
+            if s.vertical && e == E_V { s.add_spacing(mut w, w.get(block, V_AMOUNT)); continue }
+            s.before_block(mut w, spacing)
+            s.layout_block(mut w, block)?
+        } else { s.add_spacing(mut w, child) }
+    }
+    s.finish(mut w)?
+}
+
+// Create a new stack layouter.
+pub fn StackLayouter.new(span: Span, dir: Dir, loc: Locator, st: Chain, regions: Regions) -> StackLayouter {
+    let vertical = !dir.is_horizontal()
+    // Disable expansion along the block axis for children.
+    let inner = regions
+    if vertical { inner.expand.y = false } else { inner.expand.x = false }
+    StackLayouter { span, dir, vertical, locator: loc.split(), st, regions: inner, expand: regions.expand, initial: regions.size, items: [], finished: [] }
+}
+
+// Explicit spacing between children: replaces the stack's own spacing.
+pub fn StackLayouter.add_spacing(mut s: StackLayouter, mut w: World, spacing: Value) {
+    s.layout_spacing(mut w, spacing)
+    s.deferred = false
+}
+// The stack's spacing (.None = no spacing) before a block that follows another one.
+pub fn StackLayouter.before_block(mut s: StackLayouter, mut w: World, spacing: Value) {
+    if s.deferred && !(spacing is .None) { s.layout_spacing(mut w, spacing) }
+    s.deferred = true
+}
+
+// Add spacing along the spacing direction.
+fn StackLayouter.layout_spacing(mut s: StackLayouter, mut w: World, spacing: Value) {
+    if spacing is .Fraction(fr) {
+        s.fr += fr
+        s.items.push(StackItem.Fractional { fr })
+        return
+    }
+    // Resolve the spacing and limit it to the remaining space.
+    let base = s.regions.base()
+    let resolved = rel_to(w.resolve_rel(spacing, s.st), if s.vertical { base.y } else { base.x })
+    let limited = fmin(resolved, if s.vertical { s.regions.size.y } else { s.regions.size.x })
+    if s.vertical { s.regions.size.y = flow_nz(abs_sub(s.regions.size.y, limited)) }
+    s.used_main = abs_add(s.used_main, limited)
+    s.items.push(StackItem.Absolute { v: resolved })
+}
+
+// Continue in the next region if the current one is full.
+pub fn StackLayouter.make_room(mut s: StackLayouter, mut w: World) fails { Err } {
+    if s.regions.is_full() { s.finish_region(mut w)? }
+}
+
+// Layout an arbitrary block.
+fn StackLayouter.layout_block(mut s: StackLayouter, mut w: World, block: Content) needs { Io } fails { Err } {
+    s.make_room(mut w)?
+    // Block-axis alignment of the `AlignElem` is respected by stacks.
+    let a = if w.is(block, E_ALIGN) { w.field(block, ALIGN_ALIGNMENT, s.st) }
+        else if w.is(block, E_STYLED) && w.get(block, STYLED_STYLES) is .Styles(own) { let inner = w.chain(s.st, own); w.prop(inner, ALIGN_ALIGNMENT) }
+        else { w.prop(s.st, ALIGN_ALIGNMENT) }
+    let align = w.resolve_align(a, s.st)
+    let loc = s.locator.next(w.span_of(block).v)
+    let fragment = layout_fragment(mut w, block, loc, s.st, s.regions)?
+    s.add_fragment(mut w, align, fragment)?
+}
+
+// Store the result of a custom layouter.
+pub fn StackLayouter.add_custom(mut s: StackLayouter, mut w: World, fragment: [FrameId]) fails { Err } {
+    let a = w.prop(s.st, ALIGN_ALIGNMENT)
+    let align = w.resolve_align(a, s.st)
+    s.add_fragment(mut w, align, fragment)?
+}
+
+// Store laid out content, coming from either a block or a custom layouter.
+fn StackLayouter.add_fragment(mut s: StackLayouter, mut w: World, align: FixedAxes, fragment: [FrameId]) fails { Err } {
+    let len = fragment.len()
+    for i in 0..len {
+        // Grow our size, shrink the region and save the frame for later.
+        let size = w.fsize(fragment[i])
+        if s.vertical {
+            s.regions.size.y = flow_nz(abs_sub(s.regions.size.y, size.y))
+            s.used_main = abs_add(s.used_main, size.y)
+            s.used_cross = fmax(s.used_cross, size.x)
+        } else {
+            s.used_main = abs_add(s.used_main, size.x)
+            s.used_cross = fmax(s.used_cross, size.y)
+        }
+        s.items.push(StackItem.Frame { f: fragment[i], align })
+        if i + 1 < len { s.finish_region(mut w)? }
+    }
+}
+
+// Advance to the next region.
+fn StackLayouter.finish_region(mut s: StackLayouter, mut w: World) fails { Err } {
+    // Determine the size of the stack in this region depending on whether
+    // the region expands.
+    let used = if s.vertical { Point { x: s.used_cross, y: s.used_main } } else { Point { x: s.used_main, y: s.used_cross } }
+    let size = Point { x: fmin(if s.expand.x { s.initial.x } else { used.x }, s.initial.x), y: fmin(if s.expand.y { s.initial.y } else { used.y }, s.initial.y) }
+
+    // Expand fully if there are fr spacings.
+    let full = if s.vertical { s.initial.y } else { s.initial.x }
+    let remaining = flow_nz(abs_sub(full, s.used_main))
+    if s.fr > 0.0 && is_finite(full) {
+        s.used_main = full
+        if s.vertical { size.y = full } else { size.x = full }
+    }
+    if !is_finite(size.x) || !is_finite(size.y) { w.bail<()>(s.span, "stack spacing is infinite")? }
+
+    let output = w.soft(size)
+    let cursor = 0.0
+    let positive = s.dir.is_positive()
+    // The side where the direction starts.
+    let ruler: Fixed = if positive { .Start } else { .End }
+
+    // Place all frames.
+    let main_size = if s.vertical { size.y } else { size.x }
+    let cross_size = if s.vertical { size.x } else { size.y }
+    for it in s.items {
+        match it {
+            .Absolute { v } => cursor = abs_add(cursor, v),
+            .Fractional { fr } => cursor = abs_add(cursor, fr_share(fr, s.fr, remaining)),
+            .Frame { f, align } => {
+                let main_align = if s.vertical { align.y } else { align.x }
+                let cross_align = if s.vertical { align.x } else { align.y }
+                ruler = if positive { fixed_max(ruler, main_align) } else { fixed_min(ruler, main_align) }
+
+                // Align along the main axis.
+                let fs = w.fsize(f)
+                let child = if s.vertical { fs.y } else { fs.x }
+                let main = abs_add(ruler.position(abs_sub(main_size, s.used_main)), if positive { cursor } else { abs_sub(abs_sub(s.used_main, child), cursor) })
+
+                // Align along the cross axis.
+                let cross = cross_align.position(abs_sub(cross_size, if s.vertical { fs.x } else { fs.y }))
+                cursor = abs_add(cursor, child)
+                w.push_frame(output, if s.vertical { Point { x: cross, y: main } } else { Point { x: main, y: cross } }, f)
+            },
+        }
+    }
+    s.items.clear()
+
+    // Advance to the next region.
+    s.regions = w.next_region(s.regions)
+    s.initial = s.regions.size
+    s.used_main = 0.0
+    s.used_cross = 0.0
+    s.fr = 0.0
+    s.finished.push(output)
+}
+
+// Finish layouting and return the resulting frames.
+pub fn StackLayouter.finish(mut s: StackLayouter, mut w: World) -> Vec<FrameId> fails { Err } {
+    s.finish_region(mut w)?
+    std.mem.take(mut s.finished)
+}

@@ -1,0 +1,255 @@
+/// Public interface: patterns with the syntax and leftmost-first semantics of Rust's `regex` 1.x.
+namespace rx
+
+/// Why a pattern was refused; `msg` is the text `regex::Error` displays.
+pub struct RxError { msg: str }
+
+/// "This group did not take part in the match."
+pub const NO_SLOT: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy, Eq)
+pub struct Match { start: u64, end: u64 }
+
+pub struct Regex {
+    pattern: str,
+    alphabet: Alphabet,
+    fwd: Program,
+    rev: Program,
+    /// Name per group, "" for unnamed ones (and group 0).
+    names: Vec<str>,
+    /// The scalar facts look-arounds of this pattern depend on.
+    need: u32,
+    /// Bytes a non-empty match can start with, or empty when any position can start one.
+    first: Vec<bool>,
+    /// The only byte in `first`, or 256.
+    one_byte: u32,
+    /// Text every match starts with ("" if unknown), and whether it is the whole pattern.
+    prefix: str,
+    whole: bool,
+    /// Text every match contains somewhere, "" if `prefix` serves better or none is known.
+    inner: str,
+    /// Matches start only where the text does.
+    anchored: bool,
+}
+
+/// Compiles `pattern`, or fails with the message Rust's `regex::Regex::new` would display.
+pub fn compile(pattern: str) -> Regex fails { RxError } {
+    let ps: Parser = Parser.new(pattern)
+    let parsed: Result<u32, SyntaxError> = try { ps.parse()? }
+    if parsed is .Err(e) { fail RxError { msg: render_error(pattern, e) } }
+    let root_ast: u32 = parsed.ok() ?? 0
+    let caps: u64 = ps.caps.to_u64()
+    let names: Vec<str> = Vec.filled(caps + 1, "")
+    for i in 0..ps.cap_names.len() { names[ps.cap_index[i].to_u64()] = ps.cap_names[i].clone() }
+    let tr: Translator = Translator.new(move ps)
+    let translated: Result<u32, SyntaxError> = try { tr.go(root_ast)? }
+    if translated is .Err(e) { fail RxError { msg: render_error(pattern, e) } }
+    let root: u32 = translated.ok() ?? 0
+    let lits: Map<u32, u32> = Map.new()
+    let set_cost: Vec<u64> = []
+    // Only a big or a counted pattern can come near the size limit.
+    let big: bool = tr.nodes.len() > 100
+    for n in tr.nodes { big = big || (n.k == Ik.Rep && (n.min > 1 || (n.max > 1 && n.max != NO_MAX))) }
+    for s in tr.sets { set_cost.push(if big { set_bytes(s) } else { STATE_BYTES }) }
+    for i in 0..tr.nodes.len() {
+        let n: Ir = tr.nodes[i]
+        if n.k == Ik.Lit && !lits.contains(n.a) {
+            lits.insert(n.a, tr.sets.len().to_u32())
+            tr.sets.push([Range { lo: n.a, hi: n.a }])
+        }
+    }
+    let b: Builder = Builder { ir: move tr, insts: [], lits, looks: 0, reverse: false, cost: 0, groups: 0, set_cost }
+    try {
+        let fwd: Program = b.finish(root)?
+        b.reverse = true
+        names.truncate(b.groups.to_u64() + 1)
+        let rev: Program = b.finish(root)?
+        let alphabet: Alphabet = build_alphabet(b.ir.sets, b.looks)
+        let need: u32 = look_need(b.looks)
+        let re: Regex = Regex {
+            pattern: pattern.clone(), alphabet, fwd, rev, names, need, first: [], one_byte: 256, prefix: "", whole: false,
+            inner: "", anchored: false,
+        }
+        re.find_first(b.ir.sets)
+        re.find_prefix(b.ir, root)
+        re.find_inner(b.ir, root)
+        re.find_anchor()
+        re
+    } catch {
+        TooBig { .. } => { fail RxError { msg: "Compiled regex exceeds size limit of 10485760 bytes." } }
+    }
+}
+
+fn look_need(looks: u32) -> u32 {
+    let need: u32 = 0
+    if (looks & 0x3f) != 0 { need = need | AT_EDGE }
+    if (looks & 0x3c) != 0 { need = need | IS_LF }
+    if (looks & 0x30) != 0 { need = need | IS_CR }
+    if (looks & 0xfc0) != 0 { need = need | IS_WORD }
+    if (looks & 0x3f000) != 0 { need = need | IS_WORD_ASCII }
+    need
+}
+
+/// Which bytes can start a match; look-arounds are assumed to hold.
+fn Regex.find_first(mut re: Regex, sets: Vec<Vec<Range>>) {
+    let seen: Vec<bool> = Vec.filled(re.fwd.insts.len(), false)
+    let stack: Vec<u32> = [re.fwd.start]
+    let first: Vec<bool> = Vec.filled(256, false)
+    while stack.try_pop() is .Some(pc) {
+        let i: u64 = pc.to_u64()
+        if seen[i] { continue }
+        seen[i] = true
+        let n: Inst = re.fwd.insts[i]
+        match n.op {
+            .Match | .Any => return
+            .Fail => {}
+            .Split => {
+                stack.push(n.a)
+                stack.push(n.b)
+            }
+            .Look | .Save => stack.push(n.b)
+            .Set => {
+                for r in sets[n.a.to_u64()] {
+                    let lo: u64 = lead_byte(r.lo).to_u64()
+                    let hi: u64 = lead_byte(r.hi).to_u64()
+                    for k in lo..hi + 1 { if k < 0x80 || k >= 0xc0 { first[k] = true } }
+                }
+            }
+        }
+    }
+    let count: u64 = 0
+    for k in 0u64..256u64 {
+        if first[k] {
+            count += 1
+            re.one_byte = k.to_u32()
+        }
+    }
+    if count != 1 { re.one_byte = 256 }
+    re.first = move first
+}
+
+fn lead_byte(c: u32) -> u32 {
+    if c < 0x80 { c } else if c < 0x800 { 0xc0 | (c >> 6) } else if c < 0x10000 { 0xe0 | (c >> 12) } else { 0xf0 | (c >> 18) }
+}
+
+fn Regex.find_prefix(mut re: Regex, ir: Translator, root: u32) {
+    let n: Ir = ir.nodes[root.to_u64()]
+    if n.k == Ik.Lit {
+        re.prefix.push_scalar(n.a)
+        re.whole = true
+        return
+    }
+    if n.k != Ik.Concat { return }
+    for i in 0..n.b {
+        let c: Ir = ir.nodes[ir.kids[(n.a + i).to_u64()].to_u64()]
+        if c.k != Ik.Lit { return }
+        re.prefix.push_scalar(c.a)
+    }
+    re.whole = true
+}
+
+/// The longest run of literals between other parts.
+fn Regex.find_inner(mut re: Regex, ir: Translator, root: u32) {
+    let n: Ir = ir.nodes[root.to_u64()]
+    if n.k != Ik.Concat { return }
+    let run: str = ""
+    for i in 0..n.b {
+        let c: Ir = ir.nodes[ir.kids[(n.a + i).to_u64()].to_u64()]
+        if c.k == Ik.Lit { run.push_scalar(c.a) } else { run = "" }
+        if run.len() > re.inner.len() { re.inner = run.clone() }
+    }
+    if re.inner.len() <= re.prefix.len() { re.inner = "" }
+}
+
+fn Regex.find_anchor(mut re: Regex) {
+    let pc: u32 = re.fwd.start
+    loop {
+        let i: Inst = re.fwd.insts[pc.to_u64()]
+        if i.op == Op.Save { pc = i.b } else {
+            re.anchored = i.op == Op.Look && i.a == 0
+            return
+        }
+    }
+}
+
+/// Number of groups, including group 0.
+pub fn Regex.group_count(re: Regex) -> u64 { re.names.len() }
+
+/// Name of group `i`, "" when it has none.
+pub fn Regex.group_name(re: Regex, i: u64) -> view str { re.names[i] }
+
+pub fn Regex.as_str(re: Regex) -> view str { re.pattern }
+
+/// Whether `re` matches anywhere in `text`.
+pub fn Regex.is_match(re: Regex, mut c: Cache, text: str) -> bool {
+    if re.whole { return find_bytes(text, re.prefix, 0) != NO_SLOT }
+    re.end_at(mut c, text, 0, true).end != NO_SLOT
+}
+
+/// The leftmost match at or after byte `start`. Look-arounds see the text before `start`.
+pub fn Regex.find(re: Regex, mut c: Cache, text: str, start: u64) -> Option<Match> {
+    if start > text.len() { return .None }
+    if re.whole {
+        let at: u64 = find_bytes(text, re.prefix, start)
+        if at == NO_SLOT { return .None }
+        return .Some(Match { start: at, end: at + re.prefix.len() })
+    }
+    let e: Ended = re.end_at(mut c, text, start, false)
+    if e.end == NO_SLOT { return .None }
+    .Some(Match { start: re.start_of(mut c, text, e.from, e.end), end: e.end })
+}
+
+/// Like `find`, and fills `slots` with the start and end of every group (`NO_SLOT` when unused).
+pub fn Regex.find_at(re: Regex, mut c: Cache, text: str, start: u64, mut slots: Vec<u64>) -> bool {
+    slots.clear()
+    let .Some(m) = re.find(mut c, text, start) else { return false }
+    let n: u64 = 2 * re.names.len()
+    for _ in 0..n { slots.push(NO_SLOT) }
+    if n > 2 { re.captures(mut c, text, m, mut slots) }
+    slots[0] = m.start
+    slots[1] = m.end
+    true
+}
+
+/// Iterates over the non-overlapping matches the way `find_iter` and `captures_iter` do: an empty
+/// match right after the previous match is skipped.
+@derive(Copy)
+pub struct Finder { at: u64 = 0, last: u64 = NO_SLOT }
+
+pub fn Finder.next(mut f: Finder, re: Regex, mut c: Cache, text: str) -> Option<Match> {
+    if f.at > text.len() { return .None }
+    let .Some(m) = re.find(mut c, text, f.at) else {
+        f.at = NO_SLOT
+        return .None
+    }
+    if m.start == m.end && m.end == f.last {
+        if f.at >= text.len() {
+            f.at = NO_SLOT
+            return .None
+        }
+        let next: u64 = f.at + 1
+        while next < text.len() && !text.is_char_boundary(next) { next += 1 }
+        let .Some(m2) = re.find(mut c, text, next) else {
+            f.at = NO_SLOT
+            return .None
+        }
+        f.at = m2.end
+        f.last = m2.end
+        return .Some(m2)
+    }
+    f.at = m.end
+    f.last = m.end
+    .Some(m)
+}
+
+/// `Finder.next` that also fills the slots of all groups.
+pub fn Finder.next_captures(mut f: Finder, re: Regex, mut c: Cache, text: str, mut slots: Vec<u64>) -> bool {
+    let .Some(m) = f.next(re, mut c, text) else { return false }
+    slots.clear()
+    let n: u64 = 2 * re.names.len()
+    for _ in 0..n { slots.push(NO_SLOT) }
+    if n > 2 { re.captures(mut c, text, m, mut slots) }
+    slots[0] = m.start
+    slots[1] = m.end
+    true
+}

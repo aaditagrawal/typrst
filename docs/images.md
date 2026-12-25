@@ -1,5 +1,9 @@
 # Images in typrst
 
+> This page describes the small renderer, `--engine native`. The default engine
+> compiles these documents like Typst 0.15.1 does. Where the page says that a
+> document is delegated to Typst, the small renderer refuses it.
+
 A direct `#image` call places a local file or byte-backed image in a block,
 even when it touches surrounding text. Wrap the image in `#box` to align
 an icon with nearby text.

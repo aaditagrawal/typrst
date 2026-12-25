@@ -1,5 +1,9 @@
 # Typst language support in Blood
 
+> This page describes the small renderer, `--engine native`. The default engine
+> compiles these documents like Typst 0.15.1 does. Where the page says that a
+> document is delegated to Typst, the small renderer refuses it.
+
 `./typrst build main.typ --timing` shows which engine wrote the PDF.
 Automatic mode tries Blood first and sends the whole document to Typst on
 unsupported input. Native layout is approximate. Use `--engine native` to

@@ -1,0 +1,299 @@
+namespace ty
+
+// `typst watch` keeps the World between compilations, which is what comemo's cache is to Typst. A new compilation starts
+// with an empty introspector and evaluates the main file again, as if it were another layout iteration: everything
+// memoized in flow/memo stays usable, because its keys are structural (texts, styles, spans, code of functions) and its
+// introspections are checked against the current document. What could make a key lie is excluded:
+// - Files. Results that loaded one are only valid in the compilation that made them (MemoDep.loaded). If a data file
+//   changed (images, bibliographies, `read`), the World is thrown away; a changed source gets a new tree, and modules that
+//   depend on it are evaluated again (World.module_again).
+// - Spans are byte offsets, and an edit shifts all that follow. The new version of a source maps its offsets to the
+//   ones that the same text had before (SrcSeg), so that content behind the edit keeps its spans.
+// - After an error in the layout, which may leave areas in any state, the World isn't kept.
+// Nothing in a World is ever freed, so it is replaced once it has grown to a multiple of what one compilation needs.
+
+// The text from `real` up to the next segment has spans from `virt` on.
+@derive(Copy) pub struct SrcSeg { real: u32, virt: u32 }
+@derive(Copy, Eq) pub enum TouchKind { Data, Source, Module }
+// Something that a module needed: a path (World.x.paths), a version of a source or another module.
+@derive(Copy) pub struct Touch { kind: TouchKind, i: u32 }
+// An evaluated module and what it needed: touches[lo .. hi].
+@derive(Copy) pub struct KeptModule { module: u32, lo: u32, hi: u32 }
+
+pub struct KeepState {
+    on: bool = false,
+    laying: bool = false,             // the layout has begun
+    linked: bool = false,             // an image loaded others, which its cache doesn't tell
+    weight: u64 = 0,                  // after the first compilation
+    files: Vec<FileObj> = Vec.new(), file_index: Map<str, u32> = Map.new(),     // files of all earlier compilations
+    sources: Map<str, u32> = Map.new(),                                         // their latest versions
+    modules: Map<u32, KeptModule> = Map.new(),
+    touches: Vec<Touch> = Vec.new(),
+    pages: Vec<u64> = Vec.new(),      // per page, what its image file shows (World.page_key), 0 = unknown
+}
+
+// ---------------------------------------------------------------- spans
+// The span of the text off .. off + len in a source.
+pub fn World.src_span(w: World, f: u32, off: u32, len: u32) -> Span {
+    let base = w.sources[f.to_u64()].base
+    if base == 0 { return Span.of(f, off, len) }
+    let k = seg_at(w.sources[f.to_u64()].segs, off)
+    let s = w.sources[f.to_u64()].segs[k]
+    Span.of(base, s.virt + (off - s.real), len)
+}
+// The last segment that starts at or before `off`. The first one starts at 0.
+fn seg_at(segs: [SrcSeg], off: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = segs.len()
+    while hi - lo > 1 { let mid = (lo + hi) / 2; if segs[mid].real <= off { lo = mid } else { hi = mid } }
+    lo
+}
+// Where a span is now: in the latest version of its source.
+pub fn World.real_span(w: World, s: Span) -> Span {
+    let f = s.file().to_u64()
+    if f == 0 || f >= w.sources.len() { return s }
+    let now = w.sources[f].latest
+    if now == 0 { return s }
+    let n = w.sources[now.to_u64()].segs.len()
+    let v = s.lo()
+    for i in 0..n {
+        let g = w.sources[now.to_u64()].segs[i]
+        let end = if i + 1 < n { w.sources[now.to_u64()].segs[i + 1].real } else { w.sources[now.to_u64()].tree.src.len().to_u32() + 1 }
+        if v >= g.virt && v - g.virt < end - g.real { return Span.of(now, g.real + (v - g.virt), s.len()) }
+    }
+    Span.of(now, 0, 0)
+}
+// Whether `a` lies within `b`, given that both are in the same file.
+pub fn World.span_within(w: World, a: Span, b: Span) -> bool {
+    let x = w.real_span(a)
+    let y = w.real_span(b)
+    y.lo() <= x.lo() && y.lo() + y.len() >= x.lo() + x.len()
+}
+// Makes the source `now` a new version of `old`.
+fn World.src_follow(mut w: World, old: u32, now: u32) {
+    let base = if w.sources[old.to_u64()].base == 0 { old } else { w.sources[old.to_u64()].base }
+    let segs: Vec<SrcSeg> = Vec.new()
+    let free = w.sources[old.to_u64()].free
+    {
+        let a: [u8] = w.sources[old.to_u64()].tree.src
+        let b: [u8] = w.sources[now.to_u64()].tree.src
+        let least = if a.len() < b.len() { a.len() } else { b.len() }
+        let head: u64 = 0
+        while head < least && a[head] == b[head] { head += 1 }
+        let tail: u64 = 0
+        while tail < least - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+        let was: Vec<SrcSeg> = w.sources[old.to_u64()].segs.clone()
+        if was.is_empty() { was.push(SrcSeg { real: 0, virt: 0 }); free = a.len().to_u32() + 1 }
+        let from = (a.len() - tail).to_u32()
+        let to = (b.len() - tail).to_u32()
+        for g in was { if g.real.to_u64() < head { segs.push(g) } }
+        // What is new gets offsets that were never used.
+        if to.to_u64() > head { segs.push(SrcSeg { real: head.to_u32(), virt: free }); free += to - head.to_u32() + 1 }
+        // The last one also covers the position behind the text.
+        let k = seg_at(was, from)
+        segs.push(SrcSeg { real: to, virt: was[k].virt + (from - was[k].real) })
+        for i in k + 1..was.len() { segs.push(SrcSeg { real: was[i].real - from + to, virt: was[i].virt }) }
+    }
+    w.sources[now.to_u64()].base = base
+    w.sources[now.to_u64()].segs = move segs
+    w.sources[now.to_u64()].free = free
+    w.sources[base.to_u64()].latest = now
+}
+// The code of a function: its span and a hash of its text. Its place in the tree changes with every edit before it.
+fn World.code_key(w: World, i: u64) -> (u64, u64) {
+    let f = w.closures[i].file
+    let n = w.sources[f.to_u64()].tree.node(w.closures[i].node)
+    let src: [u8] = w.sources[f.to_u64()].tree.src
+    let own = f.to_u64() >= w.x.eval.over.len() || w.x.eval.over[f.to_u64()].v == NO_OVER
+    let at = if own { w.src_span(f, n.off, n.len).v } else { mix(f.to_u64(), n.off.to_u64()) }
+    let text: [u8] = src[n.off.to_u64()..(n.off + n.len).to_u64()]
+    let h = hash_long(text)
+    // Lists nest by column: on the lines after the first one that depends on where the text starts in its line.
+    let lines = false
+    for c in text { if c == '\n' || c == '\r' { lines = true; break } }
+    if lines {
+        let from = n.off.to_u64()
+        while from > 0 && src[from - 1] != '\n' && src[from - 1] != '\r' { from -= 1 }
+        h = mix(h, n.off.to_u64() - from)
+    }
+    (at, h)
+}
+
+// ---------------------------------------------------------------- files and modules
+pub fn World.touch(mut w: World, kind: TouchKind, i: u32) {
+    if !w.x.keep.on { return }
+    w.x.memo.loads += 1
+    w.x.keep.touches.push(Touch { kind, i })
+}
+// The module that an earlier compilation made of a source, if everything it needed is the same. Asks for all of it, as the
+// evaluation would, which also lists the files among the dependencies.
+fn World.module_again(mut w: World, file: u32) -> Option<ModId> needs { Io } {
+    let .Some(k) = w.x.keep.modules.lookup(file) else { return .None }
+    for i in k.lo..k.hi {
+        let t = w.x.keep.touches[i.to_u64()]
+        let same = true
+        match t.kind {
+            .Data => { let pkg = w.x.paths[t.i.to_u64()].pkg; let path = w.x.paths[t.i.to_u64()].path.clone(); let _ = w.load_file(pkg, path, true) },
+            .Source => {
+                let pkg = w.sources[t.i.to_u64()].pkg
+                let path = w.sources[t.i.to_u64()].path.clone()
+                let mark = w.errs.len()
+                let now = try { w.load_source(path, pkg)? } catch { Err { .. } => { w.errs.truncate(mark); 0 } }
+                same = now == t.i
+                for x in w.x.eval.importing { if x == t.i { same = false } }
+            },
+            .Module => {
+                let file = w.modules[t.i.to_u64()].file
+                if w.x.eval.file_mods.lookup(file) is .None {
+                    if w.module_again(file) is .Some(m) { w.x.eval.file_mods.insert(file, m.i) }
+                }
+                // It may have been evaluated again because of something that it needs itself.
+                same = w.x.eval.file_mods.lookup(file) == .Some(t.i)
+            },
+        }
+        if !same { return .None }
+    }
+    .Some(ModId { i: k.module })
+}
+
+// ---------------------------------------------------------------- between two compilations
+// Whether the next compilation can start from this World. `ok`: this one succeeded.
+pub fn World.keepable(mut w: World, ok: bool) -> bool {
+    if !w.x.keep.on || w.x.keep.linked || (!ok && w.x.keep.laying) || w.sources.len() > 20000 { return false }
+    for s in w.sources { if s.segs.len() > 256 || s.free > 30000000 { return false } }
+    let n = w.weight()
+    if w.x.keep.weight == 0 { w.x.keep.weight = n }
+    n <= w.x.keep.weight * 3 + 64000000
+}
+// About how many bytes the arenas have.
+fn World.weight(w: World) -> u64 {
+    let code: u64 = 0
+    for s in w.sources { code += s.tree.src.len() + s.tree.nodes.len() * 40 + s.syms.len() * 4 }
+    code + w.closures.len() * 200 + w.text.len() + w.vals.len() * 32 + w.ents.len() * 40 + w.nodes.len() * 64 + w.fields.len() * 40 + w.styles.len() * 72 + w.links.len() * 24
+        + w.quads.len() * 128 + w.frames.len() * 160 + w.texts.len() * 160 + w.glyphs.len() * 56 + w.x.memo.log.len() * 120 + w.x.inline.runs.len() * 96
+        + w.x.math.items.len() * 160 + w.x.intro.items.len() * 160 + w.x.flow.chain_hashes.len() * 8
+}
+// Prepares the World for the next compilation. False if it must not be used any more.
+pub fn World.renew(mut w: World) -> bool needs { Io } {
+    // Packages are searched again.
+    for k in 0..w.x.data.pkgs.len() {
+        if !w.x.data.pkgs[k].err.is_empty() { return false }
+        w.x.data.pkgs[k].located = false
+        w.x.data.pkgs[k].dir = ""
+        w.x.data.pkgs[k].main = 0
+    }
+    // Files that this compilation didn't ask for stay known.
+    let files = std.mem.take(mut w.x.data.files)
+    let index: Map<str, u32> = Map.new()
+    for i in 0..files.len() { index.insert("${files[i].pkg}:${files[i].path}", i.to_u32()) }
+    let earlier = std.mem.take(mut w.x.keep.files)
+    for f in move earlier {
+        let key = "${f.pkg}:${f.path}"
+        if index.contains(key) { continue }
+        index.insert(key, files.len().to_u32())
+        files.push(move f)
+    }
+    for i in 0..files.len() { if files[i].data && !w.same_file(files[i]) { return false } }
+    w.x.keep.files = move files
+    w.x.keep.file_index = move index
+    w.x.data.file_index = Map.new()
+    let sources = std.mem.replace(mut w.source_index, Map.new())
+    for i in 0..sources.len() { w.x.keep.sources.insert(sources.keys_view()[i].clone(), sources.values_view()[i]) }
+
+    w.errs.clear()
+    w.warnings.clear()
+    w.delayed.clear()
+    w.stack.clear()
+    w.spans.clear()
+    w.scratch.clear()
+    w.route = Route { }
+    w.doc = Document.new()
+    // An error may have left variables behind.
+    let e = w.x.eval.vars.len()
+    w.ev_unwind(0)
+    if e > 0 { for i in 0..w.x.eval.slots.len() { w.x.eval.slots[i] = 0 } }
+    w.x.eval.frame = 0
+    w.x.eval.scope = 0
+    w.x.eval.base = 0
+    w.x.eval.flow = EvFlow { }
+    w.x.eval.cx = Ctx { }
+    w.x.eval.out.clear()
+    w.x.eval.args.clear()
+    w.x.eval.importing.clear()
+    w.x.eval.file_mods = Map.new()
+    w.x.eval.pkg_mods = Map.new()
+
+    // The first iteration looks at an empty document of its own.
+    w.x.intro.specs.push(Introspector.new())
+    w.x.intro.cur = (w.x.intro.specs.len() - 1).to_u32()
+    w.x.intro.first = w.x.intro.cur
+    w.x.memo.checked = Map.new()
+    w.x.memo.repeated = Set.new()
+    w.x.memo.outs = Map.new()
+    w.x.keep.laying = false
+    true
+}
+fn World.same_file(mut w: World, f: FileObj) -> bool needs { Io } {
+    let now = w.read_file(f.pkg, f.path)
+    if now.1 != f.err { return false }
+    if !f.err.is_empty() { return true }
+    let a: [u8] = now.0
+    a == w.bytes(BytesId { i: f.blob })
+}
+
+// ---------------------------------------------------------------- exported images
+// What is drawn on a page, for PNG and SVG: a page whose file was written by the last compilation and that looks the same
+// is left alone, as in Typst's ExportCache. Texts, curves, strokes and images are arena objects that never change, so
+// their numbers stand for them; memoized layouts bring the same ones again.
+pub fn World.page_key(mut w: World, page: u64, path: str) -> u64 {
+    let p = w.doc.pages[page]
+    let h = mix(mix(hash_long(path), w.value_key(p.fill)), if p.fill is .Auto { 1 } else { 0 })
+    for x in [p.bleed.left, p.bleed.top, p.bleed.right, p.bleed.bottom] { h = flow_hash_f64(h, x) }
+    h = w.frame_key(p.frame, h)
+    if h == 0 { 1 } else { h }
+}
+fn point_key(h: u64, p: Point) -> u64 { flow_hash_f64(flow_hash_f64(h, p.x), p.y) }
+fn World.frame_key(w: World, f: FrameId, seed: u64) -> u64 {
+    let h = mix(point_key(seed, w.fsize(f)), if w.fr(f).hard { 1 } else { 0 })
+    for p in w.fr(f).items {
+        if p.item is .Tag(_) { continue }
+        h = point_key(h, p.pos)
+        match p.item {
+            .Group(g) => {
+                let t = g.transform
+                for x in [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty] { h = flow_hash_f64(h, x) }
+                h = w.frame_key(g.frame, mix(mix(mix(h, 2), g.label.i.to_u64()), if g.clip is .Some(c) { c.to_u64() + 1 } else { 0 }))
+            },
+            .Text(t) => h = mix(mix(h, 3), t.to_u64()),
+            .Shape { shape, .. } => {
+                h = match shape.geometry { .Line(a) => point_key(mix(h, 4), a), .Rect(a) => point_key(mix(h, 5), a), .Curve(c) => mix(mix(h, 6), c.to_u64()) }
+                h = mix(h, (if shape.rule == .EvenOdd { 1u64 } else { 0 }) | (if shape.stroke is .Some(s) { s.to_u64() + 1 } else { 0 }) << 1)
+                if shape.fill is .Some(x) { h = match x { .Solid(c) => hash_color(mix(h, 7), c), .Gradient(g) => mix(mix(h, 8), g.to_u64()), .Tiling(t) => mix(mix(h, 9), t.to_u64()) } }
+            },
+            .Image { image, size, .. } => h = point_key(mix(mix(h, 10), image.to_u64()), size),
+            .Link { size, dest } => {
+                h = point_key(mix(h, 11), size)
+                match dest {
+                    .Url(s) => h = mix(h, hash_long(w.s(s))),
+                    .Loc(l) => { let (n, at) = w.position(l); h = point_key(mix(mix(h, l.v), n.to_u64()), at) },
+                    .Pos { page, at } => h = point_key(mix(h, page.to_u64()), at),
+                }
+            },
+            .Tag(_) => (),
+        }
+    }
+    // Groups end somewhere.
+    mix(h, 12)
+}
+
+test "keep: spans survive edits" {
+    let w = World.new()
+    let a = w.add_source("/a.typ", 0, "one two three four")
+    let b = w.add_source("/a.typ", 0, "one 2 or two three four")
+    w.src_follow(a, b)
+    assert w.src_span(b, 0, 3) == Span.of(a, 0, 3) && w.src_span(b, 13, 5) == Span.of(a, 8, 5)
+    let c = w.add_source("/a.typ", 0, "one 2 or two thre four")
+    w.src_follow(b, c)
+    for (off, len) in [(0u32, 3u32), (4, 1), (9, 3), (13, 4), (18, 4), (22, 0)] { assert w.real_span(w.src_span(c, off, len)) == Span.of(c, off, len) }
+    assert w.src_span(c, 18, 4) == Span.of(a, 14, 4) && w.src_span(c, 4, 1) == w.src_span(b, 4, 1)
+}

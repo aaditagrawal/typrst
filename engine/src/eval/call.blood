@@ -1,0 +1,296 @@
+namespace ty
+
+// Calls (typst-eval/src/call.rs) and rules (rules.rs).
+
+fn is_mutating(name: Sym) -> bool { name == K_PUSH || name == K_POP || name == K_INSERT || name == K_REMOVE }
+
+@inline fn World.ev_check_depth(mut w: World, span: Span) fails { Err } {
+    if w.route_len() > 80 { w.bail<()>(span, "maximum function call depth exceeded")? }
+}
+// Value::cast::<Func> without an error.
+fn World.ev_as_func(mut w: World, v: Value) -> Option<Func> {
+    if v is .Func(x) { return .Some(x) }
+    if !(v is .Type(_) | .Symbol(_)) { return .None }
+    let mark = w.errs.len()
+    let r = try { w.convert(v, T_FUNCTION)? } catch { Err { .. } => Value.None }
+    w.errs.truncate(mark)
+    if r is .Func(x) { .Some(x) } else { .None }
+}
+fn World.ev_to_func(mut w: World, v: Value, f: u32, callee: u32) -> Func fails { Err } {
+    if v is .Func(x) { return x }
+    let mark = w.errs.len()
+    let r = try { w.cast(v, C_FUNC)? } catch { Err { .. } => {
+        w.ev_hint_shadowed(f, callee, mark)
+        let span = w.ev_span(f, callee)
+        w.at<Value>(mark, span)?
+    } }
+    if r is .Func(x) { return x }
+    let span = w.ev_span(f, callee)
+    w.bail(span, "expected function, found ${w.ty_long(r)}")?
+}
+
+fn World.ev_call(mut w: World, f: u32, n: u32) -> Value needs { Io } fails { Err } {
+    let span = w.ev_span(f, n)
+    w.ev_check_depth(span)?
+    let (callee, argn) = syn.call_parts(w.sources[f.to_u64()].tree, n)
+    if w.tk(f, callee) is .FieldAccess { return w.ev_method_call(f, callee, argn, span)? }
+    // The callee is evaluated before the arguments.
+    let v = w.ev(f, callee)?
+    let func = w.ev_to_func(v, f, callee)?
+    let a = w.ev_args(f, argn, span, .Unset, NO_SPAN)?
+    w.ev_call_func(func, a, span)?
+}
+// call_func
+fn World.ev_call_func(mut w: World, func: Func, a: Args, span: Span) -> Value needs { Io } fails { Err } {
+    let g = func
+    if g.span.v == 0 { g.span = span }
+    w.x.memo.steps += 1
+    let cx = w.x.eval.cx
+    let mark = w.errs.len()
+    let v = try { w.call(g, cx, a)? } catch { Err { .. } => { w.ev_trace_call(mark, w.func_name(g), span); fail Err { } } }
+    w.args_drop(a)
+    v
+}
+
+// A method (with the target as first argument), a plain function, or no function at all.
+@derive(Copy) enum Callee { Method(Func, Value), Func(Func), NonFunc(Value) }
+
+fn World.ev_method_call(mut w: World, f: u32, access: u32, argn: u32, span: Span) -> Value needs { Io } fails { Err } {
+    let (target, field) = syn.field_access_parts(w.sources[f.to_u64()].tree, access)
+    let name = w.ev_sym(f, field)
+    let have: Option<Args> = .None
+    let v: Value = .None
+    if is_mutating(name) {
+        // maybe_resolve_mutating: the arguments are evaluated before the target is accessed.
+        let a = w.ev_args(f, argn, span, .Unset, NO_SPAN)?
+        let p = w.ev_access(f, target)?
+        v = w.place_get(p)
+        if v is .Array(_) || (v is .Dict(_) && (name == K_INSERT || name == K_REMOVE)) {
+            let mark = w.errs.len()
+            let r = try { w.ev_method_mut(p, name, a, span)? } catch { Err { .. } => { w.ev_trace_call(mark, .Some(name), span); fail Err { } } }
+            w.args_drop(a)
+            return r
+        }
+        have = .Some(a)
+    } else { v = w.ev_ref(f, target)? }
+
+    // Reads that cannot keep the collection or parts of it alive leave it owned by its variable.
+    let borrow = have is .None && (v is .Array(_) | .Dict(_)) &&
+        (name == K_AT || name == K_LEN || name == K_CONTAINS || name == K_FIRST || name == K_LAST || (name == K_KEYS && v is .Dict(_)))
+    if !borrow { w.ev_release(v) }
+    if borrow && (name == K_AT || name == K_LEN) {
+        // `x.at(i)` and `x.len()` without the detour over arguments and casts, unless something is wrong.
+        let (lo, hi) = w.tkids(f, argn)
+        if name == K_LEN {
+            if lo == hi { w.x.memo.steps += 1; return .Int((if v is .Array(x) { w.alen(x) } else if v is .Dict(d) { w.dlen(d) } else { 0 }).to_i64()) }
+        } else if hi == lo + 1 && syn.is_expr(w.tk(f, lo)) {
+            let owner = w.ev_pin(v)
+            let key = w.ev(f, lo)?
+            if owner != 0 { w.ev_unpin(v, owner) }
+            let found: Option<Value> = match v {
+                .Array(x) => if key is .Int(i) { if locate_index(i, w.alen(x), false) is .Some(k) { .Some(w.aget(x, k)) } else { .None } } else { .None },
+                .Dict(d) => if key is .Str(s) { w.dget(d, w.sym_of(s)) } else { .None },
+                _ => .None,
+            }
+            if found is .Some(r) { w.x.memo.steps += 1; w.ev_release(r); return r }
+            let at = w.ev_span(f, lo)
+            let a = w.args_new(span, [Arg { span, val: v, vspan: w.ev_span(f, target) }, Arg { span: at, val: key, vspan: at }])
+            if w.ev_field_callee(f, access, name, w.ev_span(f, field), v, false)? is .Method(x, _) {
+                let r = w.ev_call_func(x, a, span)?
+                w.ev_release(r)
+                return r
+            }
+        }
+    }
+    match w.ev_field_callee(f, access, name, w.ev_span(f, field), v, false)? {
+        .Func(x) => {
+            let a: Args = if have is .Some(a) { a } else { w.ev_args(f, argn, span, .Unset, NO_SPAN)? }
+            w.ev_call_func(x, a, span)?
+        },
+        .Method(x, self_) => {
+            let at = w.ev_span(f, target)
+            if have is .Some(a) {
+                let head = w.args_new(span, [Arg { span, val: self_, vspan: at }])
+                let all = w.args_join(head, a)
+                return w.ev_call_func(x, all, span)?
+            }
+            let owner = if borrow { w.ev_pin(self_) } else { 0 }
+            let a = w.ev_args(f, argn, span, self_, at)?
+            if owner != 0 { w.ev_unpin(self_, owner) }
+            let r = w.ev_call_func(x, a, span)?
+            if borrow { w.ev_release(r) }
+            r
+        },
+        .NonFunc(x) => {
+            let mark = w.errs.len()
+            try { w.cast(x, C_FUNC)? } catch { Err { .. } => Value.None }
+            if w.errs.len() == mark { w.errs.push(Diag { severity: .Error, span: NO_SPAN, msg: "expected function, found ${w.ty_long(x)}", hints: [], trace: [] }) }
+            let at = w.ev_span(f, access)
+            w.at(mark, at)?
+        },
+    }
+}
+
+// eval_field_callee: associated functions of the value's type take precedence over fields.
+fn World.ev_field_callee(mut w: World, f: u32, access: u32, name: Sym, span: Span, target: Value, in_math: bool) -> Callee fails { Err } {
+    if w.scope_get(TYPES[w.type_of(target).to_u64()].scope, name) is .Some(r) {
+        w.warn_deprecated(r.1, span)
+        if w.ev_as_func(r.0) is .Some(x) { return .Method(x, target) }
+        return .NonFunc(r.0)
+    }
+    if target is .Content(c) {
+        if w.scope_get(ELEMS[w.node(c).elem.to_u64()].scope, name) is .Some(r) {
+            w.warn_deprecated(r.1, span)
+            if w.ev_as_func(r.0) is .Some(x) { return .Method(x, target) }
+            return .NonFunc(r.0)
+        }
+    }
+    let mark = w.errs.len()
+    let direct = target is .Symbol(_) | .Func(_) | .Type(_) | .Module(_)
+    let v: Value = if direct {
+        try { w.value_field(target, name, span)? } catch { Err { .. } => w.at<Value>(mark, span)? }
+    } else { w.ev_bad_method(f, access, name, span, target, in_math)? }
+    if w.ev_as_func(v) is .Some(x) { .Func(x) } else { .NonFunc(v) }
+}
+@cold fn World.ev_bad_method(mut w: World, f: u32, access: u32, name: Sym, span: Span, target: Value, in_math: bool) -> Value fails { Err } {
+    let at = w.ev_span(f, access)
+    let field = w.name(name).to_owned()
+    let kind = if target is .Content(_) { "element" } else { "type" }
+    let of: str = if target is .Content(c) { w.name(Sym { i: ELEMS[w.node(c).elem.to_u64()].name }).to_owned() } else { w.ty_long(target) }
+    let mark = w.errs.len()
+    let v = try { w.value_field(target, name, span)? } catch { Err { .. } => {
+        w.errs.truncate(mark)
+        return w.bail(at, "${kind} ${of} has no method `${field}`")?
+    } }
+    let is_dict = target is .Dict(_)
+    let is_named = target is .Args(_)
+    let text = w.ev_text(f, access)
+    let hints: Vec<Hint> = []
+    if w.ev_as_func(v) is .Some(_) {
+        let how = if in_math { "use code mode and " } else { "" }
+        let hash = if in_math { "#" } else { "" }
+        hints.push(Hint { msg: "to call the stored function, ${how}wrap the field access in parentheses: `${hash}(${text})(..)`" })
+    } else if in_math {
+        hints.push(Hint { msg: "try adding a space before the parentheses" })
+    } else {
+        let what = if is_dict { "key" } else if is_named { "argument" } else { "field" }
+        hints.push(Hint { msg: "to access the `${field}` ${what}, remove the function arguments: `${text}`" })
+    }
+    if is_dict { hints.push(Hint { msg: "dictionary keys cannot be used with method syntax as keys could conflict with built-in method names" }) }
+    else if is_named { hints.push(Hint { msg: "named arguments cannot be used with method syntax as argument names could conflict with built-in method names" }) }
+    let msg = if is_dict { "cannot directly call dictionary keys as functions" }
+        else if is_named { "cannot directly call named argument fields as functions" }
+        else { "`${field}` is not a valid method for ${kind} `${of}`" }
+    w.errs.push(Diag { severity: .Error, span: at, msg, hints: move hints, trace: [] })
+    fail Err { }
+}
+
+// ast::Args. `first` is the target of a method call, .Unset for none.
+fn World.ev_args(mut w: World, f: u32, n: u32, span: Span, first: Value, first_span: Span) -> Args needs { Io } fails { Err } {
+    let base = w.x.eval.args.len()
+    if !(first is .Unset) { w.x.eval.args.push(Arg { span, val: first, vspan: first_span }) }
+    let (lo, hi) = w.tkids(f, n)
+    for c in lo..hi {
+        let k = w.tk(f, c)
+        if k is .Named {
+            let ident = syn.first_child(w.sources[f.to_u64()].tree, c, .Ident)
+            let e = syn.last_expr(w.sources[f.to_u64()].tree, c)
+            let name = w.ev_sym(f, ident)
+            let v = w.ev(f, e)?
+            let at = w.ev_span(f, c)
+            w.x.eval.args.push(Arg { span: at, name, val: v, vspan: w.ev_span(f, e) })
+        } else if k is .Spread {
+            let e = syn.first_expr(w.sources[f.to_u64()].tree, c)
+            let v = w.ev(f, e)?
+            let at = w.ev_span(f, c)
+            match v {
+                .None => (),
+                .Array(a) => for i in 0..w.alen(a) { let x = w.aget(a, i); w.x.eval.args.push(Arg { span: at, val: x, vspan: at }) },
+                .Dict(d) => for i in 0..w.dlen(d) { let x = w.dent(d, i); w.x.eval.args.push(Arg { span: at, name: x.key, val: x.val, vspan: at }) },
+                .Args(a) => {
+                    let o = w.args[a.i.to_u64()]
+                    for i in o.lo.to_u64()..(o.lo + o.n).to_u64() { let x = w.arg_items[i]; w.x.eval.args.push(x) }
+                },
+                _ => return w.bail(at, "cannot spread ${w.ty_long(v)}")?,
+            }
+        } else if syn.is_expr(k) {
+            let v = w.ev(f, c)?
+            let at = w.ev_span(f, c)
+            w.x.eval.args.push(Arg { span: at, val: v, vspan: at })
+        }
+    }
+    let start = w.arg_items.len().to_u32()
+    for i in base..w.x.eval.args.len() { let x = w.x.eval.args[i]; w.arg_items.push(x) }
+    w.x.eval.args.truncate(base)
+    w.args.push(ArgsObj { span, lo: start, n: w.arg_items.len().to_u32() - start })
+    Args { i: (w.args.len() - 1).to_u32() }
+}
+
+// ------------------------------------------------------------------ set and show rules
+
+fn World.ev_set_rule(mut w: World, f: u32, n: u32) -> Styles needs { Io } fails { Err } {
+    if syn.set_condition(w.sources[f.to_u64()].tree, n) is .Some(c) { if !w.ev_condition(f, c)? { return Styles { } } }
+    let (target, argn) = syn.set_parts(w.sources[f.to_u64()].tree, n)
+    let v = w.ev(f, target)?
+    let func = w.ev_to_func(v, f, target)?
+    if func.kind != .Element { let at = w.ev_span(f, target); return w.bail(at, "only element functions can be used in set rules")? }
+    let span = w.ev_span(f, n)
+    let a = w.ev_args(f, argn, span, .Unset, NO_SPAN)?
+    let mark = w.errs.len()
+    let e = func.id.to_u16()
+    let styles = try { if set_elem(mut w, a, e)? is .Some(s) { s } else { w.set_rule(e, a)? } } catch { Err { .. } => w.at<Styles>(mark, span)? }
+    w.args_finish(a)?
+    w.styles_from_set_rule(styles, span)
+}
+// Evaluates a show rule to a recipe index.
+fn World.ev_show_rule(mut w: World, f: u32, n: u32) -> u32 needs { Io } fails { Err } {
+    let span = w.ev_span(f, n)
+    let r = Recipe { has_selector: false, kind: .Content, val: .None, span }
+    if syn.show_selector(w.sources[f.to_u64()].tree, n) is .Some(e) {
+        let v = w.ev(f, e)?
+        let mark = w.errs.len()
+        r.selector = try { w.showable_selector(v)? } catch { Err { .. } => {
+            w.ev_hint_shadowed(f, e, mark)
+            let at = w.ev_span(f, e)
+            w.at<u32>(mark, at)?
+        } }
+        r.has_selector = true
+    }
+    let t = syn.show_transform(w.sources[f.to_u64()].tree, n)
+    if w.tk(f, t) is .SetRule {
+        r.kind = .Style
+        r.val = .Styles(w.ev_set_rule(f, t)?)
+    } else {
+        let v = w.ev(f, t)?
+        match v {
+            .Content(_) => { r.val = v },
+            .None | .Str(_) | .Symbol(_) => { r.val = w.convert(v, T_CONTENT)? },
+            .Func(_) => { r.kind = .Func; r.val = v },
+            .Type(_) => {
+                let at = w.ev_span(f, t)
+                let mark = w.errs.len()
+                r.kind = .Func
+                r.val = try { w.convert(v, T_FUNCTION)? } catch { Err { .. } => w.at<Value>(mark, at)? }
+            },
+            _ => { let at = w.ev_span(f, t); return w.bail(at, "expected content or function, found ${w.ty_long(v)}")? },
+        }
+    }
+    if r.has_selector {
+        let sel = r.selector.to_u64()
+        if w.x.selectors[sel].kind == .Elem && w.x.selectors[sel].elem == E_PAGE {
+            w.warn_hint(span, "`show page` is not supported and has no effect", "customize pages with `set page(..)` instead")
+        }
+        if w.x.selectors[sel].kind == .Elem && w.x.selectors[sel].elem == E_PAR {
+            if r.val is .Styles(s) {
+                let hit = false
+                for x in w.style_items(s) { if x.kind == .Prop && x.elem == E_BLOCK && (x.id == BLOCK_ABOVE.i || x.id == BLOCK_BELOW.i) { hit = true } }
+                if hit {
+                    w.warn_hint(span, "`show par: set block(spacing: ..)` has no effect anymore", "write `set par(spacing: ..)` instead")
+                    let k = w.warnings.len()
+                    if w.warnings[k - 1].span == span && w.warnings[k - 1].hints.len() == 1 { w.warnings[k - 1].hints.push(Hint { msg: "this is specific to paragraphs as they are not considered blocks anymore" }) }
+                }
+            }
+        }
+    }
+    w.new_recipe(r)
+}

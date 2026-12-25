@@ -1,0 +1,410 @@
+// Ports tiny-skia 0.12: scan/{mod,path,path_aa}.rs, alpha_runs.rs and scan/hairline_aa.rs#fill_rect.
+namespace raster
+
+@derive(Copy, Eq, Show)
+pub enum FillRule { Winding, EvenOdd }
+
+const AA_SHIFT: i32 = 2
+
+fn scan_rect(rect: Rect, clip: ScreenRect, mut b: Blitter) {
+    let .Some(ir) = rect.round() else { return }
+    let .Some(r) = ir.intersect(clip.to_int()) else { return }
+    let .Some(s) = r.to_screen() else { return }
+    b.blit_rect(s.x, s.y, s.w, s.h)
+}
+
+fn conservative_round_to_int(b: Rect) -> Option<IntRect> {
+    let bias = 0.5 + 1.5 / 64.0
+    IntRect.from_ltrb((b.left.to_f64() - bias).ceil().to_i32(), (b.top.to_f64() - bias).ceil().to_i32(), (b.right.to_f64() + bias).floor().to_i32(), (b.bottom.to_f64() + bias).floor().to_i32())
+}
+
+fn contained_in(ir: IntRect, clip: ScreenRect) -> bool {
+    let .Some(s) = ir.to_screen() else { return false }
+    clip.x <= s.x && clip.y <= s.y && clip.right() >= s.right() && clip.bottom() >= s.bottom()
+}
+
+fn scan_path(path: Path, rule: FillRule, clip: ScreenRect, mut b: Blitter) {
+    let .Some(ir) = conservative_round_to_int(path.bounds) else { return }
+    fill_path_edges(path, rule, clip, ir.y, ir.bottom(), 0, contained_in(ir, clip), mut b)
+}
+
+@overflow(wrap)
+fn overflows_short_shift(v: i32) -> bool {
+    let s = 16 + AA_SHIFT
+    ((v << s) >> s) != v
+}
+
+fn scan_path_aa(path: Path, rule: FillRule, clip: ScreenRect, mut b: Blitter) {
+    let pb = path.bounds
+    let .Some(fr) = Rect.from_ltrb(pb.left.floor(), pb.top.floor(), pb.right.ceil(), pb.bottom.ceil()) else { return }
+    let .Some(ir) = fr.round_out() else { return }
+    let .Some(cr) = ir.intersect(clip.to_int()) else { return }
+    if overflows_short_shift(cr.x) || overflows_short_shift(cr.y) || overflows_short_shift(cr.right()) || overflows_short_shift(cr.bottom()) {
+        scan_path(path, rule, clip, mut b)
+        return
+    }
+    if clip.right() > 32767 || clip.bottom() > 32767 { return }
+    let .Some(sect) = cr.to_screen() else { return }
+    b.aa.begin(sect)
+    b.is_super = true
+    fill_path_edges(path, rule, clip, ir.y, ir.bottom(), AA_SHIFT, contained_in(ir, clip), mut b)
+    b.flush_super()
+    b.is_super = false
+}
+
+@overflow(wrap)
+fn fill_path_edges(path: Path, rule: FillRule, clip: ScreenRect, start: i32, stop: i32, shift: i32, is_contained: bool, mut b: Blitter) {
+    // ShiftedIntRect::new fails when the shifted clip leaves the i32 range.
+    let .Some(sc) = ScreenRect.new(clip.x << shift.to_u32(), clip.y << shift.to_u32(), clip.w << shift.to_u32(), clip.h << shift.to_u32()) else { return }
+    let clip_rect: Option<Rect> = .None
+    if !is_contained { clip_rect = .Some(clip.to_int().to_rect()) }
+    let .Some(set) = build_edges(path, clip_rect, shift) else { return }
+    let n = set.edges.len()
+    if n <= 32 { insertion_sort_edges(mut set.edges) } else { set.edges.sort_by_key(|e: Edge| -> i64 { edge_key(e) }) }
+    let edges: Vec<Edge> = Vec.with_capacity(n + 2)
+    edges.push(Edge { x: -2147483648, dx: 0, first_y: -2147483648, last_y: 0, prev: 0, next: 1, winding: 1, curve: 0 })
+    for i in 0..n {
+        let e = set.edges[i]
+        e.prev = i.to_u32()
+        e.next = i.to_u32() + 2
+        edges.push(e)
+    }
+    edges.push(Edge { x: 0, dx: 0, first_y: 2147483647, last_y: 0, prev: n.to_u32(), next: 0, winding: 1, curve: 0 })
+    let start_y = start << shift
+    let stop_y = stop << shift
+    if !is_contained {
+        start_y = imax(start_y, sc.y.to_i32())
+        stop_y = imin(stop_y, sc.bottom().to_i32())
+    }
+    if start_y < 0 || stop_y < 0 { return }
+    walk_edges(rule, start_y, stop_y, sc.right().to_i32(), mut edges, mut set.curves, mut b)
+}
+
+@inline(always)
+fn edge_key(e: Edge) -> i64 { e.first_y.to_i64() * 4294967296 + e.x.to_i64() }
+
+fn insertion_sort_edges(mut v: Vec<Edge>) {
+    for i in 1..v.len() {
+        let e = v[i]
+        let k = edge_key(e)
+        let j = i
+        while j > 0 && edge_key(v[j - 1]) > k {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        if j != i { v[j] = e }
+    }
+}
+
+@inline(always)
+fn remove_edge(mut edges: [Edge], i: u64) {
+    let p = edges[i].prev
+    let n = edges[i].next
+    edges[p.to_u64()].next = n
+    edges[n.to_u64()].prev = p
+}
+
+@inline(always)
+fn insert_edge_after(mut edges: [Edge], i: u64, after: u64) {
+    let n = edges[after].next
+    edges[i].prev = after.to_u32()
+    edges[i].next = n
+    edges[n.to_u64()].prev = i.to_u32()
+    edges[after].next = i.to_u32()
+}
+
+fn backward_insert_edge(mut edges: [Edge], i: u64) {
+    let x = edges[i].x
+    let p = edges[i].prev.to_u64()
+    while p != 0 && edges[p].x > x { p = edges[p].prev.to_u64() }
+    if edges[p].next.to_u64() != i {
+        remove_edge(mut edges, i)
+        insert_edge_after(mut edges, i, p)
+    }
+}
+
+fn insert_new_edges(mut edges: [Edge], first: u64, curr_y: i32) {
+    let i = first
+    if edges[i].first_y != curr_y { return }
+    let p = edges[i].prev.to_u64()
+    if edges[p].x <= edges[i].x { return }
+    let start = p
+    while start != 0 {
+        start = edges[start].prev.to_u64()
+        if edges[start].x <= edges[i].x { break }
+    }
+    while true {
+        let next = edges[i].next.to_u64()
+        let keep = false
+        while true {
+            let after = edges[start].next.to_u64()
+            if after == i {
+                keep = true
+                break
+            }
+            if edges[after].x >= edges[i].x { break }
+            start = after
+        }
+        if !keep {
+            remove_edge(mut edges, i)
+            insert_edge_after(mut edges, i, start)
+        }
+        start = i
+        i = next
+        if edges[i].first_y != curr_y { break }
+    }
+}
+
+@overflow(wrap)
+fn walk_edges(rule: FillRule, start_y: i32, stop_y: i32, right_clip: i32, mut list: Vec<Edge>, mut curves: Vec<CurveEdge>, mut b: Blitter) {
+    let mask: i32 = if rule == FillRule.EvenOdd { 1 } else { -1 }
+    let edges = list.slice_mut(0, list.len())
+    let y = start_y
+    while true {
+        let w: i32 = 0
+        let left: i32 = 0
+        let prev_x = edges[0].x
+        let cur = edges[0].next.to_u64()
+        while edges[cur].first_y <= y {
+            let e = edges[cur]
+            let x = (e.x + 32768) >> 16
+            if (w & mask) == 0 { left = x }
+            w = w + e.winding
+            if (w & mask) == 0 && x > left { b.blit_h(left.to_u32(), y.to_u32(), (x - left).to_u32()) }
+            let next = e.next.to_u64()
+            if e.last_y == y {
+                let is_alive = false
+                if e.curve != 0 {
+                    let c = curves[e.curve.to_u64() - 1]
+                    if c.count != 0 {
+                        is_alive = if c.is_cubic { update_cubic(mut c, mut e) } else { update_quad(mut c, mut e) }
+                        curves[e.curve.to_u64() - 1] = c
+                    }
+                }
+                if is_alive {
+                    edges[cur] = e
+                    if e.x < prev_x { backward_insert_edge(mut edges, cur) } else { prev_x = e.x }
+                } else {
+                    remove_edge(mut edges, cur)
+                }
+            } else {
+                let nx = e.x + e.dx
+                edges[cur].x = nx
+                if nx < prev_x { backward_insert_edge(mut edges, cur) } else { prev_x = nx }
+            }
+            cur = next
+        }
+        if (w & mask) != 0 && right_clip > left { b.blit_h(left.to_u32(), y.to_u32(), (right_clip - left).to_u32()) }
+        y += 1
+        if y >= stop_y { return }
+        insert_new_edges(mut edges, cur, y)
+    }
+}
+
+// Run-length coverage of the scanline being supersampled (SuperBlitter and AlphaRuns).
+struct SuperRuns {
+    runs: Vec<u16>, alpha: Vec<u8>, offset_x: u64, width: u32, left: u32, super_left: u32, top: i32, curr_iy: i32, curr_y: i32,
+}
+
+fn SuperRuns.new() -> SuperRuns {
+    SuperRuns { runs: Vec.new(), alpha: Vec.new(), offset_x: 0, width: 0, left: 0, super_left: 0, top: 0, curr_iy: 0, curr_y: 0 }
+}
+
+fn SuperRuns.begin(mut s: SuperRuns, sect: ScreenRect) {
+    let n = sect.w.to_u64() + 1
+    s.runs = Vec.filled(n, 0u16)
+    s.alpha = Vec.zeroed_u8(n)
+    s.width = sect.w
+    s.left = sect.x
+    s.super_left = sect.x << 2
+    s.top = sect.y.to_i32()
+    s.curr_iy = s.top - 1
+    s.curr_y = (sect.y << 2).to_i32() - 1
+    s.reset()
+}
+
+fn SuperRuns.reset(mut s: SuperRuns) {
+    s.runs[0] = s.width.to_u16()
+    s.runs[s.width.to_u64()] = 0
+    s.alpha[0] = 0
+    s.offset_x = 0
+}
+
+fn SuperRuns.is_empty(s: SuperRuns) -> bool {
+    let r = s.runs[0].to_u64()
+    r == 0 || (s.alpha[0] == 0 && s.runs[r] == 0)
+}
+
+// Splits runs so that one starts at base + x and one ends at base + x + count.
+fn break_run(mut runs: [u16], mut alpha: [u8], base: u64, x_in: u64, count: u64) {
+    let x = x_in
+    let i = base
+    while x > 0 {
+        let n = runs[i].to_u64()
+        if x < n {
+            alpha[i + x] = alpha[i]
+            runs[i] = x.to_u16()
+            runs[i + x] = (n - x).to_u16()
+            break
+        }
+        i += n
+        x -= n
+    }
+    i = base + x_in
+    x = count
+    while true {
+        let n = runs[i].to_u64()
+        if x < n {
+            alpha[i + x] = alpha[i]
+            runs[i] = x.to_u16()
+            runs[i + x] = (n - x).to_u16()
+            return
+        }
+        x -= n
+        if x == 0 { return }
+        i += n
+    }
+}
+
+@inline(always)
+fn catch_overflow(a: u32) -> u8 { (a - (a >> 8)).to_u8() }
+
+fn SuperRuns.add(mut s: SuperRuns, x_in: u64, start_alpha: u32, middle: u64, stop_alpha: u32, max_value: u32) {
+    let runs = s.runs.slice_mut(0, s.runs.len())
+    let alpha = s.alpha.slice_mut(0, s.alpha.len())
+    let i = s.offset_x
+    let last = i
+    let x = x_in - i
+    if start_alpha != 0 {
+        break_run(mut runs, mut alpha, i, x, 1)
+        alpha[i + x] = catch_overflow(alpha[i + x].to_u32() + start_alpha)
+        i += x + 1
+        x = 0
+    }
+    if middle != 0 {
+        break_run(mut runs, mut alpha, i, x, middle)
+        i += x
+        x = 0
+        let left = middle
+        while left > 0 {
+            alpha[i] = catch_overflow(alpha[i].to_u32() + max_value)
+            let n = runs[i].to_u64()
+            i += n
+            left -= n
+        }
+        last = i
+    }
+    if stop_alpha != 0 {
+        break_run(mut runs, mut alpha, i, x, 1)
+        i += x
+        alpha[i] = (alpha[i].to_u32() + stop_alpha).to_u8()
+        last = i
+    }
+    s.offset_x = last
+}
+
+fn Blitter.super_h(mut b: Blitter, x_in: u32, y: u32, w: u32) {
+    let iy = (y >> 2).to_i32()
+    let x: u32 = 0
+    let width = w
+    if x_in >= b.aa.super_left { x = x_in - b.aa.super_left } else { width = x_in + w }
+    if b.aa.curr_y != y.to_i32() {
+        b.aa.offset_x = 0
+        b.aa.curr_y = y.to_i32()
+    }
+    if iy != b.aa.curr_iy {
+        b.flush_super()
+        b.aa.curr_iy = iy
+    }
+    let stop = x + width
+    let fb = x & 3
+    let fe = stop & 3
+    let n = (stop >> 2).to_i32() - (x >> 2).to_i32() - 1
+    if n < 0 {
+        fb = fe - fb
+        n = 0
+        fe = 0
+    } else if fb == 0 {
+        n += 1
+    } else {
+        fb = 4 - fb
+    }
+    let max_value = 64 - (((y & 3) + 1) >> 2)
+    b.aa.add((x >> 2).to_u64(), fb << 4, n.to_u64(), fe << 4, max_value)
+}
+
+fn Blitter.flush_super(mut b: Blitter) {
+    if b.aa.curr_iy < b.aa.top { return }
+    if !b.aa.is_empty() {
+        let y = b.aa.curr_iy.to_u32()
+        let x = b.aa.left
+        let i: u64 = 0
+        while true {
+            let n = b.aa.runs[i].to_u32()
+            if n == 0 { break }
+            let a = b.aa.alpha[i]
+            if a != 0 { b.blit_run(x, y, n, a) }
+            x += n
+            i += n.to_u64()
+        }
+        b.aa.reset()
+    }
+    b.aa.curr_iy = b.aa.top - 1
+}
+
+@inline(always)
+fn alpha_mul256(v: i32, a: i32) -> u8 { ((v * a) >> 8).to_u8() }
+
+@overflow(wrap)
+fn scan_rect_aa(rect: Rect, clip: ScreenRect, mut b: Blitter) {
+    let .Some(rc) = rect.intersect(clip.to_int().to_rect()) else { return }
+    let l = ((rc.left * 65536.0).to_i32() + 128) >> 8
+    let t = ((rc.top * 65536.0).to_i32() + 128) >> 8
+    let r = ((rc.right * 65536.0).to_i32() + 128) >> 8
+    let bt = ((rc.bottom * 65536.0).to_i32() + 128) >> 8
+    if l >= r || t >= bt { return }
+    let top = t >> 8
+    if top == ((bt - 1) >> 8) {
+        do_scanline(l, top, r, bt - t - 1, mut b)
+        return
+    }
+    if (t & 255) != 0 {
+        do_scanline(l, top, r, 256 - (t & 255), mut b)
+        top += 1
+    }
+    let bottom = bt >> 8
+    if bottom > top {
+        let h = (bottom - top).to_u32()
+        let y = top.to_u32()
+        let left = l >> 8
+        if left == ((r - 1) >> 8) {
+            b.blit_v(left.to_u32(), y, h, (r - l - 1).to_u8())
+        } else {
+            if (l & 255) != 0 {
+                b.blit_v(left.to_u32(), y, h, (256 - (l & 255)).to_u8())
+                left += 1
+            }
+            let right = r >> 8
+            if right > left { b.blit_rect(left.to_u32(), y, (right - left).to_u32(), h) }
+            if (r & 255) != 0 { b.blit_v(right.to_u32(), y, h, (r & 255).to_u8()) }
+        }
+    }
+    if (bt & 255) != 0 { do_scanline(l, bottom, r, bt & 255, mut b) }
+}
+
+@overflow(wrap)
+fn do_scanline(l: i32, top: i32, r: i32, alpha: i32, mut b: Blitter) {
+    let y = top.to_u32()
+    let left = l >> 8
+    if left == ((r - 1) >> 8) {
+        b.blit_v(left.to_u32(), y, 1, alpha_mul256(alpha, r - l))
+        return
+    }
+    if (l & 255) != 0 {
+        b.blit_v(left.to_u32(), y, 1, alpha_mul256(alpha, 256 - (l & 255)))
+        left += 1
+    }
+    let right = r >> 8
+    if right > left { b.blit_run(left.to_u32(), y, (right - left).to_u32(), alpha.to_u8()) }
+    if (r & 255) != 0 { b.blit_v(right.to_u32(), y, 1, alpha_mul256(alpha, r & 255)) }
+}

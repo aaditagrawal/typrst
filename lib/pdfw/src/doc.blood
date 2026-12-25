@@ -1,0 +1,504 @@
+// The document: pages, surfaces and drawing calls.
+// Ports krilla/src/{document,surface,page,stream}.rs as one flat, imperative API.
+namespace pdfw
+
+@derive(Copy, Eq)
+pub enum NumberStyle { Arabic, LowerRoman, UpperRoman, LowerAlpha, UpperAlpha }
+
+/// Page label; `offset` 0 = none.
+@derive(Eq)
+pub struct PageLabel { style: Option<NumberStyle> = .None, prefix: Option<str> = .None, offset: u32 = 0 }
+
+/// Page boxes in surface coordinates (y down). `media` defaults to the surface size.
+@derive(Copy)
+pub struct PageBoxes {
+    media: Option<Rect> = .None,
+    /// Use the bounding box of the content as media box when `media` is not set.
+    fit_content: bool = false,
+    crop: Option<Rect> = .None,
+    bleed: Option<Rect> = .None,
+    trim: Option<Rect> = .None,
+    art: Option<Rect> = .None,
+}
+
+struct PageRec {
+    r: u32,
+    stream: u32,
+    res: Res,
+    h: f32,
+    boxes: PageBoxes,
+    label: PageLabel,
+    bbox: Rect,
+    /// Index in the parent tree, -1 = none.
+    struct_parent: i64,
+    /// Annotation objects and the structure element each belongs to.
+    annots: Vec<u32>,
+    annot_parents: Vec<u32>,
+}
+
+@derive(Copy)
+enum Push {
+    State,
+    Clip,
+    /// Opacity 1: nothing to undo.
+    Nop,
+    Opacity(f32),
+    Isolated,
+    Mask(u32),
+}
+
+// What `begin_stream` puts aside.
+struct Outer { top: Cb, base: u64, tagged: bool, mcid: u32 }
+
+pub struct Doc {
+    /// Used by `finish_parallel` if it is on; take it out afterwards.
+    flate: FlateCache,
+    sc: Sc,
+    top: Cb,
+    subs: Vec<Cb>,
+    push: Vec<Push>,
+    base: u64,
+    outer: Vec<Outer>,
+    in_page: bool,
+    /// Length of the last page's content.
+    page_len: u64,
+    tagged: bool,
+    mcid: u32,
+    segs: Vec<Seg>,
+    pages: Vec<PageRec>,
+    cur_h: f32,
+    cur_boxes: PageBoxes,
+    cur_label: PageLabel,
+    images: Vec<ImageDef>,
+    masks: Vec<MaskDef>,
+    links: Vec<LinkRec>,
+    page_links: Vec<u64>,
+    quads: Vec<Point>,
+    xyz: Vec<XyzDest>,
+    named: Map<str, NamedDest>,
+    files: Map<str, u32>,
+    outline: Vec<OutlineItem>,
+    has_outline: bool,
+    meta: Option<Metadata>,
+    parents: Vec<StructParent>,
+    tree: Option<TagTree>,
+    fonts: Vec<FontRec>,
+    /// The image and its size for every bitmap glyph drawn so far (font << 16 | glyph).
+    glyph_images: Map<u64, (u32, f32, f32)>,
+    run: RunScratch,
+    pdfs: Vec<PdfImport>,
+    /// The location and document of every extracted page, in order of first use.
+    pdf_uses: Vec<(u64, u32)>,
+    page_tree: u32,
+    ns_pdf2: u32,
+    ns_krilla: u32,
+    roots: Roots,
+}
+
+@derive(Copy)
+struct MaskDef { stream: u32, luminosity: bool }
+
+pub fn Doc.new(move s: Settings) -> Doc {
+    let pretty = s.pretty
+    let sc = Sc.new(move s)
+    let page_tree = sc.w.new_ref()
+    let ns_pdf2 = sc.w.new_ref()
+    let ns_krilla = sc.w.new_ref()
+    Doc {
+        flate: FlateCache {},
+        sc: move sc,
+        top: Cb.new(Transform {}, true, pretty),
+        subs: [],
+        push: [],
+        base: 0,
+        outer: [],
+        in_page: false,
+        page_len: 0,
+        tagged: false,
+        mcid: 0,
+        segs: [],
+        pages: [],
+        cur_h: 0.0,
+        cur_boxes: PageBoxes {},
+        cur_label: PageLabel {},
+        images: [],
+        masks: [],
+        links: [],
+        page_links: [],
+        quads: [],
+        xyz: [],
+        named: Map.new(),
+        files: Map.new(),
+        outline: [],
+        has_outline: false,
+        meta: .None,
+        parents: [],
+        tree: .None,
+        fonts: [],
+        glyph_images: Map.new(),
+        run: RunScratch.new(),
+        pdfs: [],
+        pdf_uses: [],
+        page_tree: page_tree,
+        ns_pdf2: ns_pdf2,
+        ns_krilla: ns_krilla,
+        roots: Roots {},
+    }
+}
+
+pub fn Doc.version(d: Doc) -> Version { d.sc.version() }
+pub fn Doc.validators(d: Doc) -> Validators { d.sc.validators() }
+pub fn Doc.page_count(d: Doc) -> u64 { d.pages.len() }
+
+/// Location attached to errors raised from now on; 0 = none.
+pub fn Doc.set_location(mut d: Doc, loc: u64) { d.sc.loc = loc }
+
+// ---- pages ----
+
+/// Starts page `page_count()`. Coordinates are in points, y pointing down.
+pub fn Doc.start_page(mut d: Doc, w: f32, h: f32, boxes: PageBoxes, move label: PageLabel) {
+    assert !d.in_page && d.outer.len() == 0
+    d.in_page = true
+    d.tagged = d.sc.set.tagging
+    d.mcid = 0
+    d.cur_h = h
+    d.cur_boxes = boxes
+    if boxes.media.is_none() && !boxes.fit_content { d.cur_boxes.media = .Some(Rect.xywh(0.0, 0.0, w, h)) }
+    d.cur_label = move label
+    d.top = Cb.new(page_root(h), d.cur_boxes.media.is_none(), d.sc.set.pretty)
+    // Pages are often about as long as the one before.
+    d.top.c.b.reserve(d.page_len + d.page_len / 8)
+}
+
+pub fn Doc.end_page(mut d: Doc) {
+    assert d.in_page && d.outer.len() == 0
+    // Every push, tag and stream has to be closed.
+    assert d.push.len() == 0 && d.subs.len() == 0 && !d.top.marked
+    d.in_page = false
+    let pretty = d.sc.set.pretty
+    let b = std.mem.replace(mut d.top, Cb.new(Transform {}, true, pretty))
+    let s = Cb.finish(move b, mut d.sc)
+    d.page_len = s.content.len()
+    let parent: i64 = -1
+    if d.sc.set.tagging && d.mcid > 0 {
+        parent = d.parents.len().to_i64()
+        d.parents.push(.Page(d.pages.len().to_u32(), d.mcid))
+    }
+    if s.deep { d.sc.error_at(.TooHighQNestingLevel, 0) }
+    let stream = d.sc.w.new_ref()
+    d.sc.w.stream(stream, CAT_S_PAGES, std.mem.take(mut s.content), .Content)
+    d.sc.w.end_stream()
+    let r = d.sc.w.new_ref()
+    d.pages.push(move PageRec {
+        r: r,
+        stream: stream,
+        res: std.mem.replace(mut s.res, Res.new()),
+        h: d.cur_h,
+        boxes: d.cur_boxes,
+        label: std.mem.replace(mut d.cur_label, PageLabel {}),
+        bbox: s.bbox,
+        struct_parent: parent,
+        annots: [],
+        annot_parents: [],
+    })
+}
+
+// ---- resources ----
+
+/// Registers a gradient. An empty stop list is a usage error; a single stop paints solid.
+pub fn Doc.gradient(mut d: Doc, move g: Gradient) -> u32 {
+    assert g.stops.len() > 0
+    g.translucent = false
+    for s in g.stops {
+        if s.opacity != 1.0 { g.translucent = true }
+    }
+    d.sc.grads.push(move g)
+    (d.sc.grads.len() - 1).to_u32()
+}
+
+/// Registers a dash pattern for `Stroke.dash`.
+pub fn Doc.dash(mut d: Doc, array: [f32], offset: f32) -> u32 {
+    let n = d.sc.dashes.len()
+    let i = n
+    while i > 1 {
+        i -= 1
+        if n - i > 8 { break }
+        if d.sc.dashes[i].offset == offset && same_f32(d.sc.dashes[i].array, array) { return i.to_u32() }
+    }
+    d.sc.dashes.push(Dash { array: array.to_vec(), offset: offset })
+    n.to_u32()
+}
+
+fn same_f32(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Registers a spot color (Separation) with the process color that stands in for it.
+pub fn Doc.spot(mut d: Doc, name: str, fallback: Color) -> u32 {
+    for i in 0..d.sc.spots.len() {
+        if d.sc.spots[i].name == name && d.sc.spots[i].fallback == fallback { return i.to_u32() }
+    }
+    d.sc.spots.push(Spot { name: name.clone(), fallback: fallback })
+    (d.sc.spots.len() - 1).to_u32()
+}
+
+/// Registers a tiling pattern that repeats `stream` in cells of w x h.
+pub fn Doc.tiling(mut d: Doc, stream: u32, ts: Transform, w: f32, h: f32) -> u32 {
+    d.sc.pats.push(PatternDef { stream: stream, ts: ts, w: w, h: h })
+    (d.sc.pats.len() - 1).to_u32()
+}
+
+/// Registers a soft mask made of `stream`; luminosity mask, or alpha mask when false.
+pub fn Doc.mask(mut d: Doc, stream: u32, luminosity: bool) -> u32 {
+    d.masks.push(MaskDef { stream: stream, luminosity: luminosity })
+    (d.masks.len() - 1).to_u32()
+}
+
+/// Registers a JPEG file, embedded as is. `invert` flips all samples (needed for Adobe CMYK files).
+/// Without `icc` the profile inside the file is not used; pass `jpeg_icc(data)` to keep it.
+pub fn Doc.jpeg(mut d: Doc, move data: Vec<u8>, move icc: Vec<u8>, invert: bool, interpolate: bool) -> u32 fails { PdfError } {
+    let i = jpeg_info(data)?
+    d.images.push(move ImageDef {
+        jpeg: true, data: move data, alpha: [], has_alpha: false, w: i.w, h: i.h, space: i.space, sixteen: false,
+        invert: invert, icc: move icc, interpolate: interpolate, r: 0,
+    })
+    (d.images.len() - 1).to_u32()
+}
+
+/// Registers raw samples: rows of interleaved color components, 8 bit or 16 bit big endian, and an alpha
+/// plane of the same depth (empty = opaque). See `split_alpha`.
+pub fn Doc.raster(
+    mut d: Doc, w: u32, h: u32, space: ImageSpace, sixteen: bool, move color: Vec<u8>, move alpha: Vec<u8>,
+    move icc: Vec<u8>, interpolate: bool,
+) -> u32 {
+    let bytes: u64 = w.to_u64() * h.to_u64() * (if sixteen { 2 } else { 1 })
+    assert color.len() == bytes * space.n()
+    assert alpha.len() == 0 || alpha.len() == bytes
+    let has = alpha.len() > 0
+    d.images.push(move ImageDef {
+        jpeg: false, data: move color, alpha: move alpha, has_alpha: has, w: w, h: h, space: space, sixteen: sixteen,
+        invert: false, icc: move icc, interpolate: interpolate, r: 0,
+    })
+    (d.images.len() - 1).to_u32()
+}
+
+/// Pixel size of an image.
+pub fn Doc.image_size(d: Doc, id: u32) -> (u32, u32) {
+    let i = id.to_u64()
+    (d.images[i].w, d.images[i].h)
+}
+
+// ---- nested streams ----
+
+/// Redirects drawing into a new stream until `end_stream`; used for tilings, masks and `draw_stream`.
+pub fn Doc.begin_stream(mut d: Doc) {
+    let b = Cb.new(Transform {}, true, d.sc.set.pretty)
+    let top = std.mem.replace(mut d.top, move b)
+    d.outer.push(move Outer { top: move top, base: d.base, tagged: d.tagged, mcid: d.mcid })
+    d.base = d.push.len()
+    d.tagged = false
+}
+
+pub fn Doc.end_stream(mut d: Doc) -> u32 {
+    let s = d.take_stream()
+    d.sc.streams.push(move s)
+    (d.sc.streams.len() - 1).to_u32()
+}
+
+fn Doc.take_stream(mut d: Doc) -> Stream {
+    assert d.push.len() == d.base
+    let .Some(o) = d.outer.try_pop() else { return Stream.make([], Rect.ltrb(0.0, 0.0, 1.0, 1.0), false, Res.new(), false) }
+    d.base = o.base
+    d.tagged = o.tagged
+    d.mcid = o.mcid
+    let e = Cb.new(Transform {}, true, d.sc.set.pretty)
+    let top = std.mem.replace(mut o.top, move e)
+    let b = std.mem.replace(mut d.top, move top)
+    Cb.finish(move b, mut d.sc)
+}
+
+/// Draws a finished stream as form XObject; `isolated` makes it an isolated transparency group.
+pub fn Doc.draw_stream(mut d: Doc, stream: u32, isolated: bool) {
+    let i = stream.to_u64()
+    let s = std.mem.replace(mut d.sc.streams[i], Stream.make([], Rect.ltrb(0.0, 0.0, 1.0, 1.0), false, Res.new(), false))
+    let bb = s.bbox
+    let x = d.sc.xobject(mut s, isolated, false, .None, true)
+    d.sc.streams[i] = move s
+    d.top.draw_xobject(mut d.sc, x, bb, ExtG {})
+}
+
+// ---- graphics state ----
+
+fn Doc.sub(mut d: Doc) {
+    let b = Cb.new(Transform {}, true, d.sc.set.pretty)
+    let top = std.mem.replace(mut d.top, move b)
+    d.subs.push(move top)
+}
+
+pub fn Doc.push_transform(mut d: Doc, t: Transform) {
+    d.push.push(.State)
+    d.top.push_gs()
+    d.top.cur.ctm = d.top.cur.ctm.concat(t)
+}
+pub fn Doc.push_blend(mut d: Doc, b: Blend) {
+    d.push.push(.State)
+    d.top.push_gs()
+    if b != .Normal { d.top.cur.g.bm = .Some(b) }
+}
+/// Clips to a path. A path without area leaves nothing visible.
+pub fn Doc.push_clip(mut d: Doc, segs: [Seg], even_odd: bool) {
+    if !path_build(segs, mut d.segs) {
+        d.segs.clear()
+        d.segs.push(.Move(0.0, 0.0))
+        d.segs.push(.Close)
+    }
+    d.push.push(.Clip)
+    d.top.push_clip(d.segs, even_odd)
+}
+/// Draws everything until the matching `pop` as one group with this opacity.
+pub fn Doc.push_opacity(mut d: Doc, o: f32) {
+    if o == 1.0 {
+        d.push.push(.Nop)
+        return
+    }
+    d.push.push(.Opacity(o))
+    d.sub()
+}
+pub fn Doc.push_isolated(mut d: Doc) {
+    d.push.push(.Isolated)
+    d.sub()
+}
+pub fn Doc.push_mask(mut d: Doc, mask: u32) {
+    d.push.push(.Mask(mask))
+    d.sub()
+}
+/// Undoes the last push of any kind.
+pub fn Doc.pop(mut d: Doc) {
+    assert d.push.len() > d.base
+    let .Some(p) = d.push.try_pop() else { return }
+    match p {
+        .Nop => {}
+        .State => { d.top.pop_gs() }
+        .Clip => { d.top.c.restore() }
+        .Opacity(o) => { d.pop_group(ExtG { nsa: o, sa: o }) }
+        .Isolated => { d.pop_group(ExtG {}) }
+        .Mask(m) => {
+            let .Some(up) = d.subs.try_pop() else { return }
+            let b = std.mem.replace(mut d.top, move up)
+            let s = Cb.finish(move b, mut d.sc)
+            let mk = d.masks[m.to_u64()]
+            let si = mk.stream.to_u64()
+            let ms = std.mem.replace(mut d.sc.streams[si], Stream.make([], Rect.ltrb(0.0, 0.0, 1.0, 1.0), false, Res.new(), false))
+            let mx = d.sc.xobject(mut ms, false, true, .None, true)
+            d.sc.streams[si] = move ms
+            let mr = d.sc.mask_object(mx, mk.luminosity)
+            d.top.uses_mask = true
+            let bb = s.bbox
+            let x = d.sc.xobject(mut s, false, true, .None, false)
+            d.top.draw_xobject(mut d.sc, x, bb, ExtG { mask: mr })
+        }
+    }
+}
+
+fn Doc.pop_group(mut d: Doc, g: ExtG) {
+    let .Some(up) = d.subs.try_pop() else { return }
+    let b = std.mem.replace(mut d.top, move up)
+    let s = Cb.finish(move b, mut d.sc)
+    let bb = s.bbox
+    let x = d.sc.xobject(mut s, true, false, .None, false)
+    d.top.draw_xobject(mut d.sc, x, bb, g)
+}
+
+/// Transform from the current surface to its root (the page or stream).
+pub fn Doc.ctm(d: Doc) -> Transform { d.top.cur.ctm }
+
+// ---- drawing ----
+
+fn Sc.complex(sc: Sc, p: Paint) -> bool {
+    match p {
+        .Gradient(g) => sc.grads[g.to_u64()].translucent
+        _ => false
+    }
+}
+fn Sc.complex_pair(sc: Sc, fill: Option<Fill>, stroke: Option<Stroke>) -> bool {
+    if stroke is .Some(s) {
+        if s.opacity != 1.0 || sc.complex(s.paint) { return true }
+    }
+    if fill is .Some(f) { return sc.complex(f.paint) }
+    false
+}
+
+/// Fills and strokes a path. Without both it is filled black.
+pub fn Doc.draw_path(mut d: Doc, segs: [Seg], fill: Option<Fill>, stroke: Option<Stroke>) {
+    if !path_build(segs, mut d.segs) { return }
+    d.draw_built(fill, stroke)
+}
+
+fn Doc.draw_built(mut d: Doc, fill: Option<Fill>, stroke: Option<Stroke>) {
+    if fill.is_none() && stroke.is_none() {
+        d.top.draw_path(mut d.sc, d.segs, .Some(Fill {}), .None)
+        return
+    }
+    if fill.is_some() && stroke.is_some() && d.sc.complex_pair(fill, stroke) {
+        d.top.draw_path(mut d.sc, d.segs, fill, .None)
+        d.top.draw_path(mut d.sc, d.segs, .None, stroke)
+        return
+    }
+    d.top.draw_path(mut d.sc, d.segs, fill, stroke)
+}
+
+/// Draws an image into the rectangle (0, 0, w, h).
+pub fn Doc.draw_image(mut d: Doc, id: u32, w: f32, h: f32) fails { PdfError } {
+    let i = id.to_u64()
+    if d.images[i].r == 0 {
+        let r = d.sc.image(mut d.images[i])?
+        d.images[i].r = r
+    }
+    d.top.draw_image(mut d.sc, d.images[i].r, w, h)
+}
+
+// ---- marked content ----
+
+/// Starts an artifact on a page. No effect inside `begin_stream` or without tagging.
+pub fn Doc.begin_artifact(mut d: Doc, a: Artifact) fails { PdfError } {
+    if !d.tagged { return }
+    let v = d.sc.version()
+    if (a.kind == .Header || a.kind == .Footer) && !v.at_least(.V17) { d.sc.error(.NewerVersionHeaderFooterSubtypes) }
+    if a.kind == .Background && v == .V17 && a.bbox.is_none() {
+        fail .Usage { message: "Background artifact must have a bounding box in PDF 1.7" }
+    }
+    assert !d.root_cb_marked()
+    d.top.begin_artifact(a, v, d.cur_h)
+}
+/// Starts tagged content; the returned identifier has to appear in the tag tree exactly once.
+pub fn Doc.begin_content(mut d: Doc) -> Identifier {
+    if !d.tagged { return .Dummy }
+    assert !d.root_cb_marked()
+    d.top.begin_mcid("P", d.mcid)
+    d.top.c.end_dict()
+    d.top.c.op("BDC")
+    d.next_mcid()
+}
+pub fn Doc.begin_span(mut d: Doc, p: SpanProps) -> Identifier {
+    if !d.tagged { return .Dummy }
+    assert !d.root_cb_marked()
+    d.top.begin_mcid("Span", d.mcid)
+    d.top.span_props(p, d.sc.version())
+    d.next_mcid()
+}
+pub fn Doc.end_tagged(mut d: Doc) {
+    if !d.tagged { return }
+    assert d.top.marked
+    d.top.c.op("EMC")
+    d.top.marked = false
+}
+fn Doc.root_cb_marked(d: Doc) -> bool { d.top.marked }
+fn Doc.next_mcid(mut d: Doc) -> Identifier {
+    let id = d.mcid
+    d.mcid += 1
+    .Content(d.pages.len().to_u32(), id)
+}

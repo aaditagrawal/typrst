@@ -1,5 +1,9 @@
 # Native equations
 
+> This page describes the small renderer, `--engine native`. The default engine
+> compiles these documents like Typst 0.15.1 does. Where the page says that a
+> document is delegated to Typst, the small renderer refuses it.
+
 Surround inline math with dollar signs. Leave a space just inside each
 delimiter for display math. The native renderer uses embedded New Computer
 Modern Math subsets and has separate metrics for text, script and

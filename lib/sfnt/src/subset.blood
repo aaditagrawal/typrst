@@ -1,0 +1,436 @@
+namespace sfnt
+
+// Font subsetting for PDF embedding: driver, remapper and the small tables.
+// Ports subsetter 0.2.6 src/{lib,remapper,head,hmtx,maxp,name,post}.rs.
+
+/// Assigns consecutive new glyph ids in the order glyphs are added. Glyph 0 is always first.
+pub struct Remapper {
+    /// New id + 1 by old id, 0 for unmapped glyphs.
+    forward: Vec<u32>
+    backward: Vec<u16>
+}
+
+pub fn Remapper.new() -> Remapper {
+    let r = Remapper { forward: Vec.new<u32>(), backward: Vec.new<u16>() }
+    r.remap(0u16)
+    r
+}
+
+pub fn Remapper.from_glyphs(glyphs: [u16]) -> Remapper {
+    let r = Remapper.new()
+    for i in 0..glyphs.len() { r.remap(glyphs[i]) }
+    r
+}
+
+/// The new id of `old`, assigning one if needed.
+pub fn Remapper.remap(mut r: Remapper, old: u16) -> u16 {
+    let i = old.to_u64()
+    while r.forward.len() <= i { r.forward.push(0u32) }
+    if r.forward[i] == 0 {
+        r.backward.push(old)
+        r.forward[i] = r.backward.len().to_u32()
+    }
+    (r.forward[i] - 1).to_u16()
+}
+
+/// The new id of `old` if it is part of the subset.
+@inline
+pub fn Remapper.get(r: Remapper, old: u16) -> Option<u16> {
+    let i = old.to_u64()
+    if i >= r.forward.len() || r.forward[i] == 0 { return .None }
+    .Some((r.forward[i] - 1).to_u16())
+}
+
+pub fn Remapper.num_glyphs(r: Remapper) -> u16 { r.backward.len().to_u16() }
+
+/// The old glyph ids in the order of their new ids.
+pub fn Remapper.glyphs(r: Remapper) -> [u16] { r.backward.view_of() }
+
+/// A user space coordinate of a variation axis.
+@derive(Copy)
+pub struct Variation {
+    pub tag: u32
+    pub value: f32
+}
+
+@derive(Copy)
+enum Flavor { TrueType, Cff, Cff2 }
+
+struct OutTable {
+    tag: u32
+    data: std.bytes.Bytes
+}
+
+/// The table directory as the subsetter reads it.
+@derive(Copy)
+struct SubFace {
+    records: u64
+    count: u64
+}
+
+fn SubFace.parse(data: [u8], index: u32) -> SubFace fails { Bad } {
+    let magic = u32_at(data, 0)?
+    let p: u64 = 0
+    if magic == MAGIC_TTCF {
+        p = off32_at(data, 12 + index.to_u64() * 4)?
+        magic = u32_at(data, p)?
+    }
+    if !is_font_magic(magic) { fail Bad {} }
+    let count = off16_at(data, p + 4)?
+    need(data, p + 12, count * 16)?
+    SubFace { records: p + 12, count: count }
+}
+
+fn SubFace.table(f: SubFace, data: [u8], name: u32) -> Option<Span> {
+    let i = search_u32(data, f.records, 16, f.count, name) catch { _ => return .None }
+    let p = f.records + i * 16
+    let off = std.bytes.load_u32_be(data, p + 8).to_u64()
+    let len = std.bytes.load_u32_be(data, p + 12).to_u64()
+    if off + len > data.len() { .None } else { .Some(Span { off: off, len: len }) }
+}
+
+fn SubFace.expect(f: SubFace, data: [u8], name: u32) -> [u8] fails { Bad } {
+    let .Some(s) = f.table(data, name) else { fail Bad {} }
+    s.of(data)
+}
+
+struct SubMetric {
+    advance: u16
+    lsb: i16
+}
+
+struct SubsetCtx {
+    face: SubFace
+    map: Remapper
+    flavor: Flavor
+    tables: Vec<OutTable> = Vec.new<OutTable>()
+    instanced: bool = false
+    metrics: Vec<SubMetric> = Vec.new<SubMetric>()
+    max_points: u16 = 0u16
+    max_contours: u16 = 0u16
+    long_loca: bool = false
+}
+
+fn SubsetCtx.push(mut c: SubsetCtx, name: u32, move data: std.bytes.Bytes) {
+    c.tables.push(OutTable { tag: name, data: move data })
+}
+
+fn SubsetCtx.copy_table(mut c: SubsetCtx, data: [u8], name: u32) {
+    if c.face.table(data, name) is .Some(s) {
+        let b = std.bytes.Bytes.with_capacity(s.len)
+        b.push_bytes(s.of(data))
+        c.push(name, move b)
+    }
+}
+
+/// Reduces a font to the glyphs of `glyphs` (plus the components they need). CFF2 is refused.
+pub fn subset(data: [u8], index: u32, glyphs: Remapper) -> Vec<u8> fails { Bad } {
+    let none: [Variation; 0] = []
+    subset_inner(data, index, none[..], false, glyphs)?
+}
+
+/// Like `subset`, instantiated at the given coordinates. CFF2 fonts become TrueType fonts.
+pub fn subset_with_variations(data: [u8], index: u32, coords: [Variation], glyphs: Remapper) -> Vec<u8> fails { Bad } {
+    subset_inner(data, index, coords, true, glyphs)?
+}
+
+fn subset_inner(data: [u8], index: u32, coords: [Variation], allow_cff2: bool, glyphs: Remapper) -> Vec<u8> fails { Bad } {
+    let face = SubFace.parse(data, index)?
+    let flavor: Flavor = if face.table(data, tag("glyf")) is .Some(_) {
+        .TrueType
+    } else if face.table(data, tag("CFF ")) is .Some(_) {
+        .Cff
+    } else if face.table(data, tag("CFF2")) is .Some(_) {
+        if !allow_cff2 { fail Bad {} }
+        .Cff2
+    } else {
+        fail Bad {}
+    }
+    let c = SubsetCtx { face: face, map: glyphs.clone(), flavor: flavor }
+    match flavor {
+        .TrueType => {
+            glyf_closure(data, mut c)?
+            let s = Scaler.new(data, index, coords)?
+            if s.is_default() {
+                subset_glyf(data, mut c)?
+                c.copy_table(data, tag("cvt "))
+                c.copy_table(data, tag("fpgm"))
+                c.copy_table(data, tag("prep"))
+            } else {
+                subset_instance(data, mut s, mut c)?
+            }
+        },
+        .Cff => subset_cff(data, mut c)?,
+        .Cff2 => {
+            let s = Scaler.new(data, index, coords)?
+            subset_instance(data, mut s, mut c)?
+        },
+    }
+    subset_head(data, mut c)?
+    subset_hmtx(data, mut c)?
+    subset_maxp(data, mut c)?
+    subset_name(data, mut c)?
+    subset_post(data, mut c)?
+    construct(mut c)
+}
+
+@overflow(wrap)
+fn checksum(d: [u8]) -> u32 {
+    let sum: u32 = 0
+    let n = d.len() / 4 * 4
+    let i: u64 = 0
+    while i < n {
+        sum = sum + std.bytes.load_u32_be(d, i)
+        i += 4
+    }
+    let last: u32 = 0
+    for k in n..d.len() { last = last | (d[k].to_u32() << (24 - (k - n) * 8).to_u32()) }
+    sum + last
+}
+
+@overflow(wrap)
+fn checksum_adjustment(d: [u8]) -> u32 { 0xb1b0afbau32 - checksum(d) }
+
+fn construct(mut c: SubsetCtx) -> Vec<u8> {
+    let n = c.tables.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let total = 12 + n * 16
+    for i in 0..n {
+        order.push(i)
+        let k = i
+        while k > 0 && c.tables[order[k - 1]].tag > c.tables[i].tag {
+            order[k] = order[k - 1]
+            k -= 1
+        }
+        order[k] = i
+        total += (c.tables[i].data.len() + 3) / 4 * 4
+    }
+    let w = std.bytes.Bytes.with_capacity(total)
+    w.push_u32_be(match c.flavor { .Cff => 0x4f54544fu32, _ => 0x00010000u32 })
+    let selector: u32 = 0
+    while (2u64 << selector.to_u64()) <= n { selector += 1 }
+    let range = (1u32 << selector) * 16
+    w.push_u16_be(n.to_u16())
+    w.push_u16_be(range.to_u16())
+    w.push_u16_be(selector.to_u16())
+    w.push_u16_be((n.to_u32() * 16 - range).to_u16())
+
+    let adjust: u64 = 0
+    let offset = 12 + n * 16
+    for i in 0..n {
+        let k = order[i]
+        if c.tables[k].tag == tag("head") {
+            for b in 8u64..12u64 { c.tables[k].data.set(b, 0u8) }
+            adjust = offset + 8
+        }
+        let len = c.tables[k].data.len()
+        w.push_u32_be(c.tables[k].tag)
+        w.push_u32_be(checksum(c.tables[k].data.view_of()))
+        w.push_u32_be(offset.to_u32())
+        w.push_u32_be(len.to_u32())
+        offset += (len + 3) / 4 * 4
+    }
+    for i in 0..n {
+        w.push_bytes(c.tables[order[i]].data.view_of())
+        while w.len() % 4 != 0 { w.push_byte(0u8) }
+    }
+    if adjust > 0 {
+        let v = checksum_adjustment(w.view_of())
+        w.set(adjust, (v >> 24).to_u8())
+        w.set(adjust + 1, ((v >> 16) & 255u32).to_u8())
+        w.set(adjust + 2, ((v >> 8) & 255u32).to_u8())
+        w.set(adjust + 3, (v & 255u32).to_u8())
+    }
+    w.into_vec()
+}
+
+fn subset_head(data: [u8], mut c: SubsetCtx) fails { Bad } {
+    let .Some(s) = c.face.table(data, tag("head")) else { return }
+    if s.len < 52 { fail Bad {} }
+    let b = std.bytes.Bytes.with_capacity(s.len)
+    b.push_bytes(s.of(data))
+    b.set(50, 0u8)
+    b.set(51, if c.long_loca { 1u8 } else { 0u8 })
+    c.push(tag("head"), move b)
+}
+
+fn subset_hmtx(data: [u8], mut c: SubsetCtx) fails { Bad } {
+    let .Some(t) = c.face.table(data, tag("hmtx")) else { return }
+    let hhea = c.face.expect(data, tag("hhea"))?
+    if !c.instanced { read_sub_metrics(t.of(data), hhea, mut c)? }
+    let n = c.metrics.len()
+    if n == 0 || n > 0xffff { fail Bad {} }
+    let last = n - 1
+    let advance = c.metrics[last].advance
+    while last > 0 && c.metrics[last - 1].advance == advance { last -= 1 }
+
+    let b = std.bytes.Bytes.with_capacity(n * 4)
+    for i in 0..n {
+        if i <= last { b.push_u16_be(c.metrics[i].advance) }
+        b.push_u16_be(c.metrics[i].lsb.to_u16())
+    }
+    c.push(tag("hmtx"), move b)
+
+    if hhea.len() < 2 { fail Bad {} }
+    let h = std.bytes.Bytes.with_capacity(hhea.len())
+    h.push_bytes(hhea[0..hhea.len() - 2])
+    h.push_u16_be((last + 1).to_u16())
+    c.push(tag("hhea"), move h)
+}
+
+fn read_sub_metrics(hmtx: [u8], hhea: [u8], mut c: SubsetCtx) fails { Bad } {
+    let n = off16_at(hhea, 34)?
+    if n == 0 { fail Bad {} }
+    let advance = u16_at(hmtx, 4 * (n - 1))?
+    for i in 0..c.map.backward.len() {
+        let g = c.map.backward[i].to_u64()
+        if g < n {
+            c.metrics.push(SubMetric { advance: u16_at(hmtx, g * 4)?, lsb: i16_at(hmtx, g * 4 + 2)? })
+        } else {
+            c.metrics.push(SubMetric { advance: advance, lsb: i16_at(hmtx, n * 4 + (g - n) * 2)? })
+        }
+    }
+}
+
+fn subset_maxp(data: [u8], mut c: SubsetCtx) fails { Bad } {
+    let .Some(t) = c.face.table(data, tag("maxp")) else { return }
+    let d = t.of(data)
+    if d.len() < 6 { fail Bad {} }
+    let b = std.bytes.Bytes.with_capacity(32)
+    let cff = match c.flavor { .Cff => true, _ => false }
+    b.push_u32_be(if cff { 0x00005000u32 } else { 0x00010000u32 })
+    b.push_u16_be(c.map.num_glyphs())
+    if !cff {
+        if c.instanced {
+            b.push_u16_be(c.max_points)
+            b.push_u16_be(c.max_contours)
+            for v in [0u16, 0u16, 1u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16] { b.push_u16_be(v) }
+        } else {
+            b.push_bytes(d[6..d.len()])
+        }
+    }
+    c.push(tag("maxp"), move b)
+}
+
+fn subset_name(data: [u8], mut c: SubsetCtx) fails { Bad } {
+    let .Some(t) = c.face.table(data, tag("name")) else { return }
+    let d = t.of(data)
+    if u16_at(d, 0)? != 0 {
+        c.copy_table(data, tag("name"))
+        return
+    }
+    let count = off16_at(d, 2)?
+    let storage = off16_at(d, 4)?
+    need(d, 6, count * 12)?
+    if storage > d.len() { fail Bad {} }
+
+    let kept: Vec<u64> = Vec.new<u64>()
+    for i in 0..count {
+        let p = 6 + i * 12
+        let platform = std.bytes.load_u16_be(d, p)
+        let encoding = std.bytes.load_u16_be(d, p + 2)
+        let id = std.bytes.load_u16_be(d, p + 6)
+        let unicode = platform == 0 || (platform == 3 && (encoding == 0 || encoding == 1 || encoding == 10))
+        if unicode && id <= 14 && id != 10 { kept.push(p) }
+    }
+    let b = std.bytes.Bytes.with_capacity(6 + kept.len() * 12)
+    b.push_u16_be(0u16)
+    b.push_u16_be(kept.len().to_u16())
+    b.push_u16_be(((6 + kept.len() * 12) & 0xffff).to_u16())
+
+    // Deduplicates the strings with an open addressing table of record index + 1.
+    let cap: u64 = 16
+    while cap < kept.len() * 2 { cap = cap * 2 }
+    let slots: Vec<u32> = Vec.with_capacity<u32>(cap)
+    for _ in 0..cap { slots.push(0u32) }
+    let offsets: Vec<u16> = Vec.with_capacity<u16>(kept.len())
+    let strings = std.bytes.Bytes.new()
+    for i in 0..kept.len() {
+        let s = name_text(d, storage, kept[i])?
+        let at = name_hash(s) & (cap - 1)
+        let offset: Option<u16> = .None
+        while slots[at] != 0 {
+            let k = (slots[at] - 1).to_u64()
+            if same_bytes(name_text(d, storage, kept[k])?, s) {
+                offset = .Some(offsets[k])
+                break
+            }
+            at = (at + 1) & (cap - 1)
+        }
+        let o: u16 = if offset is .Some(v) { v } else {
+            slots[at] = i.to_u32() + 1
+            let v = (strings.len() & 0xffff).to_u16()
+            strings.push_bytes(s)
+            v
+        }
+        offsets.push(o)
+        b.push_bytes(d[kept[i]..kept[i] + 10])
+        b.push_u16_be(o)
+    }
+    b.push_bytes(strings.view_of())
+    c.push(tag("name"), move b)
+}
+
+fn name_text(d: [u8], storage: u64, record: u64) -> [u8] from { d } fails { Bad } {
+    let len = off16_at(d, record + 8)?
+    let off = off16_at(d, record + 10)?
+    if off + len > 0xffff { fail Bad {} }
+    cut(d, storage + off, storage + off + len)?
+}
+
+@overflow(wrap)
+fn name_hash(s: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..s.len() { h = (h ^ s[i].to_u64()) * 0x100000001b3 }
+    h ^ (h >> 32)
+}
+
+fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn subset_post(data: [u8], mut c: SubsetCtx) fails { Bad } {
+    let .Some(t) = c.face.table(data, tag("post")) else { return }
+    let d = t.of(data)
+    if u32_at(d, 0)? != 0x00020000 {
+        c.copy_table(data, tag("post"))
+        return
+    }
+    let count = off16_at(d, 32)?
+    need(d, 34, count * 2)?
+    let names: Vec<Span> = Vec.new<Span>()
+    let p = 34 + count * 2
+    while p < d.len() {
+        let len = d[p].to_u64()
+        if len == 0 || p + 1 + len > d.len() { break }
+        names.push(Span { off: p + 1, len: len })
+        p += 1 + len
+    }
+    let b = std.bytes.Bytes.with_capacity(34 + c.map.backward.len() * 2)
+    b.push_bytes(d[0..32])
+    b.push_u16_be(c.map.num_glyphs())
+    let strings = std.bytes.Bytes.new()
+    let next: u64 = 258
+    for i in 0..c.map.backward.len() {
+        let g = c.map.backward[i].to_u64()
+        if g >= count { fail Bad {} }
+        let index = std.bytes.load_u16_be(d, 34 + g * 2)
+        if index <= 257 {
+            b.push_u16_be(index)
+            continue
+        }
+        let k = index.to_u64() - 258
+        let s = if k < names.len() { names[k] } else { Span {} }
+        if next > 0xffff { fail Bad {} }
+        b.push_u16_be(next.to_u16())
+        next += 1
+        strings.push_byte(s.len.to_u8())
+        strings.push_bytes(s.of(d))
+    }
+    b.push_bytes(strings.view_of())
+    c.push(tag("post"), move b)
+}

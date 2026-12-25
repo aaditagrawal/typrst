@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI and delegation checks. Set TYPRST_BIN and TYPRST_TYPST to override paths."""
+"""Command line and engine selection checks. Set TYPRST_BIN and TYPRST_TYPST to override paths."""
 import base64
 import json
 import os
@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from xml.etree import ElementTree
 
+from oracle import alone, assert_same_pdf
 
 BIN = Path(os.environ.get("TYPRST_BIN", "./typrst")).resolve()
 ORACLE = shutil.which(os.environ.get("TYPRST_TYPST", "typst"))
@@ -53,18 +54,27 @@ class CliCase(unittest.TestCase):
 
 class NativeCli(CliCase):
     def test_native_build_avoids_external_process(self):
-        result = self.invoke("build", "source.typ", "--svg", "preview.svg", "--timing")
-        self.assertIn(b"engine=native", result.stderr)
-        data = self.input.with_suffix(".pdf").read_bytes()
-        self.assertTrue(data.startswith(b"%PDF-"))
-        self.assertTrue(data.rstrip().endswith(b"%%EOF"))
-        self.assertIn("Hello, world!", "".join(ElementTree.parse(self.root / "preview.svg").getroot().itertext()))
-        stdout = self.invoke("compile", "--engine=native", "source.typ", "-").stdout
-        self.assertEqual(data, stdout)
+        for engine, name in [("native", b"engine=native"), ("auto", b"engine=blood")]:
+            with self.subTest(engine=engine):
+                result = self.invoke("build", "source.typ", f"--engine={engine}", "--svg", "preview.svg", "--timing",
+                                     env=alone(self.env))
+                self.assertIn(name, result.stderr)
+                data = self.input.with_suffix(".pdf").read_bytes()
+                self.assertTrue(data.startswith(b"%PDF-"))
+                self.assertTrue(data.rstrip().endswith(b"%%EOF"))
+                preview = ElementTree.parse(self.root / "preview.svg").getroot()
+                if engine == "native":
+                    self.assertIn("Hello, world!", "".join(preview.itertext()))
+                else:
+                    self.assertEqual(len(preview.findall(".//{http://www.w3.org/2000/svg}use")), len("Hello,world!"))
+                stdout = self.invoke("compile", f"--engine={engine}", "source.typ", "-", env=alone(self.env)).stdout
+                self.assertEqual(data, stdout)
+        result = self.invoke("build", "source.typ", "--timing", env=alone(self.env))
+        self.assertIn(b"engine=blood", result.stderr)
 
     def test_arithmetic_eval_uses_native_engine(self):
         self.input.write_text('#eval("1 + 2")', encoding="utf-8")
-        result = self.invoke("build", "source.typ", "--svg", "answer.svg", "--timing")
+        result = self.invoke("build", "source.typ", "--engine=native", "--svg", "answer.svg", "--timing")
         self.assertIn(b"engine=native", result.stderr)
         self.assertIn("3", "".join(ElementTree.parse(self.root / "answer.svg").getroot().itertext()))
 
@@ -187,7 +197,7 @@ class NativeCli(CliCase):
             with self.subTest(flags=flags):
                 self.invoke("build", "source.typ", *flags, status=2)
 
-    def test_dependency_output_conflicts_stop_before_delegation(self):
+    def test_dependency_output_conflicts_stop_before_writing(self):
         data = self.root / "data.pdf"
         data.write_bytes(b"42")
         module = self.root / "module.typ"
@@ -281,9 +291,11 @@ class NativeCli(CliCase):
         self.assertIn(b"source.typ:1:6:", result.stderr)
         self.assertIn(b"unsupported by native engine", result.stderr)
         self.assertEqual(self.out.read_bytes(), b"old")
-        result = self.invoke("build", "source.typ", "-o", "out.pdf", status=1)
+        result = self.invoke("build", "source.typ", "-o", "out.pdf", "--engine=typst", status=1)
         self.assertIn(b"TYPRST_TYPST", result.stderr)
         self.assertEqual(self.out.read_bytes(), b"old")
+        self.invoke("build", "source.typ", "-o", "out.pdf")
+        self.assertTrue(self.out.read_bytes().startswith(b"%PDF-"))
 
     def test_page_templates_protect_existing_and_future_targets(self):
         source = self.root / "page-12.svg"
@@ -443,8 +455,10 @@ class TypstCli(CliCase):
             with self.subTest(mode=mode, source=source):
                 self.input.write_text(source, encoding="utf-8")
                 expected = self.oracle("source.typ", "-")
-                result = self.invoke("compile", "source.typ", "out.pdf", "--engine", mode, "--timing")
-                self.assertIn(b"engine=typst", result.stderr)
+                env = alone(self.env) if mode == "auto" else self.env
+                result = self.invoke("compile", "source.typ", "out.pdf", "--engine", mode, "--timing", env=env)
+                self.assertIn(b"engine=blood" if mode == "auto" else b"engine=typst", result.stderr)
+                assert_same_pdf(self, self.out.read_bytes(), expected)
                 self.assertEqual(self.out.read_bytes(), expected)
 
     def test_stdin_and_stdout_are_binary_safe(self):
@@ -483,8 +497,9 @@ class TypstCli(CliCase):
         self.assertEqual(expected, self.out.read_bytes())
         native = self.invoke("compile", "source.typ", "-", "--package-path=packages", "--engine=native")
         result = self.invoke("build", "source.typ", "--timing", env={"TYPST_PACKAGE_PATH": "packages"})
-        self.assertIn(b"engine=native", result.stderr)
-        self.assertEqual(native.stdout, self.input.with_suffix(".pdf").read_bytes())
+        self.assertIn(b"engine=blood", result.stderr)
+        self.assertEqual(expected, self.input.with_suffix(".pdf").read_bytes())
+        self.assertTrue(native.stdout.startswith(b"%PDF-"))
 
     def test_deprecated_make_deps_and_precedence(self):
         legacy = self.root / "legacy.d"
@@ -556,7 +571,9 @@ class TypstCli(CliCase):
 
     def test_environment_and_invalid_input(self):
         result = self.invoke("compile", "source.typ", "out.pdf", "--timing", env={"TYPST_ROOT": "."})
-        self.assertIn(b"engine=typst", result.stderr)
+        self.assertIn(b"engine=blood", result.stderr)
+        result = self.invoke("build", "source.typ", "--engine=native", env={"TYPST_ROOT": "."}, status=1)
+        self.assertIn(b"TYPST_ROOT requires --engine auto or typst", result.stderr)
         self.out.write_bytes(b"old")
         self.input.write_text("#show (", encoding="utf-8")
         result = self.invoke("build", "source.typ", "-o", "out.pdf", "--svg", "out.svg", status=1)

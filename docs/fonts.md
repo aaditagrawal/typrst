@@ -1,5 +1,9 @@
 # Fonts in typrst
 
+> This page describes the small renderer, `--engine native`. The default engine
+> compiles these documents like Typst 0.15.1 does. Where the page says that a
+> document is delegated to Typst, the small renderer refuses it.
+
 Use `./typrst fonts` to list families. Add `-v` for installed faces, style names,
 file paths and collection indices. Discovery reads font metadata, so a listed
 face can still require the official compiler.

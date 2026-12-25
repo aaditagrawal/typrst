@@ -1,0 +1,361 @@
+/// YAML text as `serde_yaml::to_string(&value)` writes it (serde_yaml 0.9.34 `ser.rs`, over
+/// unsafe-libyaml 0.2.11 `emitter.rs` with unlimited line width): block style but for empty
+/// collections, sequences in mappings not indented.
+namespace data.yaml
+
+@derive(Copy, Eq)
+enum Style { Plain, Single, Double, Literal }
+
+struct Emitter { o: std.bytes.Bytes, column: i64 = 0, indent: i64 = -1, whitespace: bool = true, indention: bool = true }
+
+/// What a string allows, after `yaml_emitter_analyze_scalar`.
+struct Analysis { multiline: bool, plain: bool, single: bool, block: bool }
+
+pub fn encode(t: data.Tree) -> str {
+    let e: Emitter = Emitter { o: std.bytes.Bytes.new() }
+    e.node(t, t.root, false, false)
+    e.write_indent()
+    // `to_string` never ends the stream, so no "..." follows a literal with kept breaks.
+    std.text.from_utf8_lossy(e.o.view_range(0, e.o.len()))
+}
+
+fn Emitter.node(mut e: Emitter, t: data.Tree, id: u32, in_map: bool, simple_key: bool) {
+    let outer: i64 = e.indent
+    match t.node(id) {
+        .None => e.word("null"),
+        .Bool(b) => e.word(if b { "true" } else { "false" }),
+        .Int(i) => e.word("${i}"),
+        .Float(f) => {
+            let s: str = ""
+            if f != f { s = ".nan" } else if f - f != 0.0 { s = if f > 0.0 { ".inf" } else { "-.inf" } } else { data.fmt.push_ryu(mut s, f) }
+            e.word(s)
+        }
+        .Str { at, len } => {
+            let b: Vec<u8> = t.raw(at, len).to_vec()
+            e.string(b, simple_key)
+        }
+        .Bytes { len, .. } => e.string(std.bytes.of_str("bytes(${len})"), simple_key),
+        .Datetime(d) => e.string(std.bytes.of_str(d.repr()), simple_key),
+        .Array { first, n } => {
+            if n == 0 {
+                e.indicator("[", true, true, false)
+                e.indicator("]", false, false, false)
+                return
+            }
+            e.deeper(in_map && !e.indention)
+            for k in 0..n {
+                e.write_indent()
+                e.indicator("-", true, false, true)
+                e.node(t, t.kid(first + k), false, false)
+            }
+        }
+        .Map { first, n } => {
+            if n == 0 {
+                e.indicator("{", true, true, false)
+                e.indicator("}", false, false, false)
+                return
+            }
+            e.deeper(false)
+            for k in 0..n {
+                let key: u32 = t.kid(first + 2 * k)
+                e.write_indent()
+                let simple: bool = match t.node(key) {
+                    .Str { at, len } => len <= 128 && !analyze(t.raw(at, len)).multiline,
+                    _ => true,
+                }
+                if simple {
+                    e.node(t, key, true, true)
+                    e.indicator(":", false, false, false)
+                } else {
+                    e.indicator("?", true, false, true)
+                    e.node(t, key, true, false)
+                    e.write_indent()
+                    e.indicator(":", true, false, true)
+                }
+                e.node(t, t.kid(first + 2 * k + 1), true, false)
+            }
+        }
+    }
+    e.indent = outer
+}
+
+fn Emitter.deeper(mut e: Emitter, indentless: bool) {
+    if e.indent < 0 { e.indent = 0 } else if !indentless { e.indent += 2 }
+}
+
+// Output.
+
+fn Emitter.put(mut e: Emitter, c: u8) {
+    e.o.push_byte(c)
+    e.column += 1
+}
+
+fn Emitter.put_break(mut e: Emitter) {
+    e.o.push_byte('\n')
+    e.column = 0
+}
+
+/// Copies the character of `b` at `i`; returns where the next one starts.
+fn Emitter.put_char(mut e: Emitter, b: [u8], i: u64) -> u64 {
+    let w: u64 = width(b[i])
+    for k in 0..w { e.o.push_byte(b[i + k]) }
+    e.column += 1
+    i + w
+}
+
+fn Emitter.write_indent(mut e: Emitter) {
+    let indent: i64 = if e.indent >= 0 { e.indent } else { 0 }
+    if !e.indention || e.column > indent || e.column == indent && !e.whitespace { e.put_break() }
+    while e.column < indent { e.put(' ') }
+    e.whitespace = true
+    e.indention = true
+}
+
+fn Emitter.indicator(mut e: Emitter, s: str, space: bool, is_space: bool, is_indention: bool) {
+    if space && !e.whitespace { e.put(' ') }
+    for i in 0..s.len() { e.put(std.text.byte(s, i)) }
+    e.whitespace = is_space
+    e.indention = e.indention && is_indention
+}
+
+/// An ASCII scalar known to be plain.
+fn Emitter.word(mut e: Emitter, s: str) {
+    if !e.whitespace { e.put(' ') }
+    for i in 0..s.len() { e.put(std.text.byte(s, i)) }
+    e.whitespace = false
+    e.indention = false
+}
+
+// Strings.
+
+fn at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+fn break_width(b: [u8], i: u64) -> u64 {
+    let c: u8 = at(b, i)
+    if c == '\n' || c == '\r' { return 1 }
+    if c == 0xc2 && at(b, i + 1) == 0x85 { return 2 }
+    if c == 0xe2 && at(b, i + 1) == 0x80 && (at(b, i + 2) == 0xa8 || at(b, i + 2) == 0xa9) { return 3 }
+    0
+}
+
+fn is_blankz(b: [u8], i: u64) -> bool {
+    let c: u8 = at(b, i)
+    c == 0 || c == ' ' || c == '\t' || break_width(b, i) > 0
+}
+
+/// IS_PRINTABLE, which excludes tabs, other C0 and all C1 controls, the BOM, U+FFFE and U+FFFF.
+fn printable(b: [u8], i: u64) -> bool {
+    let c: u8 = b[i]
+    if c < 0x80 { return c == '\n' || c >= 0x20 && c <= 0x7e }
+    let d: u8 = at(b, i + 1)
+    if c == 0xc2 { return d >= 0xa0 }
+    if c == 0xed { return d <= 0x9f }
+    if c == 0xef {
+        let f: u8 = at(b, i + 2)
+        return !(d == 0xbb && f == 0xbf || d == 0xbf && (f == 0xbe || f == 0xbf))
+    }
+    true
+}
+
+fn analyze(b: [u8]) -> Analysis {
+    if b.len() == 0 { return Analysis { multiline: false, plain: true, single: true, block: false } }
+    let indicators: bool = b.len() >= 3 && (b[0] == '-' || b[0] == '.') && b[1] == b[0] && b[2] == b[0]
+    let breaks: bool = false
+    let special: bool = false
+    let edge: bool = false
+    let trailing_space: bool = false
+    let break_space: bool = false
+    let space_break: bool = false
+    let after_space: bool = false
+    let after_break: bool = false
+    let preceded: bool = true
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        let w: u64 = width(c)
+        if i == 0 {
+            match c {
+                '#' | ',' | '[' | ']' | '{' | '}' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`' => indicators = true,
+                '?' | ':' | '-' => { if is_blankz(b, 1) { indicators = true } }
+                _ => {}
+            }
+        } else if c == ':' { if is_blankz(b, i + 1) { indicators = true } } else if c == '#' && preceded { indicators = true }
+        if !printable(b, i) { special = true }
+        let brk: bool = break_width(b, i) > 0
+        if brk { breaks = true }
+        if c == ' ' {
+            if i == 0 { edge = true }
+            if i + w == b.len() { trailing_space = true }
+            if after_break { break_space = true }
+            after_space = true
+            after_break = false
+        } else if brk {
+            if i == 0 || i + w == b.len() { edge = true }
+            if after_space { space_break = true }
+            after_space = false
+            after_break = true
+        } else {
+            after_space = false
+            after_break = false
+        }
+        preceded = is_blankz(b, i)
+        i += w
+    }
+    let bad: bool = space_break || special
+    Analysis {
+        multiline: breaks,
+        plain: !(edge || trailing_space || break_space || bad || breaks || indicators),
+        single: !(break_space || bad), block: !(trailing_space || bad),
+    }
+}
+
+fn Emitter.string(mut e: Emitter, b: [u8], simple_key: bool) {
+    let style: Style = .Plain
+    let newline: bool = false
+    for c in b {
+        if c == '\n' {
+            newline = true
+            break
+        }
+    }
+    if newline { style = .Literal } else if zero_led(b) || implicit(b) is .Some(_) { style = .Single }
+    let a: Analysis = analyze(b)
+    if simple_key && a.multiline { style = .Double }
+    if style == .Plain && (!a.plain || b.len() == 0 && simple_key) { style = .Single }
+    if style == .Single && !a.single { style = .Double }
+    if style == .Literal && (!a.block || simple_key) { style = .Double }
+    let outer: i64 = e.indent
+    e.indent = if e.indent < 0 { 2 } else { e.indent + 2 }
+    match style {
+        .Plain => e.plain(b),
+        .Single => e.single(b),
+        .Double => e.double(b),
+        .Literal => e.literal(b),
+    }
+    e.indent = outer
+}
+
+fn Emitter.plain(mut e: Emitter, b: [u8]) {
+    if !e.whitespace && b.len() > 0 { e.put(' ') }
+    let i: u64 = 0
+    while i < b.len() { i = e.put_char(b, i) }
+    e.whitespace = false
+    e.indention = false
+}
+
+/// Writes the break at `i`.
+fn Emitter.keep_break(mut e: Emitter, b: [u8], i: u64) -> u64 {
+    if b[i] == '\n' {
+        e.put_break()
+        return i + 1
+    }
+    let next: u64 = e.put_char(b, i)
+    e.column = 0
+    next
+}
+
+fn Emitter.single(mut e: Emitter, b: [u8]) {
+    e.indicator("'", true, false, false)
+    let breaks: bool = false
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == ' ' { i = e.put_char(b, i) } else if break_width(b, i) > 0 {
+            if !breaks && b[i] == '\n' { e.put_break() }
+            i = e.keep_break(b, i)
+            e.indention = true
+            breaks = true
+        } else {
+            if breaks { e.write_indent() }
+            if b[i] == '\'' { e.put('\'') }
+            i = e.put_char(b, i)
+            e.indention = false
+            breaks = false
+        }
+    }
+    if breaks { e.write_indent() }
+    e.indicator("'", false, false, false)
+    e.whitespace = false
+    e.indention = false
+}
+
+fn Emitter.double(mut e: Emitter, b: [u8]) {
+    e.indicator("\"", true, false, false)
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if printable(b, i) && break_width(b, i) == 0 && c != '"' && c != '\\' {
+            i = e.put_char(b, i)
+            continue
+        }
+        let s: data.Scalar = data.scalar_at(b, i)
+        i += s.n
+        e.put('\\')
+        let short: u8 = match s.c {
+            0 => '0',
+            7 => 'a',
+            8 => 'b',
+            9 => 't',
+            10 => 'n',
+            11 => 'v',
+            12 => 'f',
+            13 => 'r',
+            27 => 'e',
+            34 => '"',
+            92 => '\\',
+            0x85 => 'N',
+            0xa0 => '_',
+            0x2028 => 'L',
+            0x2029 => 'P',
+            _ => 0,
+        }
+        if short != 0 {
+            e.put(short)
+            continue
+        }
+        let digits: u32 = if s.c <= 0xff { 2 } else if s.c <= 0xffff { 4 } else { 8 }
+        e.put(if digits == 2 { 'x' } else if digits == 4 { 'u' } else { 'U' })
+        let k: u32 = digits
+        while k > 0 {
+            k -= 1
+            let d: u8 = (s.c >> (4 * k) & 15).to_u8()
+            e.put(if d < 10 { d + '0' } else { d - 10 + 'A' })
+        }
+    }
+    e.indicator("\"", false, false, false)
+    e.whitespace = false
+    e.indention = false
+}
+
+fn Emitter.literal(mut e: Emitter, b: [u8]) {
+    e.indicator("|", true, false, false)
+    if b[0] == ' ' || break_width(b, 0) > 0 { e.indicator("2", false, false, false) }
+    // The last two characters tell how the breaks at the end are chomped.
+    let last: u64 = before(b, b.len())
+    if break_width(b, last) == 0 { e.indicator("-", false, false, false) } else if last == 0 || break_width(b, before(b, last)) > 0 {
+        e.indicator("+", false, false, false)
+    }
+    e.put_break()
+    e.indention = true
+    e.whitespace = true
+    let breaks: bool = true
+    let i: u64 = 0
+    while i < b.len() {
+        if break_width(b, i) > 0 {
+            i = e.keep_break(b, i)
+            e.indention = true
+            breaks = true
+        } else {
+            if breaks { e.write_indent() }
+            i = e.put_char(b, i)
+            e.indention = false
+            breaks = false
+        }
+    }
+}
+
+/// Where the character before `end` starts.
+fn before(b: [u8], end: u64) -> u64 {
+    let i: u64 = end - 1
+    while i > 0 && b[i] & 0xc0 == 0x80 { i -= 1 }
+    i
+}

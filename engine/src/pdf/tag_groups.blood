@@ -1,0 +1,238 @@
+namespace ty
+
+// typst-pdf/src/tags/groups.rs and context/{list,outline,figure}.rs
+
+priv fn tg_new(parent: u32, span: Span, kind: TgKind, weak: bool) -> TgGroup { TgGroup { parent, span, kind, nodes: [], weak } }
+pub fn PdfTags.kind(t: PdfTags, id: u32) -> TgKind { t.list[id.to_u64()].kind }
+pub fn PdfTags.parent_of(t: PdfTags, id: u32) -> u32 { t.list[id.to_u64()].parent }
+pub fn PdfTags.set_parent(mut t: PdfTags, id: u32, parent: u32) { t.list[id.to_u64()].parent = parent }
+pub fn PdfTags.next_group(t: PdfTags) -> u32 { t.list.len().to_u32() }
+
+pub fn PdfTags.new_virtual(mut t: PdfTags, parent: u32, span: Span, kind: TgKind) -> u32 {
+    t.list.push(tg_new(parent, span, kind, false))
+    (t.list.len() - 1).to_u32()
+}
+pub fn PdfTags.new_weak(mut t: PdfTags, parent: u32, span: Span, kind: TgKind) -> u32 {
+    t.list.push(tg_new(parent, span, kind, true))
+    (t.list.len() - 1).to_u32()
+}
+// A located group. If the location has already been taken, a new virtual group.
+pub fn PdfTags.new_located(mut t: PdfTags, loc: Loc, parent: u32, span: Span, kind: TgKind) -> u32 {
+    let id = t.new_virtual(parent, span, kind)
+    if t.locations.lookup(loc.v) is .Some(l) { t.locations.insert(loc.v, TgLocated { id: l.id, multiple_parents: true }) }
+    else { t.locations.insert(loc.v, TgLocated { id, multiple_parents: false }) }
+    id
+}
+
+// ---- standard tags (TagStorage)
+pub fn tg_tag(kind: pdfw.TagKind) -> pdfw.Tag { pdfw.Tag { kind, attrs: [] } }
+pub fn tg_tag1(kind: pdfw.TagKind, move a: pdfw.Attr) -> pdfw.Tag {
+    let attrs: Vec<pdfw.Attr> = []
+    attrs.push(move a)
+    pdfw.Tag { kind, attrs: move attrs }
+}
+pub fn PdfTags.store_tag(mut t: PdfTags, move tag: pdfw.Tag) -> u32 {
+    t.store.push(move tag)
+    (t.store.len() - 1).to_u32()
+}
+
+// ---- nodes
+// A new group with a standard tag, pushed into the parent.
+pub fn PdfTags.push_tag(mut t: PdfTags, parent: u32, kind: pdfw.TagKind) -> u32 {
+    let tag = t.store_tag(tg_tag(kind))
+    let id = t.new_virtual(parent, NO_SPAN, .Standard(tag))
+    t.push_group(parent, id)
+    id
+}
+pub fn PdfTags.push_group(mut t: PdfTags, parent: u32, child: u32) { t.list[parent.to_u64()].nodes.push(.Group(child)) }
+pub fn PdfTags.prepend_groups(mut t: PdfTags, parent: u32, children: [u32]) {
+    let k = parent.to_u64()
+    let nodes = Vec.with_capacity<TgNode>(children.len() + t.list[k].nodes.len())
+    for c in children { nodes.push(TgNode.Group(c)) }
+    for n in t.list[k].nodes { nodes.push(n) }
+    t.list[k].nodes = move nodes
+}
+pub fn PdfTags.push_leaf(mut t: PdfTags, id: pdfw.Identifier) {
+    let cur = t.current().to_u64()
+    t.list[cur].nodes.push(.Leaf(id))
+}
+pub fn PdfTags.push_text(mut t: PdfTags, attrs: TgResolved, id: pdfw.Identifier) {
+    let plain = TgResolved { }
+    if attrs == plain { t.push_leaf(id); return }
+    let cur = t.current().to_u64()
+    let n = t.list[cur].nodes.len()
+    if n > 0 && t.list[cur].nodes[n - 1] is .Text(x) {
+        if t.texts[x.to_u64()].attrs == attrs { t.texts[x.to_u64()].ids.push(id); return }
+    }
+    t.texts.push(TgText { attrs, ids: [id] })
+    let at = (t.texts.len() - 1).to_u32()
+    t.list[cur].nodes.push(.Text(at))
+}
+
+// util::propagate_lang. Returns the language to specify for the child (none if the parent has it).
+pub fn tg_propagate_lang(mut parent: TgLocale, child: TgLocale) -> TgLocale {
+    if child.lang.i == 0 { return child }
+    if parent.lang.i == 0 || parent == child { parent = child; return TgLocale { } }
+    child
+}
+pub fn PdfTags.propagate_lang(mut t: PdfTags, id: u32, lang: TgLocale) -> TgLocale {
+    let k = id.to_u64()
+    if !t.list[k].kind.has_lang() { return lang }
+    tg_propagate_lang(mut t.list[k].lang, lang)
+}
+
+// ---- GroupKind
+pub fn TgKind.has_lang(k: TgKind) -> bool {
+    match k {
+        .Artifact(_) | .LogicalParent(_) | .LogicalChild { .. } | .FigureWrapper(_) | .TextAttr(_) | .Transparent => false,
+        _ => true,
+    }
+}
+pub fn TgKind.is_artifact(k: TgKind) -> bool { k is .Artifact(_) }
+pub fn TgKind.bbox(k: TgKind) -> u32 {
+    match k {
+        .Table { bbox, .. } => bbox,
+        .Figure { bbox, .. } => bbox,
+        .FigureCaption(bbox) => bbox,
+        .Image { bbox, .. } => bbox,
+        .Formula { bbox, .. } => bbox,
+        _ => TG_INVALID,
+    }
+}
+// Whether this group is a semantic parent or child group. Paragraphs are automatically generated and may
+// interfere with more strongly structured nesting groups.
+pub fn TgKind.is_semantic(k: TgKind) -> bool {
+    match k {
+        .Transparent | .LogicalParent(_) | .LogicalChild { .. } | .TextAttr(_) | .Par => false,
+        _ => true,
+    }
+}
+
+// ---- breaking up groups
+@derive(Copy, Eq) pub enum TgBreakWhen { Never, NoPdfUa, Always }
+// `priority`: 0 par, 1 span, 2 text attribute, 3 artifact.
+@derive(Copy) pub struct TgBreakable { when: TgBreakWhen, priority: u8 = 0 }
+pub const TG_BREAK_MAX: u8 = 3
+// The priority or -1 if the group can't be broken.
+pub fn TgBreakable.get(b: TgBreakable, ua: bool) -> i32 {
+    match b.when {
+        .Never => -1,
+        .NoPdfUa => if ua { -1 } else { b.priority.to_i32() },
+        .Always => b.priority.to_i32(),
+    }
+}
+pub fn PdfTags.breakable(t: PdfTags, kind: TgKind) -> TgBreakable {
+    match kind {
+        .Artifact(_) => TgBreakable { when: .Always, priority: 1 },
+        .Link(_) => TgBreakable { when: .NoPdfUa, priority: 1 },
+        .Par => TgBreakable { when: .NoPdfUa, priority: 0 },
+        .TextAttr(_) => TgBreakable { when: .Always, priority: 2 },
+        .Standard(tag) => match t.store[tag.to_u64()].kind {
+            .P => TgBreakable { when: .NoPdfUa, priority: 0 },
+            .Span | .Strong | .Em => TgBreakable { when: .Always, priority: 1 },
+            .Reference | .Code | .Link => TgBreakable { when: .NoPdfUa, priority: 1 },
+            _ => TgBreakable { when: .Never },
+        },
+        _ => TgBreakable { when: .Never },
+    }
+}
+pub fn PdfTags.break_group(mut t: PdfTags, id: u32, new_parent: u32) -> u32 {
+    let span = t.list[id.to_u64()].span
+    let kind = t.list[id.to_u64()].kind
+    if kind is .Standard(old) {
+        let copy = t.store[old.to_u64()].clone()
+        kind = .Standard(t.store_tag(move copy))
+    }
+    t.new_weak(new_parent, span, kind)
+}
+
+// ---------------------------------------------------------------- context/list.rs
+pub fn PdfTags.list_push_label(mut t: PdfTags, ctx: u32, list: u32, label: u32) {
+    let last = t.lists[ctx.to_u64()]
+    if last != TG_INVALID { t.push_tag(last, .LBody) }
+    let parent = t.push_tag(list, .LI)
+    t.push_group(parent, label)
+    t.lists[ctx.to_u64()] = parent
+}
+fn PdfTags.list_ensure_within_item(mut t: PdfTags, ctx: u32, list: u32) -> u32 {
+    let last = t.lists[ctx.to_u64()]
+    t.lists[ctx.to_u64()] = TG_INVALID
+    if last != TG_INVALID { return last }
+    let item = t.push_tag(list, .LI)
+    t.push_tag(item, .Lbl)
+    item
+}
+pub fn PdfTags.list_push_body(mut t: PdfTags, ctx: u32, list: u32, body: u32) {
+    let item = t.list_ensure_within_item(ctx, list)
+    t.push_group(item, body)
+    // Move a nested list at the end out of the list item, next to it.
+    let b = body.to_u64()
+    let n = t.list[b].nodes.len()
+    if n > 0 && t.list[b].nodes[n - 1] is .Group(id) {
+        if t.list[id.to_u64()].kind is .List { .. } {
+            t.list[b].nodes.truncate(n - 1)
+            t.set_parent(id, list)
+            t.push_group(list, id)
+        }
+    }
+}
+pub fn PdfTags.list_push_bib_entry(mut t: PdfTags, ctx: u32, list: u32, entry: u32) {
+    let item = t.list_ensure_within_item(ctx, list)
+    let body = t.push_tag(item, .LBody)
+    t.push_group(body, entry)
+}
+
+// ---------------------------------------------------------------- context/outline.rs
+pub fn PdfTags.outline_insert(mut t: PdfTags, ctx: u32, outline: u32, level: u64, entry: u32) {
+    let k = ctx.to_u64()
+    let n = t.outlines[k].stack.len()
+    let parent = if n > 0 { t.outlines[k].stack[n - 1] } else { outline }
+    let expected = level - 1
+    if n > expected { t.outlines[k].stack.truncate(expected) }
+    while t.outlines[k].stack.len() < expected {
+        parent = t.push_tag(parent, .TOC)
+        t.outlines[k].stack.push(parent)
+    }
+    let into = if expected > 0 { t.outlines[k].stack[expected - 1] } else { outline }
+    t.push_group(into, entry)
+}
+
+// ---------------------------------------------------------------- context/figure.rs
+priv fn PdfTags.single_semantic_child(t: PdfTags, group: u32) -> u32 {
+    let g = group.to_u64()
+    while t.list[g].nodes.len() == 1 && t.list[g].nodes[0] is .Group(id) {
+        g = id.to_u64()
+        if t.list[g].kind.is_semantic() { return id }
+    }
+    TG_INVALID
+}
+pub fn World.tg_build_figure(mut w: World, mut t: PdfTags, figure: u64) {
+    let group = t.figures[figure].group
+    let elem = t.figures[figure].elem
+    let wrapper = t.parent_of(group)
+    let child = t.single_semantic_child(group)
+    if w.field(elem, FIGURE_ALT, Chain { }) is .Str(_) {
+        // With an alternative description, always use the figure tag.
+        t.figures[figure].tag = .Figure
+    } else if child != TG_INVALID {
+        if t.kind(child) is .Table { .. } {
+            // Move the caption inside the table.
+            let captions = std.mem.take(mut t.figures[figure].captions)
+            for c in captions { t.set_parent(c, child) }
+            t.prepend_groups(child, captions)
+        }
+        // Omit an additional wrapping tag.
+        t.figures[figure].tag = .None
+    } else {
+        let any = false
+        for n in t.list[group.to_u64()].nodes { if n is .Group(_) { any = true } }
+        // The figure contains only marked content.
+        if !any { t.figures[figure].tag = .Figure }
+    }
+    // Insert the captions next to the figure.
+    if !t.figures[figure].captions.is_empty() {
+        let captions = t.figures[figure].captions.clone()
+        for c in captions { t.set_parent(c, wrapper) }
+        t.prepend_groups(wrapper, captions)
+    }
+}

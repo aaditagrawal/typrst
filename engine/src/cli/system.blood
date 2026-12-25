@@ -1,0 +1,252 @@
+namespace ty
+
+// Port of typst-cli/src/world.rs: where the project is, which file is compiled, and a World set up from the
+// command line. Also small path helpers of the command line.
+
+// What the program root provides: std.sys.Host and assets.Blob.
+pub bundle CliIo = { PageShares, std.tasks.Tasks,
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.sys.Process,
+    std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, assets.Blob,
+}
+
+// The font state of the first World: knows where the embedded fonts are.
+pub fn cli_fonts() -> TextState needs { assets.Blob } {
+    let t = TextState.new()
+    if t.find_assets() { return t }
+    let w = World.new()
+    w.text_init()
+    std.mem.replace(mut w.x.text, TextState.new())
+}
+
+// A failed command: `error: msg` and hints, exit code 1.
+pub struct CliErr { msg: str, hints: Vec<str> = Vec.new(), code: i32 = 1 }
+// The input or the root does not exist; `watch` waits for it.
+pub struct CliGone { path: str, msg: str }
+
+// Rust's Display of an io::Error.
+pub fn io_text(e: std.sys.IoError) -> str {
+    let code: i32 = match e.kind {
+        .NotFound => 2, .Denied => 13, .Exists => 17, .NotDir => 20, .IsDir => 21, .Invalid => 22, .BrokenPipe => 32,
+        .Other { code: c } => c,
+        .NotEmpty => if std.os.target() is .MacOs { 66 } else { 39 },
+        .TimedOut => if std.os.target() is .MacOs { 60 } else { 110 },
+        .WouldBlock => if std.os.target() is .MacOs { 35 } else { 11 },
+        .UnexpectedEof => 0,
+    }
+    if code == 0 { return e.kind.message() }
+    "${e.kind.message()} (os error ${code})"
+}
+
+// ---------------------------------------------------------------------------- paths
+fn path_name_at(p: str) -> u64 { let b: [u8] = p; let i = b.len(); while i > 0 && b[i - 1] != '/' { i -= 1 }; i }
+// Path::extension and Path::with_extension
+fn path_dot(p: str) -> u64 {
+    let b: [u8] = p
+    let from = path_name_at(p)
+    let i = b.len()
+    while i > from + 1 { i -= 1; if b[i] == '.' { return if p[from..p.len()] == ".." { b.len() } else { i } } }
+    b.len()
+}
+pub fn path_extension(p: str) -> str { let i = path_dot(p); if i < p.len() { p[i + 1..p.len()].clone() } else { "" } }
+pub fn path_with_extension(p: str, ext: str) -> str {
+    let end = p.len()
+    while end > 1 && (p[0..end].ends_with("/") || p[0..end].ends_with("/.")) { end -= 1 } // no part of the file name
+    let stem = p[0..path_dot(p[0..end])].clone()
+    if ext.is_empty() { stem } else { "${stem}.${ext}" }
+}
+pub fn path_parent(p: str) -> str { let i = path_name_at(p); if i == 0 { "" } else if i == 1 { "/" } else { p[0..i - 1].clone() } }
+pub fn path_join(base: str, p: str) -> str {
+    if p.starts_with("/") || base.is_empty() { return p.clone() }
+    if p.is_empty() || base.ends_with("/") { return "${base}${p}" }
+    "${base}/${p}"
+}
+fn path_parts(p: str) -> Vec<str> { let out: Vec<str> = Vec.new(); for s in p.split("/") { if !s.is_empty() && s != "." { out.push(s.clone()) } }; out }
+// pathdiff::diff_paths for two absolute paths
+pub fn path_diff(p: str, base: str) -> str {
+    let a = path_parts(p)
+    let b = path_parts(base)
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a[n] == b[n] { n += 1 }
+    let out = ""
+    for _ in n..b.len() { if !out.is_empty() { out.push("/") }; out.push("..") }
+    for i in n..a.len() { if !out.is_empty() { out.push("/") }; out.push(a[i]) }
+    out
+}
+// fs::canonicalize; Fs.resolve alone accepts a missing last component.
+fn path_real(p: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = std.sys.Fs.resolve(p)?
+    let _ = std.sys.Fs.stat(at)?
+    at
+}
+pub fn work_dir() -> str needs { std.sys.Fs } { std.sys.Fs.resolve(".") catch { _ => "." } }
+// fs::write: a new file gets the mode 0666 less the umask, an existing one is truncated and keeps its mode,
+// a link is followed. (std.sys.Fs.write replaces the file by a private one.)
+pub fn write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
+    std.sys.Fs.write_all(fd, data) catch { e => {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    } }
+    std.sys.Fs.close(move fd)?
+}
+pub fn path_exists(p: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(p) catch { _ => false } }
+
+// ---------------------------------------------------------------------------- project
+pub struct Project { root: str, main: str, workdir: str, stdin: Option<Vec<u8>> = Option.None }
+
+// `input`: "-" for standard input, "" for none.
+pub fn open_project(args: CliArgs, input: str, cwd: str) -> Project needs { CliIo } fails { CliErr, CliGone } {
+    let file = ""
+    if !input.is_empty() && input != "-" {
+        file = path_real(input) catch { e => {
+            if e.kind == .NotFound { fail CliGone { path: input.clone(), msg: "input file not found (searched at ${input})" } }
+            fail CliErr { msg: io_text(e) }
+        } }
+    }
+    let want = args.get("root")
+    // The directory of `file` needs no search: `file` has no links left.
+    let root = if want.is_empty() && !file.is_empty() { path_parent(file) } else {
+        if want.is_empty() { want = "." }
+        path_real(want) catch { e => {
+            if e.kind == .NotFound { fail CliGone { path: want.clone(), msg: "root directory not found (searched at ${want})" } }
+            fail CliErr { msg: io_text(e) }
+        } }
+    }
+    let p = Project { root: root.clone(), main: "/<empty>", workdir: cwd.clone() }
+    if input == "-" { p.main = "/<stdin>" }
+    if !file.is_empty() {
+        let base = if root == "/" { "" } else { root.clone() }
+        if !file.starts_with("${base}/") { fail CliErr { msg: "source file must be contained in project root" } }
+        p.main = file[base.len()..file.len()].clone()
+        if p.main.contains("\\") { fail CliErr { msg: "source path must not contain a backslash" } }
+    }
+    p
+}
+fn read_stdin() -> Vec<u8> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop { let n = std.sys.Stdio.read_in(mut buf) catch { _ => 0 }; if n == 0 { break } }
+    let all: [u8] = buf
+    all.to_vec()
+}
+
+// The state of one compilation. `fonts` is the font state of an earlier one, so that they are only searched once.
+pub fn Project.world(mut p: Project, args: CliArgs, move fonts: TextState) -> World needs { CliIo } {
+    let w = World.new()
+    w.x.text = move fonts
+    w.opts.root = p.root.clone()
+    for pair in args.all("inputs") {
+        let k = cli_at(pair, "=") ?? 0
+        w.opts.inputs.push((pair[0..k].trim(), pair[k + 1..pair.len()].trim()))
+    }
+    for f in args.all("features") {
+        match f { "html" => w.opts.html = true, "bundle" => w.opts.bundle = true, _ => w.opts.a11y = true }
+    }
+    w.font_args(args)
+    w.package_args(args)
+    w.set_clock(args)
+    if p.main == "/<stdin>" {
+        if p.stdin.is_none() { p.stdin = .Some(read_stdin()) }
+        if p.stdin is .Some(text) { w.add_memory_file(0, "/<stdin>", text.clone()) }
+    }
+    if p.main == "/<empty>" { w.add_memory_file(0, "/<empty>", Vec.new()) }
+    w
+}
+pub fn World.set_clock(mut w: World, args: CliArgs) needs { std.sys.Clock } {
+    let stamp = args.get("creation-timestamp")
+    let now = std.sys.Clock.wall()
+    let secs = now.ns / 1000000000
+    w.x.data.has_clock = true
+    if !stamp.is_empty() { secs = stamp_of(stamp); w.x.data.clock_fixed = true }
+    w.x.data.clock_utc = secs
+    // Looking up the time zone is slow, and nothing reads it with a fixed clock.
+    if !w.x.data.clock_fixed { w.x.data.clock_local = std.sys.Clock.zone_offset(now) catch { _ => 0 } }
+    w.opts.now = Datetime.from_timestamp(secs) ?? Datetime { }
+}
+pub fn World.font_args(mut w: World, args: CliArgs) {
+    w.opts.system_fonts = !args.flag("ignore-system-fonts")
+    w.x.text.ignore_embedded = args.flag("ignore-embedded-fonts")
+    for d in args.all("font-path") { w.opts.font_paths.push(d.clone()) }
+}
+pub fn World.package_args(mut w: World, args: CliArgs) {
+    w.x.data.package_path = args.get("package-path")
+    w.x.data.package_cache_path = args.get("package-cache-path")
+    w.x.cli.active = true
+    w.x.cli.cert = args.cert.clone()
+}
+pub fn stamp_of(s: str) -> i64 {
+    let n = cli_parse_int(s, 0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff) catch { CliBad { .. } => (false, 0u64) }
+    if n.0 { if n.1 == 0x8000_0000_0000_0000 { return std.i64.MIN }; -n.1.to_i64() } else { n.1.to_i64() }
+}
+
+// ---------------------------------------------------------------------------- diagnostics
+// SystemWorld::name
+pub fn World.shown_path(w: World, workdir: str, pkg: u32, path: str) -> str {
+    if pkg != 0 { return "${w.package_spec(pkg)}${path}" }
+    if path.is_empty() { return "<input-expression>" }
+    path_diff("${w.opts.root}${path}", workdir)
+}
+struct DiagFiles { index: Map<u32, u32>, files: Vec<CspFile> }
+fn World.diag_file(w: World, mut f: DiagFiles, workdir: str, at: Span) -> Option<(u32, u64, u64)> {
+    let span = w.real_span(at)
+    let lo = span.lo().to_u64()
+    let hi = lo + span.len().to_u64()
+    if span.is_detached() { return .None }
+    let id = span.file()
+    if f.index.lookup(id) is .Some(k) { return .Some((k, lo, hi)) }
+    let s = w.sources[id.to_u64()]
+    let k = f.files.len().to_u32()
+    f.files.push(CspFile { name: w.shown_path(workdir, s.pkg, s.path), text: s.tree.src.clone(), lines: syn.Lines.new(s.tree.src) })
+    f.index.insert(id, k)
+    .Some((k, lo, hi))
+}
+// typst_kit::diagnostics::emit
+pub fn World.render_diags(w: World, t: Term, workdir: str, diags: [Diag], short: bool, mut out: str) {
+    let f = DiagFiles { index: Map.new(), files: Vec.new() }
+    for d in diags {
+        let c = CspDiag { warning: d.severity == .Warning, msg: d.msg.clone(), labels: Vec.new(), notes: Vec.new() }
+        if w.diag_file(mut f, workdir, d.span) is .Some((k, lo, hi)) {
+            c.labels.push(CspLabel { file: k, lo, hi, primary: true })
+        }
+        for h in d.hints {
+            if w.diag_file(mut f, workdir, h.span) is .Some((k, lo, hi)) {
+                c.labels.push(CspLabel { file: k, lo, hi, primary: false, msg: h.msg.clone() })
+            } else { c.notes.push("hint: ${h.msg}") }
+        }
+        if short { csp_short(t, f.files, c, mut out); continue }
+        csp_human(t, f.files, c, mut out)
+        for p in d.trace {
+            if w.diag_file(mut f, workdir, p.span) is .Some((k, lo, hi)) {
+                csp_trace(t, f.files[k.to_u64()], p.msg, lo, hi, mut out)
+            }
+        }
+        if !d.trace.is_empty() { out.push("\n") }
+    }
+}
+pub fn World.print_diags(w: World, t: Term, workdir: str, errors: [Diag], warnings: [Diag], short: bool) needs { std.sys.Stdio } {
+    let out = ""
+    w.render_diags(t, workdir, errors, short, mut out)
+    w.render_diags(t, workdir, warnings, short, mut out)
+    if !out.is_empty() { term_err(out) }
+}
+pub fn plain_diag(error: bool, msg: str, hints: [str]) -> Diag {
+    let d = Diag { severity: if error { .Error } else { .Warning }, span: NO_SPAN, msg: msg.clone(), hints: Vec.new(), trace: Vec.new() }
+    for h in hints { d.hints.push(Hint { msg: h.clone() }) }
+    d
+}
+// The first error of the engine as a failed command.
+pub fn World.as_cli_err(mut w: World) -> CliErr {
+    let e = CliErr { msg: "unknown error" }
+    if !w.errs.is_empty() {
+        e.msg = w.errs[0].msg.clone()
+        for h in w.errs[0].hints { e.hints.push(h.msg.clone()) }
+    }
+    w.errs.clear()
+    e
+}
+
+test "cli: paths" {
+    assert path_with_extension("a/b.typ", "pdf") == "a/b.pdf" && path_with_extension(".typ", "pdf") == ".typ.pdf"
+    assert path_with_extension("a.b/c", "") == "a.b/c" && path_extension("x.PDF") == "PDF"
+    assert path_diff("/a/b/c.typ", "/a/d") == "../b/c.typ" && path_diff("/a/b", "/a") == "b"
+    assert path_parent("a.typ") == "" && path_parent("/a.typ") == "/" && path_parent("x/y") == "x"
+}

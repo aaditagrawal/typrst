@@ -1,0 +1,674 @@
+// Regex syntax tree and parser. Ports fancy-regex 0.16 parse.rs (in oniguruma mode) and error.rs.
+namespace highlight
+
+/// A regex that does not compile; `message` is the text fancy-regex displays.
+pub struct RegexError { pub message: str }
+
+const K_EMPTY: u8 = 0
+/// a: code point, g: case-insensitive
+const K_LIT: u8 = 1
+/// g: also matches a newline
+const K_ANY: u8 = 2
+/// a: one of the `AT_*` assertions
+const K_ASSERT: u8 = 3
+/// a: first index in `kids`, b: count
+const K_CONCAT: u8 = 4
+const K_ALT: u8 = 5
+/// a: child, b: group number
+const K_GROUP: u8 = 6
+/// a: child, b: 0 ahead, 1 not ahead, 2 behind, 3 not behind
+const K_LOOK: u8 = 7
+/// a: child, b: minimum, c: maximum, g: greedy
+const K_REPEAT: u8 = 8
+/// a: class index
+const K_CLASS: u8 = 9
+/// a: group, g: case-insensitive
+const K_BACKREF: u8 = 10
+const K_ATOMIC: u8 = 11
+const K_KEEP: u8 = 12
+const K_CONT: u8 = 13
+/// a: group
+const K_EXISTS: u8 = 14
+/// a: condition, b: true branch, c: false branch
+const K_COND: u8 = 15
+const K_SUBROUTINE: u8 = 16
+/// a: index in `names`, b: position
+const K_UNRESOLVED: u8 = 17
+const K_LEVEL: u8 = 18
+
+const AT_START: u32 = 0
+const AT_END: u32 = 1
+const AT_LINE_START: u32 = 2
+const AT_LINE_END: u32 = 3
+const AT_WORD: u32 = 4
+const AT_NOT_WORD: u32 = 5
+
+const INF: u32 = 0xffff_ffff
+
+const F_CASEI: u32 = 1
+const F_MULTI: u32 = 2
+const F_DOTNL: u32 = 4
+const F_SWAP: u32 = 8
+const F_SPACE: u32 = 16
+
+@derive(Copy)
+struct Node {
+    k: u8,
+    g: bool = false,
+    fixed: bool = false,
+    a: u32 = 0,
+    b: u32 = 0,
+    c: u32 = 0,
+    min: u32 = 0,
+}
+
+struct Ast {
+    nodes: Vec<Node>,
+    kids: Vec<u32>,
+    backrefs: Vec<u32>,
+    names: Vec<str>,
+    groups: u32,
+    bad_class: bool,
+}
+
+struct Parser {
+    d: Vec<u8>,
+    ast: Ast,
+    flags: u32,
+    named: Vec<(str, u32)>,
+    numeric: bool,
+}
+
+fn parse_error(ix: u64, what: str) -> RegexError {
+    RegexError { message: "Parsing error at position $ix: $what" }
+}
+
+fn compile_error(what: str) -> RegexError {
+    RegexError { message: "Error compiling regex: $what" }
+}
+
+fn parse_regex(src: [u8], mut vm: Vm) -> Ast fails { RegexError } {
+    let p = Parser {
+        d: src.to_vec(),
+        ast: Ast { nodes: Vec.new<Node>(), kids: Vec.new<u32>(), backrefs: Vec.new<u32>(), names: Vec.new<str>(), groups: 0, bad_class: false },
+        flags: 0, named: Vec.new<(str, u32)>(), numeric: false,
+    }
+    let r = p.alternation(mut vm, 0, 0)?
+    if r.0 < p.d.len() { fail parse_error(r.0, "General parsing error: end of string not reached") }
+    let Parser { ast, named, .. } = move p
+    for n in mut ast.nodes {
+        if n.k == K_UNRESOLVED {
+            for e in named { if e.0 == ast.names[n.a.to_u64()] { n.k = K_SUBROUTINE } }
+        }
+    }
+    // The root is always the last node.
+    ast.nodes.push(Node { ..ast.nodes[r.1.to_u64()] })
+    ast
+}
+
+fn Parser.add(mut p: Parser, n: Node) -> u32 {
+    p.ast.nodes.push(n)
+    (p.ast.nodes.len() - 1).to_u32()
+}
+
+fn Parser.kind(p: Parser, n: u32) -> u8 { p.ast.nodes[n.to_u64()].k }
+
+/// Adds a node with the children `kids`, stored contiguously.
+fn Parser.group_of(mut p: Parser, k: u8, kids: Vec<u32>) -> u32 {
+    let at = p.ast.kids.len().to_u32()
+    for x in kids { p.ast.kids.push(x) }
+    p.add(Node { k, a: at, b: kids.len().to_u32() })
+}
+
+@inline
+fn Parser.on(p: Parser, flag: u32) -> bool { (p.flags & flag) != 0 }
+
+fn Parser.at(p: Parser, i: u64) -> u8 { if i < p.d.len() { p.d[i] } else { 0 } }
+
+fn Parser.starts(p: Parser, i: u64, s: str) -> bool {
+    let b: [u8] = s
+    if i + b.len() > p.d.len() { return false }
+    for k in 0..b.len() { if p.d[i + k] != b[k] { return false } }
+    true
+}
+
+fn Parser.text(p: Parser, a: u64, b: u64) -> str {
+    std.text.from_utf8_slice(p.d[a..b]) catch { std.Malformed { .. } => "" }
+}
+
+fn Parser.alternation(mut p: Parser, mut vm: Vm, start: u64, depth: u64) -> (u64, u32) fails { RegexError } {
+    let first = p.branch(mut vm, start, depth)?
+    let ix = p.space(first.0)?
+    if p.at(ix) == '|' {
+        let kids: Vec<u32> = [first.1]
+        while p.at(ix) == '|' {
+            let next = p.branch(mut vm, ix + 1, depth)?
+            kids.push(next.1)
+            ix = p.space(next.0)?
+        }
+        return (ix, p.group_of(K_ALT, kids))
+    }
+    if p.numeric && !p.named.is_empty() {
+        fail compile_error("Numbered backref/call not allowed because named group was used, use a named backref instead")
+    }
+    (ix, first.1)
+}
+
+fn Parser.branch(mut p: Parser, mut vm: Vm, start: u64, depth: u64) -> (u64, u32) fails { RegexError } {
+    let kids = Vec.new<u32>()
+    let ix = start
+    while ix < p.d.len() {
+        let r = p.piece(mut vm, ix, depth)?
+        if r.0 == ix { break }
+        if p.kind(r.1) != K_EMPTY { kids.push(r.1) }
+        ix = r.0
+    }
+    if kids.is_empty() { return (ix, p.add(Node { k: K_EMPTY })) }
+    if kids.len() == 1 { return (ix, kids[0]) }
+    (ix, p.group_of(K_CONCAT, kids))
+}
+
+fn Parser.piece(mut p: Parser, mut vm: Vm, start: u64, depth: u64) -> (u64, u32) fails { RegexError } {
+    let r = p.atom(mut vm, start, depth)?
+    let child = r.1
+    let ix = p.space(r.0)?
+    let lo: u32 = 0
+    let hi: u32 = INF
+    match p.at(ix) {
+        '?' => { hi = 1 },
+        '*' => {},
+        '+' => { lo = 1 },
+        '{' => {
+            let .Some(q) = p.bounds(ix) else { return (ix, child) }
+            ix = q.0 - 1
+            lo = q.1
+            hi = q.2
+        },
+        _ => { return (ix, child) },
+    }
+    let k = p.kind(child)
+    if k == K_LOOK || k == K_EMPTY || k == K_ASSERT || k == K_KEEP || k == K_CONT || k == K_EXISTS {
+        fail parse_error(ix, "Target of repeat operator is invalid")
+    }
+    ix = p.space(ix + 1)?
+    let greedy = true
+    if p.at(ix) == '?' {
+        greedy = false
+        ix = ix + 1
+    }
+    if p.on(F_SWAP) { greedy = !greedy }
+    // The regex crate rejects these when the expression is delegated to it.
+    if lo > hi { p.ast.bad_class = true }
+    let node = p.add(Node { k: K_REPEAT, a: child, b: lo, c: hi, g: greedy })
+    if p.at(ix) == '+' {
+        ix = ix + 1
+        node = p.add(Node { k: K_ATOMIC, a: node })
+    }
+    (ix, node)
+}
+
+/// `{lo,hi}` at `start`; `.None` when the brace is a literal. Returns the end and both bounds.
+fn Parser.bounds(p: Parser, start: u64) -> Option<(u64, u32, u32)> {
+    let ix = p.space(start + 1) catch { RegexError { .. } => return .None }
+    if ix == p.d.len() { return .None }
+    let lo: u32 = 0
+    if p.at(ix) != ',' {
+        let .Some(n) = p.decimal(ix) else { return .None }
+        ix = n.0
+        lo = n.1
+    }
+    ix = p.space(ix) catch { RegexError { .. } => return .None }
+    let hi = lo
+    if p.at(ix) == ',' {
+        ix = p.space(ix + 1) catch { RegexError { .. } => return .None }
+        hi = INF
+        if p.decimal(ix) is .Some(n) {
+            ix = n.0
+            hi = n.1
+        }
+    } else if p.at(ix) != '}' { return .None }
+    ix = p.space(ix) catch { RegexError { .. } => return .None }
+    if p.at(ix) != '}' { return .None }
+    .Some((ix + 1, lo, hi))
+}
+
+fn Parser.decimal(p: Parser, start: u64) -> Option<(u64, u32)> {
+    let ix = start
+    let n: u64 = 0
+    while ix < p.d.len() && p.d[ix] >= '0' && p.d[ix] <= '9' {
+        n = std.num.min(n * 10 + (p.d[ix] - '0').to_u64(), 0xffff_fffeu64)
+        ix = ix + 1
+    }
+    if ix == start { return .None }
+    .Some((ix, n.to_u32()))
+}
+
+fn Parser.lit(mut p: Parser, c: u32) -> u32 {
+    let g = p.on(F_CASEI)
+    p.add(Node { k: K_LIT, a: c, g })
+}
+
+fn Parser.class(mut p: Parser, mut vm: Vm, text: str, casei: bool) -> u32 {
+    let id = vm.class_of(text, casei) catch { BadClass.Bad => { p.ast.bad_class = true; 0u32 } }
+    p.add(Node { k: K_CLASS, a: id })
+}
+
+fn Parser.atom(mut p: Parser, mut vm: Vm, start: u64, depth: u64) -> (u64, u32) fails { RegexError } {
+    let ix = p.space(start)?
+    if ix == p.d.len() { return (ix, p.add(Node { k: K_EMPTY })) }
+    let b = p.d[ix]
+    match b {
+        '.' => { let g = p.on(F_DOTNL); (ix + 1, p.add(Node { k: K_ANY, g })) },
+        '^' => { let a = if p.on(F_MULTI) { AT_LINE_START } else { AT_START }; (ix + 1, p.add(Node { k: K_ASSERT, a })) },
+        '$' => { let a = if p.on(F_MULTI) { AT_LINE_END } else { AT_END }; (ix + 1, p.add(Node { k: K_ASSERT, a })) },
+        '(' => p.group(mut vm, ix, depth)?,
+        '\\' => p.escape(mut vm, ix)?,
+        '+' | '*' | '?' | '|' | ')' => (ix, p.add(Node { k: K_EMPTY })),
+        '[' => p.bracket(mut vm, ix)?,
+        _ => { let c = decode_at(p.d, ix); (ix + utf8_len(b), p.lit(c)) },
+    }
+}
+
+/// `(end, id start, id end, relative)` of a group name between `open` and `close`.
+fn Parser.id(p: Parser, ix: u64, open: str, close: str, allow_relative: bool) -> Option<(u64, str, Option<i64>)> {
+    if !p.starts(ix, open) || p.d.len() - ix <= open.len() + close.len() { return .None }
+    let start = ix + open.len()
+    let end = start
+    while end < p.d.len() && vm_is_id_char(decode_at(p.d, end)) { end = end + utf8_len(p.d[end]) }
+    if end == p.d.len() && !close.is_empty() { end = start }
+    if end > start && p.starts(end, close) { return .Some((end + close.len(), p.text(start, end), .None)) }
+    if !allow_relative { return .None }
+    let sign = p.at(end)
+    if sign != '+' && sign != '-' { return .None }
+    let .Some(n) = p.decimal(end + 1) else { return .None }
+    if !p.starts(n.0, close) || (n.1 == 0 && end == start) { return .None }
+    let amount = n.1.to_i64()
+    .Some((n.0 + close.len(), p.text(start, end), .Some(if sign == '-' { -amount } else { amount })))
+}
+
+fn vm_is_id_char(c: u32) -> bool {
+    if c < 128 { return (c >= 48 && c <= 57) || ((c | 32) >= 97 && (c | 32) <= 122) || c == 95 }
+    let r = Ranges.new()
+    r.add_table(uni_table("w") ?? 0)
+    let i: u64 = 0
+    while i < r.v.len() {
+        if c >= r.v[i] && c <= r.v[i + 1] { return true }
+        i = i + 2
+    }
+    false
+}
+
+/// Resolves a name to `(end, group, name, recursion level)`.
+fn Parser.named_ref(p: Parser, ix: u64, open: str, close: str, relative: bool) -> (u64, Option<u32>, str, bool) fails { RegexError } {
+    let .Some(id) = p.id(ix, open, close, relative) else { fail parse_error(ix, "Could not parse group name") }
+    let found: Option<u32> = .None
+    let level = id.2.is_some()
+    for e in p.named { if e.0 == id.1 { found = .Some(e.1) } }
+    if found.is_none() && !id.1.is_empty() {
+        let b: [u8] = id.1
+        let n: u64 = 0
+        let digits = true
+        for c in b {
+            if c < '0' || c > '9' { digits = false } else { n = std.num.min(n * 10 + (c - '0').to_u64(), 0xffff_fff0u64) }
+        }
+        if digits { found = .Some(n.to_u32()) }
+    }
+    if found.is_none() && id.1.is_empty() {
+        if id.2 is .Some(rel) {
+            level = false
+            let g = p.ast.groups.to_i64() + (if rel < 0 { rel + 1 } else { rel })
+            if g >= 0 { found = .Some(g.to_u32()) }
+        }
+    }
+    (id.0, found, id.1.clone(), level)
+}
+
+fn Parser.named_backref(mut p: Parser, ix: u64, open: str, close: str, relative: bool) -> (u64, u32) fails { RegexError } {
+    let r = p.named_ref(ix, open, close, relative)?
+    let name = r.2.clone()
+    let .Some(group) = r.1 else { fail parse_error(ix, "Invalid group name in back reference: $name") }
+    p.ast.backrefs.push(group)
+    let g = p.on(F_CASEI)
+    (r.0, p.add(Node { k: if r.3 { K_LEVEL } else { K_BACKREF }, a: group, g }))
+}
+
+fn Parser.named_call(mut p: Parser, ix: u64, open: str, close: str, relative: bool) -> (u64, u32) fails { RegexError } {
+    let r = p.named_ref(ix, open, close, relative)?
+    if r.3 { fail parse_error(ix, "Could not parse group name") }
+    if r.1.is_some() { return (r.0, p.add(Node { k: K_SUBROUTINE })) }
+    p.ast.names.push(r.2.clone())
+    let a = (p.ast.names.len() - 1).to_u32()
+    (r.0, p.add(Node { k: K_UNRESOLVED, a, b: ix.to_u32() }))
+}
+
+fn Parser.escape(mut p: Parser, mut vm: Vm, ix: u64) -> (u64, u32) fails { RegexError } {
+    if ix + 1 >= p.d.len() { fail parse_error(ix, "Backslash without following character") }
+    let b = p.d[ix + 1]
+    let end = ix + 1 + utf8_len(b)
+    let casei = p.on(F_CASEI)
+    if b >= '0' && b <= '9' {
+        let n = p.group_number(ix + 1)?
+        p.numeric = true
+        p.ast.backrefs.push(n.1)
+        return (n.0, p.add(Node { k: K_BACKREF, a: n.1, g: casei }))
+    }
+    match b {
+        'k' => { return if p.at(end) == '\'' { p.named_backref(end, "'", "'", true)? } else { p.named_backref(end, "<", ">", true)? } },
+        'A' => { return (end, p.add(Node { k: K_ASSERT, a: AT_START })) },
+        'z' => { return (end, p.add(Node { k: K_ASSERT, a: AT_END })) },
+        'Z' => {
+            let nl = p.add(Node { k: K_LIT, a: 10 })
+            let star = p.add(Node { k: K_REPEAT, a: nl, b: 0, c: INF, g: true })
+            let eot = p.add(Node { k: K_ASSERT, a: AT_END })
+            let both = p.group_of(K_CONCAT, [star, eot])
+            return (end, p.add(Node { k: K_LOOK, a: both, b: 0 }))
+        },
+        'b' | 'B' => {
+            if p.at(end) == '{' {
+                let s = p.text(ix + 1, end)
+                fail parse_error(ix, "Invalid escape: \\$s")
+            }
+            return (end, p.add(Node { k: K_ASSERT, a: if b == 'b' { AT_WORD } else { AT_NOT_WORD } }))
+        },
+        '<' | '>' => { return (end, p.add(Node { k: K_LIT, a: b.to_u32() })) },
+        'K' => { return (end, p.add(Node { k: K_KEEP })) },
+        'G' => { return (end, p.add(Node { k: K_CONT })) },
+        'O' => { return (end, p.add(Node { k: K_ANY, g: true })) },
+        'g' => {
+            if end == p.d.len() { fail parse_error(ix, "Invalid escape: \\g") }
+            let c = p.d[end]
+            if c >= '0' && c <= '9' {
+                let n = p.group_number(end)?
+                p.numeric = true
+                return (n.0, p.add(Node { k: K_SUBROUTINE }))
+            }
+            return if c == '\'' { p.named_call(end, "'", "'", true)? } else { p.named_call(end, "<", ">", true)? }
+        },
+        _ => {},
+    }
+    match p.class_escape(ix)? {
+        .Char { end: e, c, casei: ci } => (e, p.add(Node { k: K_LIT, a: c, g: ci })),
+        .Text { end: e, text, casei: ci } => (e, p.class(mut vm, text, ci)),
+    }
+}
+
+/// An escape that is also valid inside a class.
+enum Escaped { Char { end: u64, c: u32, casei: bool }, Text { end: u64, text: str, casei: bool } }
+
+fn Parser.class_escape(p: Parser, ix: u64) -> Escaped fails { RegexError } {
+    let b = p.d[ix + 1]
+    let end = ix + 1 + utf8_len(b)
+    let casei = p.on(F_CASEI)
+    let lower = b | 32
+    if lower == 'd' || lower == 's' || lower == 'w' { return Escaped.Text { end, text: p.text(ix, end), casei } }
+    if b == 'h' { return Escaped.Text { end, text: "[0-9A-Fa-f]", casei: false } }
+    if b == 'H' { return Escaped.Text { end, text: "[^0-9A-Fa-f]", casei: false } }
+    if b == 'x' { return p.hex(end, 2)? }
+    if b == 'u' { return p.hex(end, 4)? }
+    if b == 'U' { return p.hex(end, 8)? }
+    if lower == 'p' && end != p.d.len() {
+        let e = end + utf8_len(p.d[end])
+        if p.d[end] == '{' {
+            loop {
+                if e == p.d.len() { fail parse_error(ix, "Unicode escape not closed") }
+                if p.d[e] == '}' { break }
+                e = e + utf8_len(p.d[e])
+            }
+            e = e + 1
+        }
+        return Escaped.Text { end: e, text: p.text(ix, e), casei }
+    }
+    let c: u32 = match b {
+        'a' => 7,
+        'b' => 8,
+        'f' => 12,
+        'n' => 10,
+        'r' => 13,
+        't' => 9,
+        'v' => 11,
+        'e' => 27,
+        _ => {
+            if lower >= 'a' && lower <= 'z' && b != 'k' && b != 'A' && b != 'z' && b != 'B' && b != 'K' && b != 'G' {
+                let s = p.text(ix + 1, end)
+                fail parse_error(ix, "Invalid escape: \\$s")
+            }
+            decode_at(p.d, ix + 1)
+        },
+    }
+    Escaped.Char { end, c, casei: false }
+}
+
+fn Parser.group_number(p: Parser, ix: u64) -> (u64, u32) fails { RegexError } {
+    if p.decimal(ix) is .Some(n) {
+        if n.1.to_u64() < p.d.len() / 2 { return n }
+    }
+    fail parse_error(ix, "Invalid back reference")
+}
+
+fn hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if (b | 32) >= 'a' && (b | 32) <= 'f' { return .Some(((b | 32) - 'a').to_u32() + 10) }
+    .None
+}
+
+fn Parser.hex(p: Parser, ix: u64, digits: u64) -> Escaped fails { RegexError } {
+    if ix >= p.d.len() { fail parse_error(ix, "Invalid hex escape") }
+    let plain = ix + digits <= p.d.len()
+    if plain { for k in 0..digits { if hex_digit(p.d[ix + k]).is_none() { plain = false } } }
+    let from = ix
+    let to = ix + digits
+    let end = to
+    if !plain {
+        if p.d[ix] != '{' { fail parse_error(ix, "Invalid hex escape") }
+        from = ix + 1
+        to = from
+        while p.at(to) != '}' || to == from {
+            if to >= p.d.len() || to >= from + 8 || hex_digit(p.d[to]).is_none() { fail parse_error(ix, "Invalid hex escape") }
+            to = to + 1
+        }
+        end = to + 1
+    }
+    let c: u64 = 0
+    for k in from..to { c = c * 16 + (hex_digit(p.d[k]) ?? 0).to_u64() }
+    if c > 0x10FFFF || (c >= 0xD800 && c < 0xE000) { fail parse_error(ix, "Invalid codepoint for hex or unicode escape") }
+    Escaped.Char { end, c: c.to_u32(), casei: p.on(F_CASEI) }
+}
+
+/// A bracketed class: resolves fancy-regex's own escapes, then hands the text to the class parser.
+fn Parser.bracket(mut p: Parser, mut vm: Vm, start: u64) -> (u64, u32) fails { RegexError } {
+    let ix = start + 1
+    let text = "["
+    if p.at(ix) == '^' {
+        text.push("^")
+        ix = ix + 1
+    }
+    if p.at(ix) == ']' {
+        text.push("]")
+        ix = ix + 1
+    }
+    let nest: u64 = 1
+    loop {
+        if ix == p.d.len() { fail parse_error(ix, "Invalid character class") }
+        let b = p.d[ix]
+        let end = ix + utf8_len(b)
+        if b == '\\' {
+            if ix + 1 >= p.d.len() { fail parse_error(ix, "Backslash without following character") }
+            let c = p.d[ix + 1]
+            if c >= '0' && c <= '9' {
+                p.group_number(ix + 1)?
+                fail parse_error(ix, "Invalid character class")
+            }
+            match p.class_escape(ix)? {
+                .Char { end: e, c: ch, .. } => {
+                    if ch < 128 && is_regex_meta(ch.to_u8()) { text.push("\\") }
+                    std.text.push_scalar(mut text, ch)
+                    end = e
+                },
+                .Text { end: e, text: t, .. } => {
+                    text.push(t)
+                    end = e
+                },
+            }
+        } else {
+            text.push(p.text(ix, end))
+            if b == '[' { nest = nest + 1 }
+            if b == ']' {
+                nest = nest - 1
+                if nest == 0 { break }
+            }
+        }
+        ix = end
+    }
+    let casei = p.on(F_CASEI)
+    (ix + 1, p.class(mut vm, text, casei))
+}
+
+fn is_regex_meta(b: u8) -> bool {
+    match b {
+        '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&' | '-' | '~' => true,
+        _ => false,
+    }
+}
+
+fn Parser.close_paren(p: Parser, start: u64) -> u64 fails { RegexError } {
+    let ix = p.space(start)?
+    if ix == p.d.len() { fail parse_error(ix, "Opening parenthesis without closing parenthesis") }
+    if p.d[ix] != ')' { fail parse_error(ix, "General parsing error: expected close paren") }
+    ix + 1
+}
+
+fn Parser.group(mut p: Parser, mut vm: Vm, start: u64, outer: u64) -> (u64, u32) fails { RegexError } {
+    let depth = outer + 1
+    if depth >= 64 { fail parse_error(start, "Pattern too deeply nested") }
+    let ix = p.space(start + 1)?
+    let look: u32 = INF
+    let skip: u64 = 0
+    let number: u32 = 0
+    if p.starts(ix, "?=") { look = 0; skip = 2 }
+    else if p.starts(ix, "?!") { look = 1; skip = 2 }
+    else if p.starts(ix, "?<=") { look = 2; skip = 3 }
+    else if p.starts(ix, "?<!") { look = 3; skip = 3 }
+    else if p.starts(ix, "?<") || p.starts(ix, "?'") || p.starts(ix, "?P<") {
+        p.ast.groups = p.ast.groups + 1
+        number = p.ast.groups
+        let at = if p.starts(ix, "?P<") { ix + 2 } else { ix + 1 }
+        let id = if p.at(at) == '<' { p.id(at, "<", ">", false) } else { p.id(at, "'", "'", false) }
+        let .Some(found) = id else { fail parse_error(ix, "Could not parse group name") }
+        p.named.push((found.1.clone(), number))
+        skip = found.0 - ix
+    }
+    else if p.starts(ix, "?P=") { return p.named_backref(ix + 3, "", ")", false)? }
+    else if p.starts(ix, "?>") { skip = 2 }
+    else if p.starts(ix, "?(") { return p.conditional(mut vm, ix + 2, depth)? }
+    else if p.starts(ix, "?P>") { return p.named_call(ix + 3, "", ")", false)? }
+    else if p.starts(ix, "?") { return p.set_flags(mut vm, ix, depth)? }
+    else {
+        p.ast.groups = p.ast.groups + 1
+        number = p.ast.groups
+    }
+    let r = p.alternation(mut vm, ix + skip, depth)?
+    let end = p.close_paren(r.0)?
+    let node = if look != INF { Node { k: K_LOOK, a: r.1, b: look } }
+        else if number == 0 { Node { k: K_ATOMIC, a: r.1 } }
+        else { Node { k: K_GROUP, a: r.1, b: number } }
+    (end, p.add(node))
+}
+
+fn Parser.set_flags(mut p: Parser, mut vm: Vm, at: u64, depth: u64) -> (u64, u32) fails { RegexError } {
+    let start = at + 1
+    let ix = start
+    let neg = false
+    let old = p.flags
+    loop {
+        ix = p.space(ix)?
+        if ix == p.d.len() { fail parse_error(ix, "Opening parenthesis without closing parenthesis") }
+        let b = p.d[ix]
+        let flag: u32 = match b { 'i' => F_CASEI, 'm' => F_MULTI, 's' => F_DOTNL, 'U' => F_SWAP, 'x' => F_SPACE, _ => 0 }
+        let unknown = false
+        if flag != 0 {
+            p.flags = if neg { p.flags & (0xffff_ffffu32 ^ flag) } else { p.flags | flag }
+        } else if b == 'u' {
+            if neg { fail parse_error(ix, "Disabling Unicode not supported") }
+        } else if b == '-' {
+            if neg { unknown = true }
+            neg = true
+        } else if b == ')' {
+            if ix == start || (neg && ix == start + 1) { unknown = true } else { return (ix + 1, p.add(Node { k: K_EMPTY })) }
+        } else if b == ':' {
+            if neg && ix == start + 1 { unknown = true } else {
+                let r = p.alternation(mut vm, ix + 1, depth)?
+                if r.0 == p.d.len() { fail parse_error(r.0, "Opening parenthesis without closing parenthesis") }
+                if p.d[r.0] != ')' { fail parse_error(r.0, "General parsing error: expected close paren") }
+                p.flags = old
+                return (r.0 + 1, r.1)
+            }
+        } else { unknown = true }
+        if unknown {
+            let s = p.text(start, ix + utf8_len(b))
+            fail parse_error(start, "Unknown group flag: (?$s")
+        }
+        ix = ix + 1
+    }
+}
+
+fn Parser.conditional(mut p: Parser, mut vm: Vm, ix: u64, depth: u64) -> (u64, u32) fails { RegexError } {
+    if ix >= p.d.len() { fail parse_error(ix, "Opening parenthesis without closing parenthesis") }
+    let b = p.d[ix]
+    let cond = if b == '\'' { p.named_backref(ix, "'", "')", true)? }
+        else if b == '<' { p.named_backref(ix, "<", ">)", true)? }
+        else if b == '+' || b == '-' || (b >= '0' && b <= '9') { p.named_backref(ix, "", ")", true)? }
+        else {
+            let r = p.alternation(mut vm, ix, depth)?
+            (p.close_paren(r.0)?, r.1)
+        }
+    let next = cond.0
+    let probe = cond.1
+    if p.kind(probe) == K_BACKREF {
+        let a = p.ast.nodes[probe.to_u64()].a
+        probe = p.add(Node { k: K_EXISTS, a })
+    }
+    let r = p.alternation(mut vm, next, depth)?
+    if r.0 == next {
+        if p.kind(probe) == K_EXISTS { return (p.close_paren(r.0)?, probe) }
+        fail parse_error(r.0, "General parsing error: expected conditional to be a backreference or at least an expression for when the condition is true")
+    }
+    let yes = r.1
+    let child = p.ast.nodes[r.1.to_u64()]
+    let no: u32 = 0
+    if child.k == K_ALT {
+        yes = p.ast.kids[child.a.to_u64()]
+        no = if child.b == 2 { p.ast.kids[child.a.to_u64() + 1] } else { p.add(Node { k: K_ALT, a: child.a + 1, b: child.b - 1 }) }
+    } else {
+        no = p.add(Node { k: K_EMPTY })
+    }
+    let end = p.close_paren(r.0)?
+    if p.kind(yes) == K_EMPTY && p.kind(no) == K_EMPTY { return (end, probe) }
+    (end, p.add(Node { k: K_COND, a: probe, b: yes, c: no }))
+}
+
+/// Skips comments, and whitespace in verbose mode.
+fn Parser.space(p: Parser, start: u64) -> u64 fails { RegexError } {
+    let ix = start
+    let n = p.d.len()
+    let verbose = p.on(F_SPACE)
+    loop {
+        if ix >= n { return n }
+        let b = p.d[ix]
+        if verbose && b == '#' {
+            while ix < n && p.d[ix] != '\n' { ix = ix + 1 }
+            if ix < n { ix = ix + 1 }
+        } else if verbose && (b == ' ' || b == '\r' || b == '\n' || b == '\t') {
+            ix = ix + 1
+        } else if b == '(' && p.starts(ix, "(?#") {
+            ix = ix + 3
+            loop {
+                if ix >= n { fail parse_error(ix, "Opening parenthesis without closing parenthesis") }
+                if p.d[ix] == ')' { break }
+                ix = ix + (if p.d[ix] == '\\' { 2 } else { 1 })
+            }
+            ix = ix + 1
+        } else {
+            return ix
+        }
+    }
+}

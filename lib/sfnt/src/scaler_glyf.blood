@@ -1,0 +1,455 @@
+namespace sfnt
+
+// TrueType outlines for `Scaler`: unscaled and unhinted, in integers like FreeType.
+// Ports skrifa 0.42 src/outline/glyf/{mod,outline}.rs and src/outline/path.rs, and
+// `phantom_point_deltas` of read-fonts 0.39 src/tables/gvar.rs.
+
+const COMPOSITE_LIMIT: u32 = 32
+const POINT_ON: u8 = 1
+const POINT_DELTA: u8 = 2
+
+/// Reusable memory of the glyf loader. Points are in font units; deltas are 16.16.
+struct GlyfBuf {
+    px: Vec<i32> = Vec.new<i32>()
+    py: Vec<i32> = Vec.new<i32>()
+    pf: Vec<u8> = Vec.new<u8>()
+    /// Index of the last point of each contour.
+    ends: Vec<u64> = Vec.new<u64>()
+    /// The horizontal origin: the x of the first phantom point.
+    origin: i32 = 0
+    /// Set when the glyph (or a component) does not exist.
+    missing: bool = false
+    dx: Vec<i32> = Vec.new<i32>()
+    dy: Vec<i32> = Vec.new<i32>()
+    ix: Vec<i32> = Vec.new<i32>()
+    iy: Vec<i32> = Vec.new<i32>()
+    // Component offsets of the composites being loaded.
+    cx: Vec<i32> = Vec.new<i32>()
+    cy: Vec<i32> = Vec.new<i32>()
+}
+
+fn Scaler.glyph_span(s: Scaler, data: [u8], glyph: u16) -> Span fails { Bad } {
+    let l = s.loca.of(data)
+    let g = glyph.to_u64()
+    let a: u64 = 0
+    let b: u64 = 0
+    if s.long_loca {
+        a = off32_at(l, g * 4)?
+        b = off32_at(l, g * 4 + 4)?
+    } else {
+        a = off16_at(l, g * 2)? * 2
+        b = off16_at(l, g * 2 + 2)? * 2
+    }
+    if a == b { return Span {} }
+    if a > b || b > s.glyf.len || b - a < 10 { fail Bad {} }
+    Span { off: s.glyf.off + a, len: b - a }
+}
+
+fn Scaler.draw_glyf(mut s: Scaler, data: [u8], glyph: u16, mut out: Vec<Seg>) -> Drawn {
+    s.glyph.px.clear()
+    s.glyph.py.clear()
+    s.glyph.pf.clear()
+    s.glyph.ends.clear()
+    s.glyph.cx.clear()
+    s.glyph.cy.clear()
+    s.glyph.missing = false
+    let ok = true
+    s.load_glyph(data, glyph, 0) catch { _ => { ok = false } }
+    if !ok { return if s.glyph.missing { .Missing } else { .Failed } }
+    if s.glyph.px.len() > 0xffff { return .Failed }
+    if s.glyph.origin != 0 {
+        for i in 0..s.glyph.px.len() { s.glyph.px[i] = fx_sub(s.glyph.px[i], s.glyph.origin) }
+    }
+    let start: u64 = 0
+    for i in 0..s.glyph.ends.len() {
+        let end = s.glyph.ends[i]
+        if end < start || end >= s.glyph.px.len() { return .Failed }
+        if s.size != 0 { s.glyph.contour_scaled(start, end, mut out) } else { s.glyph.contour(start, end, mut out) }
+        start = end + 1
+    }
+    .Done
+}
+
+@inline
+fn GlyfBuf.at(g: GlyfBuf, i: u64) -> Pt { Pt { x: g.px[i].to_f32(), y: g.py[i].to_f32() } }
+
+/// The exact midpoint in 26.6 coordinates.
+@inline
+fn GlyfBuf.middle(g: GlyfBuf, a: u64, b: u64) -> Pt {
+    Pt { x: fx_add(g.px[a], g.px[b]).to_f32() * 0.5f32, y: fx_add(g.py[a], g.py[b]).to_f32() * 0.5f32 }
+}
+
+/// `contour` for points in 26.6 pixels.
+fn GlyfBuf.contour_scaled(g: GlyfBuf, first: u64, last: u64, mut out: Vec<Seg>) {
+    let from = out.len()
+    let mid = GlyfBuf {}
+    // Implied points round towards zero, as FreeType's do.
+    for i in first..last + 1 {
+        mid.px.push(g.px[i])
+        mid.py.push(g.py[i])
+        mid.pf.push(g.pf[i])
+        let k = if i == last { first } else { i + 1 }
+        if (g.pf[i] & POINT_ON) == 0 && (g.pf[k] & POINT_ON) == 0 {
+            mid.px.push(fx_add(g.px[i], g.px[k]) / 2)
+            mid.py.push(fx_add(g.py[i], g.py[k]) / 2)
+            mid.pf.push(POINT_ON)
+        }
+    }
+    mid.contour(0, mid.px.len() - 1, mut out)
+    for i in from..out.len() {
+        out[i] = match out[i] {
+            .Move { x, y } => .Move { x: x / 64.0f32, y: y / 64.0f32 },
+            .Line { x, y } => .Line { x: x / 64.0f32, y: y / 64.0f32 },
+            .Quad { x1, y1, x, y } => .Quad { x1: x1 / 64.0f32, y1: y1 / 64.0f32, x: x / 64.0f32, y: y / 64.0f32 },
+            .Curve { x1, y1, x2, y2, x, y } => .Curve { x1, y1, x2, y2, x, y },
+            .Close => .Close,
+        }
+    }
+}
+
+fn GlyfBuf.contour(g: GlyfBuf, first: u64, last: u64, mut out: Vec<Seg>) {
+    let a = first
+    let b = last + 1
+    let start = Pt {}
+    if (g.pf[first] & POINT_ON) != 0 {
+        start = g.at(first)
+        a += 1
+    } else if (g.pf[last] & POINT_ON) != 0 {
+        start = g.at(last)
+        b = last
+    } else {
+        start = g.middle(last, first)
+    }
+    out.push(.Move { x: start.x, y: start.y })
+    // Index of a control point that waits for its end point.
+    let quad = NONE
+    for i in a..b {
+        if (g.pf[i] & POINT_ON) != 0 {
+            let p = g.at(i)
+            if quad == NONE {
+                out.push(.Line { x: p.x, y: p.y })
+            } else {
+                let c = g.at(quad)
+                out.push(.Quad { x1: c.x, y1: c.y, x: p.x, y: p.y })
+                quad = NONE
+            }
+        } else {
+            if quad != NONE {
+                let c = g.at(quad)
+                let p = g.middle(quad, i)
+                out.push(.Quad { x1: c.x, y1: c.y, x: p.x, y: p.y })
+            }
+            quad = i
+        }
+    }
+    if quad != NONE {
+        let c = g.at(quad)
+        out.push(.Quad { x1: c.x, y1: c.y, x: start.x, y: start.y })
+    }
+    out.push(.Close)
+}
+
+fn Scaler.load_glyph(mut s: Scaler, data: [u8], glyph: u16, depth: u32) fails { Bad } {
+    if depth > COMPOSITE_LIMIT {
+        s.glyph.missing = true
+        fail Bad {}
+    }
+    let ok = true
+    let span: Span = s.glyph_span(data, glyph) catch { _ => { ok = false; Span {} } }
+    if !ok {
+        s.glyph.missing = true
+        fail Bad {}
+    }
+    let vary = s.coords.len() > 0 && s.gvar != .None
+    let bearing = s.plain_bearing(data, glyph)
+    if span.len == 0 {
+        s.glyph.origin = 0 - bearing
+        if vary {
+            if s.gvar is .Some(g) {
+                let p: PhantomShift = s.phantom_deltas(data, g, glyph) catch { _ => PhantomShift {} }
+                s.glyph.origin += fx_round(p.x0)
+            }
+        }
+        return
+    }
+    let d = span.of(data)
+    let contours = i16_at(d, 0)?
+    s.glyph.origin = i16_at(d, 2)?.to_i32() - bearing
+    if s.size != 0 { s.glyph.origin = fx_mul(s.glyph.origin, s.size) }
+    if contours >= 0i16 {
+        s.load_simple(data, d, glyph, contours.to_u64(), vary)?
+    } else {
+        s.load_composite(data, d, glyph, depth, vary)?
+    }
+}
+
+fn Scaler.load_simple(mut s: Scaler, data: [u8], d: [u8], glyph: u16, contour_count: u64, vary: bool) fails { Bad } {
+    let base = s.glyph.px.len()
+    let first_end = s.glyph.ends.len()
+    let p: u64 = 10
+    // A contour array that is cut off reads as empty.
+    let contours: u64 = if p + contour_count * 2 > d.len() { 0 } else { contour_count }
+    let last: u64 = 0
+    for i in 0..contours {
+        let e = std.bytes.load_u16_be(d, p + i * 2).to_u64()
+        if e < last { fail Bad {} }
+        last = e
+        s.glyph.ends.push(base + e)
+    }
+    let n: u64 = if contours == 0 { 0 } else { last + 1 }
+    p += contours * 2
+    if n > 0 { p += 2 + off16_at(d, p)? }
+    if p > d.len() { p = d.len() }
+    s.glyph.read_points(d, p, base, n)?
+    if s.size != 0 {
+        for i in base..base + n {
+            s.glyph.px[i] = fx_mul(s.glyph.px[i], s.size)
+            s.glyph.py[i] = fx_mul(s.glyph.py[i], s.size)
+        }
+        return
+    }
+    if !vary { return }
+
+    let ok = false
+    if s.gvar is .Some(g) {
+        for _ in 0..4 {
+            s.glyph.px.push(0)
+            s.glyph.py.push(0)
+            s.glyph.pf.push(0u8)
+        }
+        ok = true
+        s.glyph.simple_deltas(g.of(data), glyph, s.coords.view_of(), base, n, first_end) catch { _ => { ok = false } }
+        s.glyph.px.truncate(base + n)
+        s.glyph.py.truncate(base + n)
+        s.glyph.pf.truncate(base + n)
+    }
+    if ok {
+        for i in 0..n {
+            s.glyph.px[base + i] = fx_add(s.glyph.px[base + i], fx_round(s.glyph.dx[i]))
+            s.glyph.py[base + i] = fx_add(s.glyph.py[base + i], fx_round(s.glyph.dy[i]))
+        }
+        s.glyph.origin += fx_round(s.glyph.dx[n])
+    }
+}
+
+/// Appends `n` points encoded at `p`. The flags must fit in `n` bytes, and flags that are cut off
+/// read as 0.
+fn GlyfBuf.read_points(mut g: GlyfBuf, d: [u8], p: u64, base: u64, n: u64) fails { Bad } {
+    let i: u64 = 0
+    let q = p
+    let stop = if n < d.len() - p { p + n } else { d.len() }
+    while i < n && q < stop {
+        let f = d[q]
+        q += 1
+        g.pf.push(f)
+        i += 1
+        if (f & 8u8) != 0 {
+            if q >= stop { fail Bad {} }
+            let more = d[q].to_u64()
+            q += 1
+            if more > n - i { more = n - i }
+            for _ in 0..more { g.pf.push(f) }
+            i += more
+        }
+    }
+    while i < n {
+        g.pf.push(0u8)
+        i += 1
+    }
+    let v: i32 = 0
+    for k in base..base + n {
+        let f = g.pf[k]
+        if (f & 2u8) != 0 {
+            let b = u8_at(d, q)?.to_i32()
+            q += 1
+            v = if (f & 16u8) != 0 { v + b } else { v - b }
+        } else if (f & 16u8) == 0 {
+            v += i16_at(d, q)?.to_i32()
+            q += 2
+        }
+        g.px.push(v)
+    }
+    v = 0
+    for k in base..base + n {
+        let f = g.pf[k]
+        if (f & 4u8) != 0 {
+            let b = u8_at(d, q)?.to_i32()
+            q += 1
+            v = if (f & 32u8) != 0 { v + b } else { v - b }
+        } else if (f & 32u8) == 0 {
+            v += i16_at(d, q)?.to_i32()
+            q += 2
+        }
+        g.py.push(v)
+        g.pf[k] = f & POINT_ON
+    }
+}
+
+/// A component with its transform in 16.16.
+@derive(Copy)
+struct GlyfPart {
+    glyph: u16
+    flags: u16
+    /// Offset or point numbers.
+    a: i32
+    b: i32
+    xx: i32
+    yx: i32
+    xy: i32
+    yy: i32
+}
+
+fn next_part(d: [u8], mut p: u64) -> GlyfPart fails { Bad } {
+    let flags = rd_u16(d, mut p)?
+    let c = GlyfPart { glyph: rd_u16(d, mut p)?, flags: flags, a: 0, b: 0, xx: FX_ONE, yx: 0, xy: 0, yy: FX_ONE }
+    let words = (flags & ARGS_ARE_WORDS) != 0
+    if (flags & ARGS_ARE_XY) != 0 {
+        c.a = if words { rd_i16(d, mut p)?.to_i32() } else { rd_u8(d, mut p)?.to_i8().to_i32() }
+        c.b = if words { rd_i16(d, mut p)?.to_i32() } else { rd_u8(d, mut p)?.to_i8().to_i32() }
+    } else {
+        c.a = if words { rd_u16(d, mut p)?.to_i32() } else { rd_u8(d, mut p)?.to_i32() }
+        c.b = if words { rd_u16(d, mut p)?.to_i32() } else { rd_u8(d, mut p)?.to_i32() }
+    }
+    if (flags & HAVE_SCALE) != 0 {
+        c.xx = rd_i16(d, mut p)?.to_i32() * 4
+        c.yy = c.xx
+    } else if (flags & HAVE_XY_SCALE) != 0 {
+        c.xx = rd_i16(d, mut p)?.to_i32() * 4
+        c.yy = rd_i16(d, mut p)?.to_i32() * 4
+    } else if (flags & HAVE_TWO_BY_TWO) != 0 {
+        c.xx = rd_i16(d, mut p)?.to_i32() * 4
+        c.yx = rd_i16(d, mut p)?.to_i32() * 4
+        c.xy = rd_i16(d, mut p)?.to_i32() * 4
+        c.yy = rd_i16(d, mut p)?.to_i32() * 4
+    }
+    c
+}
+
+/// Component count and, in the second place, the last component with USE_MY_METRICS (or 0xffffffff).
+fn scan_parts(d: [u8]) -> (u64, u64) {
+    let p: u64 = 10
+    let n: u64 = 0
+    let metrics: u64 = 0xffffffff
+    loop {
+        let c: GlyfPart = next_part(d, mut p) catch { _ => break }
+        n += 1
+        if (c.flags & 0x0200u16) != 0 { metrics = c.glyph.to_u64() }
+        if (c.flags & MORE_COMPONENTS_FLAG) == 0 { break }
+    }
+    (n, metrics)
+}
+
+/// FreeType's approximation of a vector length.
+fn fx_hypot(a: i32, b: i32) -> i32 {
+    let x = fx_abs(a)
+    let y = fx_abs(b)
+    if x > y { x + ((3 * y) >> 3) } else { y + ((3 * x) >> 3) }
+}
+
+fn Scaler.load_composite(mut s: Scaler, data: [u8], d: [u8], glyph: u16, depth: u32, vary: bool) fails { Bad } {
+    let base = s.glyph.px.len()
+    let delta_base = s.glyph.cx.len()
+    let have_deltas = false
+    if vary {
+        if s.gvar is .Some(g) {
+            let n = scan_parts(d).0
+            have_deltas = true
+            s.glyph.composite_deltas(g.of(data), glyph, s.coords.view_of(), n) catch { _ => { have_deltas = false } }
+            if have_deltas { s.glyph.origin += fx_round(s.glyph.cx[delta_base + n]) }
+        }
+    }
+    let p: u64 = 10
+    let i: u64 = 0
+    loop {
+        let c: GlyfPart = next_part(d, mut p) catch { _ => break }
+        let origin = s.glyph.origin
+        let start = s.glyph.px.len()
+        s.load_glyph(data, c.glyph, depth + 1)?
+        let end = s.glyph.px.len()
+        if (c.flags & 0x0200u16) == 0 { s.glyph.origin = origin }
+        let transformed = (c.flags & (HAVE_SCALE | HAVE_XY_SCALE | HAVE_TWO_BY_TWO)) != 0
+        if transformed {
+            for k in start..end {
+                let x = s.glyph.px[k]
+                let y = s.glyph.py[k]
+                s.glyph.px[k] = fx_add(fx_mul(x, c.xx), fx_mul(y, c.xy))
+                s.glyph.py[k] = fx_add(fx_mul(x, c.yx), fx_mul(y, c.yy))
+            }
+        }
+        let x = c.a
+        let y = c.b
+        if (c.flags & ARGS_ARE_XY) != 0 {
+            if transformed && (c.flags & 0x1800u16) == 0x0800u16 {
+                x = fx_mul(x, fx_hypot(c.xx, c.xy))
+                y = fx_mul(y, fx_hypot(c.yy, c.yx))
+            }
+            if have_deltas {
+                x += fx_round(s.glyph.cx[delta_base + i])
+                y += fx_round(s.glyph.cy[delta_base + i])
+            }
+            if s.size != 0 {
+                x = fx_mul(x, s.size)
+                y = fx_mul(y, s.size)
+            }
+        } else {
+            let to = base + c.a.to_u64()
+            let from = start + c.b.to_u64()
+            if to >= end || from >= end { fail Bad {} }
+            x = fx_sub(s.glyph.px[to], s.glyph.px[from])
+            y = fx_sub(s.glyph.py[to], s.glyph.py[from])
+        }
+        if x != 0 || y != 0 {
+            for k in start..end {
+                s.glyph.px[k] = fx_add(s.glyph.px[k], x)
+                s.glyph.py[k] = fx_add(s.glyph.py[k], y)
+            }
+        }
+        i += 1
+        if (c.flags & MORE_COMPONENTS_FLAG) == 0 { break }
+    }
+    s.glyph.cx.truncate(delta_base)
+    s.glyph.cy.truncate(delta_base)
+}
+
+/// Horizontal deltas of the first two phantom points.
+@derive(Copy)
+struct PhantomShift {
+    x0: i32 = 0
+    x1: i32 = 0
+}
+
+fn Scaler.phantom_deltas(s: Scaler, data: [u8], gvar: Span, glyph: u16) -> PhantomShift fails { Bad } {
+    let g = glyph
+    let points: u64 = 0
+    let depth: u32 = 0
+    loop {
+        if depth > 64 { fail Bad {} }
+        let span = s.glyph_span(data, g)?
+        if span.len == 0 { break }
+        let d = span.of(data)
+        let contours = i16_at(d, 0)?
+        if contours >= 0i16 {
+            let at = 8 + contours.to_u64() * 2
+            if contours > 0i16 && at + 2 <= d.len() { points = std.bytes.load_u16_be(d, at).to_u64() + 1 }
+            break
+        }
+        let parts = scan_parts(d)
+        points = parts.0
+        if parts.1 == 0xffffffff { break }
+        points = 0
+        g = parts.1.to_u16()
+        depth += 1
+    }
+    let r = PhantomShift {}
+    let d = gvar.of(data)
+    let t = TupleIter.new(d, g)?
+    loop {
+        let .Some(v) = t.next(d, s.coords.view_of()) else { break }
+        let it = v.points_and_deltas(d)
+        while it.next(d) {
+            if it.position == points { r.x0 = fx_add(r.x0, fx_mul(fx_from_int(it.x), v.scalar)) }
+            if it.position == points + 1 { r.x1 = fx_add(r.x1, fx_mul(fx_from_int(it.x), v.scalar)) }
+        }
+    }
+    r
+}

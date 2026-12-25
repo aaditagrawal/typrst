@@ -1,5 +1,9 @@
 # Figures and captions
 
+> This page describes the small renderer, `--engine native`. The default engine
+> compiles these documents like Typst 0.15.1 does. Where the page says that a
+> document is delegated to Typst, the small renderer refuses it.
+
 By default a figure keeps its body and caption together. The native renderer centers
 both and moves the whole figure to the next page when necessary.
 

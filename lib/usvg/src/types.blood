@@ -1,0 +1,747 @@
+// Ports svgtypes 0.16: stream.rs, number.rs, length.rs, angle.rs, aspect_ratio.rs, viewbox.rs,
+// funciri.rs, paint.rs, paint_order.rs, color.rs, transform.rs, transform_origin.rs,
+// directional_position.rs. Error details are dropped (they only feed log messages in usvg).
+namespace usvg
+
+@derive(Copy, Eq)
+pub struct Bad { }
+
+// Byte cursor over borrowed text.
+struct Cur {
+    t: view str
+    p: u64 = 0
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+fn is_ascii_ident(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_'
+}
+fn is_name_start(c: u32) -> bool {
+    c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c > 237
+}
+fn is_name_char(c: u32) -> bool { is_name_start(c) || (c >= '0' && c <= '9') || c == '-' }
+
+fn Cur.end(s: Cur) -> bool { s.p >= s.t.len() }
+// Current byte, 0 at the end.
+fn Cur.at(s: Cur) -> u8 { if s.p < s.t.len() { s.t.byte(s.p) } else { 0 } }
+fn Cur.at_next(s: Cur) -> u8 { if s.p + 1 < s.t.len() { s.t.byte(s.p + 1) } else { 0 } }
+fn Cur.is(s: Cur, c: u8) -> bool { s.p < s.t.len() && s.t.byte(s.p) == c }
+fn Cur.spaces(mut s: Cur) { while s.p < s.t.len() && is_space(s.t.byte(s.p)) { s.p += 1 } }
+fn Cur.to_end(mut s: Cur) { s.p = s.t.len() }
+
+fn Cur.starts(s: Cur, x: str) -> bool {
+    let n = x.len()
+    if s.p + n > s.t.len() { return false }
+    for i in 0..n { if s.t.byte(s.p + i) != x.byte(i) { return false } }
+    true
+}
+
+fn Cur.eat(mut s: Cur, c: u8) fails { Bad } {
+    if !s.is(c) { fail Bad {} }
+    s.p += 1
+}
+
+fn Cur.list_sep(mut s: Cur) { if s.is(',') { s.p += 1 } }
+
+fn Cur.digits(mut s: Cur) { while s.p < s.t.len() && is_digit(s.t.byte(s.p)) { s.p += 1 } }
+
+fn Cur.ascii_ident(mut s: Cur) -> view str {
+    let a = s.p
+    while s.p < s.t.len() && is_ascii_ident(s.t.byte(s.p)) { s.p += 1 }
+    s.t[a..s.p]
+}
+
+fn Cur.name_char_len(s: Cur, start: bool) -> u64 {
+    if s.end() { return 0 }
+    let c = s.t.byte(s.p)
+    if c < 128 {
+        let u = c.to_u32()
+        return if start && is_name_start(u) || !start && is_name_char(u) { 1 } else { 0 }
+    }
+    let d = std.text.decode_char(s.t, s.p)
+    if d.c > 237 { d.len } else { 0 }
+}
+
+fn Cur.ident(mut s: Cur) -> view str fails { Bad } {
+    let a = s.p
+    if s.is('-') { s.p += 1 }
+    if !s.end() {
+        let n = s.name_char_len(true)
+        if n == 0 { fail Bad {} }
+        s.p += n
+    }
+    while true {
+        let n = s.name_char_len(false)
+        if n == 0 { break }
+        s.p += n
+    }
+    if a == s.p { fail Bad {} }
+    s.t[a..s.p]
+}
+
+fn Cur.quoted(mut s: Cur) -> view str fails { Bad } {
+    let q = s.at()
+    if q != '\'' && q != '"' { fail Bad {} }
+    let prev = q
+    s.p += 1
+    let a = s.p
+    while !s.end() {
+        let c = s.at()
+        if c == q && prev != '\\' { break }
+        prev = c
+        s.p += 1
+    }
+    let b = s.p
+    s.eat(q)?
+    s.t[a..b]
+}
+
+const POW10: [f64; 23] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+fn Cur.number(mut s: Cur) -> f64 fails { Bad } {
+    s.spaces()
+    let a = s.p
+    let n = s.t.len()
+    let neg = false
+    if s.p < n && (s.t.byte(s.p) == '-' || s.t.byte(s.p) == '+') {
+        neg = s.t.byte(s.p) == '-'
+        s.p += 1
+    }
+    if s.p >= n { fail Bad {} }
+    // Exact fast path: up to 18 digits, value < 2^53, exponent within 1e22.
+    let m: u64 = 0
+    let digits: u64 = 0
+    let frac: u64 = 0
+    let c = s.t.byte(s.p)
+    if !is_digit(c) && c != '.' { fail Bad {} }
+    while s.p < n {
+        let d = s.t.byte(s.p)
+        if !is_digit(d) { break }
+        if digits < 18 { m = m * 10 + (d - '0').to_u64() }
+        digits += 1
+        s.p += 1
+    }
+    if s.p < n && s.t.byte(s.p) == '.' {
+        s.p += 1
+        while s.p < n {
+            let d = s.t.byte(s.p)
+            if !is_digit(d) { break }
+            if digits < 18 { m = m * 10 + (d - '0').to_u64() }
+            digits += 1
+            frac += 1
+            s.p += 1
+        }
+    }
+    if digits == 0 { fail Bad {} }
+    let exp = false
+    if s.p < n && (s.t.byte(s.p) == 'e' || s.t.byte(s.p) == 'E') {
+        if s.p + 1 >= n { fail Bad {} }
+        let c2 = s.t.byte(s.p + 1)
+        if c2 != 'm' && c2 != 'x' {
+            exp = true
+            s.p += 2
+            if c2 == '+' || c2 == '-' {
+                if !is_digit(s.at()) { fail Bad {} }
+            } else if !is_digit(c2) {
+                fail Bad {}
+            }
+            s.digits()
+        }
+    }
+    if !exp && digits <= 18 && m < 9007199254740992 && frac <= 22 {
+        let v = m.to_f64() / POW10[frac]
+        return if neg { -v } else { v }
+    }
+    let w: view str = s.t[a..s.p]
+    let v = std.num.parse_f64(w) catch { std.Malformed { .. } => fail Bad {} }
+    if !v.is_finite() { fail Bad {} }
+    v
+}
+
+fn Cur.list_number(mut s: Cur) -> f64 fails { Bad } {
+    if s.end() { fail Bad {} }
+    let n = s.number()?
+    s.spaces()
+    s.list_sep()
+    n
+}
+
+fn Cur.number_or_percent(mut s: Cur) -> f64 fails { Bad } {
+    s.spaces()
+    let n = s.number()?
+    if s.is('%') {
+        s.p += 1
+        return n / 100.0
+    }
+    n
+}
+
+fn Cur.list_number_or_percent(mut s: Cur) -> f64 fails { Bad } {
+    if s.end() { fail Bad {} }
+    let l = s.number_or_percent()?
+    s.spaces()
+    s.list_sep()
+    l
+}
+
+fn parse_number(t: view str) -> Option<f64> {
+    let s = Cur { t: t }
+    let n = (try s.number()).ok()?
+    s.spaces()
+    if !s.end() { return .None }
+    .Some(n)
+}
+
+@derive(Copy, Eq)
+pub enum Unit { None, Em, Ex, Px, In, Cm, Mm, Pt, Pc, Percent }
+
+@derive(Copy)
+pub struct Length {
+    pub n: f64 = 0.0
+    pub u: Unit = .None
+}
+
+fn Length.zero() -> Length { Length {} }
+fn Length.num(n: f64) -> Length { Length { n: n } }
+fn Length.pct(n: f64) -> Length { Length { n: n, u: .Percent } }
+
+fn Cur.length(mut s: Cur) -> Length fails { Bad } {
+    let n = s.number()?
+    if s.end() { return Length { n: n } }
+    if s.is('%') {
+        s.p += 1
+        return Length { n: n, u: .Percent }
+    }
+    let a = s.at()
+    let b = s.at_next()
+    let u: Unit = if a == 'e' && b == 'm' { .Em }
+        else if a == 'e' && b == 'x' { .Ex }
+        else if a == 'p' && b == 'x' { .Px }
+        else if a == 'i' && b == 'n' { .In }
+        else if a == 'c' && b == 'm' { .Cm }
+        else if a == 'm' && b == 'm' { .Mm }
+        else if a == 'p' && b == 't' { .Pt }
+        else if a == 'p' && b == 'c' { .Pc }
+        else { .None }
+    if u != .None { s.p += 2 }
+    Length { n: n, u: u }
+}
+
+fn Cur.list_length(mut s: Cur) -> Length fails { Bad } {
+    if s.end() { fail Bad {} }
+    let l = s.length()?
+    s.spaces()
+    s.list_sep()
+    l
+}
+
+fn parse_length(t: view str) -> Option<Length> {
+    let s = Cur { t: t }
+    let l = (try s.length()).ok()?
+    if !s.end() { return .None }
+    .Some(l)
+}
+
+// Angle in degrees.
+fn Cur.angle_unit(mut s: Cur, n: f64) -> Option<f64> {
+    if s.starts("deg") {
+        s.p += 3
+        return .Some(n)
+    }
+    if s.starts("grad") {
+        s.p += 4
+        return .Some(n * 180.0 / 200.0)
+    }
+    if s.starts("rad") {
+        s.p += 3
+        return .Some(n * (180.0 / std.f64.PI))
+    }
+    if s.starts("turn") {
+        s.p += 4
+        return .Some(n * 360.0)
+    }
+    .None
+}
+
+fn parse_angle(t: view str) -> Option<f64> {
+    let s = Cur { t: t }
+    let n = (try s.number()).ok()?
+    let r = s.angle_unit(n) ?? n
+    if !s.end() { return .None }
+    .Some(r)
+}
+
+@derive(Copy, Eq)
+pub enum Align { None, XMinYMin, XMidYMin, XMaxYMin, XMinYMid, XMidYMid, XMaxYMid, XMinYMax, XMidYMax, XMaxYMax }
+
+@derive(Copy, Eq)
+pub struct AspectRatio {
+    pub align: Align = .XMidYMid
+    pub slice: bool = false
+}
+
+fn parse_aspect_ratio(t: view str) -> Option<AspectRatio> {
+    let s = Cur { t: t }
+    s.spaces()
+    if s.starts("defer") {
+        s.p += 5
+        if !s.is(' ') { return .None }
+        s.spaces()
+    }
+    let align: Align = match s.ascii_ident() {
+        "none" => .None
+        "xMinYMin" => .XMinYMin
+        "xMidYMin" => .XMidYMin
+        "xMaxYMin" => .XMaxYMin
+        "xMinYMid" => .XMinYMid
+        "xMidYMid" => .XMidYMid
+        "xMaxYMid" => .XMaxYMid
+        "xMinYMax" => .XMinYMax
+        "xMidYMax" => .XMidYMax
+        "xMaxYMax" => .XMaxYMax
+        _ => return .None
+    }
+    s.spaces()
+    let slice = false
+    if !s.end() {
+        match s.ascii_ident() {
+            "meet" => {}
+            "slice" => { slice = true }
+            "" => {}
+            _ => return .None
+        }
+    }
+    .Some(AspectRatio { align: align, slice: slice })
+}
+
+// f64 view box: x, y, w, h.
+fn parse_view_box(t: view str) -> Option<(f64, f64, f64, f64)> {
+    let s = Cur { t: t }
+    let x = (try s.list_number()).ok()?
+    let y = (try s.list_number()).ok()?
+    let w = (try s.list_number()).ok()?
+    let h = (try s.list_number()).ok()?
+    if w <= 0.0 || h <= 0.0 { return .None }
+    .Some((x, y, w, h))
+}
+
+fn parse_iri(t: view str) -> Option<view str> {
+    let s = Cur { t: t }
+    s.spaces()
+    if !s.is('#') { return .None }
+    s.p += 1
+    let a = s.p
+    while !s.end() && s.at() != ' ' { s.p += 1 }
+    let b = s.p
+    if a == b { return .None }
+    s.spaces()
+    if !s.end() { return .None }
+    .Some(t[a..b])
+}
+
+fn Cur.func_iri(mut s: Cur) -> view str fails { Bad } {
+    s.spaces()
+    if !s.starts("url(") { fail Bad {} }
+    s.p += 4
+    s.spaces()
+    let q: u8 = 0
+    if s.is('\'') || s.is('"') {
+        q = s.at()
+        s.p += 1
+        s.spaces()
+    }
+    s.eat('#')?
+    let a = s.p
+    let b: u64 = 0
+    if q != 0 {
+        while !s.end() && s.at() != q { s.p += 1 }
+        b = a + trim_end(s.t[a..s.p]).len()
+    } else {
+        while !s.end() && s.at() != ' ' && s.at() != ')' { s.p += 1 }
+        b = s.p
+    }
+    if a == b { fail Bad {} }
+    for i in a..b { if s.t.byte(i) == '\'' || s.t.byte(i) == '"' { fail Bad {} } }
+    s.spaces()
+    if q != 0 {
+        s.eat(q)?
+        s.spaces()
+    }
+    s.eat(')')?
+    s.t[a..b]
+}
+
+fn parse_func_iri(t: view str) -> Option<view str> {
+    let s = Cur { t: t }
+    let l = (try s.func_iri()).ok()?
+    s.spaces()
+    if !s.end() { return .None }
+    .Some(l)
+}
+
+fn trim_end(t: view str) -> view str {
+    let n = t.len()
+    while n > 0 && t.byte(n - 1) <= 32 { n -= 1 }
+    t[0..n]
+}
+
+fn trim(t: view str) -> view str {
+    let u: view str = trim_end(t)
+    let a: u64 = 0
+    while a < u.len() && u.byte(a) <= 32 { a += 1 }
+    u[a..u.len()]
+}
+
+@derive(Copy, Eq)
+pub struct Color {
+    pub r: u8 = 0
+    pub g: u8 = 0
+    pub b: u8 = 0
+}
+
+@derive(Copy, Eq)
+struct Rgba {
+    r: u8 = 0
+    g: u8 = 0
+    b: u8 = 0
+    a: u8 = 255
+}
+
+fn Rgba.split(c: Rgba) -> (Color, f32) {
+    (Color { r: c.r, g: c.g, b: c.b }, (c.a.to_f64() / 255.0).to_f32().max(0.0).min(1.0))
+}
+
+fn hex_val(c: u8) -> u8 {
+    if c <= '9' { return c - '0' }
+    if c >= 'a' { c - 'a' + 10 } else { c - 'A' + 10 }
+}
+
+fn sat_u8(v: f64) -> u8 {
+    let r = v.round()
+    if !(r > 0.0) { return 0 }
+    if r >= 255.0 { 255 } else { r.to_u8() }
+}
+
+fn hue_to_rgb(t1: f32, t2: f32, h: f32) -> f32 {
+    let hue = h
+    if hue < 0.0 { hue = hue + 6.0 }
+    if hue >= 6.0 { hue = hue - 6.0 }
+    if hue < 1.0 { return (t2 - t1) * hue + t1 }
+    if hue < 3.0 { return t2 }
+    if hue < 4.0 { return (t2 - t1) * (4.0 - hue) + t1 }
+    t1
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Rgba {
+    let t2 = if l <= 0.5 { l * (s + 1.0) } else { l + s - (l * s) }
+    let t1 = l * 2.0 - t2
+    let r = hue_to_rgb(t1, t2, h + 2.0) * 255.0
+    let g = hue_to_rgb(t1, t2, h) * 255.0
+    let b = hue_to_rgb(t1, t2, h - 2.0) * 255.0
+    Rgba { r: sat_u8(r.to_f64()), g: sat_u8(g.to_f64()), b: sat_u8(b.to_f64()) }
+}
+
+fn Cur.color(mut s: Cur) -> Rgba fails { Bad } {
+    s.spaces()
+    if s.end() { fail Bad {} }
+    if s.is('#') {
+        s.p += 1
+        let h: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        let n: u64 = 0
+        while !s.end() && is_hex(s.at()) {
+            if n < 8 { h[n] = hex_val(s.at()) }
+            n += 1
+            s.p += 1
+        }
+        if n == 6 || n == 8 {
+            let a: u8 = if n == 8 { h[6] * 16 + h[7] } else { 255 }
+            return Rgba { r: h[0] * 16 + h[1], g: h[2] * 16 + h[3], b: h[4] * 16 + h[5], a: a }
+        }
+        if n == 3 || n == 4 {
+            let a: u8 = if n == 4 { h[3] * 17 } else { 255 }
+            return Rgba { r: h[0] * 17, g: h[1] * 17, b: h[2] * 17, a: a }
+        }
+        fail Bad {}
+    }
+    let name = std.text.ascii_lower_str(s.ascii_ident().to_owned())
+    let c = Rgba {}
+    if name == "rgb" || name == "rgba" {
+        s.eat('(')?
+        let v = s.number()?
+        let pct = s.is('%')
+        if pct { s.p += 1 }
+        s.spaces()
+        s.list_sep()
+        if pct {
+            c.r = sat_u8((v / 100.0) * 255.0)
+            c.g = sat_u8(s.list_number_or_percent()? * 255.0)
+            c.b = sat_u8(s.list_number_or_percent()? * 255.0)
+        } else {
+            c.r = sat_u8(v)
+            c.g = sat_u8(s.list_number()?)
+            c.b = sat_u8(s.list_number()?)
+        }
+        s.spaces()
+        if !s.is(')') { c.a = sat_u8(s.list_number()? * 255.0) }
+        s.spaces()
+        s.eat(')')?
+        return c
+    }
+    if name == "hsl" || name == "hsla" {
+        s.eat('(')?
+        let hue = s.list_number()?
+        hue = ((hue % 360.0) + 360.0) % 360.0
+        let sat = s.list_number_or_percent()?.max(0.0).min(1.0)
+        let li = s.list_number_or_percent()?.max(0.0).min(1.0)
+        c = hsl_to_rgb(hue.to_f32() / 60.0, sat.to_f32(), li.to_f32())
+        s.spaces()
+        if !s.is(')') { c.a = sat_u8(s.list_number()? * 255.0) }
+        s.spaces()
+        s.eat(')')?
+        return c
+    }
+    if name == "transparent" { return Rgba { a: 0 } }
+    let v = named_color(name)
+    if v < 0 { fail Bad {} }
+    Rgba { r: ((v >> 16) & 255).to_u8(), g: ((v >> 8) & 255).to_u8(), b: (v & 255).to_u8() }
+}
+
+fn Cur.try_color(mut s: Cur) -> Option<Rgba> {
+    let p = s.p
+    let r = (try s.color()).ok()
+    if r is .None { s.p = p }
+    r
+}
+
+fn parse_color(t: view str) -> Option<Rgba> {
+    let s = Cur { t: t }
+    let c = (try s.color()).ok()?
+    s.spaces()
+    if !s.end() { return .None }
+    .Some(c)
+}
+
+@derive(Copy)
+enum Fallback { Missing, None, CurrentColor, Color(Rgba) }
+
+// A parsed paint; a link is the byte range [a, b) in the trimmed source text.
+enum PaintValue {
+    None
+    Inherit
+    CurrentColor
+    Color(Rgba)
+    Link { id: str, fallback: Fallback }
+    ContextFill
+    ContextStroke
+}
+
+fn parse_paint(src: view str) -> Option<PaintValue> {
+    let t: view str = trim(src)
+    match t {
+        "none" => return .Some(.None)
+        "inherit" => return .Some(.Inherit)
+        "currentColor" => return .Some(.CurrentColor)
+        "context-fill" => return .Some(.ContextFill)
+        "context-stroke" => return .Some(.ContextStroke)
+        _ => {}
+    }
+    let s = Cur { t: t }
+    if !s.starts("url(") {
+        let c = parse_color(t)?
+        return .Some(.Color(c))
+    }
+    let link = (try s.func_iri()).ok()?
+    s.spaces()
+    let fb: Fallback = .Missing
+    if !s.end() {
+        let rest: view str = t[s.p..t.len()]
+        fb = if rest == "none" { .None } else if rest == "currentColor" { .CurrentColor } else { .Color(parse_color(rest)?) }
+    }
+    .Some(.Link { id: link.to_owned(), fallback: fb })
+}
+
+@derive(Copy, Eq)
+pub enum PaintOrder { FillStroke, StrokeFill }
+
+// Order of fill, stroke and markers (0, 1, 2).
+fn parse_paint_order(t: view str) -> (u8, u8, u8) {
+    let normal: (u8, u8, u8) = (0, 1, 2)
+    let s = Cur { t: t }
+    let o: [u8; 3] = [9, 9, 9]
+    let n: u64 = 0
+    while !s.end() && n < 3 {
+        s.spaces()
+        let k: u8 = match s.ascii_ident() {
+            "fill" => 0
+            "stroke" => 1
+            "markers" => 2
+            _ => return normal
+        }
+        s.spaces()
+        o[n] = k
+        n += 1
+    }
+    s.spaces()
+    if !s.end() || n == 0 { return normal }
+    let k: u8 = 0
+    while n < 3 && k < 3 {
+        let seen = false
+        for i in 0..n { if o[i] == k { seen = true } }
+        if !seen {
+            o[n] = k
+            n += 1
+        }
+        k += 1
+    }
+    if o[0] == o[1] || o[0] == o[2] || o[1] == o[2] { return normal }
+    (o[0], o[1], o[2])
+}
+
+@derive(Copy)
+struct Mat {
+    a: f64 = 1.0
+    b: f64 = 0.0
+    c: f64 = 0.0
+    d: f64 = 1.0
+    e: f64 = 0.0
+    f: f64 = 0.0
+}
+
+fn Mat.mul(x: Mat, y: Mat) -> Mat {
+    Mat {
+        a: x.a * y.a + x.c * y.b
+        b: x.b * y.a + x.d * y.b
+        c: x.a * y.c + x.c * y.d
+        d: x.b * y.c + x.d * y.d
+        e: x.a * y.e + x.c * y.f + x.e
+        f: x.b * y.e + x.d * y.f + x.f
+    }
+}
+
+fn Cur.transform_fn(mut s: Cur, move m: Mat) -> Mat fails { Bad } {
+    let name = s.ascii_ident()
+    s.spaces()
+    s.eat('(')?
+    let ts = m
+    let rad = std.f64.PI / 180.0
+    match name {
+        "matrix" => {
+            let a = s.list_number()?
+            let b = s.list_number()?
+            let c = s.list_number()?
+            let d = s.list_number()?
+            let e = s.list_number()?
+            let f = s.list_number()?
+            ts = ts.mul(Mat { a: a, b: b, c: c, d: d, e: e, f: f })
+        }
+        "translate" => {
+            let x = s.list_number()?
+            s.spaces()
+            let y: f64 = if s.is(')') { 0.0 } else { s.list_number()? }
+            ts = ts.mul(Mat { e: x, f: y })
+        }
+        "scale" => {
+            let x = s.list_number()?
+            s.spaces()
+            let y: f64 = if s.is(')') { x } else { s.list_number()? }
+            ts = ts.mul(Mat { a: x, d: y })
+        }
+        "rotate" => {
+            let v = s.list_number()? * rad
+            let r = Mat { a: v.cos(), b: v.sin(), c: -v.sin(), d: v.cos() }
+            s.spaces()
+            if !s.is(')') {
+                let cx = s.list_number()?
+                let cy = s.list_number()?
+                ts = ts.mul(Mat { e: cx, f: cy }).mul(r).mul(Mat { e: -cx, f: -cy })
+            } else {
+                ts = ts.mul(r)
+            }
+        }
+        "skewX" => { ts = ts.mul(Mat { c: (s.list_number()? * rad).tan() }) }
+        "skewY" => { ts = ts.mul(Mat { b: (s.list_number()? * rad).tan() }) }
+        _ => fail Bad {}
+    }
+    s.spaces()
+    s.eat(')')?
+    s.spaces()
+    s.list_sep()
+    ts
+}
+
+fn parse_transform(t: view str) -> Option<Transform> {
+    let s = Cur { t: t }
+    let m = Mat {}
+    s.spaces()
+    while !s.end() {
+        m = (try s.transform_fn(m)).ok()?
+        s.spaces()
+    }
+    .Some(Transform.from_row(m.a.to_f32(), m.b.to_f32(), m.c.to_f32(), m.d.to_f32(), m.e.to_f32(), m.f.to_f32()))
+}
+
+// Directional position bits: 1 horizontal, 2 vertical. Lengths are both.
+@derive(Copy)
+struct OriginPart {
+    l: Length
+    axes: u8 = 3
+    keyword: bool = false
+}
+
+fn Cur.origin_part(mut s: Cur) -> Option<OriginPart> {
+    s.spaces()
+    let z = Length.pct(0.0)
+    let h = Length.pct(100.0)
+    if s.starts("left") {
+        s.p += 4
+        return .Some(OriginPart { l: z, axes: 1, keyword: true })
+    }
+    if s.starts("right") {
+        s.p += 5
+        return .Some(OriginPart { l: h, axes: 1, keyword: true })
+    }
+    if s.starts("top") {
+        s.p += 3
+        return .Some(OriginPart { l: z, axes: 2, keyword: true })
+    }
+    if s.starts("bottom") {
+        s.p += 6
+        return .Some(OriginPart { l: h, axes: 2, keyword: true })
+    }
+    if s.starts("center") {
+        s.p += 6
+        return .Some(OriginPart { l: Length.pct(50.0) })
+    }
+    let l = (try s.length()).ok()?
+    .Some(OriginPart { l: l })
+}
+
+fn parse_transform_origin(t: view str) -> Option<(Length, Length)> {
+    let s = Cur { t: t }
+    if s.end() { return .None }
+    let p1 = s.origin_part()
+    let p2: Option<OriginPart> = .None
+    if !s.end() {
+        s.spaces()
+        s.list_sep()
+        p2 = .Some(s.origin_part()?)
+    }
+    if !s.end() {
+        s.spaces()
+        s.list_sep()
+        let z = (try s.length()).ok()?
+        if z.u == .Percent { return .None }
+    }
+    s.spaces()
+    if !s.end() { return .None }
+    let a = p1?
+    let center = Length.pct(50.0)
+    let .Some(b) = p2 else {
+        return if (a.axes & 1) != 0 { .Some((a.l, center)) } else { .Some((center, a.l)) }
+    }
+    if (a.axes & 1) != 0 && (b.axes & 2) != 0 { return .Some((a.l, b.l)) }
+    if (a.axes & 2) != 0 && (b.axes & 1) != 0 { return .Some((b.l, a.l)) }
+    .None
+}

@@ -1,5 +1,9 @@
 # Angles and real calculations
 
+> This page describes the small renderer, `--engine native`. The default engine
+> compiles these documents like Typst 0.15.1 does. Where the page says that a
+> document is delegated to Typst, the small renderer refuses it.
+
 Angles use `deg` or `rad`. Convert with `.deg()` and `.rad()`. Typst
 displays angles in degrees rounded to two decimal places. As with lengths,
 adding an angle requires another angle. Multiply an angle by a number or

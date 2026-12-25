@@ -1,0 +1,160 @@
+namespace uni.lstm
+
+// Word breaks for Thai, Lao, Khmer and Burmese. Ports icu_segmenter 2.2: src/complex/mod.rs,
+// src/complex/language.rs, src/complex/lstm/mod.rs and src/complex/lstm/matrix.rs (code point
+// models, 32-bit float).
+
+priv const HIDDEN: u64 = 27
+priv const EMBED: u64 = 40
+
+// Byte offsets of the matrices that follow the embedding (all models share the dimensions).
+priv const FW_U: u64 = 4 * HIDDEN * EMBED * 4
+priv const FW_B: u64 = FW_U + 4 * HIDDEN * HIDDEN * 4
+priv const BW_W: u64 = FW_B + 4 * HIDDEN * 4
+priv const BW_U: u64 = BW_W + 4 * HIDDEN * EMBED * 4
+priv const BW_B: u64 = BW_U + 4 * HIDDEN * HIDDEN * 4
+priv const TIME_W: u64 = BW_B + 4 * HIDDEN * 4
+priv const TIME_B: u64 = TIME_W + 2 * 4 * HIDDEN * 4
+
+// Languages: 0 none, 1 Burmese, 2 Khmer, 3 Lao, 4 Thai. Chinese and Japanese ranges (get_language)
+// have no model either, but split runs as a language of their own (5).
+fn language(c: u32) -> u8 {
+    if c >= 0xE01 && c <= 0xE7F { return 4 }
+    if c >= 0xE80 && c <= 0xEFF { return 3 }
+    if (c >= 0x1000 && c <= 0x109F) || (c >= 0xA9E0 && c <= 0xA9FF) || (c >= 0xAA60 && c <= 0xAA7F) { return 1 }
+    if (c >= 0x1780 && c <= 0x17FF) || (c >= 0x19E0 && c <= 0x19FF) { return 2 }
+    if (c >= 0x2E80 && c <= 0x2FDF) || (c >= 0x3040 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF)
+        || (c >= 0x32D0 && c <= 0x32FE) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF)
+        || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF66 && c <= 0xFF9D) || c == 0x16FE2 || c == 0x16FE3
+        || c == 0x16FF0 || c == 0x16FF1 || (c >= 0x1AFF0 && c <= 0x1B16F) || c == 0x1F200
+        || (c >= 0x20000 && c <= 0x2FA1F) || (c >= 0x30000 && c <= 0x3134F) { return 5 }
+    0
+}
+
+/// `complex_language_segment_str` on bytes `from..to`: appends the end of every word as an offset into
+/// `b`. Without models, every run of one language is a word.
+pub fn segment(b: [u8], from: u64, to: u64, models: bool, mut out: Vec<u64>) {
+    let i: u64 = from
+    while i < to {
+        let d: uni.Cp = uni.decode(b, i)
+        let lang: u8 = language(d.c)
+        let z: u64 = d.at
+        while z < to {
+            let e: uni.Cp = uni.decode(b, z)
+            if language(e.c) != lang { break }
+            z = e.at
+        }
+        if !models || lang == 0 || lang == 5 { out.push(z) }
+        else if lang == 1 { run(uni.data.MY_MODEL, uni.data.MY_KEYS, uni.data.MY_IDS, b, i, z, mut out) }
+        else if lang == 2 { run(uni.data.KM_MODEL, uni.data.KM_KEYS, uni.data.KM_IDS, b, i, z, mut out) }
+        else if lang == 3 { run(uni.data.LO_MODEL, uni.data.LO_KEYS, uni.data.LO_IDS, b, i, z, mut out) }
+        else { run(uni.data.TH_MODEL, uni.data.TH_KEYS, uni.data.TH_IDS, b, i, z, mut out) }
+        i = z
+    }
+}
+
+fn cluster_id(keys: [u8], ids: [u8], c: u32) -> u64 {
+    let n: u64 = keys.len() / 2
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let v: u32 = uni.le16(keys, mid).to_u32()
+        if v == c { return uni.le16(ids, mid) }
+        if v < c { lo = mid + 1 } else { hi = mid }
+    }
+    n
+}
+
+// LstmSegmenter::segment_str and BiesIterator.
+fn run(m: [u8], keys: [u8], ids: [u8], b: [u8], from: u64, to: u64, mut out: Vec<u64>) {
+    let seq: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let i: u64 = from
+    while i < to {
+        let d: uni.Cp = uni.decode(b, i)
+        seq.push(cluster_id(keys, ids, d.c))
+        ends.push(d.at)
+        i = d.at
+    }
+    let n: u64 = seq.len()
+    let base: u64 = (keys.len() / 2 + 1) * EMBED * 4
+    let h_bw: Vec<f32> = Vec.filled(n * HIDDEN, 0.0f32)
+    let h: Vec<f32> = Vec.filled(HIDDEN, 0.0f32)
+    let c: Vec<f32> = Vec.filled(HIDDEN, 0.0f32)
+    let s: Vec<f32> = Vec.filled(4 * HIDDEN, 0.0f32)
+    let k: u64 = n
+    while k > 0 {
+        k = k - 1
+        compute_hc(m, seq[k] * EMBED * 4, base + BW_W, base + BW_U, base + BW_B, mut h, mut c, mut s)
+        for j in 0..HIDDEN { h_bw[k * HIDDEN + j] = h[j] }
+    }
+    for j in 0..HIDDEN {
+        h[j] = 0.0
+        c[j] = 0.0
+    }
+    for t in 0..n {
+        compute_hc(m, seq[t] * EMBED * 4, base, base + FW_U, base + FW_B, mut h, mut c, mut s)
+        let w: [f32; 4] = [0.0f32; 4]
+        for j in 0u64..4u64 {
+            let x: f32 = 0.0
+            x = x + dot(h, 0, m, base + TIME_W + j * HIDDEN * 4)
+            x = x + dot(h_bw, t * HIDDEN, m, base + TIME_W + (4 + j) * HIDDEN * 4)
+            w[j] = x + f32_at(m, base + TIME_B + j * 4)
+        }
+        if (w[2] > w[0] && w[2] > w[1] && w[2] > w[3]) || t + 1 == n { out.push(ends[t]) }
+    }
+}
+
+@inline
+fn f32_at(m: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(m, at)) }
+
+// exp and tanh rounded from f64, which is what a correctly rounded libm returns.
+@inline
+fn sigmoid(x: f32) -> f32 { 1.0f32 / (1.0f32 + (-x).to_f64().exp().to_f32()) }
+
+@inline
+fn tanh(x: f32) -> f32 { x.to_f64().tanh().to_f32() }
+
+// compute_hc: input at byte `x` of `m`; `w`, `u`, `bias` are byte offsets.
+fn compute_hc(m: [u8], x: u64, w: u64, u: u64, bias: u64, mut h: Vec<f32>, mut c: Vec<f32>, mut s: Vec<f32>) {
+    for i in 0..4 * HIDDEN {
+        let v: f32 = f32_at(m, bias + i * 4)
+        v = v + dot_bytes(m, x, w + i * EMBED * 4)
+        s[i] = v + dot(h, 0, m, u + i * HIDDEN * 4)
+    }
+    for i in 0..HIDDEN {
+        let a: f32 = sigmoid(s[i])
+        let f: f32 = sigmoid(s[HIDDEN + i])
+        let t: f32 = tanh(s[2 * HIDDEN + i])
+        c[i] = a * t + c[i] * f
+    }
+    for i in 0..HIDDEN { h[i] = sigmoid(s[3 * HIDDEN + i]) * tanh(c[i]) }
+}
+
+// unrolled_dot_1 with 27 values: 3 blocks of 8 lanes, then the remainder.
+@overflow(wrap)
+fn dot(xs: [f32], at: u64, m: [u8], y: u64) -> f32 {
+    let r: f32 = 0.0
+    for k in 24u64..27u64 { r = r + xs[at + k] * f32_at(m, y + k * 4) }
+    let p: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    for k in 0u64..3u64 {
+        p = p.add(std.simd.f32x8.load_slice(xs, at + k * 8).mul(std.simd.f32x8.load(m, y + k * 32)))
+    }
+    lanes(r, p)
+}
+
+// unrolled_dot_2 with 40 values.
+@overflow(wrap)
+fn dot_bytes(m: [u8], x: u64, y: u64) -> f32 {
+    let p: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    for k in 0u64..5u64 {
+        p = p.add(std.simd.f32x8.load(m, x + k * 32).mul(std.simd.f32x8.load(m, y + k * 32)))
+    }
+    lanes(0.0, p)
+}
+
+@inline
+fn lanes(r: f32, p: simd<f32, 8>) -> f32 {
+    r + (p.lane(0) + p.lane(4)) + (p.lane(1) + p.lane(5)) + (p.lane(2) + p.lane(6)) + (p.lane(3) + p.lane(7))
+}

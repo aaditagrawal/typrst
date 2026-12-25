@@ -1,0 +1,465 @@
+namespace sfnt
+
+// The Type 2 charstring interpreter of `Scaler`, in 16.16 numbers like FreeType's.
+// Ports the evaluator of read-fonts 0.39 src/ps/cs.rs and src/ps/cff/stack.rs. Type 1
+// operators that only CallOtherSubr programs use are refused.
+
+const PS_STACK: u64 = 513
+const PS_DEPTH: u32 = 10
+
+/// Operand stack; entries are integers or 16.16 numbers.
+struct PsStack {
+    v: Vec<i32>
+    fixed: Vec<bool>
+    top: u64 = 0
+    /// Entries from here on were never written.
+    high: u64 = 0
+}
+
+fn PsStack.new() -> PsStack {
+    let s = PsStack { v: Vec.with_capacity<i32>(PS_STACK), fixed: Vec.with_capacity<bool>(PS_STACK) }
+    for _ in 0..PS_STACK {
+        s.v.push(0)
+        s.fixed.push(false)
+    }
+    s
+}
+
+fn PsStack.reset(mut s: PsStack) {
+    for i in 0..s.high {
+        s.v[i] = 0
+        s.fixed[i] = false
+    }
+    s.high = 0
+    s.top = 0
+}
+
+@inline
+fn PsStack.push(mut s: PsStack, v: i32, fixed: bool) fails { Bad } {
+    if s.top >= PS_STACK { fail Bad {} }
+    s.v[s.top] = v
+    s.fixed[s.top] = fixed
+    s.top += 1
+    if s.top > s.high { s.high = s.top }
+}
+
+/// Entry `i` as 16.16; entries above the top keep their old values.
+@inline
+fn PsStack.at(s: PsStack, i: u64) -> i32 {
+    if i >= PS_STACK { return 0 }
+    if s.fixed[i] { s.v[i] } else { fx_from_int(s.v[i]) }
+}
+
+/// Entry `i`, 0 above the top.
+@inline
+fn PsStack.used(s: PsStack, i: u64) -> i32 { if i < s.top { s.at(i) } else { 0 } }
+
+fn PsStack.int_at(s: PsStack, i: u64) -> i32 fails { Bad } {
+    if s.fixed[i] { fail Bad {} }
+    s.v[i]
+}
+
+@inline
+fn PsStack.pop_index(mut s: PsStack) -> u64 {
+    if s.top > 0 { s.top -= 1 }
+    s.top
+}
+
+fn PsStack.pop_int(mut s: PsStack) -> i32 fails { Bad } {
+    let i = s.pop_index()
+    s.int_at(i)?
+}
+
+@inline
+fn PsStack.pop_fixed(mut s: PsStack) -> i32 {
+    let i = s.pop_index()
+    s.at(i)
+}
+
+/// Replaces values and their region deltas by the values at the current location.
+fn PsStack.blend(mut s: PsStack, d: [u8], b: Blend, scalars: [i32]) fails { Bad } {
+    let count = s.pop_int()?
+    if count < 0 || count.to_u64() > s.top { fail Bad {} }
+    let n = count.to_u64()
+    let size = n * (b.count + 1)
+    if s.top < size { fail Bad {} }
+    let start = s.top - size
+    for i in start..s.top {
+        if !s.fixed[i] {
+            s.v[i] = fx_from_int(s.v[i])
+            s.fixed[i] = true
+        }
+    }
+    for r in 0..b.count {
+        let scalar = scalars[std.bytes.load_u16_be(d, b.regions + r * 2).to_u64()]
+        if scalar == 0 { continue }
+        for i in 0..n {
+            s.v[start + i] = fx_add(s.v[start + i], fx_mul(s.v[start + n + b.count * i + r], scalar))
+        }
+    }
+    s.top = start + n
+}
+
+struct PsEval {
+    st: PsStack = PsStack { v: Vec.new<i32>(), fixed: Vec.new<bool>() }
+    /// Index of the next operand of curve operators.
+    ix: u64 = 0
+    blend: Blend = Blend {}
+    x: i32 = 0
+    y: i32 = 0
+    stems: u64 = 0
+    open: bool = false
+    seen_width: bool = false
+    in_seac: bool = false
+    sink: PsSink = PsSink {}
+}
+
+fn PsEval.reset(mut e: PsEval, sub: PsSub) {
+    if e.st.v.len() == 0 { e.st = PsStack.new() }
+    e.st.reset()
+    e.ix = 0
+    e.blend = sub.blend
+    e.x = 0
+    e.y = 0
+    e.stems = 0
+    e.open = false
+    e.seen_width = false
+    e.in_seac = false
+    e.sink = PsSink { matrix: sub.matrix, has_matrix: sub.matrix != FxMatrix {}, scale: sub.scale }
+}
+
+fn PsEval.glyph(mut e: PsEval, c: PsFont, d: [u8], glyph: u16, sub: PsSub, mut out: Vec<Seg>) fails { Bad } {
+    let code = c.chars.at(d, glyph.to_u32())?
+    if !e.run(c, d, code, sub, 0, mut out)? { e.end_char(c, d, sub, 0, mut out)? }
+    if e.open { e.sink.close(mut out) }
+    e.sink.close(mut out)
+}
+
+@inline
+fn PsEval.clear(mut e: PsEval) {
+    e.st.top = 0
+    e.ix = 0
+}
+
+fn PsEval.start(mut e: PsEval) {
+    if !e.open {
+        e.sink.move_to(0, 0)
+        e.open = true
+    }
+}
+
+fn PsEval.line(mut e: PsEval, mut out: Vec<Seg>) {
+    e.start()
+    e.sink.line_to(e.x, e.y, mut out)
+}
+
+fn PsEval.move_by(mut e: PsEval, dx: i32, dy: i32, mut out: Vec<Seg>) {
+    e.x = fx_add(e.x, dx)
+    e.y = fx_add(e.y, dy)
+    if e.open { e.sink.close(mut out) } else { e.open = true }
+    e.sink.move_to(e.x, e.y)
+    e.clear()
+}
+
+// How a curve point uses the operands.
+const DX_DY: u8 = 0
+const DX: u8 = 1
+const DY: u8 = 2
+/// Back to the initial y.
+const DX_BACK: u8 = 3
+/// Along the larger distance, back to the start on the other axis.
+const D_LARGER: u8 = 4
+const DY_DX: u8 = 5
+
+const RR_CURVE: [u8; 3] = [DX_DY, DX_DY, DX_DY]
+const HH_CURVE: [u8; 3] = [DX, DX_DY, DX]
+const VV_CURVE: [u8; 3] = [DY, DX_DY, DY]
+const HV_CURVE: [u8; 3] = [DX, DX_DY, DY]
+const HV_CURVE_LAST: [u8; 3] = [DX, DX_DY, DY_DX]
+const VH_CURVE: [u8; 3] = [DY, DX_DY, DX]
+const VH_CURVE_LAST: [u8; 3] = [DY, DX_DY, DX_DY]
+const HFLEX: [u8; 6] = [DX, DX_DY, DX, DX, DX_BACK, DX]
+const HFLEX1: [u8; 6] = [DX_DY, DX_DY, DX, DX, DX_DY, DX_BACK]
+const FLEX1: [u8; 6] = [DX_DY, DX_DY, DX_DY, DX_DY, DX_DY, D_LARGER]
+
+fn PsEval.curves(mut e: PsEval, modes: [u8], mut out: Vec<Seg>) {
+    let x0 = e.x
+    let y0 = e.y
+    e.start()
+    let i: u64 = 0
+    while i < modes.len() {
+        e.point(modes[i], x0, y0)
+        let x1 = e.x
+        let y1 = e.y
+        e.point(modes[i + 1], x0, y0)
+        let x2 = e.x
+        let y2 = e.y
+        e.point(modes[i + 2], x0, y0)
+        e.sink.curve_to(x1, y1, x2, y2, e.x, e.y, mut out)
+        i += 3
+    }
+}
+
+@inline
+fn PsEval.point(mut e: PsEval, mode: u8, x0: i32, y0: i32) {
+    let a = e.st.at(e.ix)
+    e.ix += 1
+    match mode {
+        0 => {
+            e.x = fx_add(e.x, a)
+            e.y = fx_add(e.y, e.st.at(e.ix))
+            e.ix += 1
+        },
+        1 => { e.x = fx_add(e.x, a) },
+        2 => { e.y = fx_add(e.y, a) },
+        3 => {
+            e.x = fx_add(e.x, a)
+            e.y = y0
+        },
+        4 => {
+            if fx_abs(fx_sub(e.x, x0)) > fx_abs(fx_sub(e.y, y0)) {
+                e.x = fx_add(e.x, a)
+                e.y = y0
+            } else {
+                e.y = fx_add(e.y, a)
+                e.x = x0
+            }
+        },
+        _ => {
+            e.y = fx_add(e.y, a)
+            e.x = fx_add(e.x, e.st.at(e.ix))
+            e.ix += 1
+        },
+    }
+}
+
+fn PsEval.stem_hints(mut e: PsEval) {
+    let n = e.st.top
+    if n % 2 == 1 && !e.seen_width { n -= 1 }
+    e.seen_width = true
+    e.stems += n / 2
+    e.clear()
+}
+
+/// Runs a charstring. True when it met an endchar.
+fn PsEval.run(mut e: PsEval, c: PsFont, d: [u8], code: Span, sub: PsSub, depth: u32, mut out: Vec<Seg>) -> bool fails { Bad } {
+    if depth > PS_DEPTH { fail Bad {} }
+    let p = code.off
+    let end = code.off + code.len
+    let seen_end = false
+    while p < end {
+        let b = d[p]
+        p += 1
+        if b >= 32 || b == 28 {
+            if b == 255 {
+                if p + 4 > end { fail Bad {} }
+                e.st.push(std.bytes.load_u32_be(d, p).to_i32(), true)?
+                p += 4
+            } else {
+                e.st.push(ps_int(d, mut p, end, b)?, false)?
+            }
+            continue
+        }
+        let op = b.to_u32()
+        if op == 12 {
+            // A cut off escape is an unknown operator.
+            op = if p < end { 1200u32 + d[p].to_u32() } else { 1299u32 }
+            if p < end { p += 1 }
+        }
+        match op {
+            1 | 3 | 18 | 23 => e.stem_hints(),
+            19 | 20 => {
+                e.stem_hints()
+                p += (e.stems + 7) / 8
+                if p > end { fail Bad {} }
+            },
+            4 | 22 => {
+                e.seen_width = true
+                let v = e.st.pop_fixed()
+                if op == 22 { e.move_by(v, 0, mut out) } else { e.move_by(0, v, mut out) }
+            },
+            21 => {
+                e.seen_width = true
+                let dy = e.st.pop_fixed()
+                let dx = e.st.pop_fixed()
+                e.move_by(dx, dy, mut out)
+            },
+            5 => {
+                let i: u64 = 0
+                while i < e.st.top {
+                    e.x = fx_add(e.x, e.st.used(i))
+                    e.y = fx_add(e.y, e.st.used(i + 1))
+                    e.line(mut out)
+                    i += 2
+                }
+                e.clear()
+            },
+            6 | 7 => {
+                let is_x = op == 6
+                for i in 0..e.st.top {
+                    if is_x { e.x = fx_add(e.x, e.st.at(i)) } else { e.y = fx_add(e.y, e.st.at(i)) }
+                    is_x = !is_x
+                    e.line(mut out)
+                }
+                e.clear()
+            },
+            8 | 24 => {
+                while e.ix + 6 <= e.st.top { e.curves(RR_CURVE[..], mut out) }
+                if op == 24 { e.line_pair(mut out) }
+                e.clear()
+            },
+            25 => {
+                while e.ix + 6 < e.st.top {
+                    e.line_pair(mut out)
+                    e.ix += 2
+                }
+                while e.ix + 6 <= e.st.top { e.curves(RR_CURVE[..], mut out) }
+                e.clear()
+            },
+            26 | 27 => {
+                // The bit with value 2 is dropped from the count.
+                let count = e.st.top - (e.st.top & 2)
+                e.ix = e.st.top - count
+                while e.ix < count {
+                    if (count - e.ix) % 2 == 1 {
+                        let v = e.st.at(e.ix)
+                        if op == 27 { e.y = fx_add(e.y, v) } else { e.x = fx_add(e.x, v) }
+                        e.ix += 1
+                    }
+                    if op == 27 { e.curves(HH_CURVE[..], mut out) } else { e.curves(VV_CURVE[..], mut out) }
+                }
+                e.clear()
+            },
+            30 | 31 => {
+                let count = e.st.top - (e.st.top & 2)
+                let horizontal = op == 31
+                e.ix = e.st.top - count
+                while e.ix < count {
+                    let last = count - e.ix == 5
+                    if horizontal {
+                        if last { e.curves(HV_CURVE_LAST[..], mut out) } else { e.curves(HV_CURVE[..], mut out) }
+                    } else {
+                        if last { e.curves(VH_CURVE_LAST[..], mut out) } else { e.curves(VH_CURVE[..], mut out) }
+                    }
+                    horizontal = !horizontal
+                }
+                e.clear()
+            },
+            10 | 29 => {
+                let subrs = if op == 10 { sub.local } else { c.global }
+                let bias: i32 = if subrs.count < 1240 { 107 } else if subrs.count < 33900 { 1131 } else { 32768 }
+                let i = e.st.pop_int()?.to_i64() + bias.to_i64()
+                if i < 0 || i > 0xffffffff { fail Bad {} }
+                // An endchar in a subroutine ends only the subroutine.
+                let _ = e.run(c, d, subrs.at(d, i.to_u32())?, sub, depth + 1, mut out)?
+            },
+            11 => break,
+            14 => {
+                seen_end = true
+                e.end_char(c, d, sub, depth, mut out)?
+                break
+            },
+            15 => {
+                let .Some(store) = c.store else { fail Bad {} }
+                let i = e.st.pop_int()?.to_u64() & 0xffff
+                if i != e.blend.index { e.blend = c.blend_at(d, store, i)? }
+            },
+            16 => {
+                if c.store == .None { fail Bad {} }
+                e.st.blend(d, e.blend, c.scalars.view_of())?
+            },
+            1234 => {
+                e.curves(HFLEX[..], mut out)
+                e.clear()
+            },
+            1235 => {
+                e.curves(RR_CURVE[..], mut out)
+                e.curves(RR_CURVE[..], mut out)
+                e.clear()
+            },
+            1236 => {
+                e.curves(HFLEX1[..], mut out)
+                e.clear()
+            },
+            1237 => {
+                e.curves(FLEX1[..], mut out)
+                e.clear()
+            },
+            1206 => e.seac(c, d, sub, true, depth, mut out)?,
+            1212 => {
+                let v = e.st.pop_fixed()
+                let u = e.st.pop_fixed()
+                e.st.push(fx_div(u, v), true)?
+            },
+            1216 => fail Bad {},
+            // Type 1 operators without effect here.
+            13 | 1200 | 1207 | 1217 | 1233 => {},
+            _ => e.clear(),
+        }
+    }
+    seen_end
+}
+
+fn PsEval.line_pair(mut e: PsEval, mut out: Vec<Seg>) {
+    e.x = fx_add(e.x, e.st.used(e.ix))
+    e.y = fx_add(e.y, e.st.used(e.ix + 1))
+    e.line(mut out)
+}
+
+fn PsEval.end_char(mut e: PsEval, c: PsFont, d: [u8], sub: PsSub, depth: u32, mut out: Vec<Seg>) fails { Bad } {
+    let n = e.st.top
+    e.seen_width = true
+    if n > 1 { e.seac(c, d, sub, false, depth, mut out)? }
+}
+
+/// Composes an accented character from two glyphs of the standard encoding.
+fn PsEval.seac(mut e: PsEval, c: PsFont, d: [u8], sub: PsSub, explicit: bool, depth: u32, mut out: Vec<Seg>) fails { Bad } {
+    if e.in_seac { fail Bad {} }
+    e.in_seac = true
+    let accent_code = e.st.pop_int()?
+    let base_code = e.st.pop_int()?
+    let accent = c.standard_glyph(d, accent_code)?
+    let base = c.standard_glyph(d, base_code)?
+    let dy = e.st.pop_fixed()
+    let dx = e.st.pop_fixed()
+    if e.st.top > 0 && !e.seen_width {
+        let _ = e.st.pop_index()
+        e.seen_width = true
+    }
+    let seen = e.seen_width
+    let x = e.x
+    let y = e.y
+    for k in 0u64..2u64 {
+        let is_base = (k == 0) == explicit
+        e.clear()
+        e.seen_width = false
+        e.stems = 0
+        if is_base {
+            e.x = if explicit { 0 } else { x }
+            e.y = if explicit { 0 } else { y }
+        } else {
+            e.x = dx
+            e.y = dy
+        }
+        let _ = e.run(c, d, if is_base { base } else { accent }, sub, depth + 1, mut out)?
+    }
+    e.seen_width = seen
+    e.in_seac = false
+}
+
+/// The charstring for a code of the standard encoding.
+fn PsFont.standard_glyph(c: PsFont, d: [u8], code: i32) -> Span fails { Bad } {
+    if c.two || code < 0 || code > 255 { fail Bad {} }
+    let sid = STANDARD_ENCODING[code.to_u64()].to_u16()
+    let n = c.chars.count.to_u64()
+    if c.charset == 0 {
+        if sid > 228 { fail Bad {} }
+        return c.chars.at(d, sid.to_u32())?
+    }
+    let set = if c.charset <= 2 { Charset { format: c.charset.to_u32() + 3 } } else { read_charset(d, c.charset, n)? }
+    if set.format < 3 { return c.chars.at(d, set.sid_to_gid(d, sid)?.to_u32())? }
+    for g in 0..n {
+        if set.gid_to_sid(d, g.to_u16())? == sid { return c.chars.at(d, g.to_u32())? }
+    }
+    fail Bad {}
+}

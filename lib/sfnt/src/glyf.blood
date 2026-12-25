@@ -1,0 +1,230 @@
+namespace sfnt
+
+// TrueType outlines. Ports ttf-parser 0.25 src/tables/{glyf,loca}.rs.
+
+const MAX_COMPONENTS: u32 = 32u32
+
+const ARGS_ARE_WORDS: u16 = 0x0001u16
+const ARGS_ARE_XY: u16 = 0x0002u16
+const HAVE_SCALE: u16 = 0x0008u16
+const MORE_COMPONENTS_FLAG: u16 = 0x0020u16
+const HAVE_XY_SCALE: u16 = 0x0040u16
+const HAVE_TWO_BY_TWO: u16 = 0x0080u16
+
+/// Parsed loca: `count` offsets of 2 or 4 bytes.
+@derive(Copy)
+struct Loca {
+    off: u64
+    count: u64
+    long: bool
+}
+
+fn Loca.parse(table: Span, long: bool, glyphs: u16) -> Loca fails { Bad } {
+    let total: u64 = if glyphs == 0xffff { 0xffff } else { glyphs.to_u64() + 1 }
+    let actual = if long { table.len / 4 } else { table.len / 2 }
+    if actual > 0xffff { fail Bad {} }
+    Loca { off: table.off, count: if actual < total { actual } else { total }, long: long }
+}
+
+/// The bytes of a glyph in `glyf`; fails for empty and missing glyphs.
+fn Face.glyph_data(f: Face, data: [u8], glyph: u16) -> [u8] fails { Bad } {
+    let .Some(t) = f.glyf else { fail Bad {} }
+    let r = f.glyph_range(data, glyph)?
+    cut(t.of(data), r.0, r.1)?
+}
+
+fn Face.glyph_range(f: Face, data: [u8], glyph: u16) -> (u64, u64) fails { Bad } {
+    let g = glyph.to_u64()
+    if glyph == 0xffff || g + 1 >= f.loca.count { fail Bad {} }
+    let a: u64 = 0
+    let b: u64 = 0
+    if f.loca.long {
+        a = std.bytes.load_u32_be(data, f.loca.off + g * 4).to_u64()
+        b = std.bytes.load_u32_be(data, f.loca.off + g * 4 + 4).to_u64()
+    } else {
+        a = std.bytes.load_u16_be(data, f.loca.off + g * 2).to_u64() * 2
+        b = std.bytes.load_u16_be(data, f.loca.off + g * 2 + 2).to_u64() * 2
+    }
+    if a >= b { fail Bad {} }
+    (a, b)
+}
+
+/// One component of a composite glyph.
+@derive(Copy)
+struct Component {
+    glyph: u16
+    flags: u16
+    ts: Transform
+}
+
+/// Reads the component at `p`; `more` tells whether another one follows.
+fn next_component(d: [u8], mut p: u64, mut more: bool) -> Component fails { Bad } {
+    if !more { fail Bad {} }
+    more = false
+    let flags = rd_u16(d, mut p)?
+    let glyph = rd_u16(d, mut p)?
+    let ts = Transform {}
+    if (flags & ARGS_ARE_XY) != 0 {
+        if (flags & ARGS_ARE_WORDS) != 0 {
+            ts.e = rd_i16(d, mut p)?.to_f32()
+            ts.f = rd_i16(d, mut p)?.to_f32()
+        } else {
+            ts.e = rd_u8(d, mut p)?.to_i8().to_f32()
+            ts.f = rd_u8(d, mut p)?.to_i8().to_f32()
+        }
+    }
+    if (flags & HAVE_TWO_BY_TWO) != 0 {
+        ts.a = rd_f2dot14(d, mut p)?
+        ts.b = rd_f2dot14(d, mut p)?
+        ts.c = rd_f2dot14(d, mut p)?
+        ts.d = rd_f2dot14(d, mut p)?
+    } else if (flags & HAVE_XY_SCALE) != 0 {
+        ts.a = rd_f2dot14(d, mut p)?
+        ts.d = rd_f2dot14(d, mut p)?
+    } else if (flags & HAVE_SCALE) != 0 {
+        ts.a = rd_f2dot14(d, mut p)?
+        ts.d = ts.a
+    }
+    more = (flags & MORE_COMPONENTS_FLAG) != 0
+    Component { glyph: glyph, flags: flags, ts: ts }
+}
+
+fn count_components(d: [u8], at: u64) -> u64 {
+    let p = at
+    let more = true
+    let n: u64 = 0
+    loop {
+        let _ = next_component(d, mut p, mut more) catch { _ => return n }
+        n += 1
+    }
+}
+
+/// The header of a simple glyph after the bounding box.
+@derive(Copy)
+struct SimpleGlyph {
+    points: u64
+    flags: u64
+    xs: u64
+    ys: u64
+}
+
+/// Locates the point arrays of a simple glyph.
+fn simple_glyph(d: [u8], contours: u64) -> SimpleGlyph fails { Bad } {
+    let p: u64 = 10 + contours * 2
+    let total = off16_at(d, p - 2)? + 1
+    if total > 0xffff { fail Bad {} }
+    if total == 1 { return SimpleGlyph { points: 0, flags: 0, xs: 0, ys: 0 } }
+    p += 2 + off16_at(d, p)?
+    let flags_at = p
+    let left = total
+    let xlen: u64 = 0
+    let ylen: u64 = 0
+    while left > 0 {
+        let fl = rd_u8(d, mut p)?
+        let rep: u64 = 1
+        if (fl & 8u8) != 0 { rep = rd_u8(d, mut p)?.to_u64() + 1 }
+        if rep > left { fail Bad {} }
+        if (fl & 2u8) != 0 { xlen += rep } else if (fl & 0x10u8) == 0 { xlen += rep * 2 }
+        if (fl & 4u8) != 0 { ylen += rep } else if (fl & 0x20u8) == 0 { ylen += rep * 2 }
+        left -= rep
+    }
+    need(d, p, xlen + ylen)?
+    SimpleGlyph { points: total, flags: flags_at, xs: p, ys: p + xlen }
+}
+
+/// Decodes the points of a simple glyph into `px`, `py` and `pf`.
+@overflow(wrap)
+fn Outliner.decode_points(mut o: Outliner, d: [u8], contours: u64, s: SimpleGlyph) {
+    o.px.clear()
+    o.py.clear()
+    o.pf.clear()
+    if s.points == 0 { return }
+    let fp = s.flags
+    let xp = s.xs
+    let yp = s.ys
+    let rep: u32 = 0
+    let fl: u8 = 0
+    let x: i16 = 0
+    let y: i16 = 0
+    let contour: u64 = 1
+    let left = std.bytes.load_u16_be(d, 10).to_u32()
+    for _ in 0..s.points {
+        let last: u8 = 0
+        if left == 0 {
+            if contour < contours {
+                let end = std.bytes.load_u16_be(d, 10 + contour * 2).to_u32()
+                let prev = std.bytes.load_u16_be(d, 8 + contour * 2).to_u32()
+                left = if end > prev { end - prev - 1 } else { 0 }
+            }
+            contour += 1
+            last = 2
+        } else {
+            left -= 1
+        }
+        if rep == 0 {
+            fl = d[fp]
+            fp += 1
+            if (fl & 8u8) != 0 {
+                rep = d[fp].to_u32()
+                fp += 1
+            }
+        } else {
+            rep -= 1
+        }
+        if (fl & 2u8) != 0 {
+            let n = d[xp].to_i16()
+            xp += 1
+            x = if (fl & 0x10u8) != 0 { x + n } else { x - n }
+        } else if (fl & 0x10u8) == 0 {
+            x = x + std.bytes.load_u16_be(d, xp).to_i16()
+            xp += 2
+        }
+        if (fl & 4u8) != 0 {
+            let n = d[yp].to_i16()
+            yp += 1
+            y = if (fl & 0x20u8) != 0 { y + n } else { y - n }
+        } else if (fl & 0x20u8) == 0 {
+            y = y + std.bytes.load_u16_be(d, yp).to_i16()
+            yp += 2
+        }
+        o.px.push(x)
+        o.py.push(y)
+        o.pf.push((fl & 1u8) | last)
+    }
+}
+
+fn Face.outline_glyf(f: Face, data: [u8], d: [u8], depth: u32, mut o: Outliner) fails { Bad } {
+    if depth >= MAX_COMPONENTS { fail Bad {} }
+    let contours = i16_at(d, 0)?
+    if contours > 0 {
+        let s = simple_glyph(d, contours.to_u64())?
+        o.decode_points(d, contours.to_u64(), s)
+        for i in 0..o.px.len() { o.push_point(o.px[i].to_f32(), o.py[i].to_f32(), o.pf[i]) }
+    } else if contours < 0 {
+        if d.len() < 10 { fail Bad {} }
+        let parent = o.ts
+        let p: u64 = 10
+        let more = true
+        loop {
+            let c = next_component(d, mut p, mut more) catch { _ => break }
+            let sub = f.glyph_data(data, c.glyph) catch { _ => continue }
+            o.set_transform(parent.combine(c.ts))
+            f.outline_glyf(data, sub, depth + 1, mut o)?
+        }
+        o.set_transform(parent)
+    }
+}
+
+/// Points of a simple glyph or components of a composite one, 0 when malformed.
+fn Face.outline_points(f: Face, data: [u8], glyph: u16) -> u64 {
+    let n = f.outline_points_in(data, glyph) catch { _ => return 0 }
+    n
+}
+
+fn Face.outline_points_in(f: Face, data: [u8], glyph: u16) -> u64 fails { Bad } {
+    let d = f.glyph_data(data, glyph)?
+    let contours = i16_at(d, 0)?
+    if contours > 0 { return simple_glyph(d, contours.to_u64())?.points }
+    if contours == 0 || d.len() < 10 { fail Bad {} }
+    count_components(d, 10)
+}

@@ -1,0 +1,392 @@
+// Ports usvg 0.47 parser/converter.rs and parser/mod.rs: document and group conversion.
+namespace usvg
+
+const GEN_LINEAR: u64 = 0
+const GEN_RADIAL: u64 = 1
+const GEN_PATTERN: u64 = 2
+const GEN_CLIP: u64 = 3
+const GEN_MASK: u64 = 4
+const GEN_FILTER: u64 = 5
+const GEN_IMAGE: u64 = 6
+const GEN_NAMES: [str; 7] = ["linearGradient", "radialGradient", "pattern", "clipPath", "mask", "filter", "image"]
+
+// Id generator avoiding the ids used by resource elements.
+struct Gen {
+    used: Set<str>
+    next: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+}
+
+// Mutable conversion context: the tree under construction and per-element caches.
+struct Cx {
+    t: Tree
+    gen: Gen
+    clips: Map<u32, u32>
+    mask_ids: Map<u32, u32>
+    filter_ids: Map<u32, u32>
+    paints: Map<u32, Paint>
+    // Color glyph lookup by font << 32 | glyph.
+    glyph_nodes: Map<u64, GlyphNode>
+    // Marker stack entries: element and outer entry.
+    markers: Vec<(u32, u32)> = []
+    free: Vec<u32> = []
+}
+
+fn Gen.make(mut g: Gen, mut t: Tree, kind: u64) -> u32 {
+    while true {
+        g.next[kind] += 1
+        let s = GEN_NAMES[kind].clone()
+        s.push("${g.next[kind]}")
+        if !g.used.contains(s) { return t.intern(s) }
+    }
+    0
+}
+
+fn Cx.gen_id(mut c: Cx, kind: u64) -> u32 { c.gen.make(mut c.t, kind) }
+
+fn Cx.group(mut c: Cx, move g: Group) -> u32 {
+    if (try c.free.pop()).ok() is .Some(i) {
+        c.t.groups[i.to_u64()] = g
+        return i
+    }
+    c.t.new_group(g)
+}
+
+fn Cx.empty_group(mut c: Cx) -> u32 { c.group(Group {}) }
+
+fn Cx.elem_id(mut c: Cx, e: Env, st: State, node: u32) -> u32 {
+    if st.marker != NIL { return 0 }
+    c.t.intern(e.doc.element_id(node))
+}
+
+fn Cx.rect_path(mut c: Cx, r: Rect, fill: Fill) -> Option<PathNode> {
+    let g = c.t.push_geom(Path.from_rect(r))
+    let p = c.t.finish_path(PathNode { geom: g })?
+    p.fill = .Some(fill)
+    .Some(p)
+}
+
+// A clip path with a generated id holding a single black rectangle.
+fn Cx.rect_clip(mut c: Cx, r: Rect) -> u32 {
+    let id = c.gen_id(GEN_CLIP)
+    let root = c.empty_group()
+    if c.rect_path(r, Fill {}) is .Some(p) { c.t.push_path_node(root, p) }
+    let i = c.t.clip_paths.len().to_u32()
+    c.t.clip_paths.push(ClipPath { id: id, root: root })
+    i
+}
+
+fn Env.convert_children(e: Env, st: State, mut c: Cx, node: u32, parent: u32) {
+    let k = e.doc.n(node).first
+    while k != NIL {
+        e.convert_element(st, mut c, k, parent)
+        k = e.doc.n(k).next
+    }
+}
+
+fn Env.convert_element(e: Env, st: State, mut c: Cx, node: u32, parent: u32) {
+    let n = e.doc.n(node)
+    if n.kind != DOC_ELEMENT { return }
+    let tag = n.tag
+    if !tag.is_graphic() && tag != .G && tag != .Switch && tag != .Svg { return }
+    if !e.is_visible(node) { return }
+    if tag == .Use {
+        e.convert_use(st, mut c, node, parent)
+        return
+    }
+    if tag == .Switch {
+        e.convert_switch(st, mut c, node, parent)
+        return
+    }
+    let g = e.begin_group(st, mut c, node, parent)
+    match tag {
+        .Rect | .Circle | .Ellipse | .Line | .Polyline | .Polygon | .Path => e.convert_shape(st, mut c, node, g)
+        .Image => e.convert_image(st, mut c, node, g)
+        .Text => e.convert_text(st, mut c, node, g)
+        .Svg => if e.doc.parent_element(node) != NIL { e.convert_svg(st, mut c, node, g) } else { e.convert_children(st, mut c, node, g) }
+        .G => e.convert_children(st, mut c, node, g)
+        _ => {}
+    }
+    e.end_and_push(st, mut c, node, parent, g)
+}
+
+fn Env.convert_switch(e: Env, st: State, mut c: Cx, node: u32, parent: u32) {
+    let k = e.doc.n(node).first
+    while k != NIL && !e.condition_passed(k) { k = e.doc.n(k).next }
+    if k == NIL { return }
+    let g = e.begin_group(st, mut c, node, parent)
+    e.convert_element(st, mut c, k, g)
+    e.end_and_push(st, mut c, node, parent, g)
+}
+
+fn Env.convert_clip_children(e: Env, st: State, mut c: Cx, clip: u32, parent: u32) {
+    let node = e.doc.n(clip).first
+    while node != NIL {
+        let k = node
+        let n = e.doc.n(node)
+        node = n.next
+        if n.kind != DOC_ELEMENT || !n.tag.is_graphic() || !e.is_visible(k) { continue }
+        if n.tag == .Use {
+            e.convert_use(st, mut c, k, parent)
+            continue
+        }
+        let g = e.begin_group(st, mut c, k, parent)
+        match n.tag {
+            .Rect | .Circle | .Ellipse | .Polyline | .Polygon | .Path => e.convert_shape(st, mut c, k, g)
+            .Text => e.convert_text(st, mut c, k, g)
+            _ => {}
+        }
+        e.end_and_push(st, mut c, k, parent, g)
+    }
+}
+
+// convert_group up to the `collect_children` call; the caller fills the returned group.
+fn Env.begin_group(e: Env, st: State, mut c: Cx, node: u32, parent: u32) -> u32 {
+    let opacity: f32 = if st.in_clip { 1.0 } else { e.doc.opacity(node, .Opacity) ?? 1.0 }
+    let ts = e.transform(st, node, .Transform)
+    let blend: BlendMode = .Normal
+    if e.doc.str_attr(node, .MixBlendMode) is .Some(v) { blend = parse_blend_mode(v) ?? .Normal }
+    let isolate = false
+    if e.doc.str_attr(node, .Isolation) is .Some(v) { isolate = v == "isolate" }
+    let id = if e.is_container(node) { c.elem_id(e, st, node) } else { 0 }
+    let abs = c.t.groups[parent.to_u64()].abs_transform.pre_concat(ts)
+    c.group(Group { id: id, transform: ts, abs_transform: abs, opacity: opacity, blend: blend, isolate: isolate })
+}
+
+fn Env.is_container(e: Env, node: u32) -> bool {
+    let n = e.doc.n(node)
+    n.kind == DOC_ELEMENT && (n.tag == .G || n.tag == .Use)
+}
+
+fn Env.end_and_push(e: Env, st: State, mut c: Cx, node: u32, parent: u32, g: u32) {
+    if e.end_group(st, mut c, node, parent, g, false) { c.t.push_child(parent, .Group, g) }
+}
+
+// The rest of convert_group. True when the caller must attach `g`; otherwise the children have
+// been moved to `parent` or the group was dropped.
+fn Env.end_group(e: Env, st: State, mut c: Cx, node: u32, parent: u32, g: u32, force: bool) -> bool {
+    let gi = g.to_u64()
+    let d: view Doc = e.doc
+    let has_clip = d.has(node, .ClipPath)
+    let has_mask = d.has(node, .Mask)
+    let has_filter = d.has(node, .Filter)
+    let clip = NIL
+    let mask = NIL
+    let filters: Vec<u32> = []
+    if has_clip || has_mask || has_filter {
+        let bbox = c.t.object_bbox(g)
+        if d.node_attr(node, .ClipPath) is .Some(l) {
+            clip = e.convert_clip(st, mut c, l, bbox)
+            if clip == NIL { return false }
+        }
+        if !st.in_clip {
+            if d.node_attr(node, .Mask) is .Some(l) {
+                mask = e.convert_mask(st, mut c, l, bbox)
+                if mask == NIL { return false }
+            }
+            if has_filter { if !e.convert_filters(st, mut c, node, bbox, mut filters) { return false } }
+        }
+    }
+    let o: view Group = c.t.groups[gi]
+    let required = !approx_eq_ulps(o.opacity, 1.0, 4) || clip != NIL || mask != NIL || filters.len() > 0
+        || !o.transform.is_identity() || o.blend != .Normal || o.isolate || e.is_container(node) || force
+    if !required {
+        let kids: Vec<NodeRef> = std.mem.take(mut c.t.groups[gi].children)
+        for k in kids { c.t.groups[parent.to_u64()].children.push(k) }
+        c.free.push(g)
+        return false
+    }
+    c.t.groups[gi].clip_path = clip
+    c.t.groups[gi].mask = mask
+    c.t.groups[gi].filters = filters
+    c.t.calc_boxes(g)
+    true
+}
+
+fn Env.convert_shape(e: Env, st: State, mut c: Cx, node: u32, parent: u32) {
+    let .Some(p) = e.shape_path(st, node) else { return }
+    if p.verbs.len() < 2 { return }
+    let bounds = p.bounds
+    let has_bbox = bounds.width() > 0.0 && bounds.height() > 0.0
+    let f = e.resolve_fill(st, mut c, node, has_bbox)
+    let s = e.resolve_stroke(st, mut c, node, has_bbox)
+    let fill = f.fill
+    let stroke = s.stroke
+    let shown = (e.doc.find_str(node, .Visibility) ?? "visible")
+    // Unknown values fall back to the default.
+    let visibility = shown != "hidden" && shown != "collapse"
+    let visible = visibility && (fill is .Some(_) || stroke is .Some(_))
+    let rendering = e.opt.shape_rendering
+    if e.doc.find_str(node, .ShapeRendering) is .Some(v) { rendering = parse_shape_rendering(v) ?? rendering }
+    let order: (u8, u8, u8) = (0, 1, 2)
+    if e.doc.find_str(node, .PaintOrder) is .Some(v) { order = parse_paint_order(v) }
+    let ts = c.t.groups[parent.to_u64()].abs_transform
+    if f.path_ctx { if fill is .Some(x) { fill = .Some(c.resolve_ctx_fill(st, x, ts, bounds)) } }
+    if s.path_ctx {
+        if stroke is .Some(x) {
+            let y = x
+            y.paint = c.context_paint(st, x.paint, ts, bounds)
+            stroke = .Some(y)
+        }
+    }
+    let marks = NIL
+    if visibility && e.has_markers(node) {
+        marks = c.group(Group { abs_transform: ts })
+        let ms = st
+        ms.ctx_fill = fill
+        ms.ctx_stroke = stroke
+        ms.ctx_path = true
+        ms.ctx_ts = ts
+        ms.ctx_box = .None
+        if p.compute_tight_bounds() is .Some(b) { ms.ctx_box = b.to_nz() }
+        e.convert_markers(ms, mut c, node, p, marks)
+        c.t.calc_boxes(marks)
+    }
+    let id = c.elem_id(e, st, node)
+    let geom = c.t.push_geom(p)
+    let po: PaintOrder = if order.0 == 1 || order.0 == 2 && order.1 == 1 { .StrokeFill } else { .FillStroke }
+    let .Some(pn) = c.t.finish_path(PathNode {
+        id: id, visible: visible, fill: fill, stroke: stroke, paint_order: po, rendering: rendering, geom: geom, abs_transform: ts
+    }) else { return }
+    if marks != NIL && order.0 == 2 {
+        c.t.push_child(parent, .Group, marks)
+        c.t.push_path_node(parent, pn)
+    } else if marks != NIL && order.1 == 2 {
+        c.push_single(parent, pn, order.0)
+        c.t.push_child(parent, .Group, marks)
+        c.push_single(parent, pn, order.2)
+    } else {
+        c.t.push_path_node(parent, pn)
+        if marks != NIL { c.t.push_child(parent, .Group, marks) }
+    }
+}
+
+fn Cx.push_single(mut c: Cx, parent: u32, p: PathNode, kind: u8) {
+    let q = p
+    q.id = 0
+    if kind == 0 {
+        if q.fill is .None { return }
+        q.stroke = .None
+    } else {
+        if q.stroke is .None { return }
+        q.fill = .None
+    }
+    c.t.push_path_node(parent, q)
+}
+
+fn Cx.resolve_ctx_fill(mut c: Cx, st: State, f: Fill, ts: Transform, bounds: Rect) -> Fill {
+    let x = f
+    x.paint = c.context_paint(st, f.paint, ts, bounds)
+    x
+}
+
+// process_paint for a marker context while converting: shared paints are never edited in place.
+fn Cx.context_paint(mut c: Cx, st: State, paint: Paint, ts: Transform, bounds: Rect) -> Paint {
+    let p = paint
+    let up = Up { gen: std.mem.replace(mut c.gen, Gen { used: Set.new() }), live: false }
+    let _ = up.process_paint(mut c.t, mut p, true, st.ctx_ts, st.ctx_box, ts, bounds)
+    c.gen = up.gen
+    p
+}
+
+struct RootSize { size: Size, restore: bool }
+
+fn Env.root_size(e: Env, svg: u32) -> Option<RootSize> {
+    let d: view Doc = e.doc
+    let def = Length.pct(100.0)
+    let w = d.len_attr(svg, .Width) ?? def
+    let h = d.len_attr(svg, .Height) ?? def
+    let vb = d.view_box(svg)
+    let restore = (w.u == .Percent || h.u == .Percent) && vb is .None
+    let st = State { view_box: Rect { left: 0.0, top: 0.0, right: 100.0, bottom: 100.0 } }
+    let pw = e.user(st, svg, .Width, def)
+    let ph = e.user(st, svg, .Height, def)
+    if vb is .Some(v) {
+        st.view_box = v
+        pw = if w.u == .Percent { v.width() * (w.n.to_f32() / 100.0) } else { e.user(st, svg, .Width, def) }
+        ph = if h.u == .Percent { v.height() * (h.n.to_f32() / 100.0) } else { e.user(st, svg, .Height, def) }
+    }
+    .Some(RootSize { size: Size.from_wh(pw, ph)?, restore: restore })
+}
+
+fn Env.convert_doc(move e: Env) -> Tree fails { Error } {
+    let d: view Doc = e.doc
+    let svg = d.root_element()
+    let .Some(rs) = e.root_size(svg) else { fail Error { kind: .InvalidSize, msg: "SVG has an invalid size" } }
+    let size = rs.size
+    let vb = ViewBox {
+        rect: d.view_box(svg) ?? Rect { left: 0.0, top: 0.0, right: size.w, bottom: size.h }
+        aspect: d.aspect(svg) ?? AspectRatio {}
+    }
+    let bg: Option<Rgba> = .None
+    if d.str_attr(svg, .BackgroundColor) is .Some(v) { if parse_paint(v) is .Some(.Color(x)) { bg = .Some(x) } }
+    let c = Cx {
+        t: Tree { size: size }, gen: Gen { used: Set.new() }, clips: Map.new(), mask_ids: Map.new(), filter_ids: Map.new(), paints: Map.new(), glyph_nodes: Map.new()
+    }
+    c.t.root = c.empty_group()
+    let root = c.t.root
+    if !e.is_visible(svg) { return move c.t }
+    let st = State { view_box: vb.rect }
+    for i in 0..d.nodes.len() {
+        let n = d.nodes[i]
+        if n.kind != DOC_ELEMENT { continue }
+        match n.tag {
+            .ClipPath | .Filter | .LinearGradient | .Mask | .Pattern | .RadialGradient | .Image => {
+                let id = d.element_id(i.to_u32())
+                if id.len() > 0 { let _ = c.gen.used.insert(id.to_owned()) }
+            }
+            _ => {}
+        }
+    }
+    let ts = vb.to_transform(size)
+    if ts.is_identity() && bg is .None {
+        e.convert_children(st, mut c, 0, root)
+    } else {
+        let g = c.group(Group { transform: ts, abs_transform: ts })
+        if bg is .Some(x) {
+            let q = x.split()
+            if c.rect_path(vb.rect, Fill { paint: .Color(q.0), opacity: q.1 }) is .Some(p) { c.t.push_path_node(g, p) }
+        }
+        e.convert_children(st, mut c, 0, g)
+        c.t.calc_boxes(g)
+        c.t.push_child(root, .Group, g)
+    }
+    let t: Tree = move c.t
+    t.count_refs()
+    let up = Up { gen: move c.gen, live: true }
+    up.group(mut t, root, Transform {}, .None, .None)
+    t.calc_boxes(root)
+    if rs.restore {
+        let b = t.groups[root.to_u64()].abs_bbox
+        if Size.from_wh(b.right, b.bottom) is .Some(s) { t.size = s }
+    }
+    move t
+}
+
+fn parse_env(text: view str, move opt: Options, fonts: FontSet, nested: bool) -> Tree fails { Error } {
+    let xml = parse_xml(text)?
+    let doc = build_doc(xml, opt.style_sheet)?
+    Env { doc: doc, opt: opt, fonts: fonts, nested: nested }.convert_doc()?
+}
+
+fn parse_data(data: [u8], move opt: Options, fonts: FontSet, nested: bool) -> Tree fails { Error } {
+    if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
+        let raw = std.compress.gzip.decompress(data, 1 << 32) catch { _ => fail Error { kind: .Gzip, msg: "provided data has a malformed GZip content" } }
+        let text = to_text(raw)?
+        return parse_env(text, opt, fonts, nested)?
+    }
+    let text = to_text(data)?
+    parse_env(text, opt, fonts, nested)?
+}
+
+fn to_text(data: [u8]) -> str fails { Error } {
+    let .Some(s) = (try std.text.from_utf8_slice(data)).ok() else { fail Error { kind: .NotUtf8, msg: "provided data has not an UTF-8 encoding" } }
+    s
+}
+
+// Parses SVG or SVGZ bytes. When `missing_images` or `missing_fonts` of the result is not empty,
+// the caller should provide those files and parse again.
+pub fn parse(data: [u8], move opt: Options, fonts: FontSet) -> Tree fails { Error } {
+    let t = parse_data(data, opt, fonts, false)?
+    t.flatten_svgs()
+    t
+}

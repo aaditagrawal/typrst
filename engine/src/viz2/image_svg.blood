@@ -1,0 +1,172 @@
+namespace ty
+
+// SVG images (visualize/image/svg.rs). Parsing is lib/usvg; this supplies fonts and linked images.
+// Glyph fonts in a tree index World.x.image.fonts.faces; World.x.image.books maps them to book ids of the text area.
+
+fn World.svg_failure<T>(mut w: World, q: Quad, span: Span, e: usvg.Error) -> T needs { Io } fails { Err } {
+    let xml = true
+    let what = match e.kind {
+        .NotUtf8 => { xml = false; "file is not valid UTF-8" },
+        .Gzip => { xml = false; "file is not compressed correctly" },
+        .TooLarge => { xml = false; "file is too large" },
+        .InvalidSize => { xml = false; "width, height, or viewbox is invalid" },
+        .CloseTag => "found closing tag '${e.b}' instead of '${e.a}'",
+        .UnknownEntity => "unknown entity '${e.a}'",
+        .DuplicateAttribute => "duplicate attribute '${e.a}'",
+        .NoRoot => "missing root node",
+        .Xml => e.msg.clone(),
+    }
+    let .Bytes(data) = q.b else { fail Err { } }
+    w.load_error(q.a, data, w.source_span(q, span), LoadPos { has_line: xml, line: e.row.to_u64(), col: e.col.to_u64() }, "failed to parse SVG (${what})")?
+}
+
+// Offers all faces of the font book, without their data.
+fn World.svg_fonts(mut w: World, st: Chain) needs { Io } {
+    if !w.x.image.fonts_ready {
+        // Load the font book and its coverage.
+        let _ = w.select_font("", FontVariant { })
+        if w.x.text.faces.is_empty() { return }
+        let _ = w.face_covers(0, 0)
+        w.x.image.fonts_ready = true
+        let faces: Vec<usvg.FontFace> = []
+        let books = w.x.text.order.clone()
+        for id in books {
+            let f = w.x.text.faces[id.to_u64()]
+            let cov = w.x.text.covers[f.cov.to_u64()]
+            let runs: Vec<u32> = Vec.with_capacity(cov.n.to_u64())
+            let last: u32 = 0
+            for i in cov.lo..cov.lo + cov.n { let b = w.x.text.runs[i.to_u64()]; runs.push(b - last); last = b }
+            let face = usvg.FontFace {
+                family: w.owned(f.family), weight: f.variant.weight, stretch: f.variant.stretch,
+                style: match f.variant.style { .Normal => .Normal, .Italic => .Italic, .Oblique => .Oblique },
+                monospace: f.flags & FONT_MONOSPACE != 0, serif: f.flags & FONT_SERIF != 0, variable: f.flags & FONT_VARIABLE != 0,
+                coverage: move runs, index: f.index,
+            }
+            for a in f.axes..f.axes + f.axis_n {
+                let x = w.x.text.axes[a.to_u64()]
+                match x.tag {
+                    0x6974616C => face.has_ital = true,
+                    0x736C6E74 => face.has_slnt = true,
+                    0x77676874 => face.wght = .Some(usvg.AxisRange { min: x.min, max: x.max }),
+                    0x77647468 => face.wdth = .Some(usvg.AxisRange { min: x.min, max: x.max }),
+                    _ => {},
+                }
+            }
+            faces.push(move face)
+        }
+        w.x.image.fonts = usvg.FontSet.new(move faces, [])
+        w.x.image.books = move books
+    }
+    let families: Vec<str> = []
+    for f in w.text_families(st) { families.push(w.owned(f.name)) }
+    w.x.image.fonts.families = move families
+}
+fn World.svg_font_data(mut w: World, face: u32) -> bool needs { Io } {
+    let i = face.to_u64()
+    if !w.x.image.fonts.faces[i].data.is_empty() { return false }
+    let book = w.x.image.books[i]
+    let v = w.x.text.faces[book.to_u64()].variant
+    let .Some(id) = w.instantiate(book, v, 11.0, .None) else { return false }
+    let data = w.font_data(id).to_vec()
+    if data.is_empty() { return false }
+    w.x.image.fonts.faces[i].data = move data
+    true
+}
+
+fn World.load_svg(mut w: World, q: Quad, data: BytesId, st: Chain, span: Span) -> Image needs { Io } fails { Err } {
+    let b = data
+    // Fonts are only needed for text. Nested and compressed images may contain some, too.
+    if find_bytes(w.bytes(b), b"<text", 18446744073709551615) || find_bytes(w.bytes(b), b"image/svg", 18446744073709551615) || starts_at(w.bytes(b), 0, [31, 139]) || find_bytes(w.bytes(b), b":text", 18446744073709551615) {
+        w.svg_fonts(st)
+    }
+    let linked: Vec<usvg.LinkedImage> = []
+    let rounds: u32 = 0
+    loop {
+        let opt = usvg.Options { font_family: "", images: [] }
+        for l in linked { opt.images.push(usvg.LinkedImage { href: l.href.clone(), kind: l.kind, data: l.data.clone() }) }
+        let parsed = try usvg.parse(w.bytes(b), move opt, w.x.image.fonts)
+        let tree = match parsed { .Ok(t) => t, .Err(e) => return w.svg_failure(q, span, e)? }
+        let again = false
+        if rounds < 16 {
+            let missing = tree.missing_images.clone()
+            for href in missing {
+                let known = false
+                for l in linked { if l.href == href { known = true } }
+                if known { continue }
+                linked.push(w.linked_image(q, span, href)?)
+                again = true
+            }
+            let fonts = tree.missing_fonts.clone()
+            for f in fonts { if w.svg_font_data(f) { again = true } }
+        }
+        rounds += 1
+        if again { continue }
+        let i = w.x.image.trees.len().to_u32()
+        let size = tree.size
+        w.x.image.trees.push(move tree)
+        return Image { kind: .Svg, format: .Svg, bytes: b, width: size.w.to_f64(), height: size.h.to_f64(), dpi: .Some(96.0), data: i }
+    }
+}
+
+// ImageResolver::load
+fn World.linked_image(mut w: World, q: Quad, span: Span, href: str) -> usvg.LinkedImage needs { Io } fails { Err } {
+    let why = ""
+    let path = if href.starts_with("file://") { href[7..href.len()].clone() } else { href.clone() }
+    if path.starts_with("/") { why = "absolute paths are not allowed" } else if is_url(path) { why = "URLs are not allowed" }
+    if why.is_empty() {
+        // Relative to the SVG file, or to the file of the element for bytes.
+        let mark = w.errs.len()
+        let base: Option<(u32, str)> = if q.a is .Bytes(_) { .None } else { w.image_file(q.a, span) }
+        let at = match base {
+            .Some((pkg, file)) => try w.resolve_within(pkg, syn.VirtualPath { path: file }, path, NO_SPAN),
+            .None => try w.resolve_path(span, path),
+        }
+        if at.is_err() {
+            while w.errs.len() > mark { if w.errs.try_pop() is .Some(d) { why = d.msg.clone() } }
+        } else {
+            let i = at.ok() ?? 0
+            let full = w.x.paths[i.to_u64()].path.clone()
+            w.x.keep.linked = true
+            let got = try w.load_bytes(.Path(i), NO_SPAN)
+            match got {
+                .Ok(id) => {
+                    let format = image_format_of_path(full)
+                    if format is .None { format = detect_image_format(w.bytes(id)) }
+                    match format {
+                        .Some(.Png) => return usvg.LinkedImage { href: href.clone(), kind: .Png, data: w.bytes(id).to_vec() },
+                        .Some(.Jpg) => return usvg.LinkedImage { href: href.clone(), kind: .Jpeg, data: w.bytes(id).to_vec() },
+                        .Some(.Gif) => return usvg.LinkedImage { href: href.clone(), kind: .Gif, data: w.bytes(id).to_vec() },
+                        .Some(.Webp) => return usvg.LinkedImage { href: href.clone(), kind: .Webp, data: w.bytes(id).to_vec() },
+                        .Some(.Svg) => why = "SVG images are not supported yet",
+                        .Some(.Pdf) => why = "PDF documents are not supported",
+                        .Some(_) => why = "pixel formats are not supported",
+                        .None => why = "unknown image format",
+                    }
+                },
+                .Err(_) => {
+                    why = "unspecified error"
+                    while w.errs.len() > mark { if w.errs.try_pop() is .Some(d) { why = linked_reason(d.msg) } }
+                },
+            }
+        }
+    }
+    let .Bytes(data) = q.b else { fail Err { } }
+    w.load_error(q.a, data, w.source_span(q, span), LoadPos { }, "failed to load linked image ${href} in SVG (${why})")?
+}
+// The wording for file errors differs from FileError's Display.
+fn linked_reason(msg: str) -> str {
+    let a = "file not found (searched at "
+    if msg.starts_with(a) && msg.ends_with(")") { return "file not found, searched at ${msg[a.len()..msg.len() - 1]}" }
+    let b = "failed to load file ("
+    if msg.starts_with(b) && msg.ends_with(")") { return msg[b.len()..msg.len() - 1].clone() }
+    msg.clone()
+}
+fn is_url(href: str) -> bool {
+    for i in 0..href.len() {
+        let b = href.byte(i)
+        if b == 58 { return href[i..href.len()].starts_with("://") }
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 43 || b == 45 || b == 46
+        if !ok { return false }
+    }
+    false
+}

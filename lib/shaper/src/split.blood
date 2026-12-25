@@ -1,0 +1,260 @@
+namespace shaper
+
+// Whether a run may be shaped word by word: every word with the space before it and with the space
+// after it as context. The result is the one of the whole run if no lookup looks across a space:
+//
+// - the space glyph is never skipped, so a match that reaches it has to match it;
+// - no lookup matches it anywhere but as the first or the last glyph of what it looks at;
+// - no substitution applies to it, and it is not moved because of the glyph before it.
+//
+// Then everything that happens to the glyphs between two spaces depends on these glyphs and the two
+// spaces, and what happens to a space depends on itself and the glyphs up to the next space.
+
+/// Characters that keep to themselves between two spaces: no marks, joiners, default ignorables
+/// or variation selectors (they may attach to the space), no fraction slash and no controls.
+@inline
+pub fn is_word_char(c: u32) -> bool {
+    if c < 0x300 {
+        return c >= 0x20 && c != 0x7F && (c < 0x80 || c >= 0xA0 && c != 0xAD)
+    }
+    (c >= 0x370 && c <= 0x482) || (c >= 0x1E00 && c <= 0x1FFF) || (c >= 0x2010 && c <= 0x2027) || (c >= 0x2030 && c <= 0x205E && c != 0x2044) || (c >= 0x20A0 && c <= 0x20BF) || (c >= 0x2100 && c <= 0x22FF)
+}
+
+/// Whether runs of `is_word_char` characters may be shaped word by word with this plan.
+pub fn Plan.splits_at_spaces(p: Plan, font: Font, data: [u8], features: [Feature]) -> bool {
+    if p.shaper != SH_DEFAULT || p.dir != Dir.Ltr || p.apply_morx || p.apply_kerx || p.apply_kern {
+        return false
+    }
+    if p.script != 0x5A7A7A7A && p.script != 0 && script_direction(p.script) == .Some(.Rtl) {
+        return false
+    }
+    for f in features {
+        if !f.is_global() {
+            return false
+        }
+    }
+    for s in p.map.gsub_stages {
+        if s.pause != P_NONE {
+            return false
+        }
+    }
+    let g = font.nominal(data, 0x20)
+    if g == NO_GLYPH || g == 0 {
+        return false
+    }
+    let gp = if p.fallback_glyph_classes { GP_BASE } else { font.glyph_props(data, g) }
+    if gp & GP_MARK != 0 {
+        return false
+    }
+    let s = Splitter { g, gp, gpos: false, seen: Vec.new() }
+    for _ in 0..font.gsub.lookups.len() {
+        s.seen.push(false)
+    }
+    // A feature that is not global is on for no glyph (only ranges and fractions turn one on).
+    for m in p.map.gsub {
+        if m.mask & p.map.global_mask != 0 && (m.flags & F_RANDOM != 0 || !s.lookup_ok(font.gsub, data, m.index)) {
+            return false
+        }
+    }
+    if p.apply_gpos {
+        s.gpos = true
+        s.seen.clear()
+        for _ in 0..font.gpos.lookups.len() {
+            s.seen.push(false)
+        }
+        for m in p.map.gpos {
+            if m.mask & p.map.global_mask != 0 && !s.lookup_ok(font.gpos, data, m.index) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+struct Splitter {
+    /// The space glyph and its GDEF properties.
+    g: u32
+    gp: u32
+    gpos: bool
+    seen: Vec<bool>
+}
+
+fn Splitter.lookup_ok(mut s: Splitter, t: Layout, d: [u8], index: u32) -> bool {
+    let i = index.to_u64()
+    if i >= t.lookups.len() || s.seen[i] {
+        return true
+    }
+    s.seen[i] = true
+    let l = t.lookups[i]
+    if l.props & s.gp & LF_IGNORE_FLAGS != 0 {
+        return false
+    }
+    for k in l.first.to_u64()..(l.first + l.count).to_u64() {
+        if !s.sub_ok(t, d, t.subs[k]) {
+            return false
+        }
+    }
+    true
+}
+
+fn Splitter.sub_ok(mut s: Splitter, t: Layout, d: [u8], x: Sub) -> bool {
+    let has = coverage(d, x.cov, s.g) >= 0
+    let end = t.tab.end
+    let o = x.off
+    if x.kind == K_CONTEXT || x.kind == K_CHAIN {
+        return s.context_ok(t, d, x, has)
+    }
+    if s.gpos {
+        return match x.kind {
+            // It moves the space by itself.
+            1 => true
+            2 => s.pair_ok(d, o, x.fmt, end)
+            // A mark may attach to the space before it.
+            _ => !has
+        }
+    }
+    if has {
+        return false
+    }
+    match x.kind {
+        4 => {
+            for i in 0..be16(d, o + 4) {
+                let q = set_at(d, end, o, o + 4, i)
+                if q == 0 {
+                    continue
+                }
+                for k in 0..be16(d, q).to_u64() {
+                    let r = q + be16(d, q + 2 + k * 2).to_u64()
+                    for c in 1..be16(d, r + 2).to_u64() {
+                        if be16(d, r + 2 + c * 2) == s.g {
+                            return false
+                        }
+                    }
+                }
+            }
+            true
+        }
+        8 => {
+            let m = Matcher { kind: M_COVERAGE, base: o, arr: o + 6 }
+            let n = be16(d, o + 4).to_u64()
+            let p = o + 6 + n * 2
+            s.only_last(d, m, n) && s.only_last(d, Matcher { kind: M_COVERAGE, base: o, arr: p + 2 }, be16(d, p).to_u64())
+        }
+        _ => true
+    }
+}
+
+/// Whether the space matches none of the `n` items, except perhaps the last one.
+fn Splitter.only_last(s: Splitter, d: [u8], m: Matcher, n: u64) -> bool {
+    n == 0 || s.never(d, m, n - 1)
+}
+
+fn Splitter.never(s: Splitter, d: [u8], m: Matcher, n: u64) -> bool {
+    for i in 0..n {
+        if m.test(d, s.g, i) {
+            return false
+        }
+    }
+    true
+}
+
+/// A pair may move its first glyph because of the space, but not the space as the second glyph
+/// (this also makes the lookup go on after the second glyph).
+fn Splitter.pair_ok(s: Splitter, d: [u8], o: u64, fmt: u32, end: u64) -> bool {
+    let f1 = be16(d, o + 4) & 255
+    let f2 = be16(d, o + 6) & 255
+    if f2 == 0 {
+        return true
+    }
+    let s1 = value_size(f1)
+    let size = s1 + value_size(f2)
+    if fmt == 1 {
+        for i in 0..be16(d, o + 8) {
+            let q = set_at_pairs(d, o, i)
+            for k in 0..be16(d, q).to_u64() {
+                let r = q + 2 + k * (size + 2)
+                if be16(d, r) == s.g && !value_is_empty(d, r + 2 + s1, f2, q + 2, end) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    let n2 = be16(d, o + 14)
+    let c2 = class_of(d, o + be16(d, o + 10).to_u64(), s.g)
+    if c2 >= n2 {
+        return true
+    }
+    for c1 in 0..be16(d, o + 12).to_u64() {
+        if !value_is_empty(d, o + 16 + (c1 * n2.to_u64() + c2.to_u64()) * size + s1, f2, o, end) {
+            return false
+        }
+    }
+    true
+}
+
+fn set_at_pairs(d: [u8], o: u64, i: u32) -> u64 {
+    o + be16(d, o + 10 + i.to_u64() * 2).to_u64()
+}
+
+fn Splitter.context_ok(mut s: Splitter, t: Layout, d: [u8], x: Sub, has: bool) -> bool {
+    let chain = x.kind == K_CHAIN
+    let end = t.tab.end
+    let o = x.off
+    if x.fmt == 3 {
+        return !has && s.rule_ok(t, d, coverage_rule(d, o, chain), RuleMatch { kind: M_COVERAGE, back: o, input: o, ahead: o })
+    }
+    let rm = RuleMatch { kind: if x.fmt == 1 { M_GLYPH } else { M_CLASS } }
+    let sets = o + 4
+    if x.fmt == 2 {
+        sets = o + (if chain { 10 } else { 6 })
+        if chain {
+            rm.back = class_off(d, o, o + 4)
+            rm.input = class_off(d, o, o + 6)
+            rm.ahead = class_off(d, o, o + 8)
+        } else {
+            rm.input = o + be16(d, o + 4).to_u64()
+        }
+        // The class of the space begins no rule.
+        if has {
+            let q = set_at(d, end, o, sets, class_of(d, rm.input, s.g))
+            if q != 0 && be16(d, q) != 0 {
+                return false
+            }
+        }
+    } else if has {
+        return false
+    }
+    for i in 0..be16(d, sets) {
+        let q = set_at(d, end, o, sets, i)
+        if q == 0 {
+            continue
+        }
+        for k in 0..be16(d, q).to_u64() {
+            let v = be16(d, q + 2 + k * 2).to_u64()
+            if v == 0 {
+                break
+            }
+            let r = parse_rule(d, end, q + v, chain) ?? break
+            if !s.rule_ok(t, d, r, rm) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn Splitter.rule_ok(mut s: Splitter, t: Layout, d: [u8], r: Rule, rm: RuleMatch) -> bool {
+    if !s.never(d, Matcher { kind: rm.kind, base: rm.input, arr: r.input }, r.n) {
+        return false
+    }
+    if !s.only_last(d, Matcher { kind: rm.kind, base: rm.back, arr: r.back }, r.nback) || !s.only_last(d, Matcher { kind: rm.kind, base: rm.ahead, arr: r.ahead }, r.nahead) {
+        return false
+    }
+    for i in 0..r.nrecs {
+        if !s.lookup_ok(t, d, be16(d, r.recs + i * 4 + 2)) {
+            return false
+        }
+    }
+    true
+}

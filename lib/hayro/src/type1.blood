@@ -1,0 +1,477 @@
+namespace hayro
+
+// Type 1 font programs (read-fonts src/ps/type1.rs and the Type 1 operators of src/ps/cs.rs).
+
+struct Type1 {
+    names: Vec<str>, programs: Vec<Vec<u8>>, subrs: Map<u32, Vec<u8>>, by_name: Map<str, u32>
+    // The glyphs of an encoding of the font's own, or the table of a predefined one.
+    codes: Vec<u32>, table: i32 = -1, has_codes: bool = false
+    // 16.16 numbers; the offsets in whole units.
+    matrix: [i64; 6] = [65536, 0, 0, 65536, 0, 0], units: i64 = 1000
+}
+
+const T_END: u8 = 0
+const T_INT: u8 = 1
+const T_NAME: u8 = 2
+const T_WORD: u8 = 3
+const T_DATA: u8 = 4
+const T_OTHER: u8 = 5
+@derive(Copy) struct T1Token { kind: u8, lo: u64 = 0, hi: u64 = 0, n: i64 = 0 }
+struct T1Reader { d: Vec<u8>, at: u64 = 0 }
+
+priv fn t1_space(c: u8) -> bool { c == 32 || c == 10 || c == 13 || c == 9 || c == 0 || c == 12 }
+priv fn t1_special(c: u8) -> bool { c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%' }
+priv fn hex_digit(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { c.to_i32() - 48 } else if c >= 'a' && c <= 'f' { c.to_i32() - 87 } else if c >= 'A' && c <= 'F' { c.to_i32() - 55 } else { -1 }
+}
+priv fn digits(d: [u8], base: i64) -> Option<i64> {
+    let i: u64 = 0
+    let minus = d.len() > 0 && d[0] == '-'
+    if minus || (d.len() > 0 && d[0] == '+') { i = 1 }
+    if i >= d.len() || d.len() > 12 { return .None }
+    let n: i64 = 0
+    while i < d.len() {
+        let c = d[i]
+        let v: i64 = if c >= '0' && c <= '9' { c.to_i64() - 48 } else if c >= 'a' && c <= 'z' { c.to_i64() - 87 } else if c >= 'A' && c <= 'Z' { c.to_i64() - 55 } else { return .None }
+        if v >= base { return .None }
+        n = n * base + v
+        i += 1
+    }
+    .Some(if minus { -n } else { n })
+}
+priv fn t1_int(d: [u8]) -> Option<i64> {
+    for i in 1..3 {
+        if i < d.len() && d[i] == '#' {
+            let .Some(base) = digits(d[0..i], 10) else { return .None }
+            if base < 2 || base > 36 { return .None }
+            return digits(d[i + 1..d.len()], base)
+        }
+    }
+    digits(d, 10)
+}
+fn T1Reader.next(mut r: T1Reader) -> T1Token {
+    let n = r.d.len()
+    loop {
+        while r.at < n && t1_space(r.d[r.at]) { r.at += 1 }
+        if r.at >= n { return T1Token { kind: T_END } }
+        let start = r.at
+        let c = r.d[start]
+        r.at += 1
+        if c == '%' { while r.at < n && r.d[r.at] != 10 && r.d[r.at] != 13 { r.at += 1 }; continue }
+        if c == '{' {
+            let depth: u32 = 1
+            while r.at < n && depth > 0 { if r.d[r.at] == '{' { depth += 1 } else if r.d[r.at] == '}' { depth -= 1 }; r.at += 1 }
+            return T1Token { kind: T_OTHER, lo: start + 1, hi: r.at - 1 }
+        }
+        if c == '(' {
+            let depth: u32 = 1
+            while r.at < n && depth > 0 {
+                let b = r.d[r.at]
+                r.at += 1
+                if b == '(' { depth += 1 } else if b == ')' { depth -= 1 } else if b == 92 { r.at += 1 }
+            }
+            return T1Token { kind: T_OTHER, lo: start + 1, hi: r.at }
+        }
+        if c == '<' {
+            if r.at < n && r.d[r.at] == '<' { r.at += 1; continue }
+            while r.at < n && r.d[r.at] != '>' { r.at += 1 }
+            r.at += 1
+            return T1Token { kind: T_OTHER, lo: start + 1, hi: r.at }
+        }
+        if c == '>' || c == ')' || c == '}' { continue }
+        if c == '[' || c == ']' { return T1Token { kind: T_WORD, lo: start, hi: start + 1 } }
+        while r.at < n && !t1_space(r.d[r.at]) && !t1_special(r.d[r.at]) { r.at += 1 }
+        if c == '/' { return T1Token { kind: T_NAME, lo: start + 1, hi: r.at } }
+        if (c >= '0' && c <= '9') || c == '-' {
+            if t1_int(r.d[start..r.at]) is .Some(v) {
+                // The bytes of a program follow after RD or -| and one space.
+                let p = r.at
+                while p < n && t1_space(r.d[p]) { p += 1 }
+                if v >= 0 && p + 2 < n && (r.d[p..p + 2] == b"RD" || r.d[p..p + 2] == b"-|") && t1_space(r.d[p + 2]) {
+                    let lo = p + 3
+                    if lo + v.to_u64() > n { r.at = n; return T1Token { kind: T_END } }
+                    r.at = lo + v.to_u64()
+                    return T1Token { kind: T_DATA, lo, hi: r.at }
+                }
+                return T1Token { kind: T_INT, lo: start, hi: r.at, n: v }
+            }
+        }
+        return T1Token { kind: T_WORD, lo: start, hi: r.at }
+    }
+}
+fn T1Reader.is(r: T1Reader, t: T1Token, kind: u8, text: str) -> bool { let b: [u8] = text; t.kind == kind && r.d[t.lo..t.hi] == b }
+fn T1Reader.text(r: T1Reader, t: T1Token) -> str { std.text.from_utf8_slice(r.d[t.lo..t.hi]) catch { _ => "" } }
+fn T1Reader.accept(mut r: T1Reader, text: str) -> bool {
+    let at = r.at
+    let t = r.next()
+    if r.is(t, T_WORD, text) { return true }
+    r.at = at
+    false
+}
+// decrypt; the first `skip` bytes are random.
+priv fn t1_decrypt(d: [u8], key: u32, skip: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let k = key
+    for i in 0..d.len() {
+        let b = d[i].to_u32()
+        if i >= skip { out.push(((b ^ (k >> 8)) & 255).to_u8()) }
+        k = ((b + k) * 52845 + 22719) & 65535
+    }
+    out
+}
+priv fn t1_program(d: [u8], len_iv: i64) -> Vec<u8> { if len_iv < 0 { d.to_vec() } else { t1_decrypt(d, 4330, len_iv.to_u64()) } }
+priv fn starts(d: [u8], text: str) -> bool { let b: [u8] = text; d.len() >= b.len() && d[0..b.len()] == b }
+priv fn pfb_size(d: [u8], at: u64) -> u64 { d[at + 2].to_u64() | d[at + 3].to_u64() << 8 | d[at + 4].to_u64() << 16 | d[at + 5].to_u64() << 24 }
+// RawDicts::new: the clear part and the decrypted one.
+priv fn t1_parts(d: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if d.len() > 6 && d[0] == 128 && d[1] == 1 {
+        let p = 6 + pfb_size(d, 0)
+        if p > d.len() || !(starts(d[6..d.len()], "%!PS-AdobeFont") || starts(d[6..d.len()], "%!FontType")) { return .None }
+        let base = d[6..p].to_vec()
+        let all: Vec<u8> = []
+        while p + 6 <= d.len() && d[p] == 128 && d[p + 1] == 2 {
+            let end = p + 6 + pfb_size(d, p)
+            if end > d.len() { break }
+            for b in d[p + 6..end] { all.push(b) }
+            p = end
+        }
+        return .Some((base, t1_decrypt(all, 55665, 4)))
+    }
+    if !(starts(d, "%!PS-AdobeFont") || starts(d, "%!FontType")) { return .None }
+    let r = T1Reader { d: d.to_vec() }
+    loop {
+        let t = r.next()
+        if t.kind == T_END { return .None }
+        if r.is(t, T_WORD, "eexec") { break }
+    }
+    let p = r.at
+    while p < d.len() && (d[p] == 32 || d[p] == 9 || d[p] == 10 || d[p] == 13) {
+        // A carriage return only counts with a line feed right after it.
+        if d[p] == 13 && !(p + 1 < d.len() && d[p + 1] == 10) { p += 1; break }
+        p += 1
+    }
+    if p + 4 >= d.len() { return .None }
+    let base = d[0..p].to_vec()
+    let hex = true
+    for i in 0..4 { if hex_digit(d[p + i]) < 0 { hex = false } }
+    if !hex { return .Some((base, t1_decrypt(d[p..d.len()], 55665, 4))) }
+    let all: Vec<u8> = []
+    let high: i32 = -1
+    for b in d[p..d.len()] {
+        if t1_space(b) { continue }
+        let v = hex_digit(b)
+        if v < 0 { break }
+        if high < 0 { high = v } else { all.push((high * 16 + v).to_u8()); high = -1 }
+    }
+    .Some((base, t1_decrypt(all, 55665, 4)))
+}
+priv fn T1Reader.font_matrix(mut r: T1Reader, mut f: Type1) -> bool {
+    let t = r.next()
+    let from: T1Reader = if t.kind == T_OTHER { T1Reader { d: r.d[t.lo..t.hi].to_vec() } } else { T1Reader { d: r.d[r.at..r.d.len()].to_vec() } }
+    let m: [i64; 6] = [0; 6]
+    for i in 0..6 {
+        let x = from.next()
+        if x.kind != T_INT && x.kind != T_WORD { return false }
+        let at = x.lo
+        let .Some(v) = pdf_number(from.d, mut at) else { return false }
+        m[i] = ((f32_of(v) ?? 0.0).to_f64() * 65536000.0).round().to_i64()
+    }
+    let s = if m[3] < 0 { -m[3] } else { m[3] }
+    if s == 0 || m[0] * m[3] == m[1] * m[2] { return false }
+    // 0.001 rounds to one part in 65536.
+    if s > 65534 && s < 65538 { s = 65536; m[3] = if m[3] < 0 { -65536 } else { 65536 } }
+    if s != 65536 {
+        f.units = (1000 * 65536 + s / 2) / s
+        for i in 0..6 { m[i] = (m[i].to_f64() * 65536.0 / s.to_f64()).round().to_i64() }
+    }
+    if m[0] > 65534 && m[0] < 65538 { m[0] = 65536 }
+    m[4] = m[4] >> 16
+    m[5] = m[5] >> 16
+    f.matrix = m
+    true
+}
+fn Type1.open(d: [u8]) -> Option<Type1> {
+    let .Some((base, private)) = t1_parts(d) else { return .None }
+    let f = Type1 { names: [], programs: [], subrs: Map.new(), by_name: Map.new(), codes: [] }
+    let r = T1Reader { d: move base }
+    let encoding: Option<u64> = .None
+    loop {
+        let t = r.next()
+        if t.kind == T_END { break }
+        if r.is(t, T_NAME, "FontMatrix") { if !r.font_matrix(mut f) { return .None } } else if r.is(t, T_NAME, "Encoding") { encoding = .Some(r.at) }
+    }
+    let p = T1Reader { d: move private }
+    let len_iv: i64 = 4
+    loop {
+        let t = p.next()
+        if t.kind == T_END { break }
+        if p.is(t, T_NAME, "lenIV") { let n = p.next(); if n.kind != T_INT || n.n > 64 { return .None }; len_iv = n.n } else if p.is(t, T_NAME, "Subrs") && f.subrs.len() == 0 {
+            let n = p.next()
+            if n.kind != T_INT { continue }
+            if !p.accept("array") { return .None }
+            while p.accept("dup") {
+                let i = p.next()
+                let b = p.next()
+                if i.kind != T_INT || b.kind != T_DATA || i.n < 0 || i.n > 1000000 { return .None }
+                let _ = f.subrs.insert(i.n.to_u32(), t1_program(p.d[b.lo..b.hi], len_iv))
+                // NP, |, or noaccess put
+                let _ = p.next()
+                let _ = p.accept("put")
+            }
+        } else if p.is(t, T_NAME, "CharStrings") && f.names.len() == 0 {
+            if p.next().kind != T_INT { return .None }
+            loop {
+                let x = p.next()
+                if x.kind == T_END || p.is(x, T_WORD, "end") || (p.is(x, T_WORD, "def") && f.names.len() > 0) { break }
+                if x.kind != T_NAME { continue }
+                let b = p.next()
+                if b.kind != T_DATA { return .None }
+                f.names.push(p.text(x))
+                f.programs.push(t1_program(p.d[b.lo..b.hi], len_iv))
+            }
+        }
+    }
+    if f.names.is_empty() { return .None }
+    // Glyph 0 is .notdef.
+    let notdef: Option<u64> = .None
+    for i in 0..f.names.len() { if f.names[i] == ".notdef" { notdef = .Some(i) } }
+    if notdef is .None { f.names.push(".notdef"); f.programs.push([139, 247, 225, 13, 14]) }
+    let k = notdef ?? (f.names.len() - 1)
+    if k > 0 { f.names.swap(0, k); f.programs.swap(0, k) }
+    for i in 0..f.names.len() { if !f.by_name.contains(f.names[i]) { let _ = f.by_name.insert(f.names[i].clone(), i.to_u32()) } }
+    let .Some(at) = encoding else { return .Some(f) }
+    r.at = at
+    let t = r.next()
+    if t.kind == T_INT || r.is(t, T_WORD, "[") {
+        f.has_codes = true
+        let dense = t.kind != T_INT
+        f.codes = Vec.filled(if dense || t.n > 256 { 256 } else if t.n < 0 { 0 } else { t.n.to_u64() }, 0u32)
+        let next: u64 = 0
+        loop {
+            let x = r.next()
+            if x.kind == T_END || r.is(x, T_WORD, if dense { "]" } else { "def" }) { break }
+            let code = next
+            if dense { if x.kind != T_NAME { break }; next += 1 } else {
+                if x.kind != T_INT { continue }
+                code = if x.n < 0 { 256 } else { x.n.to_u64() }
+                x = r.next()
+                if x.kind != T_NAME { continue }
+            }
+            if code < f.codes.len() { if f.by_name.lookup(r.text(x)) is .Some(g) { f.codes[code] = g } }
+        }
+    } else if r.is(t, T_WORD, "StandardEncoding") { f.table = STANDARD } else if r.is(t, T_WORD, "ExpertEncoding") { f.table = MAC_EXPERT } else if r.is(t, T_WORD, "ISOLatin1Encoding") { f.table = WIN_ANSI } else { return .None }
+    .Some(f)
+}
+fn Type1.code_name(t: Type1, code: u8) -> Option<str> {
+    if t.has_codes { return if code.to_u64() < t.codes.len() { .Some(t.names[t.codes[code.to_u64()].to_u64()].clone()) } else { .None } }
+    if t.table < 0 { return .None }
+    .Some(hayro.code_name(t.table, code) ?? ".notdef")
+}
+fn Type1.glyph_of_code(t: Type1, code: u8) -> Option<u32> {
+    if t.has_codes { return if code.to_u64() < t.codes.len() { .Some(t.codes[code.to_u64()]) } else { .None } }
+    if t.table < 0 { return .None }
+    t.by_name.lookup(code_name(t.table, code) ?? ".notdef")
+}
+
+// ------------------------------------------------------------- programs
+const T1_STACK: u64 = 513
+// Numbers are 16.16 in `v`. Entries above the top keep their old values, as OtherSubrs need.
+struct T1Eval {
+    v: Vec<i64>, whole: Vec<bool>, top: u64 = 0
+    x: i64 = 0, y: i64 = 0, side: i64 = 0
+    open: bool = false, flexing: bool = false, in_seac: bool = false
+    // NopFilterSink
+    kind: u8 = 0, p: [i64; 6] = [0; 6], drawing: bool = false, from_x: i64 = 0, from_y: i64 = 0
+}
+priv fn fmul(a: i64, b: i64) -> i64 { (a * b + 32768) >> 16 }
+fn Type1.place(t: Type1, x: i64, y: i64) -> (i64, i64) {
+    let a = fmul(x, 1024) >> 10
+    let b = fmul(y, 1024) >> 10
+    let m = t.matrix
+    if !(m[0] == 65536 && m[1] == 0 && m[2] == 0 && m[3] == 65536 && m[4] == 0 && m[5] == 0) {
+        let c = fmul(m[0], a) + fmul(m[2], b) + m[4]
+        b = fmul(m[1], a) + fmul(m[3], b) + m[5]
+        a = c
+    }
+    let scale = ((64000i64 << 16) + t.units / 2) / t.units
+    (fmul(a, scale) << 10, fmul(b, scale) << 10)
+}
+priv fn t1f(v: i64) -> f32 { v.to_f32() / 65536.0f32 }
+fn T1Eval.flush(mut e: T1Eval, closing: bool, mut out: Vec<sfnt.Seg>) {
+    let p = e.p
+    if e.kind == 1 && !closing { e.drawing = true; out.push(.Move { x: t1f(p[4]), y: t1f(p[5]) }); e.from_x = p[4]; e.from_y = p[5] }
+    if e.kind == 2 && (!closing || e.from_x != p[4] || e.from_y != p[5]) { out.push(.Line { x: t1f(p[4]), y: t1f(p[5]) }) }
+    if e.kind == 3 { out.push(.Curve { x1: t1f(p[0]), y1: t1f(p[1]), x2: t1f(p[2]), y2: t1f(p[3]), x: t1f(p[4]), y: t1f(p[5]) }) }
+    e.kind = 0
+}
+fn T1Eval.close(mut e: T1Eval, mut out: Vec<sfnt.Seg>) {
+    e.flush(true, mut out)
+    if e.drawing { out.push(.Close); e.drawing = false }
+}
+fn T1Eval.start(mut e: T1Eval, t: Type1) { if !e.open { let (x, y) = t.place(0, 0); e.kind = 1; e.p = [0, 0, 0, 0, x, y]; e.open = true } }
+fn T1Eval.moved(mut e: T1Eval, t: Type1, mut out: Vec<sfnt.Seg>) {
+    if e.open { e.close(mut out) } else { e.open = true }
+    let (x, y) = t.place(e.x, e.y)
+    e.kind = 1
+    e.p = [0, 0, 0, 0, x, y]
+    e.top = 0
+}
+fn T1Eval.line(mut e: T1Eval, t: Type1, mut out: Vec<sfnt.Seg>) {
+    e.start(t)
+    let (x, y) = t.place(e.x, e.y)
+    if e.kind != 0 && e.p[4] == x && e.p[5] == y { return }
+    e.flush(false, mut out)
+    e.kind = 2
+    e.p = [0, 0, 0, 0, x, y]
+}
+fn T1Eval.curve(mut e: T1Eval, t: Type1, d: [i64; 6], mut out: Vec<sfnt.Seg>) {
+    e.start(t)
+    let (x1, y1) = t.place(e.x + d[0], e.y + d[1])
+    let (x2, y2) = t.place(e.x + d[0] + d[2], e.y + d[1] + d[3])
+    e.x += d[0] + d[2] + d[4]
+    e.y += d[1] + d[3] + d[5]
+    let (x, y) = t.place(e.x, e.y)
+    e.flush(false, mut out)
+    e.kind = 3
+    e.p = [x1, y1, x2, y2, x, y]
+}
+fn T1Eval.push(mut e: T1Eval, v: i64, whole: bool) -> bool {
+    if e.top >= T1_STACK { return false }
+    e.v[e.top] = v
+    e.whole[e.top] = whole
+    e.top += 1
+    true
+}
+fn T1Eval.pop(mut e: T1Eval) -> i64 { if e.top > 0 { e.top -= 1 }; e.v[e.top] }
+fn T1Eval.pop_int(mut e: T1Eval) -> Option<i64> { let v = e.pop(); if e.whole[e.top] { .Some(v >> 16) } else { .None } }
+fn T1Eval.seac(mut e: T1Eval, t: Type1, depth: u32, mut out: Vec<sfnt.Seg>) -> bool {
+    if e.in_seac { return false }
+    e.in_seac = true
+    let .Some(accent) = e.pop_int() else { return false }
+    let .Some(base) = e.pop_int() else { return false }
+    let dy = e.pop()
+    let dx = e.pop()
+    let side = e.pop()
+    if accent < 0 || accent > 255 || base < 0 || base > 255 { return false }
+    let .Some(b) = t.by_name.lookup(code_name(STANDARD, base.to_u8()) ?? ".notdef") else { return false }
+    let .Some(a) = t.by_name.lookup(code_name(STANDARD, accent.to_u8()) ?? ".notdef") else { return false }
+    let ax = dx + e.side - side
+    e.top = 0
+    e.x = 0
+    e.y = 0
+    if !e.run(t, t.programs[b.to_u64()], depth + 1, mut out) { return false }
+    e.top = 0
+    e.x = ax
+    e.y = dy
+    if !e.run(t, t.programs[a.to_u64()], depth + 1, mut out) { return false }
+    e.in_seac = false
+    true
+}
+// Evaluator::evaluate_impl. False when the glyph is broken; what was drawn stays.
+fn T1Eval.run(mut e: T1Eval, t: Type1, d: [u8], depth: u32, mut out: Vec<sfnt.Seg>) -> bool {
+    if depth > 10 { return false }
+    let p: u64 = 0
+    while p < d.len() {
+        let b = d[p].to_i64()
+        p += 1
+        if b >= 32 {
+            let v: i64 = 0
+            if b < 247 { v = b - 139 } else if b < 255 {
+                if p >= d.len() { return false }
+                v = if b < 251 { (b - 247) * 256 + d[p].to_i64() + 108 } else { -(b - 251) * 256 - d[p].to_i64() - 108 }
+                p += 1
+            } else {
+                if p + 4 > d.len() { return false }
+                v = std.bytes.load_u32_be(d, p).to_i32().to_i64()
+                p += 4
+            }
+            if !e.push(v << 16, true) { return false }
+            continue
+        }
+        let op = b
+        if op == 12 {
+            if p >= d.len() { return true }
+            op = 100 + d[p].to_i64()
+            p += 1
+        }
+        match op {
+            21 => if !e.flexing { let dy = e.pop(); let dx = e.pop(); e.x += dx; e.y += dy; e.moved(t, mut out) },
+            22 => if e.flexing { if !e.push(0, true) { return false } } else { e.x += e.pop(); e.moved(t, mut out) },
+            4 => if e.flexing { let v = e.pop(); let whole = e.whole[e.top]; if !e.push(0, true) || !e.push(v, whole) { return false } } else { e.y += e.pop(); e.moved(t, mut out) },
+            5 => {
+                let i: u64 = 0
+                while i < e.top { e.x += e.v[i]; if i + 1 < e.top { e.y += e.v[i + 1] }; e.line(t, mut out); i += 2 }
+                e.top = 0
+            },
+            6 | 7 => {
+                let across = op == 6
+                for i in 0..e.top { if across { e.x += e.v[i] } else { e.y += e.v[i] }; across = !across; e.line(t, mut out) }
+                e.top = 0
+            },
+            8 => {
+                let i: u64 = 0
+                while i + 6 <= e.top { let v = e.v[i..i + 6].to_vec(); e.curve(t, [v[0], v[1], v[2], v[3], v[4], v[5]], mut out); i += 6 }
+                e.top = 0
+            },
+            30 | 31 => {
+                let across = op == 31
+                let i: u64 = 0
+                while i + 4 <= e.top {
+                    let last = if e.top - i == 5 { e.v[i + 4] } else { 0 }
+                    let (a, b, c, f) = (e.v[i], e.v[i + 1], e.v[i + 2], e.v[i + 3])
+                    e.curve(t, if across { [a, 0, b, c, last, f] } else { [0, a, b, c, f, last] }, mut out)
+                    across = !across
+                    i += 4
+                }
+                e.top = 0
+            },
+            10 => {
+                let .Some(i) = e.pop_int() else { return false }
+                if i < 0 { return false }
+                let .Some(s) = t.subrs.get_view(i.to_u32()) else { return false }
+                if !e.run(t, s[..], depth + 1, mut out) { return false }
+            },
+            11 | 14 => return true,
+            13 => { let v = if e.top > 0 { e.v[0] } else { 0 }; e.side += v; e.x += v; e.top = 0 },
+            107 => { if e.top > 1 { e.x += e.v[0]; e.side += e.v[0]; e.y += e.v[1] }; e.top = 0 },
+            106 => if !e.seac(t, depth, mut out) { return false },
+            112 => {
+                let b = e.pop()
+                let a = e.pop()
+                if b == 0 { return false }
+                let minus = (a < 0) != (b < 0)
+                let (na, nb) = (if a < 0 { -a } else { a }, if b < 0 { -b } else { b })
+                let q = ((na << 16) + nb / 2) / nb
+                if !e.push(if minus { -q } else { q }, false) { return false }
+            },
+            116 => {
+                let .Some(which) = e.pop_int() else { return false }
+                let .Some(n) = e.pop_int() else { return false }
+                if which == 0 && n == 3 {
+                    e.flexing = false
+                    e.start(t)
+                    let v: [i64; 17] = [0; 17]
+                    let i: u64 = 17
+                    while i > 0 { i -= 1; v[i] = e.pop() }
+                    e.curve(t, [v[0] + v[2], v[1] + v[3], v[4], v[5], v[6], v[7]], mut out)
+                    e.curve(t, [v[8], v[9], v[10], v[11], v[12], v[13]], mut out)
+                    e.top = 0
+                    let _ = e.push(v[15], false)
+                    let _ = e.push(v[16], false)
+                } else if which == 1 && n == 0 { e.flexing = true } else if which == 12 || which == 13 { e.top = 0 } else {
+                    let k: u64 = if n < 0 || n.to_u64() > e.top { e.top } else { n.to_u64() }
+                    e.top -= k
+                }
+            },
+            100 | 117 => {},
+            133 => { e.x = if e.top > 0 { e.v[0] } else { 0 }; e.y = if e.top > 1 { e.v[1] } else { 0 }; e.top = 0 },
+            _ => e.top = 0,
+        }
+    }
+    true
+}
+fn Type1.draw(t: Type1, glyph: u32, mut out: Vec<sfnt.Seg>) {
+    if glyph.to_u64() >= t.programs.len() { return }
+    let e = T1Eval { v: Vec.filled(T1_STACK + 1, 0i64), whole: Vec.filled(T1_STACK + 1, false) }
+    if e.run(t, t.programs[glyph.to_u64()], 0, mut out) { if e.open { e.close(mut out) } }
+}

@@ -1,0 +1,325 @@
+// Gradients as shading patterns: axial/radial with exponential or stitching functions, everything else as
+// PostScript calculator functions.
+// Ports krilla/src/graphics/{paint,shading_function,shading_pattern}.rs and pdf-writer PostScriptOp::encode.
+namespace pdfw
+
+@derive(Copy, Eq)
+pub enum Spread { Pad, Reflect, Repeat }
+
+@derive(Copy, Eq)
+pub enum GradKind {
+    /// x1 y1 x2 y2
+    Linear(f32, f32, f32, f32),
+    /// fx fy fr cx cy cr
+    Radial(f32, f32, f32, f32, f32, f32),
+    /// cx cy start_angle end_angle (degrees)
+    Sweep(f32, f32, f32, f32),
+}
+
+@derive(Copy, Eq)
+pub struct Stop { offset: f32, color: Color, opacity: f32 = 1.0 }
+
+pub struct Gradient { kind: GradKind, ts: Transform, spread: Spread, stops: Vec<Stop>, aa: bool = false, translucent: bool = false }
+
+// Resolved gradient, without its stops (they stay in Sc.grads).
+@derive(Copy)
+struct Props { ps: bool, sweep: bool, n: u64, c: [f32; 6], min: f32, max: f32, domain: Rect, ts: Transform }
+
+fn point_ts(x1: f32, y1: f32, x2: f32, y2: f32, mut len: f32) -> Transform {
+    let dx = x2 - x1
+    let dy = y2 - y1
+    len = std.f32.sqrt(dx * dx + dy * dy)
+    let deg = std.f32.atan2(dy, dx) * 57.29577951308232f32
+    let v = deg * 0.017453292519943295f32
+    let a = std.f32.cos(v)
+    let b = std.f32.sin(v)
+    let rot = Transform.row(a, b, 0.0f32 - b, a, 0.0, 0.0)
+    Transform.translate(x1, y1).concat(rot).concat(Transform.translate(0.0f32 - x1, 0.0f32 - y1))
+}
+
+fn expanded(b: Rect, ts: Transform) -> Rect {
+    let .Some(i) = ts.invert() else { return b }
+    b.expand(b.transform(i))
+}
+
+fn Gradient.props(g: Gradient, bbox: Rect) -> Props {
+    match g.kind {
+        .Linear(x1, y1, x2, y2) => {
+            if g.spread == .Pad {
+                return Props { ps: false, sweep: false, n: 4, c: [x1, y1, x2, y2, 0.0, 0.0], min: 0.0, max: 0.0, domain: Rect.ltrb(0.0, 0.0, 0.0, 0.0), ts: g.ts }
+            }
+            let len: f32 = 0.0
+            let t = g.ts.concat(point_ts(x1, y1, x2, y2, mut len))
+            Props { ps: true, sweep: false, n: 0, c: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], min: x1, max: x1 + len, domain: expanded(bbox, t), ts: t }
+        }
+        .Radial(fx, fy, fr, cx, cy, cr) =>
+            Props { ps: false, sweep: false, n: 6, c: [fx, fy, fr, cx, cy, cr], min: 0.0, max: 0.0, domain: Rect.ltrb(0.0, 0.0, 0.0, 0.0), ts: g.ts }
+        .Sweep(cx, cy, a, b) =>
+            Props { ps: true, sweep: true, n: 0, c: [cx, cy, 0.0, 0.0, 0.0, 0.0], min: a, max: b, domain: expanded(bbox, g.ts), ts: g.ts }
+    }
+}
+
+fn Sc.shading(mut sc: Sc, gi: u32, p: Props, opacities: bool) -> u32 {
+    let g = gi.to_u64()
+    sc.key(5)
+    sc.kb.push_byte(if opacities { 1 } else { 0 })
+    sc.kb.push_byte(if p.ps { 1 } else { 0 })
+    sc.kb.push_byte(if p.sweep { 1 } else { 0 })
+    sc.kb.push_byte(p.n.to_u8())
+    for i in 0..6 { sc.kf(p.c[i]) }
+    sc.kf(p.min)
+    sc.kf(p.max)
+    sc.kf(p.domain.l)
+    sc.kf(p.domain.t)
+    sc.kf(p.domain.r)
+    sc.kf(p.domain.b)
+    let spread = sc.grads[g].spread
+    sc.kb.push_byte(match spread {
+        .Pad => 0
+        .Reflect => 1
+        .Repeat => 2
+    })
+    for i in 0..sc.grads[g].stops.len() {
+        let s = sc.grads[g].stops[i]
+        sc.kf(s.offset)
+        sc.kf(s.opacity)
+        sc.kcolor(s.color)
+    }
+    let fresh = false
+    let r = sc.hit(mut fresh)
+    if !fresh { return r }
+    if p.ps { sc.error(.ContainsPostScript) }
+    let first = if opacities { Color.Luma(0) } else { sc.grads[g].stops[0].color }
+    let cs = sc.color_cs(first)
+    let aa = sc.grads[g].aa
+    let stops = std.mem.take(mut sc.grads[g].stops)
+    let f = if p.ps { sc.ps_function(stops, p, spread, opacities) } else { sc.axial_function(stops, opacities) }
+    sc.grads[g].stops = move stops
+    sc.w.obj(r, CAT_SHADING_FNS)
+    sc.w.dict()
+    sc.w.kint("ShadingType", if p.ps { 1 } else if p.n == 6 { 3 } else { 2 })
+    sc.w.key("ColorSpace")
+    sc.cs_value(cs, first)
+    if p.ps { sc.w.kmatrix("Matrix", Transform {}) }
+    sc.w.kbool("AntiAlias", aa)
+    sc.w.kref("Function", f)
+    if p.ps {
+        sc.w.kreals("Domain", [p.domain.l, p.domain.r, p.domain.t, p.domain.b])
+    } else {
+        sc.w.kreals("Coords", p.c[0..p.n])
+        sc.w.key("Extend")
+        sc.w.arr()
+        sc.w.boolean(true)
+        sc.w.boolean(true)
+        sc.w.end_arr()
+    }
+    sc.w.end_dict()
+    sc.w.end()
+    r
+}
+
+fn stop_comps(s: Stop, opacities: bool, mut out: [f32; 4]) -> u64 {
+    if opacities {
+        out[0] = s.opacity
+        return 1
+    }
+    comps(s.color, mut out)
+}
+
+fn Sc.exponential(mut sc: Sc, a: Stop, b: Stop, opacities: bool) -> u32 {
+    let c0: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let c1: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let n = stop_comps(a, opacities, mut c0)
+    let m = stop_comps(b, opacities, mut c1)
+    assert n == m
+    let r = sc.w.new_ref()
+    sc.w.obj(r, CAT_SHADING_FNS)
+    sc.w.dict()
+    sc.w.kint("FunctionType", 2)
+    sc.w.range01(n)
+    sc.w.kreals("C0", c0[0..n])
+    sc.w.kreals("C1", c1[0..n])
+    sc.w.kreals("Domain", [0.0, 1.0])
+    sc.w.kint("N", 1)
+    sc.w.end_dict()
+    sc.w.end()
+    r
+}
+
+fn Sc.axial_function(mut sc: Sc, src: [Stop], opacities: bool) -> u32 {
+    let stops: Vec<Stop> = Vec.with_capacity(src.len() + 2)
+    if src[0].offset != 0.0 { stops.push(Stop { offset: 0.0, color: src[0].color, opacity: src[0].opacity }) }
+    for s in src { stops.push(s) }
+    let l = src[src.len() - 1]
+    if l.offset != 1.0 { stops.push(Stop { offset: 1.0, color: l.color, opacity: l.opacity }) }
+    let n = stops.len()
+    if n == 2 { return sc.exponential(stops[0], stops[1], opacities) }
+    let fns: Vec<u32> = []
+    for i in 1..n { fns.push(sc.exponential(stops[i - 1], stops[i], opacities)) }
+    let tmp: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let count = stop_comps(stops[0], opacities, mut tmp)
+    let r = sc.w.new_ref()
+    sc.w.obj(r, CAT_SHADING_FNS)
+    sc.w.dict()
+    sc.w.kint("FunctionType", 3)
+    sc.w.kreals("Domain", [0.0, 1.0])
+    sc.w.range01(count)
+    sc.w.key("Functions")
+    sc.w.arr()
+    for f in fns { sc.w.rf(f) }
+    sc.w.end_arr()
+    sc.w.key("Bounds")
+    sc.w.arr()
+    for i in 1..n - 1 { sc.w.real(stops[i].offset) }
+    sc.w.end_arr()
+    sc.w.key("Encode")
+    sc.w.arr()
+    for _ in 1..n {
+        sc.w.int(0)
+        sc.w.int(1)
+    }
+    sc.w.end_arr()
+    sc.w.end_dict()
+    sc.w.end()
+    r
+}
+
+// ---- PostScript functions ----
+
+struct Ps { b: std.bytes.Bytes, lim: Limits }
+
+// Every op is followed by one space, as PostScriptOp::write_slice does.
+fn Ps.ops(mut p: Ps, s: str) {
+    p.b.push_str(s)
+    p.b.push_byte(32)
+}
+fn Ps.real(mut p: Ps, v: f32) {
+    let a = std.f32.abs(v)
+    if a > p.lim.real { p.lim.real = a }
+    push_decimal(mut p.b, v)
+    p.b.push_byte(32)
+}
+
+fn Ps.spread(mut p: Ps, min: f32, max: f32, s: Spread) {
+    if s == .Pad { return }
+    p.real(max - min)
+    p.real(min)
+    p.ops("2 index 1 index sub dup 3 index div floor exch 1 index 4 index mul sub exch cvi abs 2 mod 0 gt")
+    p.ops(if s == .Reflect { "{ 2 index exch sub } if" } else { "pop" })
+    p.ops("add 3 1 roll pop pop")
+}
+
+fn trim_stops(stops: [Stop]) -> Vec<Stop> {
+    let out: Vec<Stop> = []
+    let factor = stops.len().to_f32() / 97.0
+    let cur: f32 = 0.0
+    while std.f32.round(cur).to_u64() < stops.len() {
+        out.push(stops[std.f32.round(cur).to_u64()])
+        cur += factor
+    }
+    out
+}
+
+fn Ps.two(mut p: Ps, a: Stop, b: Stop, min: f32, max: f32, opacities: bool) {
+    let c0: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let c1: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let n = stop_comps(a, opacities, mut c0)
+    let m = stop_comps(b, opacities, mut c1)
+    if min == max {
+        p.ops("pop")
+        for i in 0..n { p.real(c0[i]) }
+        return
+    }
+    assert n == m
+    p.real(min)
+    p.ops("sub")
+    p.real(max)
+    p.real(min)
+    p.ops("sub div")
+    for i in 0..n {
+        p.b.push_u64(i)
+        p.ops(" index")
+        p.real(c0[i])
+        p.ops("exch")
+        p.real(c1[i])
+        p.real(c0[i])
+        p.ops("sub mul add")
+    }
+    p.b.push_u64(n + 1)
+    p.ops(" -1 roll pop")
+}
+
+fn Ps.stops(mut p: Ps, stops: [Stop], min: f32, max: f32, opacities: bool) {
+    if stops.len() == 1 {
+        let c: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        let n = stop_comps(stops[0], opacities, mut c)
+        for i in 0..n { p.real(c[i]) }
+        return
+    }
+    let length = max - min
+    let lo = min + length * stops[0].offset
+    let hi = min + length * stops[1].offset
+    p.ops("dup")
+    p.real(hi)
+    p.ops("le {")
+    p.two(stops[0], stops[1], lo, hi, opacities)
+    // A single op slice has no inner spaces.
+    let single = stops.len() == 2 && opacities
+    p.b.push_str(if single { "} {" } else { "} { " })
+    p.stops(stops[1..], min, max, opacities)
+    if single { p.b.truncate(p.b.len() - 1) }
+    p.ops("} ifelse")
+}
+
+fn Sc.ps_function(mut sc: Sc, src: [Stop], pr: Props, spread: Spread, opacities: bool) -> u32 {
+    let r = sc.w.new_ref()
+    let p = Ps { b: std.bytes.Bytes.new(), lim: Limits {} }
+    p.ops("{")
+    if pr.sweep {
+        p.real(pr.c[1])
+        p.ops("sub exch")
+        p.real(pr.c[0])
+        p.ops("sub dup dup 0.0001 lt exch -0.0001 gt and { pop 0.0001 } if atan")
+    } else {
+        p.ops("pop")
+    }
+    p.spread(pr.min, pr.max, spread)
+    let base = if src.len() > 97 { trim_stops(src) } else { src.to_vec() }
+    let stops: Vec<Stop> = Vec.with_capacity(base.len() + 2)
+    let a = base[0]
+    let z = base[base.len() - 1]
+    stops.push(Stop { offset: 0.0, color: a.color, opacity: a.opacity })
+    for s in base { stops.push(s) }
+    stops.push(Stop { offset: 1.0, color: z.color, opacity: z.opacity })
+    p.stops(stops, pr.min, pr.max, opacities)
+    p.b.push_byte(125)
+    sc.lim.merge(p.lim)
+    let code = std.mem.take(mut p.b)
+    sc.w.stream(r, CAT_S_SHADING_FNS, std.bytes.Bytes.into_vec(move code), .Content)
+    sc.w.kint("FunctionType", 4)
+    sc.w.filter_here()
+    sc.w.kreals("Domain", [pr.domain.l, pr.domain.r, pr.domain.t, pr.domain.b])
+    sc.w.range01(if opacities { 1 } else { 3 })
+    sc.w.end_stream()
+    r
+}
+
+fn Sc.shading_pattern(mut sc: Sc, gi: u32, p: Props, m: Transform) -> u32 {
+    let s = sc.shading(gi, p, false)
+    sc.key(6)
+    sc.ku(s)
+    sc.kt(m)
+    let fresh = false
+    let r = sc.hit(mut fresh)
+    if fresh {
+        sc.w.obj(r, CAT_PATTERNS)
+        sc.w.dict()
+        sc.w.kname("Type", "Pattern")
+        sc.w.kint("PatternType", 2)
+        sc.w.kref("Shading", s)
+        sc.w.kmatrix("Matrix", m)
+        sc.w.end_dict()
+        sc.w.end()
+    }
+    r
+}

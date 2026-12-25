@@ -1,0 +1,438 @@
+namespace sfnt
+
+// Glyph variations. Ports ttf-parser 0.25 src/tables/gvar.rs with `gvar-alloc` (usvg enables it).
+// Works tuple by tuple instead of point by point; the additions per point keep their order.
+
+/// Parsed gvar header.
+@derive(Copy)
+struct Gvar {
+    table: Span
+    axis_count: u64
+    shared: u64
+    shared_len: u64
+    offsets: u64
+    offset_count: u64
+    long: bool
+    data: u64
+}
+
+fn Gvar.parse(data: [u8], table: Span) -> Gvar fails { Bad } {
+    let d = table.of(data)
+    if u32_at(d, 0)? != 0x00010000u32 { fail Bad {} }
+    let axes = off16_at(d, 4)?
+    let shared_count = off16_at(d, 6)?
+    let shared = off32_at(d, 8)?
+    let glyphs = off16_at(d, 12)?
+    let long = (u16_at(d, 14)? & 1u16) == 1
+    let vars = off32_at(d, 16)?
+    if axes == 0 || shared_count * axes > 0xffff || glyphs == 0xffff { fail Bad {} }
+    need(d, shared, shared_count * axes * 2)?
+    if vars > d.len() { fail Bad {} }
+    need(d, 20, (glyphs + 1) * (if long { 4u64 } else { 2u64 }))?
+    Gvar {
+        table: table
+        axis_count: axes
+        shared: shared
+        shared_len: shared_count * axes
+        offsets: 20
+        offset_count: glyphs + 1
+        long: long
+        data: vars
+    }
+}
+
+/// An active tuple variation: byte ranges in the glyph's variation data.
+@derive(Copy)
+struct VarTuple {
+    scalar: f32
+    /// Packed point numbers; `all` when the tuple covers every point.
+    points: Span
+    all: bool
+    deltas: Span
+    count: u64
+}
+
+/// Reads packed point numbers at `p`: the run bytes and the number of points; 0 points means all.
+fn packed_points(d: [u8], mut p: u64) -> (Span, u64) fails { Bad } {
+    let b = rd_u8(d, mut p)?
+    let count = b.to_u64()
+    if (b & 0x80u8) != 0 { count = ((count & 0x7f) << 8) | rd_u8(d, mut p)?.to_u64() }
+    if count == 0 { return (Span {}, 0) }
+    let start = p
+    let i: u64 = 0
+    while i < count {
+        let c = rd_u8(d, mut p)?
+        let run = (c & 0x7fu8).to_u64() + 1
+        p += if (c & 0x80u8) != 0 { run * 2 } else { run }
+        if p > d.len() { fail Bad {} }
+        i += run
+    }
+    if i > count || p - start > 0xffff { fail Bad {} }
+    (Span { off: start, len: p - start }, count)
+}
+
+/// Collects the active tuples of a glyph into `o.tuples`; returns the range of its variation data.
+fn Gvar.tuples(g: Gvar, data: [u8], glyph: u16, coords: [i16], points: u64, mut o: Outliner) -> Span fails { Bad } {
+    o.tuples.clear()
+    let d = g.table.of(data)
+    if coords.len() != g.axis_count { fail Bad {} }
+    let ix = glyph.to_u64()
+    if ix + 1 >= g.offset_count { fail Bad {} }
+    let a: u64 = 0
+    let b: u64 = 0
+    if g.long {
+        a = std.bytes.load_u32_be(d, g.offsets + ix * 4).to_u64()
+        b = std.bytes.load_u32_be(d, g.offsets + ix * 4 + 4).to_u64()
+    } else {
+        a = std.bytes.load_u16_be(d, g.offsets + ix * 2).to_u64() * 2
+        b = std.bytes.load_u16_be(d, g.offsets + ix * 2 + 2).to_u64() * 2
+    }
+    if a == b { return Span {} }
+    let v = cut(d, g.data + a, g.data + b)?
+    let head = u16_at(v, 0)?
+    let ser = off16_at(v, 2)?
+    let count = (head & 0x0fffu16).to_u64()
+    if count == 0 || ser > v.len() { fail Bad {} }
+    let shared = Span {}
+    let shared_count: u64 = 0
+    if (head & 0x8000u16) != 0 {
+        let r = packed_points(v, mut ser)?
+        shared = r.0
+        shared_count = r.1
+    }
+    if points + 4 > 0xffff { fail Bad {} }
+    let p: u64 = 4
+    for _ in 0..count {
+        let size = rd_u16(v, mut p)?.to_u64()
+        let index = rd_u16(v, mut p)?
+        let scalar = g.tuple_scalar(d, v, index, coords, mut p)?
+        if !(scalar > 0.0f32) {
+            ser += size
+            continue
+        }
+        let start = ser
+        let pts = shared
+        let n = shared_count
+        if (index & 0x2000u16) != 0 {
+            let r = packed_points(v, mut ser)?
+            pts = r.0
+            n = r.1
+        }
+        let used = ser - start
+        if used > size || start + size > v.len() { fail Bad {} }
+        o.tuples.push(VarTuple {
+            scalar: scalar
+            points: pts
+            all: n == 0
+            deltas: Span { off: ser, len: size - used }
+            count: if n == 0 { points + 4 } else { n }
+        })
+        ser = start + size
+    }
+    Span { off: g.table.off + g.data + a, len: b - a }
+}
+
+fn Gvar.tuple_scalar(g: Gvar, d: [u8], v: [u8], index: u16, coords: [i16], mut p: u64) -> f32 fails { Bad } {
+    let n = coords.len()
+    let peaks = d
+    let peak_at: u64 = 0
+    if (index & 0x8000u16) != 0 {
+        need(v, p, n * 2)?
+        peaks = v
+        peak_at = p
+        p += n * 2
+    } else {
+        let start = (index & 0x0fffu16).to_u64() * n
+        if start + n > g.shared_len { fail Bad {} }
+        peak_at = g.shared + start * 2
+    }
+    let bounded = (index & 0x4000u16) != 0
+    let mid = p
+    if bounded {
+        need(v, p, n * 4)?
+        p += n * 4
+    }
+    let scalar: f32 = 1.0f32
+    for i in 0..n {
+        let c = coords[i].to_i32()
+        let peak = std.bytes.load_u16_be(peaks, peak_at + i * 2).to_i16().to_i32()
+        if peak == 0 || c == peak { continue }
+        if bounded {
+            let start = std.bytes.load_u16_be(v, mid + i * 2).to_i16().to_i32()
+            let end = std.bytes.load_u16_be(v, mid + (n + i) * 2).to_i16().to_i32()
+            if start > peak || peak > end || (start < 0 && end > 0) { continue }
+            if c < start || c > end { return 0.0f32 }
+            if c < peak {
+                if peak != start { scalar = scalar * ((c - start).to_f32() / (peak - start).to_f32()) }
+            } else if peak != end {
+                scalar = scalar * ((end - c).to_f32() / (end - peak).to_f32())
+            }
+        } else if c == 0 || c < (if peak < 0 { peak } else { 0i32 }) || c > (if peak > 0 { peak } else { 0i32 }) {
+            return 0.0f32
+        } else {
+            scalar = scalar * (c.to_f32() / peak.to_f32())
+        }
+    }
+    scalar
+}
+
+/// A cursor over packed deltas.
+@derive(Copy)
+struct DeltaRun {
+    p: u64 = 0
+    left: u32 = 0u32
+    /// 0 zeros, 1 bytes, 2 words.
+    kind: u32 = 0u32
+}
+
+/// The next unscaled delta; `ok` turns false at the end of the data.
+@inline
+fn DeltaRun.next(mut r: DeltaRun, d: [u8], mut ok: bool) -> i32 {
+    if r.left == 0 {
+        if r.p >= d.len() {
+            ok = false
+            return 0
+        }
+        let c = d[r.p]
+        r.p += 1
+        r.left = (c & 0x3fu8).to_u32() + 1
+        r.kind = if (c & 0x80u8) != 0 { 0u32 } else if (c & 0x40u8) != 0 { 2u32 } else { 1u32 }
+    }
+    let v: i32 = 0
+    if r.kind == 1 {
+        if r.p >= d.len() {
+            ok = false
+            return 0
+        }
+        v = d[r.p].to_i8().to_i32()
+        r.p += 1
+    } else if r.kind == 2 {
+        if r.p + 2 > d.len() {
+            ok = false
+            r.p = d.len()
+            return 0
+        }
+        v = std.bytes.load_u16_be(d, r.p).to_i16().to_i32()
+        r.p += 2
+    }
+    r.left -= 1
+    v
+}
+
+/// Decodes the deltas of a tuple for `n` points into `dx`, `dy` and `ds`
+/// (bit 0: the tuple names the point, bit 1: it has a delta).
+fn Outliner.decode_tuple(mut o: Outliner, v: [u8], t: VarTuple, n: u64) {
+    o.dx.clear()
+    o.dy.clear()
+    o.ds.clear()
+    let d = t.deltas.of(v)
+    let xr = DeltaRun {}
+    let yr = DeltaRun {}
+    let ok = true
+    for _ in 0..t.count {
+        yr.next(d, mut ok)
+        if !ok { break }
+    }
+    ok = true
+    if t.all {
+        for _ in 0..n {
+            let x: f32 = 0.0f32
+            let y: f32 = 0.0f32
+            if ok {
+                x = xr.next(d, mut ok).to_f32() * t.scalar
+                if ok { y = yr.next(d, mut ok).to_f32() * t.scalar }
+            }
+            o.dx.push(x)
+            o.dy.push(y)
+            o.ds.push(if ok { 3u8 } else { 1u8 })
+        }
+        return
+    }
+    let q = t.points.of(v)
+    let qp: u64 = 0
+    let left: u32 = 0
+    let words = false
+    let skip: u32 = 0
+    let first = true
+    for _ in 0..n {
+        if first || skip == 0 {
+            // Distance to the next listed point; past the last one every point counts as listed.
+            if left == 0 && qp < q.len() {
+                words = (q[qp] & 0x80u8) != 0
+                left = (q[qp] & 0x7fu8).to_u32() + 1
+                qp += 1
+            }
+            let step: u32 = 1
+            if left > 0 {
+                step = if words { std.bytes.load_u16_be(q, qp).to_u32() } else { q[qp].to_u32() }
+                qp += if words { 2u64 } else { 1u64 }
+                left -= 1
+                if !first && step == 0 { step = 1 }
+            }
+            skip = if first { step + 1 } else { step }
+            first = false
+        }
+        skip -= 1
+        if skip > 0 {
+            o.dx.push(0.0f32)
+            o.dy.push(0.0f32)
+            o.ds.push(0u8)
+            continue
+        }
+        let x: f32 = 0.0f32
+        let y: f32 = 0.0f32
+        if ok {
+            x = xr.next(d, mut ok).to_f32() * t.scalar
+            if ok { y = yr.next(d, mut ok).to_f32() * t.scalar }
+            if !ok {
+                x = 0.0f32
+                y = 0.0f32
+            }
+        }
+        o.dx.push(x)
+        o.dy.push(y)
+        o.ds.push(if ok { 3u8 } else { 1u8 })
+    }
+}
+
+/// Sums the deltas of `n` items without interpolation into `vx` and `vy`.
+fn Outliner.null_deltas(mut o: Outliner, v: [u8], n: u64) {
+    o.vx.clear()
+    o.vy.clear()
+    for _ in 0..n {
+        o.vx.push(0.0f32)
+        o.vy.push(0.0f32)
+    }
+    for k in 0..o.tuples.len() {
+        o.decode_tuple(v, o.tuples[k], n)
+        for i in 0..n {
+            if o.ds[i] == 3 {
+                o.vx[i] = o.vx[i] + o.dx[i]
+                o.vy[i] = o.vy[i] + o.dy[i]
+            }
+        }
+    }
+}
+
+const NO_POINT: u64 = 0xffffffff
+
+/// Applies all tuples to the decoded points; the result is in `vx` and `vy`.
+fn Outliner.vary_points(mut o: Outliner, v: [u8]) {
+    let n = o.px.len()
+    o.vx.clear()
+    o.vy.clear()
+    for i in 0..n {
+        o.vx.push(o.px[i].to_f32())
+        o.vy.push(o.py[i].to_f32())
+    }
+    for k in 0..o.tuples.len() {
+        let t = o.tuples[k]
+        o.decode_tuple(v, t, n)
+        if t.all {
+            for i in 0..n {
+                if o.ds[i] == 3 {
+                    o.vx[i] = o.vx[i] + o.dx[i]
+                    o.vy[i] = o.vy[i] + o.dy[i]
+                }
+            }
+            continue
+        }
+        let s: u64 = 0
+        while s < n {
+            let e = s
+            while e + 1 < n && (o.pf[e] & 2u8) == 0 { e += 1 }
+            o.vary_contour(s, e)
+            s = e + 1
+        }
+    }
+}
+
+fn Outliner.vary_contour(mut o: Outliner, s: u64, e: u64) {
+    let first = NO_POINT
+    let last = NO_POINT
+    for i in s..=e {
+        if o.ds[i] != 0 && first == NO_POINT { first = i }
+        if o.ds[i] == 3 { last = i }
+    }
+    if first == NO_POINT || last == NO_POINT { return }
+    let prev = last
+    let next = first
+    for i in s..=e {
+        if o.ds[i] == 3 {
+            o.vx[i] = o.vx[i] + o.dx[i]
+            o.vy[i] = o.vy[i] + o.dy[i]
+            prev = i
+            continue
+        }
+        if next != NO_POINT && next <= i {
+            next = i + 1
+            while next <= e && o.ds[next] == 0 { next += 1 }
+            if next > e { next = NO_POINT }
+        }
+        let q = if next != NO_POINT && o.ds[next] == 3 { next } else { first }
+        let dx = infer_delta(o.px[prev], o.px[i], o.px[q], o.dx[prev], o.dx[q])
+        let dy = infer_delta(o.py[prev], o.py[i], o.py[q], o.dy[prev], o.dy[q])
+        o.vx[i] = o.vx[i] + dx
+        o.vy[i] = o.vy[i] + dy
+    }
+}
+
+fn infer_delta(prev: i16, target: i16, next: i16, prev_delta: f32, next_delta: f32) -> f32 {
+    if prev == next { return if prev_delta == next_delta { prev_delta } else { 0.0f32 } }
+    let lo = if prev < next { prev } else { next }
+    let hi = if prev < next { next } else { prev }
+    if target <= lo { return if prev < next { prev_delta } else { next_delta } }
+    if target >= hi { return if prev > next { prev_delta } else { next_delta } }
+    let a = target.to_i32() - prev.to_i32()
+    let b = next.to_i32() - prev.to_i32()
+    if a < -32768 || a > 32767 || b < -32768 || b > 32767 { return 0.0f32 }
+    let d = a.to_f32() / b.to_f32()
+    (1.0f32 - d) * prev_delta + d * next_delta
+}
+
+fn Face.outline_var(f: Face, g: Gvar, data: [u8], glyph: u16, d: [u8], depth: u32, mut o: Outliner) fails { Bad } {
+    if depth >= MAX_COMPONENTS { fail Bad {} }
+    let contours = i16_at(d, 0)?
+    if contours > 0 {
+        let s = simple_glyph(d, contours.to_u64())?
+        o.decode_points(d, contours.to_u64(), s)
+        let v = g.tuples(data, glyph, f.coords.view_of(), s.points, mut o)?.of(data)
+        o.vary_points(v)
+        for i in 0..o.px.len() { o.push_point(o.vx[i], o.vy[i], o.pf[i]) }
+        return
+    }
+    if contours == 0 || d.len() < 10 { fail Bad {} }
+    let count = count_components(d, 10)
+    let v = g.tuples(data, glyph, f.coords.view_of(), count, mut o)?.of(data)
+    o.null_deltas(v, count)
+    let sx = o.vx.clone()
+    let sy = o.vy.clone()
+    let parent = o.ts
+    let p: u64 = 10
+    let more = true
+    for i in 0..count {
+        let c = next_component(d, mut p, mut more)?
+        let ts = parent
+        if (c.flags & ARGS_ARE_XY) != 0 { ts = ts.combine(Transform { e: sx[i], f: sy[i] }) }
+        ts = ts.combine(c.ts)
+        let sub = f.glyph_data(data, c.glyph) catch { _ => continue }
+        o.set_transform(ts)
+        let bbox = o.bbox
+        let ok = true
+        f.outline_var(g, data, c.glyph, sub, depth + 1, mut o) catch { _ => { ok = false } }
+        if !ok {
+            o.bbox = bbox
+            fail Bad {}
+        }
+    }
+    o.set_transform(parent)
+}
+
+/// The x delta of the right phantom point and the y delta of the bottom one.
+fn Face.phantom_deltas(f: Face, g: Gvar, data: [u8], glyph: u16) -> (f32, f32) fails { Bad } {
+    let n = f.outline_points(data, glyph)
+    let o = Outliner {}
+    let v = g.tuples(data, glyph, f.coords.view_of(), n, mut o)?.of(data)
+    o.null_deltas(v, n + 4)
+    (o.vx[n + 1], o.vy[n + 3])
+}

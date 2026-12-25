@@ -1,0 +1,636 @@
+namespace sfnt
+
+// CFF and CFF2 fonts for `Scaler`: the parsed font and the outline sinks. Ports skrifa 0.42
+// src/outline/cff/mod.rs and read-fonts 0.39 src/ps/{transform,num}.rs, src/ps/cff/{dict,blend}.rs
+// and the sinks of src/ps/cs.rs. The charstring interpreter is in ps_eval.blood.
+
+/// Raw 16.16 values.
+@derive(Copy, Eq)
+struct FxMatrix {
+    xx: i32 = 0x10000
+    yx: i32 = 0
+    xy: i32 = 0
+    yy: i32 = 0x10000
+    dx: i32 = 0
+    dy: i32 = 0
+}
+
+/// A FontMatrix with the units per em taken out.
+@derive(Copy, Eq)
+struct ScaledMatrix {
+    m: FxMatrix
+    scale: i32
+}
+
+/// The region list of one ItemVariationData.
+@derive(Copy)
+struct Blend {
+    index: u64 = 0
+    regions: u64 = 0
+    count: u64 = 0
+}
+
+/// Subroutines, matrix and variation data of one font dict.
+@derive(Copy)
+struct PsSub {
+    ok: bool = false
+    local: CffIndex = CffIndex {}
+    blend: Blend = Blend {}
+    matrix: FxMatrix = FxMatrix {}
+    /// 16.16 factor for 26.6 values, 0 when the coordinates stay in font units.
+    scale: i32 = 0
+}
+
+struct PsFont {
+    table: Span = Span {}
+    two: bool = false
+    global: CffIndex = CffIndex {}
+    chars: CffIndex = CffIndex {}
+    dicts: CffIndex = CffIndex {}
+    fd_select: u64 = 0
+    charset: u64 = 0
+    store: Option<FixedStore> = .None
+    scalars: Vec<i32> = Vec.new<i32>()
+    subs: Vec<PsSub> = Vec.new<PsSub>()
+    /// 16.16 factor from font units to 26.6 pixels, 0 to stay in font units.
+    size: i32 = 0
+}
+
+@derive(Copy)
+struct PsTop {
+    chars: u64 = 0
+    dicts: u64 = 0
+    fd_select: u64 = 0
+    charset: u64 = 0
+    store: u64 = 0
+    private_at: i32 = 0
+    private_len: i32 = 0
+    has_private: bool = false
+    subrs: i32 = 0
+    has_subrs: bool = false
+    matrix: Option<ScaledMatrix> = .None
+}
+
+/// An INDEX as read-fonts sees it: damage shows only when an item is read (`size` is 0 then).
+fn open_index(d: [u8], p: u64, count_size: u64) -> CffIndex fails { Bad } {
+    need(d, p, count_size)?
+    let count = load_be(d, p, count_size)
+    if count == 0 { return CffIndex {} }
+    let size = u8_at(d, p + count_size)?.to_u64()
+    let offsets = p + count_size + 1
+    let at = offsets + (count.to_u64() + 1) * size
+    if size < 1 || size > 4 || at > d.len() { return CffIndex { count: count, size: 0 } }
+    CffIndex { count: count, size: size, offsets: offsets, data: at, data_len: d.len() - at }
+}
+
+fn PsFont.parse(data: [u8], table: Span, two: bool, upem: u16, coords: [i16]) -> PsFont fails { Bad } {
+    PsFont.parse_at(data, table, two, upem.to_i32(), 0, coords)?
+}
+
+/// `units` of 0 takes the units per em from the FontMatrix. `ppem` is a size, or 0 for font units.
+fn PsFont.parse_at(data: [u8], table: Span, two: bool, units: i32, ppem: i32, coords: [i16]) -> PsFont fails { Bad } {
+    let d = table.of(data)
+    let p = u8_at(d, 2)?.to_u64()
+    let c = PsFont { table: table, two: two }
+    let top = Span {}
+    if two {
+        let len = off16_at(d, 3)?
+        need(d, p, len)?
+        top = Span { off: p, len: len }
+        p += len
+        c.global = open_index(d, p, 4)?
+    } else {
+        let _ = read_index(d, mut p, 2)?
+        let tops = read_index(d, mut p, 2)?
+        top = tops.at(d, 0)?
+        let _ = read_index(d, mut p, 2)?
+        c.global = open_index(d, p, 2)?
+    }
+    let size: u64 = if two { 4 } else { 2 }
+    let st = PsStack.new()
+    let t = PsTop {}
+    c.read_dict(d, top, mut st, .None, mut t)?
+    if t.chars > 0 {
+        c.chars = open_index(d, t.chars, size)?
+    }
+    if t.dicts > 0 {
+        c.dicts = open_index(d, t.dicts, size)?
+    }
+    c.fd_select = t.fd_select
+    c.charset = t.charset
+    let usable = true
+    if two && t.store > 0 {
+        need(d, t.store + 2, 8)?
+        // With a damaged store the font loads, but no glyph can be drawn.
+        c.store = .Some(FixedStore.parse(d, t.store + 2) catch { _ => { usable = false; FixedStore {} } })
+        if c.store is .Some(s) && usable { c.scalars = s.scalars(d, coords) }
+    }
+    let n: u64 = if c.dicts.count == 0 { 1 } else { c.dicts.count.to_u64() }
+    // FDSelect holds 16 bit indices; a damaged INDEX has no readable dict at all.
+    if c.dicts.size == 0 { n = 0 }
+    if n > 65536 { n = 65536 }
+    let top_matrix: Option<ScaledMatrix> = if t.matrix is .Some(m) { .Some(m.normalize()) } else { .None }
+    let upem = units
+    if upem == 0 { upem = if top_matrix is .Some(m) { m.scale } else { 1000 } }
+    if ppem != 0 { c.size = fx_div(ppem * 64, if upem < 1 { 1 } else { upem }) }
+    for i in 0..n { c.subs.push(if usable { c.read_sub(d, i, t, top_matrix, upem) catch { _ => PsSub {} } } else { PsSub {} }) }
+    c
+}
+
+fn PsFont.read_sub(c: PsFont, d: [u8], i: u64, top: PsTop, top_matrix: Option<ScaledMatrix>, units: i32) -> PsSub fails { Bad } {
+    let st = PsStack.new()
+    let f = PsTop { private_at: top.private_at, private_len: top.private_len }
+    if c.dicts.count != 0 {
+        f = PsTop {}
+        c.read_dict(d, c.dicts.at(d, i.to_u32())?, mut st, .None, mut f)?
+        if !f.has_private { fail Bad {} }
+    }
+    let r = PsSub { ok: true, scale: c.size }
+    let blend: Option<Blend> = .None
+    if c.store is .Some(s) {
+        r.blend = c.blend_at(d, s, 0)?
+        blend = .Some(r.blend)
+    }
+    if f.private_at < 0 || f.private_len < 0 { fail Bad {} }
+    let at = f.private_at.to_u64()
+    let len = f.private_len.to_u64()
+    need(d, at, len)?
+    let q = PsTop {}
+    st = PsStack.new()
+    let index = c.read_dict(d, Span { off: at, len: len }, mut st, blend, mut q)?
+    if c.store is .Some(s) { r.blend = c.blend_at(d, s, index)? }
+    if q.has_subrs {
+        if q.subrs < 0 { fail Bad {} }
+        let p = at + q.subrs.to_u64()
+        r.local = open_index(d, p, if c.two { 4u64 } else { 2u64 })?
+    }
+
+    let matrix: Option<ScaledMatrix> = .None
+    if top_matrix is .Some(a) {
+        matrix = .Some(a)
+        if f.matrix is .Some(b) {
+            let scaling: i32 = if a.scale > 1 && b.scale > 1 { if a.scale < b.scale { a.scale } else { b.scale } } else { 1 }
+            let m = combine_fixed(a.m, b.m, fx_from_int(scaling))
+            matrix = .Some((ScaledMatrix { m: m, scale: fx_mul_div(b.scale, a.scale, scaling) }).normalize())
+        }
+    } else if f.matrix is .Some(b) {
+        matrix = .Some(b.normalize())
+    }
+    if matrix is .Some(m) {
+        r.matrix = m.m
+        if m.scale != units { r.scale = fx_mul_div(if c.size != 0 { c.size } else { fx_from_int(64) }, units, m.scale) }
+    }
+    r
+}
+
+fn PsFont.blend_at(c: PsFont, d: [u8], s: FixedStore, index: u64) -> Blend fails { Bad } {
+    let at = s.item_data(d, index)?
+    if at == 0 { fail Bad {} }
+    let n = off16_at(d, at + 4)?
+    need(d, at + 6, n * 2)?
+    for i in 0..n {
+        if std.bytes.load_u16_be(d, at + 6 + i * 2).to_u64() >= c.scalars.len() { fail Bad {} }
+    }
+    Blend { index: index, regions: at + 6, count: n }
+}
+
+fn PsFont.sub_index(c: PsFont, d: [u8], glyph: u16) -> u64 {
+    if c.fd_select == 0 { return 0 }
+    let v: u64 = c.sub_index_in(d, glyph.to_u64()) catch { _ => return 0 }
+    v
+}
+
+fn PsFont.sub_index_in(c: PsFont, d: [u8], g: u64) -> u64 fails { Bad } {
+    let p = c.fd_select
+    let format = u8_at(d, p)?
+    if format == 0 { return u8_at(d, p + 1 + g)?.to_u64() }
+    if format != 3 && format != 4 { fail Bad {} }
+    let wide = format == 4
+    let n: u64 = if wide { off32_at(d, p + 1)? } else { off16_at(d, p + 1)? }
+    let at = p + (if wide { 5u64 } else { 3u64 })
+    let size: u64 = if wide { 6 } else { 3 }
+    need(d, at, n * size)?
+    if n == 0 { fail Bad {} }
+    let lo: u64 = 0
+    let hi = n
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        let first: u64 = if wide { std.bytes.load_u32_be(d, at + mid * 6).to_u64() } else { std.bytes.load_u16_be(d, at + mid * 3).to_u64() }
+        if first <= g { lo = mid } else { hi = mid }
+    }
+    if wide { off16_at(d, at + lo * 6 + 4)? } else { d[at + lo * 3 + 2].to_u64() }
+}
+
+/// Operators whose operand must be an integer.
+fn is_int_entry(op: u32) -> bool {
+    match op {
+        0 | 1 | 2 | 3 | 4 | 13 | 15 | 16 | 17 | 19 | 22 | 24 => true,
+        1200 | 1201 | 1205 | 1206 | 1214 | 1217 | 1219 | 1220 | 1221 | 1222 | 1233 | 1234 | 1235 | 1236 | 1237 | 1238 => true,
+        _ => false,
+    }
+}
+
+fn is_known_entry(op: u32) -> bool { op <= 11 || (op >= 13 && op <= 24) || (op >= 1200 && op <= 1214) || (op >= 1217 && op <= 1223) || (op >= 1230 && op <= 1238) }
+
+/// Reads the entries of a DICT that matter for outlines. Returns the variation data index.
+fn PsFont.read_dict(c: PsFont, d: [u8], dict: Span, mut st: PsStack, blend: Option<Blend>, mut t: PsTop) -> u64 fails { Bad } {
+    let p = dict.off
+    let end = dict.off + dict.len
+    let state = blend
+    // Where the operands of the current entry start.
+    let from = p
+    let index: u64 = 0
+    while p < end {
+        let b = d[p]
+        p += 1
+        if b == 28 || b == 29 || (b >= 32 && b != 255) {
+            st.push(ps_int(d, mut p, end, b)?, false)?
+            continue
+        }
+        if b == 30 {
+            let _ = Bcd.read(d, mut p, end)?
+            // Only FontMatrix needs the value, and it reads its operands again.
+            st.push(0, true)?
+            continue
+        }
+        let op = b.to_u32()
+        if b == 12 {
+            if p >= end { fail Bad {} }
+            op = 1200u32 + d[p].to_u32()
+            p += 1
+        }
+        if !is_known_entry(op) {
+            st.top = 0
+            continue
+        }
+        if op == 22 || op == 23 {
+            let .Some(s) = state else { fail Bad {} }
+            if op == 23 {
+                st.blend(d, s, c.scalars.view_of())?
+                continue
+            }
+            let .Some(store) = c.store else { fail Bad {} }
+            index = st.int_at(0)?.to_u64() & 0xffff
+            if index != s.index { state = .Some(c.blend_at(d, store, index)?) }
+        }
+        if op == 1207 {
+            st.top = 0
+            if read_matrix(d, from, end) is .Some(m) { t.matrix = .Some(m) }
+            continue
+        }
+        if op == 18 {
+            t.private_len = st.int_at(0)?
+            t.private_at = st.int_at(1)?
+            t.has_private = true
+        } else if op == 1230 {
+            let _ = st.int_at(0)?
+            let _ = st.int_at(1)?
+        } else if is_int_entry(op) {
+            let v = st.pop_int()?
+            // Offsets that do not fit point behind the data.
+            let at: u64 = if v < 0 { 0xffffffff } else { v.to_u64() }
+            match op {
+                15 => { t.charset = at },
+                17 => { t.chars = at },
+                19 => {
+                    t.subrs = v
+                    t.has_subrs = true
+                },
+                22 => { index = at & 0xffff },
+                24 => { t.store = at },
+                1236 => { t.dicts = at },
+                1237 => { t.fd_select = at },
+                _ => {},
+            }
+        } else if (op >= 6 && op <= 9) || op == 1212 || op == 1213 {
+            if st.top > 1 {
+                for i in 0..st.top { st.fixed[i] = true }
+            }
+        }
+        st.top = 0
+        from = p
+    }
+    index
+}
+
+fn ps_int(d: [u8], mut p: u64, end: u64, b: u8) -> i32 fails { Bad } {
+    let v = b.to_i32()
+    if b == 28 {
+        if p + 2 > end { fail Bad {} }
+        return rd_i16(d, mut p)?.to_i32()
+    }
+    if b == 29 {
+        if p + 4 > end { fail Bad {} }
+        return rd_u32(d, mut p)?.to_i32()
+    }
+    if v <= 246 { return v - 139 }
+    if p >= end { fail Bad {} }
+    let w = d[p].to_i32()
+    p += 1
+    if v <= 250 { (v - 247) * 256 + w + 108 } else { 0 - (v - 251) * 256 - w - 108 }
+}
+
+const POWERS_OF_TEN: [i32; 10] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000]
+
+/// A real number operand: digits and exponent.
+@derive(Copy)
+struct Bcd {
+    number: i32 = 0
+    sign: i32 = 1
+    exponent: i32 = 0
+    exponent_add: i32 = 0
+    integer_len: i32 = 0
+    fraction_len: i32 = 0
+    /// Exponent out of range: 1 too large, -1 too small.
+    overflow: i32 = 0
+}
+
+fn Bcd.read(d: [u8], mut p: u64, end: u64) -> Bcd fails { Bad } {
+    let r = Bcd {}
+    let phase: u32 = 0
+    let exponent_sign: i32 = 1
+    loop {
+        if p >= end { fail Bad {} }
+        let b = d[p]
+        p += 1
+        let nibbles = [b >> 4, b & 15u8]
+        for k in 0u64..2u64 {
+            let n = nibbles[k].to_i32()
+            if n <= 9 {
+                match phase {
+                    0 => {
+                        if r.number >= 0xccccccc {
+                            r.exponent_add += 1
+                        } else if n != 0 || r.number != 0 {
+                            r.number = r.number * 10 + n
+                            r.integer_len += 1
+                        }
+                    },
+                    1 => {
+                        if n == 0 && r.number == 0 {
+                            r.exponent_add -= 1
+                        } else if r.number < 0xccccccc && r.fraction_len < 9 {
+                            r.number = r.number * 10 + n
+                            r.fraction_len += 1
+                        }
+                    },
+                    _ => {
+                        if r.exponent > 1000 { return Bcd { overflow: exponent_sign } }
+                        r.exponent = r.exponent * 10 + n
+                    },
+                }
+            } else if phase == 0 && n == 14 {
+                r.sign = -1
+            } else if phase == 0 && n == 10 {
+                phase = 1
+            } else if phase < 2 && (n == 11 || n == 12) {
+                phase = 2
+                if n == 12 { exponent_sign = -1 }
+            } else {
+                r.exponent *= exponent_sign
+                return r
+            }
+        }
+    }
+}
+
+/// The value with as many digits as fit, and its power of ten.
+fn Bcd.dynamic(b: Bcd) -> (i32, i32) {
+    if b.overflow != 0 { return (if b.overflow > 0 { 0x7fffffffi32 } else { 0i32 }, 0i32) }
+    let number = b.number
+    if number == 0 { return (0i32, 0i32) }
+    let digits = b.fraction_len + b.integer_len
+    let exponent = b.exponent + b.exponent_add + b.integer_len
+    if digits <= 5 {
+        if number > 0x7fff { return (fx_div(number, 10) * b.sign, exponent - digits + 1) }
+        if exponent > 0 {
+            let len: i32 = if exponent < 5 { exponent } else { 5 }
+            let shift = len - digits
+            if shift > 0 {
+                exponent -= len
+                number *= POWERS_OF_TEN[shift.to_u64()]
+                if number > 0x7fff {
+                    number /= 10
+                    exponent += 1
+                }
+            } else {
+                exponent -= digits
+            }
+        } else {
+            exponent -= digits
+        }
+        return (fx_from_int(number) * b.sign, exponent)
+    }
+    if number / POWERS_OF_TEN[(digits - 5).to_u64()] > 0x7fff {
+        return (fx_div(number, POWERS_OF_TEN[(digits - 4).to_u64()]) * b.sign, exponent - 4)
+    }
+    (fx_div(number, POWERS_OF_TEN[(digits - 5).to_u64()]) * b.sign, exponent - 5)
+}
+
+fn dynamic_number(d: [u8], mut p: u64, end: u64) -> (i32, i32) fails { Bad } {
+    if p >= end { fail Bad {} }
+    let b = d[p]
+    p += 1
+    if b == 30 { return Bcd.read(d, mut p, end)?.dynamic() }
+    if b < 28 || b == 31 || b == 255 { fail Bad {} }
+    let v = ps_int(d, mut p, end, b)?
+    if v <= 0x7fff { return (fx_from_int(v), 0i32) }
+    let len: u64 = 10
+    for i in 5u64..10u64 {
+        if v < POWERS_OF_TEN[i] {
+            len = i
+            break
+        }
+    }
+    let scaling: u64 = if v - POWERS_OF_TEN[len - 5] > 0x7fff { len - 4 } else { len - 5 }
+    (fx_div(v, POWERS_OF_TEN[scaling]), scaling.to_i32())
+}
+
+/// Reads a FontMatrix; `None` when its values are out of range or it cannot be inverted.
+fn read_matrix(d: [u8], from: u64, end: u64) -> Option<ScaledMatrix> {
+    let v: [i32; 6] = [0, 0, 0, 0, 0, 0]
+    let s: [i32; 6] = [0, 0, 0, 0, 0, 0]
+    let hi: i32 = -0x7fffffff
+    let lo: i32 = 0x7fffffff
+    let p = from
+    for i in 0u64..6u64 {
+        let n: (i32, i32) = dynamic_number(d, mut p, end) catch { _ => return .None }
+        v[i] = n.0
+        s[i] = n.1
+        if n.0 != 0 {
+            if n.1 > hi { hi = n.1 }
+            if n.1 < lo { lo = n.1 }
+        }
+    }
+    if hi < -9 || hi > 0 || hi - lo > 9 { return .None }
+    for i in 0u64..6u64 {
+        if v[i] == 0 { continue }
+        if hi - s[i] < 0 || hi - s[i] > 9 { return .None }
+        let divisor = POWERS_OF_TEN[(hi - s[i]).to_u64()]
+        let half = divisor >> 1
+        if v[i] < 0 {
+            v[i] = if v[i] > -0x80000000i32 + half { (v[i] - half) / divisor } else { -0x80000000i32 / divisor }
+        } else {
+            v[i] = if v[i] < 0x7fffffffi32 - half { (v[i] + half) / divisor } else { 0x7fffffffi32 / divisor }
+        }
+    }
+    let m = FxMatrix { xx: v[0], yx: v[1], xy: v[2], yy: v[3], dx: v[4], dy: v[5] }
+    if m.is_degenerate() { return .None }
+    .Some(ScaledMatrix { m: m, scale: POWERS_OF_TEN[(0 - hi).to_u64()] })
+}
+
+fn FxMatrix.is_degenerate(m: FxMatrix) -> bool {
+    let xx = m.xx.to_i64()
+    let yx = m.yx.to_i64()
+    let xy = m.xy.to_i64()
+    let yy = m.yy.to_i64()
+    let val = abs64(m.xx) | abs64(m.yx) | abs64(m.xy) | abs64(m.yy)
+    if val == 0 || val > 0x7fffffff { return true }
+    while val > 0x1fff {
+        val = val >> 1
+        xx = xx >> 1
+        yx = yx >> 1
+        xy = xy >> 1
+        yy = yy >> 1
+    }
+    let det = xx * yy - xy * yx
+    if det < 0 { det = -det }
+    32 * det <= xx * xx + xy * xy + yx * yx + yy * yy
+}
+
+fn ScaledMatrix.normalize(s: ScaledMatrix) -> ScaledMatrix {
+    let m = s.m
+    let scale = s.scale
+    let factor = fx_abs(if m.yy != 0 { m.yy } else { m.yx })
+    if factor != FX_ONE {
+        scale = fx_div(scale, factor)
+        m = FxMatrix {
+            xx: fx_div(m.xx, factor)
+            yx: fx_div(m.yx, factor)
+            xy: fx_div(m.xy, factor)
+            yy: fx_div(m.yy, factor)
+            dx: fx_div(m.dx, factor)
+            dy: fx_div(m.dy, factor)
+        }
+    }
+    m.dx = m.dx >> 16
+    m.dy = m.dy >> 16
+    ScaledMatrix { m: m, scale: scale }
+}
+
+fn combine_fixed(a: FxMatrix, b: FxMatrix, v: i32) -> FxMatrix {
+    FxMatrix {
+        xx: fx_add(fx_mul_div(a.xx, b.xx, v), fx_mul_div(a.xy, b.yx, v))
+        yx: fx_add(fx_mul_div(a.yx, b.xx, v), fx_mul_div(a.yy, b.yx, v))
+        xy: fx_add(fx_mul_div(a.xx, b.xy, v), fx_mul_div(a.xy, b.yy, v))
+        yy: fx_add(fx_mul_div(a.yx, b.xy, v), fx_mul_div(a.yy, b.yy, v))
+        dx: fx_add(fx_mul_div(b.dx, a.xx, v), fx_mul_div(b.dy, a.xy, v))
+        dy: fx_add(fx_mul_div(b.dx, a.yx, v), fx_mul_div(b.dy, a.yy, v))
+    }
+}
+
+fn Scaler.draw_cff(mut s: Scaler, data: [u8], glyph: u16, mut out: Vec<Seg>) -> Drawn {
+    let d = s.cff.table.of(data)
+    let i = s.cff.sub_index(d, glyph)
+    if i >= s.cff.subs.len() || !s.cff.subs[i].ok { return .Failed }
+    let sub = s.cff.subs[i]
+    let ok = true
+    s.ps.reset(sub)
+    s.ps.glyph(s.cff, d, glyph, sub, mut out) catch { _ => { ok = false } }
+    if ok { .Done } else { .Failed }
+}
+
+/// Transforms coordinates to font units and drops redundant commands before they reach the outline.
+@derive(Copy)
+struct PsSink {
+    matrix: FxMatrix = FxMatrix {}
+    has_matrix: bool = false
+    scale: i32 = 0
+    open: bool = false
+    has_start: bool = false
+    start_x: i32 = 0
+    start_y: i32 = 0
+    /// Waiting command: 0 none, 1 move, 2 line, 3 curve. Its end point is `x`, `y`.
+    kind: u32 = 0
+    x1: i32 = 0
+    y1: i32 = 0
+    x2: i32 = 0
+    y2: i32 = 0
+    x: i32 = 0
+    y: i32 = 0
+}
+
+@inline
+@overflow(wrap)
+fn PsSink.transform(k: PsSink, x: i32, y: i32) -> (i32, i32) {
+    let a = fx_mul(x, 0x400) >> 10
+    let b = fx_mul(y, 0x400) >> 10
+    if k.has_matrix {
+        let m = k.matrix
+        let t = fx_add(fx_add(fx_mul(m.xx, a), fx_mul(m.xy, b)), m.dx)
+        b = fx_add(fx_add(fx_mul(m.yx, a), fx_mul(m.yy, b)), m.dy)
+        a = t
+    }
+    if k.scale != 0 { return (fx_mul(a, k.scale) << 10, fx_mul(b, k.scale) << 10) }
+    (a << 16, b << 16)
+}
+
+fn PsSink.flush(mut k: PsSink, closing: bool, mut out: Vec<Seg>) {
+    match k.kind {
+        1 => {
+            if !closing {
+                k.open = true
+                out.push(.Move { x: fx_to_f32(k.x), y: fx_to_f32(k.y) })
+                k.has_start = true
+                k.start_x = k.x
+                k.start_y = k.y
+            }
+        },
+        2 => {
+            if !closing || !k.has_start || k.start_x != k.x || k.start_y != k.y {
+                out.push(.Line { x: fx_to_f32(k.x), y: fx_to_f32(k.y) })
+            }
+        },
+        3 => out.push(.Curve { x1: fx_to_f32(k.x1), y1: fx_to_f32(k.y1), x2: fx_to_f32(k.x2), y2: fx_to_f32(k.y2), x: fx_to_f32(k.x), y: fx_to_f32(k.y) }),
+        _ => {},
+    }
+    k.kind = 0
+}
+
+fn PsSink.move_to(mut k: PsSink, x: i32, y: i32) {
+    let p = k.transform(x, y)
+    k.kind = 1
+    k.x = p.0
+    k.y = p.1
+}
+
+fn PsSink.line_to(mut k: PsSink, x: i32, y: i32, mut out: Vec<Seg>) {
+    let p = k.transform(x, y)
+    if k.kind != 0 && k.x == p.0 && k.y == p.1 { return }
+    k.flush(false, mut out)
+    k.kind = 2
+    k.x = p.0
+    k.y = p.1
+}
+
+fn PsSink.curve_to(mut k: PsSink, x1: i32, y1: i32, x2: i32, y2: i32, x: i32, y: i32, mut out: Vec<Seg>) {
+    k.flush(false, mut out)
+    let a = k.transform(x1, y1)
+    let b = k.transform(x2, y2)
+    let c = k.transform(x, y)
+    k.kind = 3
+    k.x1 = a.0
+    k.y1 = a.1
+    k.x2 = b.0
+    k.y2 = b.1
+    k.x = c.0
+    k.y = c.1
+}
+
+fn PsSink.close(mut k: PsSink, mut out: Vec<Seg>) {
+    k.flush(true, mut out)
+    if k.open {
+        out.push(.Close)
+        k.open = false
+    }
+}

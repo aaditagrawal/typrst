@@ -1,0 +1,399 @@
+/// 128-bit vector instructions, kept out of the interpreter loop. Semantics follow wasmi_core 1.0.9 `simd.rs`.
+///
+/// Encoding: the SIMD word (a = result or address, b and c = inputs), then a word with the wasm sub-opcode in
+/// bits 0..16, a third input register in 16..32 and the lane in 32..40. Memory instructions append their
+/// offset; v128.const and shuffle append 16 immediate bytes.
+namespace wasm
+
+/// Result flag of `simd_exec` for an access outside the memory.
+pub const SIMD_OOB: u64 = 0x1_0000_0000
+
+@derive(Copy)
+struct V { lo: u64, hi: u64 }
+
+@inline
+priv fn lane(v: V, bits: u64, i: u64) -> u64 {
+    let at: u64 = i * bits
+    let w: u64 = if at < 64 { v.lo } else { v.hi }
+    if bits == 64 { w } else { (w >> (at & 63)) & ((1 << bits) - 1) }
+}
+
+/// Adds a lane into a vector whose lane `i` is still zero.
+@inline
+priv fn put(mut v: V, bits: u64, i: u64, x: u64) {
+    let at: u64 = i * bits
+    let y: u64 = if bits == 64 { x } else { (x & ((1 << bits) - 1)) << (at & 63) }
+    if at < 64 { v.lo = v.lo | y } else { v.hi = v.hi | y }
+}
+
+@inline
+@overflow(wrap)
+priv fn sext(x: u64, bits: u64) -> i64 { (x << (64 - bits)).to_i64() >> (64 - bits).to_i64() }
+
+priv fn splat(bits: u64, x: u64) -> V {
+    let v = V { lo: 0, hi: 0 }
+    for i in 0..128 / bits { put(mut v, bits, i, x) }
+    v
+}
+
+@inline
+priv fn f32b(x: u64) -> f32 { f32.from_bits(x.to_u32()) }
+@inline
+priv fn b32(x: f32) -> u64 { x.to_bits().to_u64() }
+
+/// Runs the SIMD instruction `w`, whose second word is at `pc`; returns the next `pc`, or `SIMD_OOB`.
+@inline(never)
+@overflow(wrap)
+pub fn simd_exec(code: [u64], pc: u64, w: u64, mut r: [u64], fp: u64, mut mem: [u8]) -> u64 {
+    let ext: u64 = code[pc]
+    let op: u64 = ext & 0xFFFF
+    let a: u64 = fp + ((w >> 16) & 0xFFFF)
+    let b: u64 = fp + ((w >> 32) & 0xFFFF)
+    let c: u64 = fp + (w >> 48)
+    let next: u64 = pc + 1
+    if simd_is_mem(op.to_u32()) {
+        let store: bool = op == 0x0B || (op >= 0x58 && op <= 0x5B)
+        return simd_mem(op, ext >> 32, code[next], mut r, a, b, c, if store { r[a] } else { r[b] }, mut mem, next + 1)
+    }
+    if op == 0x0C {
+        r[a] = code[next]
+        r[a + 1] = code[next + 1]
+        return next + 2
+    }
+    let x = V { lo: r[b], hi: r[b + 1] }
+    if op >= 0x0F && op <= 0x14 {
+        let v: V = splat(match op { 0x0F => 8, 0x10 => 16, 0x11 | 0x13 => 32, _ => 64 }, x.lo)
+        r[a] = v.lo
+        r[a + 1] = v.hi
+        return next
+    }
+    if op >= 0x15 && op <= 0x22 {
+        let i: u64 = (ext >> 32) & 0xFF
+        let bits: u64 = match op { 0x15 | 0x16 | 0x17 => 8, 0x18 | 0x19 | 0x1A => 16, 0x1B | 0x1C | 0x1F | 0x20 => 32, _ => 64 }
+        if op == 0x17 || op == 0x1A || (op > 0x1B && op & 1 == 0) {
+            let v = V { lo: 0, hi: 0 }
+            for k in 0..128 / bits { put(mut v, bits, k, if k == i { r[c] } else { lane(x, bits, k) }) }
+            r[a] = v.lo
+            r[a + 1] = v.hi
+        } else {
+            let l: u64 = lane(x, bits, i)
+            r[a] = if op == 0x15 || op == 0x18 { sext(l, bits).to_u64() & 0xFFFF_FFFF } else { l }
+        }
+        return next
+    }
+    match op {
+        0x53 => { r[a] = if x.lo | x.hi != 0 { 1 } else { 0 } }
+        0x63 | 0x83 | 0xA3 | 0xC3 => {
+            let bits: u64 = lane_bits(op)
+            let all: u64 = 1
+            for i in 0..128 / bits { if lane(x, bits, i) == 0 { all = 0 } }
+            r[a] = all
+        }
+        0x64 | 0x84 | 0xA4 | 0xC4 => {
+            let bits: u64 = lane_bits(op)
+            let m: u64 = 0
+            for i in 0..128 / bits { m = m | ((lane(x, bits, i) >> (bits - 1)) << i) }
+            r[a] = m
+        }
+        0x0D => {
+            let y = V { lo: r[c], hi: r[c + 1] }
+            let v = V { lo: 0, hi: 0 }
+            for i in 0..16 {
+                let k: u64 = (code[next + i / 8] >> ((i & 7) * 8)) & 0xFF
+                put(mut v, 8, i, if k < 16 { lane(x, 8, k) } else { lane(y, 8, k - 16) })
+            }
+            r[a] = v.lo
+            r[a + 1] = v.hi
+            return next + 2
+        }
+        _ => {
+            // A shift count sits in one slot, so its second half is never looked at.
+            let y = V { lo: r[c], hi: r[c + 1] }
+            let v: V = if op == 0x52 {
+                let z: u64 = fp + ((ext >> 16) & 0xFFFF)
+                V { lo: (x.lo & r[z]) | (y.lo & ~r[z]), hi: (x.hi & r[z + 1]) | (y.hi & ~r[z + 1]) }
+            } else { vector(op, x, y) }
+            r[a] = v.lo
+            r[a + 1] = v.hi
+        }
+    }
+    next
+}
+
+/// Lane width of an instruction in the 0x60..0xE0 integer blocks.
+priv fn lane_bits(op: u64) -> u64 { if op < 0x80 { 8 } else if op < 0xA0 { 16 } else if op < 0xC0 { 32 } else { 64 } }
+
+@overflow(wrap)
+priv fn simd_mem(op: u64, ln: u64, offset: u64, mut r: [u64], a: u64, b: u64, c: u64, base: u64, mut mem: [u8], next: u64) -> u64 {
+    let size: u64 = match op {
+        0x00 | 0x0B => 16,
+        0x07 | 0x54 | 0x58 => 1,
+        0x08 | 0x55 | 0x59 => 2,
+        0x09 | 0x56 | 0x5A | 0x5C => 4,
+        _ => 8,
+    }
+    let ea: u64 = base + offset
+    if ea < base || ea > mem.len() || mem.len() - ea < size { return SIMD_OOB }
+    if op == 0x0B {
+        std.bytes.store_u64_le_slice(mut mem, ea, r[b])
+        std.bytes.store_u64_le_slice(mut mem, ea + 8, r[b + 1])
+        return next
+    }
+    if op == 0x00 {
+        r[a] = std.bytes.load_u64_le(mem, ea)
+        r[a + 1] = std.bytes.load_u64_le(mem, ea + 8)
+        return next
+    }
+    if op >= 0x58 && op <= 0x5B {
+        let x: u64 = lane(V { lo: r[b], hi: r[b + 1] }, size * 8, ln & 0xFF)
+        for i in 0..size { mem[ea + i] = (x >> (i * 8)).to_u8() }
+        return next
+    }
+    let x: u64 = 0
+    for i in 0..size { x = x | (mem[ea + i].to_u64() << (i * 8)) }
+    let v = V { lo: x, hi: 0 }
+    if op >= 0x54 && op <= 0x57 {
+        let old = V { lo: r[c], hi: r[c + 1] }
+        v = V { lo: 0, hi: 0 }
+        for i in 0..16 / size { put(mut v, size * 8, i, if i == ln & 0xFF { x } else { lane(old, size * 8, i) }) }
+    } else if op >= 0x07 && op <= 0x0A { v = splat(size * 8, x) } else if op <= 0x06 {
+        let bits: u64 = match op { 1 | 2 => 8, 3 | 4 => 16, _ => 32 }
+        v = extend(V { lo: x, hi: 0 }, bits, false, op & 1 == 1)
+    }
+    r[a] = v.lo
+    r[a + 1] = v.hi
+    next
+}
+
+/// Widens the low or high half of `x`, whose lanes have `bits` bits.
+@overflow(wrap)
+priv fn extend(x: V, bits: u64, high: bool, signed: bool) -> V {
+    let n: u64 = 64 / bits
+    let v = V { lo: 0, hi: 0 }
+    for i in 0..n {
+        let l: u64 = lane(x, bits, if high { i + n } else { i })
+        put(mut v, bits * 2, i, if signed { sext(l, bits).to_u64() } else { l })
+    }
+    v
+}
+
+priv fn vector(op: u64, x: V, y: V) -> V {
+    match op {
+        0x4D => V { lo: ~x.lo, hi: ~x.hi },
+        0x4E => V { lo: x.lo & y.lo, hi: x.hi & y.hi },
+        0x4F => V { lo: x.lo & ~y.lo, hi: x.hi & ~y.hi },
+        0x50 => V { lo: x.lo | y.lo, hi: x.hi | y.hi },
+        0x51 => V { lo: x.lo ^ y.lo, hi: x.hi ^ y.hi },
+        0x0E => {
+            let v = V { lo: 0, hi: 0 }
+            for i in 0..16 {
+                let k: u64 = lane(y, 8, i)
+                put(mut v, 8, i, if k < 16 { lane(x, 8, k) } else { 0 })
+            }
+            v
+        }
+        0x65 | 0x66 => narrow(x, y, 16, op == 0x65),
+        0x85 | 0x86 => narrow(x, y, 32, op == 0x85),
+        0x87 | 0x88 | 0x89 | 0x8A => extend(x, 8, op & 1 == 0, op <= 0x88),
+        0xA7 | 0xA8 | 0xA9 | 0xAA => extend(x, 16, op & 1 == 0, op <= 0xA8),
+        0xC7 | 0xC8 | 0xC9 | 0xCA => extend(x, 32, op & 1 == 0, op <= 0xC8),
+        0x9C | 0x9D | 0x9E | 0x9F => ext_mul(x, y, 8, op & 1 == 1, op <= 0x9D),
+        0xBC | 0xBD | 0xBE | 0xBF => ext_mul(x, y, 16, op & 1 == 1, op <= 0xBD),
+        0xDC | 0xDD | 0xDE | 0xDF => ext_mul(x, y, 32, op & 1 == 1, op <= 0xDD),
+        0x7C | 0x7D => add_pairs(x, 8, op == 0x7C),
+        0x7E | 0x7F => add_pairs(x, 16, op == 0x7E),
+        0xBA => {
+            let l: V = ext_mul(x, y, 16, false, true)
+            let h: V = ext_mul(x, y, 16, true, true)
+            V { lo: dot(l), hi: dot(h) }
+        }
+        0x5E => V { lo: b32(f64.from_bits(x.lo).to_f32()) | (b32(f64.from_bits(x.hi).to_f32()) << 32), hi: 0 },
+        0x5F => V { lo: f32b(x.lo).to_f64().to_bits(), hi: f32b(x.lo >> 32).to_f64().to_bits() },
+        0xFC | 0xFD => V { lo: sat32(f64.from_bits(x.lo), op == 0xFC) | (sat32(f64.from_bits(x.hi), op == 0xFC) << 32), hi: 0 },
+        0xFE => V { lo: x.lo.to_u32().to_i32().to_f64().to_bits(), hi: (x.lo >> 32).to_u32().to_i32().to_f64().to_bits() },
+        0xFF => V { lo: x.lo.to_u32().to_f64().to_bits(), hi: (x.lo >> 32).to_u32().to_f64().to_bits() },
+        _ => lanewise(op, x, y),
+    }
+}
+
+priv fn sat32(x: f64, signed: bool) -> u64 { if signed { x.to_i32().to_u32().to_u64() } else { x.to_u32().to_u64() } }
+
+/// Sums the two i32 products in each half, wrapping.
+@overflow(wrap)
+priv fn dot(v: V) -> u64 { ((v.lo + (v.lo >> 32)) & 0xFFFF_FFFF) | ((v.hi + (v.hi >> 32)) << 32) }
+
+@overflow(wrap)
+priv fn ext_mul(x: V, y: V, bits: u64, high: bool, signed: bool) -> V {
+    let p: V = extend(x, bits, high, signed)
+    let q: V = extend(y, bits, high, signed)
+    let v = V { lo: 0, hi: 0 }
+    for i in 0..64 / bits { put(mut v, bits * 2, i, lane(p, bits * 2, i) * lane(q, bits * 2, i)) }
+    v
+}
+
+@overflow(wrap)
+priv fn add_pairs(x: V, bits: u64, signed: bool) -> V {
+    let v = V { lo: 0, hi: 0 }
+    for i in 0..64 / bits {
+        let p: u64 = lane(x, bits, 2 * i)
+        let q: u64 = lane(x, bits, 2 * i + 1)
+        put(mut v, bits * 2, i, if signed { (sext(p, bits) + sext(q, bits)).to_u64() } else { p + q })
+    }
+    v
+}
+
+priv fn narrow(x: V, y: V, bits: u64, signed: bool) -> V {
+    let half: u64 = bits / 2
+    let n: u64 = 128 / bits
+    let v = V { lo: 0, hi: 0 }
+    for i in 0..2 * n {
+        let l: i64 = sext(if i < n { lane(x, bits, i) } else { lane(y, bits, i - n) }, bits)
+        put(mut v, half, i, clamp(l, half, signed))
+    }
+    v
+}
+
+@inline
+priv fn clamp(x: i64, bits: u64, signed: bool) -> u64 {
+    let one: i64 = 1
+    let hi: i64 = if signed { (one << (bits - 1).to_i64()) - 1 } else { (one << bits.to_i64()) - 1 }
+    let lo: i64 = if signed { -(one << (bits - 1).to_i64()) } else { 0 }
+    (if x < lo { lo } else if x > hi { hi } else { x }).to_u64()
+}
+
+/// Every instruction that works lane by lane on one width.
+priv fn lanewise(op: u64, x: V, y: V) -> V {
+    let v = V { lo: 0, hi: 0 }
+    let shift: bool = match op { 0x6B | 0x6C | 0x6D | 0x8B | 0x8C | 0x8D | 0xAB | 0xAC | 0xAD | 0xCB | 0xCC | 0xCD => true, _ => false }
+    if op >= 0x23 && op <= 0x40 {
+        let k: u64 = (op - 0x23) % 10
+        let bits: u64 = 8 << ((op - 0x23) / 10)
+        for i in 0..128 / bits { put(mut v, bits, i, int_cmp(k, lane(x, bits, i), lane(y, bits, i), bits)) }
+        return v
+    }
+    if op >= 0xD6 && op <= 0xDB {
+        // eq ne lt_s gt_s le_s ge_s
+        let k: u64 = match op { 0xD6 => 0, 0xD7 => 1, 0xD8 => 2, 0xD9 => 4, 0xDA => 6, _ => 8 }
+        return V { lo: int_cmp(k, x.lo, y.lo, 64), hi: int_cmp(k, x.hi, y.hi, 64) }
+    }
+    let f32_op: bool = (op >= 0x41 && op <= 0x46) || (op >= 0x67 && op <= 0x6A) || (op >= 0xE0 && op <= 0xEB) || (op >= 0xF8 && op <= 0xFB)
+    if f32_op {
+        for i in 0..4 { put(mut v, 32, i, f32_lane(op, lane(x, 32, i), lane(y, 32, i))) }
+        return v
+    }
+    let f64_op: bool = (op >= 0x47 && op <= 0x4C) || op == 0x74 || op == 0x75 || op == 0x7A || op == 0x94 || op >= 0xEC
+    if f64_op { return V { lo: f64_lane(op, x.lo, y.lo), hi: f64_lane(op, x.hi, y.hi) } }
+    let bits: u64 = lane_bits(op)
+    let k: u64 = op & 0x1F
+    for i in 0..128 / bits { put(mut v, bits, i, int_lane(k, bits, lane(x, bits, i), if shift { y.lo } else { lane(y, bits, i) })) }
+    v
+}
+
+priv fn int_cmp(k: u64, x: u64, y: u64, bits: u64) -> u64 {
+    let p: i64 = sext(x, bits)
+    let q: i64 = sext(y, bits)
+    let t: bool = match k {
+        0 => x == y,
+        1 => x != y,
+        2 => p < q,
+        3 => x < y,
+        4 => p > q,
+        5 => x > y,
+        6 => p <= q,
+        7 => x <= y,
+        8 => p >= q,
+        _ => x >= y,
+    }
+    if t { 0xFFFF_FFFF_FFFF_FFFF } else { 0 }
+}
+
+/// Integer lanes; the four width blocks share the low five opcode bits.
+@overflow(wrap)
+priv fn int_lane(k: u64, bits: u64, x: u64, y: u64) -> u64 {
+    match k {
+        0x00 => if sext(x, bits) < 0 { 0 - x } else { x },
+        0x01 => 0 - x,
+        0x02 => {
+            if bits == 8 { return x.popcount() }
+            clamp((sext(x, 16) * sext(y, 16) + 0x4000) >> 15, 16, true)
+        }
+        0x0B => x << (y & (bits - 1)),
+        0x0C => (sext(x, bits) >> (y & (bits - 1)).to_i64()).to_u64(),
+        0x0D => x >> (y & (bits - 1)),
+        0x0E => x + y,
+        0x0F => clamp(sext(x, bits) + sext(y, bits), bits, true),
+        0x10 => clamp((x + y).to_i64(), bits, false),
+        0x11 => x - y,
+        0x12 => clamp(sext(x, bits) - sext(y, bits), bits, true),
+        0x13 => clamp(x.to_i64() - y.to_i64(), bits, false),
+        0x15 => x * y,
+        0x16 => if sext(x, bits) < sext(y, bits) { x } else { y },
+        0x17 => if x < y { x } else { y },
+        0x18 => if sext(x, bits) > sext(y, bits) { x } else { y },
+        0x19 => if x > y { x } else { y },
+        _ => (x + y + 1) >> 1,
+    }
+}
+
+priv fn f32_lane(op: u64, p: u64, q: u64) -> u64 {
+    let x: f32 = f32b(p)
+    let y: f32 = f32b(q)
+    match op {
+        0x41 => mask(x == y),
+        0x42 => mask(x != y),
+        0x43 => mask(x < y),
+        0x44 => mask(x > y),
+        0x45 => mask(x <= y),
+        0x46 => mask(x >= y),
+        0x67 => round(0, x.to_bits().to_u64()),
+        0x68 => round(1, x.to_bits().to_u64()),
+        0x69 => round(2, x.to_bits().to_u64()),
+        0x6A => b32(quiet32(x, x.round_ties_even())),
+        0xE0 => p & 0x7FFF_FFFF,
+        0xE1 => p ^ 0x8000_0000,
+        0xE3 => b32(x.sqrt()),
+        0xE4 => b32(x + y),
+        0xE5 => b32(x - y),
+        0xE6 => b32(x * y),
+        0xE7 => b32(x / y),
+        0xE8 => b32(min32(x, y)),
+        0xE9 => b32(max32(x, y)),
+        0xEA => if y < x { q } else { p },
+        0xEB => if x < y { q } else { p },
+        0xF8 => x.to_i32().to_u32().to_u64(),
+        0xF9 => x.to_u32().to_u64(),
+        0xFA => b32(p.to_u32().to_i32().to_f32()),
+        _ => b32(p.to_u32().to_f32()),
+    }
+}
+
+priv fn f64_lane(op: u64, p: u64, q: u64) -> u64 {
+    let x: f64 = f64.from_bits(p)
+    let y: f64 = f64.from_bits(q)
+    match op {
+        0x47 => mask(x == y),
+        0x48 => mask(x != y),
+        0x49 => mask(x < y),
+        0x4A => mask(x > y),
+        0x4B => mask(x <= y),
+        0x4C => mask(x >= y),
+        0x74 => round(4, x.to_bits()),
+        0x75 => round(5, x.to_bits()),
+        0x7A => round(6, x.to_bits()),
+        0x94 => quiet64(x, x.round_ties_even()).to_bits(),
+        0xEC => p & 0x7FFF_FFFF_FFFF_FFFF,
+        0xED => p ^ 0x8000_0000_0000_0000,
+        0xEF => x.sqrt().to_bits(),
+        0xF0 => (x + y).to_bits(),
+        0xF1 => (x - y).to_bits(),
+        0xF2 => (x * y).to_bits(),
+        0xF3 => (x / y).to_bits(),
+        0xF4 => min64f(x, y).to_bits(),
+        0xF5 => max64f(x, y).to_bits(),
+        0xF6 => if y < x { q } else { p },
+        _ => if x < y { q } else { p },
+    }
+}
+
+@inline
+priv fn mask(b: bool) -> u64 { if b { 0xFFFF_FFFF_FFFF_FFFF } else { 0 } }

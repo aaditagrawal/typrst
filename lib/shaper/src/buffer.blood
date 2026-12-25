@@ -1,0 +1,964 @@
+namespace shaper
+
+// Port of rustybuzz `hb/buffer.rs` (and the glyph info accessors of `hb/ot_layout.rs`).
+// The separate output storage is a third vector instead of an alias of the positions.
+
+pub const UNSAFE_TO_BREAK: u32 = 1
+pub const UNSAFE_TO_CONCAT: u32 = 2
+pub const SAFE_TO_INSERT_TATWEEL: u32 = 4
+pub const GLYPH_FLAGS_DEFINED: u32 = 7
+
+// Buffer flags (public, `Scratch.flags`).
+pub const BEGINNING_OF_TEXT: u32 = 1
+pub const END_OF_TEXT: u32 = 2
+pub const PRESERVE_DEFAULT_IGNORABLES: u32 = 4
+pub const REMOVE_DEFAULT_IGNORABLES: u32 = 8
+pub const DO_NOT_INSERT_DOTTED_CIRCLE: u32 = 16
+pub const PRODUCE_UNSAFE_TO_CONCAT: u32 = 64
+pub const PRODUCE_SAFE_TO_INSERT_TATWEEL: u32 = 128
+
+pub const CLUSTER_MONOTONE_GRAPHEMES: u32 = 0
+pub const CLUSTER_MONOTONE_CHARACTERS: u32 = 1
+pub const CLUSTER_CHARACTERS: u32 = 2
+
+pub const SF_NON_ASCII: u32 = 1
+pub const SF_DEFAULT_IGNORABLES: u32 = 2
+pub const SF_SPACE_FALLBACK: u32 = 4
+pub const SF_GPOS_ATTACHMENT: u32 = 8
+pub const SF_CGJ: u32 = 16
+pub const SF_GLYPH_FLAGS: u32 = 32
+pub const SF_BROKEN_SYLLABLE: u32 = 64
+pub const SF_VS_FALLBACK: u32 = 128
+pub const SF_ARABIC_STCH: u32 = 0x01000000
+
+pub const UP_GC: u32 = 0x1F
+pub const UP_IGNORABLE: u32 = 0x20
+pub const UP_HIDDEN: u32 = 0x40
+pub const UP_CONTINUATION: u32 = 0x80
+pub const UP_ZWJ: u32 = 0x100
+pub const UP_ZWNJ: u32 = 0x200
+pub const UP_VS: u32 = 0x400
+
+pub const GP_BASE: u32 = 2
+pub const GP_LIGATURE: u32 = 4
+pub const GP_MARK: u32 = 8
+pub const GP_SUBSTITUTED: u32 = 0x10
+pub const GP_LIGATED: u32 = 0x20
+pub const GP_MULTIPLIED: u32 = 0x40
+pub const GP_PRESERVE: u32 = 0x70
+
+pub const NO_END: u64 = 0xFFFFFFFFFFFF
+
+/// A glyph under way. `gprops` holds the nominal glyph while normalizing.
+@derive(Copy)
+pub struct Info {
+    glyph: u32 = 0
+    mask: u32 = 0
+    cluster: u32 = 0
+    gprops: u16 = 0
+    lig: u8 = 0
+    syl: u8 = 0
+    uprops: u16 = 0
+    cat: u8 = 0
+    aux: u8 = 0
+}
+
+@derive(Copy)
+pub struct Pos {
+    xa: i32 = 0
+    ya: i32 = 0
+    xo: i32 = 0
+    yo: i32 = 0
+    chain: i32 = 0
+    kind: u32 = 0
+}
+
+pub struct Buf {
+    info: Vec<Info>
+    out: Vec<Info>
+    pos: Vec<Pos>
+    tmp: Vec<u32>
+    /// Match positions, `MAX_CONTEXT` per nesting level.
+    mp: Vec<i64>
+    idx: u64 = 0
+    len: u64 = 0
+    out_len: u64 = 0
+    have_output: bool = false
+    separate: bool = false
+    have_positions: bool = false
+    successful: bool = true
+    flags: u32 = 8
+    cluster_level: u32 = 0
+    scratch: u32 = 0
+    dir: Dir = .Ltr
+    script: u32 = 0
+    serial: u8 = 0
+    /// Length of the text, and whether shaping stayed well inside the limits (never reset to true).
+    chars: u64 = 0
+    frugal: bool = true
+    max_len: u64 = 0
+    max_ops: i64 = 0
+}
+
+@inline(always)
+pub fn Dir.horizontal(d: Dir) -> bool {
+    match d {
+        .Ltr | .Rtl => true
+        _ => false
+    }
+}
+
+@inline(always)
+pub fn Dir.backward(d: Dir) -> bool {
+    match d {
+        .Rtl | .Btt => true
+        _ => false
+    }
+}
+
+pub fn Dir.reverse(d: Dir) -> Dir {
+    match d {
+        .Ltr => .Rtl
+        .Rtl => .Ltr
+        .Ttb => .Btt
+        .Btt => .Ttb
+    }
+}
+
+// ---- glyph info accessors
+
+@inline(always)
+pub fn Info.gc(i: Info) -> u32 {
+    i.uprops.to_u32() & UP_GC
+}
+
+@inline(always)
+pub fn Info.is_mark_class(i: Info) -> bool {
+    i.gprops.to_u32() & GP_MARK != 0
+}
+
+@inline(always)
+pub fn Info.is_unicode_mark(i: Info) -> bool {
+    gc_is_mark(i.gc())
+}
+
+pub fn Info.modified_ccc(i: Info) -> u32 {
+    if i.is_unicode_mark() { i.uprops.to_u32() >> 8 } else { 0 }
+}
+
+@inline(always)
+pub fn Info.is_format(i: Info) -> bool {
+    i.gc() == GC_FORMAT
+}
+
+@inline(always)
+pub fn Info.is_zwnj(i: Info) -> bool {
+    i.is_format() && i.uprops.to_u32() & UP_ZWNJ != 0
+}
+
+@inline(always)
+pub fn Info.is_zwj(i: Info) -> bool {
+    i.is_format() && i.uprops.to_u32() & UP_ZWJ != 0
+}
+
+@inline(always)
+pub fn Info.is_joiner(i: Info) -> bool {
+    i.is_format() && i.uprops.to_u32() & (UP_ZWNJ | UP_ZWJ) != 0
+}
+
+@inline(always)
+pub fn Info.is_continuation(i: Info) -> bool {
+    i.uprops.to_u32() & UP_CONTINUATION != 0
+}
+
+@inline(always)
+pub fn Info.is_default_ignorable(i: Info) -> bool {
+    i.uprops.to_u32() & UP_IGNORABLE != 0 && i.gprops.to_u32() & GP_SUBSTITUTED == 0
+}
+
+@inline(always)
+pub fn Info.is_hidden(i: Info) -> bool {
+    i.uprops.to_u32() & UP_HIDDEN != 0
+}
+
+@inline(always)
+pub fn Info.is_substituted(i: Info) -> bool {
+    i.gprops.to_u32() & GP_SUBSTITUTED != 0
+}
+
+@inline(always)
+pub fn Info.is_ligated(i: Info) -> bool {
+    i.gprops.to_u32() & GP_LIGATED != 0
+}
+
+@inline(always)
+pub fn Info.is_multiplied(i: Info) -> bool {
+    i.gprops.to_u32() & GP_MULTIPLIED != 0
+}
+
+@inline(always)
+pub fn Info.lig_id(i: Info) -> u32 {
+    i.lig.to_u32() >> 5
+}
+
+@inline(always)
+pub fn Info.is_ligature(i: Info) -> bool {
+    i.gprops.to_u32() & GP_LIGATURE != 0
+}
+
+@inline(always)
+pub fn Info.lig_num_comps(i: Info) -> u32 {
+    if i.gprops.to_u32() & GP_LIGATURE != 0 && i.lig.to_u32() & 0x10 != 0 { i.lig.to_u32() & 0x0F } else { 1 }
+}
+
+@inline(always)
+pub fn Info.lig_comp(i: Info) -> u32 {
+    if i.lig.to_u32() & 0x10 != 0 { 0 } else { i.lig.to_u32() & 0x0F }
+}
+
+/// Unicode properties of a character, updating the buffer scratch flags.
+pub fn init_props(c: u32, mut scratch: u32) -> u16 {
+    let r = uc_record(c)
+    let gc = r & 31
+    let p = gc
+    if c >= 0x80 {
+        scratch |= SF_NON_ASCII
+        if r & 32 != 0 {
+            p |= UP_IGNORABLE
+            scratch |= SF_DEFAULT_IGNORABLES
+            if c == 0x200C {
+                p |= UP_ZWNJ
+            } else if c == 0x200D {
+                p |= UP_ZWJ
+            } else if (c >= 0x180B && c <= 0x180D) || c == 0x180F || (c >= 0xE0020 && c <= 0xE007F) {
+                p |= UP_HIDDEN
+            } else if c == 0x034F {
+                p |= UP_HIDDEN
+                scratch |= SF_CGJ
+            }
+        }
+        if gc_is_mark(gc) {
+            p |= UP_CONTINUATION | (((r >> 8) & 255) << 8)
+        }
+    }
+    p.to_u16()
+}
+
+@inline
+fn set_cluster(mut i: Info, cluster: u32, mask: u32) {
+    if i.cluster != cluster {
+        i.mask = (i.mask & ~GLYPH_FLAGS_DEFINED) | (mask & GLYPH_FLAGS_DEFINED)
+    }
+    i.cluster = cluster
+}
+
+// ---- buffer
+
+pub fn Buf.new() -> Buf {
+    let mp: Vec<i64> = Vec.with_capacity((MAX_NESTING.to_u64() + 1) * MAX_CONTEXT)
+    for _i in 0..(MAX_NESTING.to_u64() + 1) * MAX_CONTEXT {
+        mp.push(0)
+    }
+    Buf { info: Vec.new(), out: Vec.new(), pos: Vec.new(), tmp: Vec.new(), mp }
+}
+
+/// Fills the buffer with the characters of a text, clusters being byte offsets.
+pub fn Buf.set_text(mut b: Buf, text: str) {
+    let t: [u8] = text
+    let n = t.len()
+    b.info.clear()
+    b.info.reserve(n)
+    let i: u64 = 0
+    while i < n {
+        let c0 = t[i].to_u32()
+        let c = c0
+        let w: u64 = 1
+        if c0 >= 0x80 {
+            if c0 < 0xE0 {
+                c = ((c0 & 0x1F) << 6) | (be8(t, i + 1) & 0x3F)
+                w = 2
+            } else if c0 < 0xF0 {
+                c = ((c0 & 0x0F) << 12) | ((be8(t, i + 1) & 0x3F) << 6) | (be8(t, i + 2) & 0x3F)
+                w = 3
+            } else {
+                c = ((c0 & 0x07) << 18) | ((be8(t, i + 1) & 0x3F) << 12) | ((be8(t, i + 2) & 0x3F) << 6) | (be8(t, i + 3) & 0x3F)
+                w = 4
+            }
+        }
+        b.info.push(Info { glyph: c, cluster: i.to_u32() })
+        i += w
+    }
+    b.len = b.info.len()
+    b.chars = b.len
+    b.idx = 0
+    b.out_len = 0
+    b.have_output = false
+    b.separate = false
+    b.have_positions = false
+    b.successful = true
+    b.scratch = 0
+    b.serial = 0
+    b.max_len = std.num.max(b.len * 64, 16384)
+    b.max_ops = std.num.max(b.len * 1024, 16384).to_i64()
+}
+
+fn grow_infos(mut v: Vec<Info>, n: u64) {
+    v.reserve(n - v.len())
+    while v.len() < n {
+        v.push(Info {})
+    }
+}
+
+/// Makes `size` glyphs addressable in the input.
+pub fn Buf.ensure(mut b: Buf, size: u64) -> bool {
+    if size < b.len || size <= b.info.len() {
+        return true
+    }
+    if size > b.max_len {
+        b.successful = false
+        return false
+    }
+    grow_infos(mut b.info, size)
+    true
+}
+
+fn Buf.make_room_for(mut b: Buf, num_in: u64, num_out: u64) -> bool {
+    let need = b.out_len + num_out
+    if need > b.max_len && need >= b.len {
+        b.successful = false
+        return false
+    }
+    if !b.separate && need > b.idx + num_in {
+        b.separate = true
+        if b.out.len() < need {
+            grow_infos(mut b.out, need)
+        }
+        for i in 0..b.out_len {
+            b.out[i] = b.info[i]
+        }
+    }
+    if b.separate {
+        if b.out.len() < need {
+            grow_infos(mut b.out, need)
+        }
+    } else if b.info.len() < need {
+        grow_infos(mut b.info, need)
+    }
+    true
+}
+
+@inline(always)
+pub fn Buf.out_at(b: Buf, i: u64) -> Info {
+    if b.separate { b.out[i] } else { b.info[i] }
+}
+
+@inline(always)
+pub fn Buf.set_out(mut b: Buf, i: u64, x: Info) {
+    if b.separate {
+        b.out[i] = x
+    } else {
+        b.info[i] = x
+    }
+}
+
+@inline(always)
+pub fn Buf.cur(b: Buf) -> Info {
+    b.info[b.idx]
+}
+
+@inline(always)
+pub fn Buf.cur_at(b: Buf, i: u64) -> Info {
+    b.info[b.idx + i]
+}
+
+pub fn Buf.prev(b: Buf) -> Info {
+    b.out_at(if b.out_len == 0 { 0 } else { b.out_len - 1 })
+}
+
+pub fn Buf.digest(b: Buf) -> Digest {
+    let d = Digest {}
+    for i in 0..b.len {
+        d.add(b.info[i].glyph & 0xFFFF)
+    }
+    d
+}
+
+@inline(always)
+pub fn Buf.backtrack_len(b: Buf) -> u64 {
+    if b.have_output { b.out_len } else { b.idx }
+}
+
+pub fn Buf.reverse_range(mut b: Buf, start: u64, end: u64) {
+    if end < start + 2 {
+        return
+    }
+    let i = start
+    let j = end - 1
+    while i < j {
+        let t = b.info[i]
+        b.info[i] = b.info[j]
+        b.info[j] = t
+        if b.have_positions {
+            let p = b.pos[i]
+            b.pos[i] = b.pos[j]
+            b.pos[j] = p
+        }
+        i += 1
+        j -= 1
+    }
+}
+
+pub fn Buf.reverse(mut b: Buf) {
+    b.reverse_range(0, b.len)
+}
+
+/// Reverses the buffer keeping cluster groups in order.
+pub fn Buf.reverse_clusters(mut b: Buf) {
+    if b.len == 0 {
+        return
+    }
+    let start: u64 = 0
+    let i: u64 = 1
+    while i < b.len {
+        if b.info[i - 1].cluster != b.info[i].cluster {
+            b.reverse_range(start, i)
+            start = i
+        }
+        i += 1
+    }
+    b.reverse_range(start, i)
+    b.reverse()
+}
+
+/// Reverses the buffer keeping graphemes in order.
+pub fn Buf.reverse_graphemes(mut b: Buf, merge: bool) {
+    if b.len == 0 {
+        return
+    }
+    let start: u64 = 0
+    let i: u64 = 1
+    while i < b.len {
+        if !b.info[i].is_continuation() {
+            if merge {
+                b.merge_clusters(start, i)
+            }
+            b.reverse_range(start, i)
+            start = i
+        }
+        i += 1
+    }
+    if merge {
+        b.merge_clusters(start, i)
+    }
+    b.reverse_range(start, i)
+    b.reverse()
+}
+
+/// The end of the cluster starting at `start`.
+pub fn Buf.cluster_end(b: Buf, start: u64) -> u64 {
+    let s = start + 1
+    while s < b.len && b.info[s - 1].cluster == b.info[s].cluster {
+        s += 1
+    }
+    s
+}
+
+pub fn Buf.grapheme_end(b: Buf, start: u64) -> u64 {
+    let s = start + 1
+    while s < b.len && b.info[s].is_continuation() {
+        s += 1
+    }
+    s
+}
+
+pub fn Buf.next_syllable(b: Buf, start: u64) -> u64 {
+    if start >= b.len {
+        return start
+    }
+    let k = b.info[start].syl
+    let s = start + 1
+    while s < b.len && b.info[s].syl == k {
+        s += 1
+    }
+    s
+}
+
+pub fn Buf.clear_output(mut b: Buf) {
+    b.have_output = true
+    b.have_positions = false
+    b.idx = 0
+    b.out_len = 0
+    b.separate = false
+}
+
+pub fn Buf.clear_positions(mut b: Buf) {
+    b.have_output = false
+    b.have_positions = true
+    b.out_len = 0
+    b.separate = false
+    b.pos.clear()
+    b.pos.reserve(b.len)
+    for _i in 0..b.len {
+        b.pos.push(Pos {})
+    }
+}
+
+pub fn Buf.sync(mut b: Buf) -> bool {
+    if !b.successful {
+        b.have_output = false
+        b.out_len = 0
+        b.idx = 0
+        return false
+    }
+    b.next_glyphs(b.len - b.idx)
+    if b.separate {
+        std.mem.swap(mut b.info, mut b.out)
+        b.separate = false
+    }
+    b.len = b.out_len
+    b.have_output = false
+    b.out_len = 0
+    b.idx = 0
+    true
+}
+
+/// Replaces `num_in` glyphs by the glyphs `gs`.
+pub fn Buf.replace_glyphs(mut b: Buf, num_in: u64, gs: [u32]) {
+    let num_out = gs.len()
+    if !b.make_room_for(num_in, num_out) {
+        return
+    }
+    b.merge_clusters(b.idx, b.idx + num_in)
+    let x = b.info[b.idx]
+    for i in 0..num_out {
+        x.glyph = gs[i]
+        b.set_out(b.out_len + i, x)
+    }
+    b.idx += num_in
+    b.out_len += num_out
+}
+
+pub fn Buf.replace_glyph(mut b: Buf, g: u32) {
+    if b.separate || b.out_len != b.idx {
+        if !b.make_room_for(1, 1) {
+            return
+        }
+    }
+    let x = b.info[b.idx]
+    x.glyph = g
+    b.set_out(b.out_len, x)
+    b.idx += 1
+    b.out_len += 1
+}
+
+pub fn Buf.output_glyph(mut b: Buf, g: u32) {
+    if !b.make_room_for(0, 1) {
+        return
+    }
+    if b.idx == b.len && b.out_len == 0 {
+        return
+    }
+    let x = if b.idx < b.len { b.info[b.idx] } else { b.out_at(b.out_len - 1) }
+    x.glyph = g
+    b.set_out(b.out_len, x)
+    b.out_len += 1
+}
+
+pub fn Buf.output_info(mut b: Buf, x: Info) {
+    if !b.make_room_for(0, 1) {
+        return
+    }
+    b.set_out(b.out_len, x)
+    b.out_len += 1
+}
+
+pub fn Buf.copy_glyph(mut b: Buf) {
+    b.output_info(b.info[b.idx])
+}
+
+@inline
+pub fn Buf.next_glyph(mut b: Buf) {
+    if b.have_output {
+        if b.separate || b.out_len != b.idx {
+            if !b.make_room_for(1, 1) {
+                return
+            }
+            let x = b.info[b.idx]
+            b.set_out(b.out_len, x)
+        }
+        b.out_len += 1
+    }
+    b.idx += 1
+}
+
+pub fn Buf.next_glyphs(mut b: Buf, n: u64) {
+    if b.have_output {
+        if b.separate || b.out_len != b.idx {
+            if !b.make_room_for(n, n) {
+                return
+            }
+            for i in 0..n {
+                let x = b.info[b.idx + i]
+                b.set_out(b.out_len + i, x)
+            }
+        }
+        b.out_len += n
+    }
+    b.idx += n
+}
+
+@inline(always)
+pub fn Buf.skip_glyph(mut b: Buf) {
+    b.idx += 1
+}
+
+pub fn Buf.reset_masks(mut b: Buf, mask: u32) {
+    for i in 0..b.len {
+        b.info[i].mask = mask
+    }
+}
+
+pub fn Buf.set_masks(mut b: Buf, value: u32, mask: u32, start: u32, end: u32) {
+    if mask == 0 {
+        return
+    }
+    let keep = ~mask
+    let v = value & mask
+    let all = start == 0 && end == std.u32.MAX
+    for i in 0..b.len {
+        let c = b.info[i].cluster
+        if all || (start <= c && c < end) {
+            b.info[i].mask = (b.info[i].mask & keep) | v
+        }
+    }
+}
+
+@inline
+pub fn Buf.merge_clusters(mut b: Buf, start: u64, end: u64) {
+    if end < start + 2 {
+        return
+    }
+    b.merge_clusters_impl(start, end)
+}
+
+fn Buf.merge_clusters_impl(mut b: Buf, start: u64, end0: u64) {
+    let end = end0
+    if b.cluster_level == CLUSTER_CHARACTERS {
+        b.unsafe_to_break(start, end)
+        return
+    }
+    let cluster = b.info[start].cluster
+    for i in start + 1..end {
+        cluster = std.num.min(cluster, b.info[i].cluster)
+    }
+    if cluster != b.info[end - 1].cluster {
+        while end < b.len && b.info[end - 1].cluster == b.info[end].cluster {
+            end += 1
+        }
+    }
+    // Upstream's backward extension never runs (`while end < start`).
+    if b.idx == start && b.info[start].cluster != cluster {
+        let i = b.out_len
+        let old = b.info[start].cluster
+        while i != 0 && b.out_at(i - 1).cluster == old {
+            let x = b.out_at(i - 1)
+            set_cluster(mut x, cluster, 0)
+            b.set_out(i - 1, x)
+            // Without separate storage the start glyph may be the one just written.
+            old = b.info[start].cluster
+            i -= 1
+        }
+    }
+    for i in start..end {
+        set_cluster(mut b.info[i], cluster, 0)
+    }
+}
+
+pub fn Buf.merge_out_clusters(mut b: Buf, start0: u64, end0: u64) {
+    let start = start0
+    let end = end0
+    if b.cluster_level == CLUSTER_CHARACTERS || end < start + 2 {
+        return
+    }
+    let cluster = b.out_at(start).cluster
+    for i in start + 1..end {
+        cluster = std.num.min(cluster, b.out_at(i).cluster)
+    }
+    while start != 0 && b.out_at(start - 1).cluster == b.out_at(start).cluster {
+        start -= 1
+    }
+    while end < b.out_len && b.out_at(end - 1).cluster == b.out_at(end).cluster {
+        end += 1
+    }
+    if end == b.out_len {
+        let i = b.idx
+        while i < b.len && b.info[i].cluster == b.out_at(end - 1).cluster {
+            set_cluster(mut b.info[i], cluster, 0)
+            i += 1
+        }
+    }
+    for i in start..end {
+        let x = b.out_at(i)
+        set_cluster(mut x, cluster, 0)
+        b.set_out(i, x)
+    }
+}
+
+pub fn Buf.delete_glyph(mut b: Buf) {
+    let cluster = b.info[b.idx].cluster
+    if (b.idx + 1 < b.len && cluster == b.info[b.idx + 1].cluster) || (b.out_len != 0 && cluster == b.out_at(b.out_len - 1).cluster) {
+        b.skip_glyph()
+        return
+    }
+    if b.out_len != 0 {
+        let old = b.out_at(b.out_len - 1).cluster
+        if cluster < old {
+            let mask = b.info[b.idx].mask
+            let i = b.out_len
+            while i != 0 && b.out_at(i - 1).cluster == old {
+                let x = b.out_at(i - 1)
+                set_cluster(mut x, cluster, mask)
+                b.set_out(i - 1, x)
+                i -= 1
+            }
+        }
+        b.skip_glyph()
+        return
+    }
+    if b.idx + 1 < b.len {
+        b.merge_clusters(b.idx, b.idx + 2)
+    }
+    b.skip_glyph()
+}
+
+/// Step of `delete_glyphs_inplace`: glyph `i` goes away with `j` glyphs kept so far.
+pub fn Buf.drop_inplace(mut b: Buf, i: u64, j: u64) {
+    let cluster = b.info[i].cluster
+    if i + 1 < b.len && cluster == b.info[i + 1].cluster {
+        return
+    }
+    if j != 0 {
+        let old = b.info[j - 1].cluster
+        if cluster < old {
+            let mask = b.info[i].mask
+            let k = j
+            while k > 0 && b.info[k - 1].cluster == old {
+                set_cluster(mut b.info[k - 1], cluster, mask)
+                k -= 1
+            }
+        }
+        return
+    }
+    if i + 1 < b.len {
+        b.merge_clusters(i, i + 2)
+    }
+}
+
+@inline
+pub fn Buf.keep_inplace(mut b: Buf, i: u64, j: u64) {
+    if j != i {
+        b.info[j] = b.info[i]
+        if b.have_positions {
+            b.pos[j] = b.pos[i]
+        }
+    }
+}
+
+// ---- glyph flags
+
+fn min_cluster(level: u32, info: [Info], start: u64, end: u64, c0: u32) -> u32 {
+    let c = c0
+    if start >= end {
+        return c
+    }
+    if level == CLUSTER_MONOTONE_CHARACTERS {
+        for i in start..end {
+            c = std.num.min(c, info[i].cluster)
+        }
+    }
+    std.num.min(c, std.num.min(info[start].cluster, info[end - 1].cluster))
+}
+
+fn mark_flags(level: u32, mut info: [Info], start: u64, end: u64, cluster: u32, mask: u32) {
+    if start >= end {
+        return
+    }
+    let first = info[start].cluster
+    let last = info[end - 1].cluster
+    if level == CLUSTER_CHARACTERS || (cluster != first && cluster != last) {
+        for i in start..end {
+            if info[i].cluster != cluster {
+                info[i].mask |= mask
+            }
+        }
+        return
+    }
+    if cluster == first {
+        let i = end
+        while start < i && info[i - 1].cluster != first {
+            info[i - 1].mask |= mask
+            i -= 1
+        }
+    } else {
+        let i = start
+        while i < end && info[i].cluster != last {
+            info[i].mask |= mask
+            i += 1
+        }
+    }
+}
+
+fn Buf.set_glyph_flags(mut b: Buf, mask: u32, start: u64, end0: u64, interior: bool, from_out: bool) {
+    let end = std.num.min(end0, b.len)
+    if interior && !from_out && end < start + 2 {
+        return
+    }
+    b.scratch |= SF_GLYPH_FLAGS
+    if !from_out || !b.have_output {
+        if !interior {
+            for i in start..end {
+                b.info[i].mask |= mask
+            }
+        } else {
+            let c = min_cluster(b.cluster_level, b.info, start, end, std.u32.MAX)
+            mark_flags(b.cluster_level, mut b.info.view_of_mut(), start, end, c, mask)
+        }
+        return
+    }
+    let out_len = b.out_len
+    let idx = b.idx
+    if !interior {
+        if b.separate {
+            for i in start..out_len {
+                b.out[i].mask |= mask
+            }
+        } else {
+            for i in start..out_len {
+                b.info[i].mask |= mask
+            }
+        }
+        for i in idx..end {
+            b.info[i].mask |= mask
+        }
+        return
+    }
+    let c = min_cluster(b.cluster_level, b.info, idx, end, std.u32.MAX)
+    if b.separate {
+        c = min_cluster(b.cluster_level, b.out, start, out_len, c)
+        mark_flags(b.cluster_level, mut b.out.view_of_mut(), start, out_len, c, mask)
+    } else {
+        c = min_cluster(b.cluster_level, b.info, start, out_len, c)
+        mark_flags(b.cluster_level, mut b.info.view_of_mut(), start, out_len, c, mask)
+    }
+    mark_flags(b.cluster_level, mut b.info.view_of_mut(), idx, end, c, mask)
+}
+
+@inline
+pub fn Buf.unsafe_to_break(mut b: Buf, start: u64, end: u64) {
+    b.set_glyph_flags(UNSAFE_TO_BREAK | UNSAFE_TO_CONCAT, start, end, true, false)
+}
+
+pub fn Buf.safe_to_insert_tatweel(mut b: Buf, start: u64, end: u64) {
+    if b.flags & PRODUCE_SAFE_TO_INSERT_TATWEEL == 0 {
+        b.unsafe_to_break(start, end)
+        return
+    }
+    b.set_glyph_flags(SAFE_TO_INSERT_TATWEEL, start, end, true, false)
+}
+
+@inline
+pub fn Buf.unsafe_to_concat(mut b: Buf, start: u64, end: u64) {
+    if b.flags & PRODUCE_UNSAFE_TO_CONCAT != 0 {
+        b.set_glyph_flags(UNSAFE_TO_CONCAT, start, end, false, false)
+    }
+}
+
+pub fn Buf.unsafe_to_break_from_outbuffer(mut b: Buf, start: u64, end: u64) {
+    b.set_glyph_flags(UNSAFE_TO_BREAK | UNSAFE_TO_CONCAT, start, end, true, true)
+}
+
+@inline
+pub fn Buf.unsafe_to_concat_from_outbuffer(mut b: Buf, start: u64, end: u64) {
+    if b.flags & PRODUCE_UNSAFE_TO_CONCAT != 0 {
+        b.set_glyph_flags(UNSAFE_TO_CONCAT, start, end, false, true)
+    }
+}
+
+pub fn Buf.move_to(mut b: Buf, i: u64) -> bool {
+    if !b.have_output {
+        b.idx = i
+        return true
+    }
+    if !b.successful {
+        return false
+    }
+    if b.out_len < i {
+        let count = i - b.out_len
+        if !b.make_room_for(count, count) {
+            return false
+        }
+        for j in 0..count {
+            let x = b.info[b.idx + j]
+            b.set_out(b.out_len + j, x)
+        }
+        b.idx += count
+        b.out_len += count
+    } else if b.out_len > i {
+        let count = b.out_len - i
+        if b.idx < count {
+            b.shift_forward(count - b.idx)
+        }
+        if b.idx < count {
+            return false
+        }
+        b.idx -= count
+        b.out_len -= count
+        for j in 0..count {
+            b.info[b.idx + j] = b.out_at(b.out_len + j)
+        }
+    }
+    true
+}
+
+fn Buf.shift_forward(mut b: Buf, count: u64) {
+    if !b.ensure(b.len + count) {
+        return
+    }
+    let k = b.len - b.idx
+    while k > 0 {
+        k -= 1
+        b.info[b.idx + count + k] = b.info[b.idx + k]
+    }
+    if b.idx + count > b.len {
+        for i in b.len..b.idx + count {
+            b.info[i] = Info {}
+        }
+    }
+    b.len += count
+    b.idx += count
+}
+
+/// Moves glyph `i` back to `j`, merging clusters (one step of upstream's `sort`).
+pub fn Buf.sort_move(mut b: Buf, j: u64, i: u64) {
+    b.merge_clusters(j, i + 1)
+    let t = b.info[i]
+    let k = i
+    while k > j {
+        b.info[k] = b.info[k - 1]
+        k -= 1
+    }
+    b.info[j] = t
+}
+
+pub fn Buf.allocate_lig_id(mut b: Buf) -> u32 {
+    loop {
+        b.serial = b.serial.wrapping_add(1)
+        if b.serial == 0 {
+            b.serial = 1
+        }
+        let id = b.serial.to_u32() & 7
+        if id != 0 {
+            break id
+        }
+    }
+}

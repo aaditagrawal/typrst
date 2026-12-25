@@ -1,0 +1,407 @@
+namespace sfnt
+
+// Font-wide and per-glyph metrics. Ports ttf-parser 0.25 src/lib.rs and
+// src/tables/{hmtx,vorg,os2,post}.rs.
+
+@derive(Copy, Eq)
+pub struct LineMetrics {
+    pub position: i16
+    pub thickness: i16
+}
+
+@derive(Copy, Eq)
+pub struct ScriptMetrics {
+    pub x_size: i16
+    pub y_size: i16
+    pub x_offset: i16
+    pub y_offset: i16
+}
+
+/// hmtx or vmtx: `long` full records, then side bearings.
+@derive(Copy)
+struct Hmtx {
+    off: u64
+    long: u64
+    /// Glyphs with an advance.
+    total: u64
+    bearings: u64
+}
+
+fn Hmtx.parse(t: Span, metrics: u16, glyphs: u16) -> Hmtx fails { Bad } {
+    let long = metrics.to_u64()
+    if long == 0 || long * 4 > t.len { fail Bad {} }
+    let h = Hmtx { off: t.off, long: long, total: long, bearings: 0 }
+    if glyphs >= metrics {
+        h.total = glyphs.to_u64()
+        let n = h.total - long
+        if long * 4 + n * 2 <= t.len { h.bearings = n }
+    }
+    h
+}
+
+@inline
+fn Hmtx.advance(h: Hmtx, data: [u8], glyph: u16) -> u16 fails { Bad } {
+    let g = glyph.to_u64()
+    if g >= h.total { fail Bad {} }
+    std.bytes.load_u16_be(data, h.off + (if g < h.long { g } else { h.long - 1 }) * 4)
+}
+
+fn Hmtx.bearing(h: Hmtx, data: [u8], glyph: u16) -> i16 fails { Bad } {
+    let g = glyph.to_u64()
+    if g < h.long { return std.bytes.load_u16_be(data, h.off + g * 4 + 2).to_i16() }
+    if g - h.long >= h.bearings { fail Bad {} }
+    std.bytes.load_u16_be(data, h.off + h.long * 4 + (g - h.long) * 2).to_i16()
+}
+
+@derive(Copy)
+struct Vorg {
+    table: Span
+    default_y: i16
+    count: u64
+}
+
+fn Vorg.parse(data: [u8], t: Span) -> Vorg fails { Bad } {
+    let d = t.of(data)
+    if u32_at(d, 0)? != 0x00010000u32 { fail Bad {} }
+    let v = Vorg { table: t, default_y: i16_at(d, 4)?, count: off16_at(d, 6)? }
+    need(d, 8, v.count * 4)?
+    v
+}
+
+/// The OS/2 fields that the metrics rules need.
+@derive(Copy)
+struct Os2 {
+    version: u16
+    weight: u16
+    width: u16
+    fs_type: u16
+    selection: u16
+    subscript: ScriptMetrics
+    superscript: ScriptMetrics
+    strikeout: LineMetrics
+    typo_ascender: i16
+    typo_descender: i16
+    typo_line_gap: i16
+    win_ascent: i16
+    win_descent: i16
+    x_height: Option<i16>
+    cap_height: Option<i16>
+    ranges: [u32; 4]
+}
+
+fn read_script_metrics(d: [u8], p: u64) -> ScriptMetrics fails { Bad } {
+    ScriptMetrics { x_size: i16_at(d, p)?, y_size: i16_at(d, p + 2)?, x_offset: i16_at(d, p + 4)?, y_offset: i16_at(d, p + 6)? }
+}
+
+fn Os2.parse(data: [u8], t: Span) -> Os2 fails { Bad } {
+    let d = t.of(data)
+    let version = u16_at(d, 0)?
+    let len: u64 = match version {
+        0 => 78,
+        1 => 86,
+        2 | 3 | 4 => 96,
+        5 => 100,
+        _ => fail Bad {},
+    }
+    if d.len() < len { fail Bad {} }
+    let x_height: Option<i16> = .None
+    let cap_height: Option<i16> = .None
+    if version >= 2 {
+        x_height = .Some(i16_at(d, 86)?)
+        cap_height = .Some(i16_at(d, 88)?)
+    }
+    Os2 {
+        version: version
+        weight: u16_at(d, 4)?
+        width: u16_at(d, 6)?
+        fs_type: u16_at(d, 8)?
+        selection: u16_at(d, 62)?
+        subscript: read_script_metrics(d, 10)?
+        superscript: read_script_metrics(d, 18)?
+        strikeout: LineMetrics { position: i16_at(d, 28)?, thickness: i16_at(d, 26)? }
+        typo_ascender: i16_at(d, 68)?
+        typo_descender: i16_at(d, 70)?
+        typo_line_gap: i16_at(d, 72)?
+        win_ascent: i16_at(d, 74)?
+        win_descent: (-i16_at(d, 76)?.to_i32()).to_i16()
+        x_height: x_height
+        cap_height: cap_height
+        ranges: [u32_at(d, 42)?, u32_at(d, 46)?, u32_at(d, 50)?, u32_at(d, 54)?]
+    }
+}
+
+fn Os2.use_typo(o: Os2) -> bool { o.version >= 4 && (o.selection & 0x80u16) != 0 }
+
+@derive(Copy)
+struct Post {
+    italic_angle: f32
+    underline: LineMetrics
+    monospaced: bool
+    /// Glyph name indices of version 2, and the Pascal strings after them.
+    indices: u64
+    index_count: u64
+    names: Span
+}
+
+fn Post.parse(data: [u8], t: Span) -> Post fails { Bad } {
+    let d = t.of(data)
+    if d.len() < 32 { fail Bad {} }
+    let version = u32_at(d, 0)?
+    if version != 0x00010000 && version != 0x00020000 && version != 0x00025000 && version != 0x00030000 && version != 0x00040000 {
+        fail Bad {}
+    }
+    let p = Post {
+        italic_angle: fixed_at(d, 4)?
+        underline: LineMetrics { position: i16_at(d, 8)?, thickness: i16_at(d, 10)? }
+        monospaced: u32_at(d, 12)? != 0
+        indices: 0
+        index_count: 0
+        names: Span {}
+    }
+    if version == 0x00020000 {
+        let n = off16_at(d, 32)?
+        need(d, 34, n * 2)?
+        p.indices = t.off + 34
+        p.index_count = n
+        p.names = Span { off: t.off + 34 + n * 2, len: t.len - 34 - n * 2 }
+    }
+    p
+}
+
+pub fn Face.units_per_em(f: Face) -> u16 { f.units }
+
+pub fn Face.number_of_glyphs(f: Face) -> u16 { f.num_glyphs }
+
+pub fn Face.global_bounding_box(f: Face) -> Rect { f.bbox }
+
+fn Face.vary_metric(f: Face, data: [u8], tag: u32, value: i16) -> i16 {
+    if f.axes.len() == 0 { return value }
+    let .Some(m) = f.mvar else { return value }
+    let off = m.offset(data, tag, f.coords.view_of()) catch { _ => return value }
+    let r = f32_to_i16(value.to_f32() + off) catch { _ => return value }
+    r
+}
+
+/// The ascender with ttf-parser's typo / hhea / win rules.
+pub fn Face.ascender(f: Face, data: [u8]) -> i16 {
+    if f.os2 is .Some(o) {
+        if o.use_typo() { return f.vary_metric(data, tag("hasc"), o.typo_ascender) }
+        if f.hhea.ascender == 0 {
+            if o.typo_ascender == 0 { return f.vary_metric(data, tag("hcla"), o.win_ascent) }
+            return f.vary_metric(data, tag("hasc"), o.typo_ascender)
+        }
+    }
+    f.hhea.ascender
+}
+
+/// The descender (usually negative) with ttf-parser's typo / hhea / win rules.
+pub fn Face.descender(f: Face, data: [u8]) -> i16 {
+    if f.os2 is .Some(o) {
+        if o.use_typo() { return f.vary_metric(data, tag("hdsc"), o.typo_descender) }
+        if f.hhea.descender == 0 {
+            if o.typo_descender == 0 { return f.vary_metric(data, tag("hcld"), o.win_descent) }
+            return f.vary_metric(data, tag("hdsc"), o.typo_descender)
+        }
+    }
+    f.hhea.descender
+}
+
+pub fn Face.line_gap(f: Face, data: [u8]) -> i16 {
+    if f.os2 is .Some(o) {
+        if o.use_typo() { return f.vary_metric(data, tag("hlgp"), o.typo_line_gap) }
+        if f.hhea.ascender == 0 || f.hhea.descender == 0 {
+            if o.typo_ascender == 0 && o.typo_descender == 0 { return 0 }
+            return f.vary_metric(data, tag("hlgp"), o.typo_line_gap)
+        }
+    }
+    f.hhea.line_gap
+}
+
+pub fn Face.typographic_ascender(f: Face, data: [u8]) -> Option<i16> {
+    if f.os2 is .Some(o) { .Some(f.vary_metric(data, tag("hasc"), o.typo_ascender)) } else { .None }
+}
+
+pub fn Face.typographic_descender(f: Face, data: [u8]) -> Option<i16> {
+    if f.os2 is .Some(o) { .Some(f.vary_metric(data, tag("hdsc"), o.typo_descender)) } else { .None }
+}
+
+pub fn Face.typographic_line_gap(f: Face, data: [u8]) -> Option<i16> {
+    if f.os2 is .Some(o) { .Some(f.vary_metric(data, tag("hlgp"), o.typo_line_gap)) } else { .None }
+}
+
+pub fn Face.vertical_ascender(f: Face, data: [u8]) -> Option<i16> {
+    if f.vhea is .Some(v) { .Some(f.vary_metric(data, tag("vasc"), v.ascender)) } else { .None }
+}
+
+pub fn Face.vertical_descender(f: Face, data: [u8]) -> Option<i16> {
+    if f.vhea is .Some(v) { .Some(f.vary_metric(data, tag("vdsc"), v.descender)) } else { .None }
+}
+
+pub fn Face.vertical_line_gap(f: Face, data: [u8]) -> Option<i16> {
+    if f.vhea is .Some(v) { .Some(f.vary_metric(data, tag("vlgp"), v.line_gap)) } else { .None }
+}
+
+pub fn Face.x_height(f: Face, data: [u8]) -> Option<i16> {
+    let .Some(o) = f.os2 else { return .None }
+    if o.x_height is .Some(v) { .Some(f.vary_metric(data, tag("xhgt"), v)) } else { .None }
+}
+
+pub fn Face.capital_height(f: Face, data: [u8]) -> Option<i16> {
+    let .Some(o) = f.os2 else { return .None }
+    if o.cap_height is .Some(v) { .Some(f.vary_metric(data, tag("cpht"), v)) } else { .None }
+}
+
+pub fn Face.underline_metrics(f: Face, data: [u8]) -> Option<LineMetrics> {
+    let .Some(p) = f.post else { return .None }
+    .Some(LineMetrics {
+        position: f.vary_metric(data, tag("undo"), p.underline.position)
+        thickness: f.vary_metric(data, tag("unds"), p.underline.thickness)
+    })
+}
+
+pub fn Face.strikeout_metrics(f: Face, data: [u8]) -> Option<LineMetrics> {
+    let .Some(o) = f.os2 else { return .None }
+    .Some(LineMetrics {
+        position: f.vary_metric(data, tag("stro"), o.strikeout.position)
+        thickness: f.vary_metric(data, tag("strs"), o.strikeout.thickness)
+    })
+}
+
+pub fn Face.subscript_metrics(f: Face, data: [u8]) -> Option<ScriptMetrics> {
+    let .Some(o) = f.os2 else { return .None }
+    .Some(ScriptMetrics {
+        x_size: f.vary_metric(data, tag("sbxs"), o.subscript.x_size)
+        y_size: f.vary_metric(data, tag("sbys"), o.subscript.y_size)
+        x_offset: f.vary_metric(data, tag("sbxo"), o.subscript.x_offset)
+        y_offset: f.vary_metric(data, tag("sbyo"), o.subscript.y_offset)
+    })
+}
+
+pub fn Face.superscript_metrics(f: Face, data: [u8]) -> Option<ScriptMetrics> {
+    let .Some(o) = f.os2 else { return .None }
+    .Some(ScriptMetrics {
+        x_size: f.vary_metric(data, tag("spxs"), o.superscript.x_size)
+        y_size: f.vary_metric(data, tag("spys"), o.superscript.y_size)
+        x_offset: f.vary_metric(data, tag("spxo"), o.superscript.x_offset)
+        y_offset: f.vary_metric(data, tag("spyo"), o.superscript.y_offset)
+    })
+}
+
+/// The italic angle of `post` in degrees, 0 without that table.
+pub fn Face.italic_angle(f: Face) -> f32 { if f.post is .Some(p) { p.italic_angle } else { 0.0f32 } }
+
+pub fn Face.is_monospaced(f: Face) -> bool { if f.post is .Some(p) { p.monospaced } else { false } }
+
+fn Os2.is_style_italic(o: Os2) -> bool { (o.selection & 1u16) != 0 }
+
+pub fn Face.is_italic(f: Face) -> bool {
+    if f.os2 is .Some(o) {
+        if o.is_style_italic() { return true }
+    }
+    f.italic_angle() != 0.0f32
+}
+
+pub fn Face.is_oblique(f: Face) -> bool {
+    let .Some(o) = f.os2 else { return false }
+    !o.is_style_italic() && o.version >= 4 && (o.selection & 0x200u16) != 0
+}
+
+pub fn Face.is_bold(f: Face) -> bool {
+    if f.os2 is .Some(o) { (o.selection & 0x20u16) != 0 } else { false }
+}
+
+/// usWeightClass, 400 without OS/2.
+pub fn Face.weight(f: Face) -> u16 { if f.os2 is .Some(o) { o.weight } else { 400u16 } }
+
+/// usWidthClass 1..9, 5 when absent or invalid.
+pub fn Face.width(f: Face) -> u16 {
+    let .Some(o) = f.os2 else { return 5 }
+    if o.width >= 1 && o.width <= 9 { o.width } else { 5u16 }
+}
+
+pub fn Face.is_subsetting_allowed(f: Face) -> bool {
+    let .Some(o) = f.os2 else { return false }
+    o.version <= 1 || (o.fs_type & 0x100u16) == 0
+}
+
+pub fn Face.is_outline_embedding_allowed(f: Face) -> bool {
+    let .Some(o) = f.os2 else { return false }
+    o.version <= 1 || (o.fs_type & 0x200u16) == 0
+}
+
+/// Version and fsType of OS/2; `None` without the table.
+pub fn Face.embedding_type(f: Face) -> Option<(u16, u16)> {
+    if f.os2 is .Some(o) { .Some((o.version, o.fs_type)) } else { .None }
+}
+
+/// ulUnicodeRange1 to ulUnicodeRange4, zeros without OS/2.
+pub fn Face.unicode_range_bits(f: Face) -> [u32; 4] {
+    if f.os2 is .Some(o) { o.ranges } else { [0u32; 4] }
+}
+
+/// The advance width in font units.
+pub fn Face.glyph_hor_advance(f: Face, data: [u8], glyph: u16) -> Option<u16> {
+    let .Some(h) = f.hmtx else { return .None }
+    let v = h.advance(data, glyph) catch { _ => return .None }
+    if f.axes.len() == 0 { return .Some(v) }
+    f.varied_advance(data, glyph, v, f.hvar, false)
+}
+
+pub fn Face.glyph_ver_advance(f: Face, data: [u8], glyph: u16) -> Option<u16> {
+    let .Some(h) = f.vmtx else { return .None }
+    let v = h.advance(data, glyph) catch { _ => return .None }
+    if f.axes.len() == 0 { return .Some(v) }
+    f.varied_advance(data, glyph, v, f.vvar, true)
+}
+
+fn Face.varied_advance(f: Face, data: [u8], glyph: u16, base: u16, table: Option<MetricVar>, vertical: bool) -> Option<u16> {
+    let v = base.to_f32()
+    if table is .Some(m) {
+        let ok = true
+        let off = m.advance_offset(data, glyph, f.coords.view_of()) catch { _ => {
+            ok = false
+            0.0f32
+        } }
+        if ok { v = v + (off + 0.5f32) }
+    } else if f.gvar is .Some(g) {
+        if f.glyf is .Some(_) {
+            let ok = true
+            let p = f.phantom_deltas(g, data, glyph) catch { _ => {
+                ok = false
+                (0.0f32, 0.0f32)
+            } }
+            if ok { v = v + ((if vertical { p.1 } else { p.0 }) + 0.5f32) }
+        }
+    }
+    let r = f32_to_u16(v) catch { _ => return .None }
+    .Some(r)
+}
+
+pub fn Face.glyph_hor_side_bearing(f: Face, data: [u8], glyph: u16) -> Option<i16> {
+    let .Some(h) = f.hmtx else { return .None }
+    let v = h.bearing(data, glyph) catch { _ => return .None }
+    f.varied_bearing(data, glyph, v, f.hvar, false)
+}
+
+pub fn Face.glyph_ver_side_bearing(f: Face, data: [u8], glyph: u16) -> Option<i16> {
+    let .Some(h) = f.vmtx else { return .None }
+    let v = h.bearing(data, glyph) catch { _ => return .None }
+    f.varied_bearing(data, glyph, v, f.vvar, false)
+}
+
+fn Face.varied_bearing(f: Face, data: [u8], glyph: u16, base: i16, table: Option<MetricVar>, origin: bool) -> Option<i16> {
+    if f.axes.len() == 0 { return .Some(base) }
+    let .Some(m) = table else { return .Some(base) }
+    let off = m.mapped(data, if origin { m.origin } else { m.first_bearing }, glyph, f.coords.view_of()) catch { _ => return .Some(base) }
+    let r = f32_to_i16(base.to_f32() + (off + 0.5f32)) catch { _ => return .None }
+    .Some(r)
+}
+
+/// The vertical origin from VORG.
+pub fn Face.glyph_y_origin(f: Face, data: [u8], glyph: u16) -> Option<i16> {
+    let .Some(v) = f.vorg else { return .None }
+    let d = v.table.of(data)
+    let i = search_u16(d, 8, 4, v.count, glyph) catch { _ => NONE }
+    let y = if i == NONE { v.default_y } else { std.bytes.load_u16_be(d, 10 + i * 4).to_i16() }
+    f.varied_bearing(data, glyph, y, f.vvar, true)
+}

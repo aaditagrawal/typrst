@@ -1,5 +1,9 @@
 # Page settings and numbering
 
+> This page describes the small renderer, `--engine native`. The default engine
+> compiles these documents like Typst 0.15.1 does. Where the page says that a
+> document is delegated to Typst, the small renderer refuses it.
+
 Page rules can override individual sides. This example keeps the original
 top and bottom margins while changing both horizontal margins.
 

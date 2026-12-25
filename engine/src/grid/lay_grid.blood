@@ -1,0 +1,801 @@
+namespace ty
+
+// Grid layout, part 1: typst-layout/src/grid/{mod,layouter}.rs (setup, columns, rows, regions).
+// Part 2: lay_render (fills and strokes), lay_lines (line segments), lay_repeat (headers, footers), lay_rowspans.
+
+// A resulting row piece.
+@derive(Copy) pub struct RowPiece { height: f64, y: u64 }
+
+// A row of the current region: a finished frame of an auto or relative row, or a fractional row (is_fr).
+// `last`: whether this is the last region where the row is laid out.
+@derive(Copy) struct GlRow { is_fr: bool, frame: FrameId = FrameId { i: 0 }, fr: f64 = 0.0, y: u64, last: bool = true, dis: u64 = 0 }
+
+@derive(Copy) struct GlRowState { has_height: bool = false, height: f64 = 0.0, in_active_repeatable: bool = false, is_being_repeated: bool = false }
+
+// Repeated header rows of a finished region.
+@derive(Copy) struct GlHeaderInfo { repeated_amount: u64 = 0, last_repeated_header_end: u64 = 0, repeated_height: f64 = 0.0 }
+
+pub struct GridLay {
+    g: u32,                             // index into w.x.grid.grids
+    ncols: u64, nrows: u64, has_gutter: bool,
+    headers: Vec<GridHeader>, footer: Option<GridFooter>,
+    regions: Regions,
+    locs: Vec<Locator>,                 // per grid entry
+    st: Chain,
+    rcols: Vec<f64>, width: f64,
+    rrows: Vec<Vec<RowPiece>>,
+    unbreakable_rows_left: u64,
+    rowspans: Vec<GlRowspan>,
+    finished: Vec<FrameId>, finished_header_rows: Vec<GlHeaderInfo>,
+    is_rtl: bool,
+    repeating_headers: Vec<GridHeader>,
+    pending_lo: u64, pending_hi: u64,   // slices of `headers`
+    upcoming: u64,                      // the upcoming headers are headers[upcoming..]
+    row_state: GlRowState,
+    span: Span,
+    // ---- state of the current region (`Current`)
+    initial: Point, initial_after_repeats: f64, could_progress_at_top: bool,
+    lrows: Vec<GlRow>,
+    repeated_header_rows: u64, last_repeated_header_end: u64,
+    lrows_orphan_snapshot: Option<u64>,
+    repeating_header_height: f64, repeating_header_heights: Vec<f64>,
+    footer_height: f64,
+}
+
+// Lay out a cell. `is_repeated` marks repetitions of header and footer cells.
+pub fn layout_cell(mut w: World, cell: GridCell, loc: Locator, st: Chain, regions: Regions, is_repeated: bool) -> Vec<FrameId> needs { Io } fails { Err } {
+    // Table and grid cells are not locatable, so their tags are made here.
+    let locator = loc.split()
+    let e = w.node(cell.body).elem
+    let span = w.span_of(cell.body)
+    if e != E_TABLE_CELL && e != E_GRID_CELL {
+        let inner = locator.next(span.v)
+        return layout_fragment(mut w, cell.body, inner, st, regions)?
+    }
+    let elem = w.with_field(cell.body, if e == E_TABLE_CELL { TABLE_CELL_IS_REPEATED } else { GRID_CELL_IS_REPEATED }, .Bool(is_repeated))
+    let key = w.content_key(elem)
+    let at = w.next_location(mut locator, key, span)
+    elem = w.located(elem, at)
+
+    let inner = locator.next(span.v)
+    let frames = layout_fragment(mut w, cell.body, inner, st, regions)?
+    if frames.is_empty() { return frames }
+    let start = FrameItem.Tag(Tag { start: true, content: elem, loc: at, key, introspectable: true, tagged: true })
+    let end = FrameItem.Tag(Tag { start: false, loc: at, key, introspectable: true, tagged: true })
+    let first = frames[0]
+    if frames.len() == 1 {
+        w.fprepend(first, Point { }, start)
+        w.fpush(first, Point { }, end)
+    } else {
+        // Make the cell the logical parent of all frames and put empty start and end tags before them.
+        for f in frames { w.fparent(f, at, true) }
+        w.fprepend(first, Point { }, end)
+        w.fprepend(first, Point { }, start)
+    }
+    frames
+}
+
+fn grid_index_of(w: World, elem: Content, f: Fld) -> Option<u32> {
+    if w.own(elem, f) is .Some(.Int(i)) { .Some(i.to_u32()) } else { .None }
+}
+
+pub fn layout_grid(mut w: World, elem: Content, loc: Locator, st: Chain, regions: Regions) -> Vec<FrameId> needs { Io } fails { Err } {
+    let span = w.span_of(elem)
+    let .Some(g) = grid_index_of(w, elem, GRID_GRID) else { return w.bail(span, "grid was not synthesized")? }
+    layout_cell_grid(mut w, g, loc, st, regions, span)?
+}
+pub fn layout_table(mut w: World, elem: Content, loc: Locator, st: Chain, regions: Regions) -> Vec<FrameId> needs { Io } fails { Err } {
+    let span = w.span_of(elem)
+    let .Some(g) = grid_index_of(w, elem, TABLE_GRID) else { return w.bail(span, "table was not synthesized")? }
+    layout_cell_grid(mut w, g, loc, st, regions, span)?
+}
+// GridLayouter::new(grid, regions, locator, styles, span).layout(engine); also used by lists and enums.
+pub fn layout_cell_grid(mut w: World, g: u32, loc: Locator, st: Chain, regions: Regions, span: Span) -> Vec<FrameId> needs { Io } fails { Err } {
+    let l = GridLay.new(mut w, g, loc, st, regions, span)
+    l.layout(mut w)?
+}
+
+pub fn GridLay.new(mut w: World, g: u32, loc: Locator, st: Chain, regions_in: Regions, span: Span) -> GridLay {
+    // These regions are used for auto row measurement. At that moment, columns are already sized, so expand horizontally.
+    let regions = regions_in
+    regions.expand = Expand { x: true, y: false }
+    let split = loc.split()
+    let n = w.grid(g).entries.len()
+    let locs = Vec.with_capacity<Locator>(n)
+    for i in 0..n {
+        if w.grid(g).entries[i] is .Cell(c) { let s = w.span_of(c.body); locs.push(split.next(s.v)) } else { locs.push(loc) }
+    }
+    let is_rtl = w.text_dir(st) == .Rtl
+    let ncols = w.grid(g).cols.len()
+    let rcols = Vec.with_capacity<f64>(ncols)
+    for _ in 0..ncols { rcols.push(0.0) }
+    let headers: Vec<GridHeader> = w.grid(g).headers.clone()
+    GridLay {
+        g, ncols, nrows: w.grid(g).rows.len(), has_gutter: w.grid(g).has_gutter, headers: move headers, footer: w.grid(g).footer,
+        regions, locs: move locs, st, rcols: move rcols, width: 0.0, rrows: [], unbreakable_rows_left: 0, rowspans: [],
+        finished: [], finished_header_rows: [], is_rtl, repeating_headers: [], pending_lo: 0, pending_hi: 0, upcoming: 0,
+        row_state: GlRowState { }, span,
+        initial: regions.size, initial_after_repeats: regions.size.y, could_progress_at_top: regions.may_progress(),
+        lrows: [], repeated_header_rows: 0, last_repeated_header_end: 0, lrows_orphan_snapshot: .None,
+        repeating_header_height: 0.0, repeating_header_heights: [], footer_height: 0.0,
+    }
+}
+
+fn GridLay.is_gutter(l: GridLay, i: u64) -> bool { l.has_gutter && i % 2 == 1 }
+fn GridLay.eff_span(l: GridLay, n: u64) -> u64 { if l.has_gutter { 2 * n - 1 } else { n } }
+fn GridLay.row(l: GridLay, w: World, y: u64) -> Value { w.grid(l.g).rows[y] }
+fn GridLay.col(l: GridLay, w: World, x: u64) -> Value { w.grid(l.g).cols[x] }
+fn GridLay.cell(l: GridLay, w: World, x: u64, y: u64) -> Option<GridCell> { w.grid(l.g).cell(x, y) }
+// The footer if it repeats.
+fn GridLay.repeated_footer(l: GridLay) -> Option<GridFooter> {
+    if l.footer is .Some(f) { if f.repeated { return .Some(f) } }
+    .None
+}
+
+// The locator of a cell. The disambiguator distinguishes repetitions, e.g. in repeated headers.
+fn GridLay.cell_locator(l: GridLay, w: World, x: u64, y: u64, disambiguator: u64) -> Locator {
+    let loc = if w.grid(l.g).entry_index(x, y) is .Some(i) { l.locs[i] } else { Locator { } }
+    if disambiguator == 0 { return loc }
+    let split = loc.split()
+    split.next(disambiguator)
+}
+
+// Determines the column sizes and then lays out the grid row by row.
+fn GridLay.layout(mut l: GridLay, mut w: World) -> Vec<FrameId> needs { Io } fails { Err } {
+    l.measure_columns(mut w)?
+
+    if l.repeated_footer() is .Some(footer) {
+        // Ensure rows in the first region will be aware of the possible presence of the footer.
+        l.prepare_footer(mut w, footer, 0)?
+        l.regions.size.y = abs_sub(l.regions.size.y, l.footer_height)
+        l.initial_after_repeats = l.regions.size.y
+    }
+
+    let y: u64 = 0
+    let consecutive_header_count: u64 = 0
+    while y < l.nrows {
+        let hi = l.upcoming + consecutive_header_count
+        if hi < l.headers.len() {
+            let h = l.headers[hi]
+            if h.start <= y && y < h.end {
+                consecutive_header_count = l.place_new_headers(mut w, consecutive_header_count)?
+                y = h.end
+                // Skip header rows during normal layout.
+                continue
+            }
+        }
+        if l.repeated_footer() is .Some(footer) {
+            if y >= footer.start {
+                if y == footer.start {
+                    let d = l.finished.len()
+                    l.layout_footer(mut w, footer, d, false)?
+                    l.flush_orphans()
+                }
+                y = footer.end
+                continue
+            }
+        }
+        l.layout_row(mut w, y, 0)?
+        // After the first non-header row is placed, pending headers are no longer orphans and can repeat. This is
+        // usually done in `push_row`, but a row may have no visible output.
+        l.flush_orphans()
+        y += 1
+    }
+
+    l.finish_region(mut w, true)?
+
+    // Lay out any missing rowspans: those whose last row was an auto row at the last region which was not laid out.
+    let rest = std.mem.take(mut l.rowspans)
+    for r in rest { l.layout_rowspan(mut w, r, .None, 0.0)? }
+
+    l.render_fills_strokes(mut w)
+    std.mem.take(mut l.finished)
+}
+
+// Layout a row with a certain initial state, returning the final state.
+fn GridLay.layout_row_with_state(mut l: GridLay, mut w: World, y: u64, disambiguator: u64, initial: GlRowState) -> GlRowState needs { Io } fails { Err } {
+    // This can be called recursively (a region break places headers), so save and restore the state.
+    let previous = l.row_state
+    l.row_state = initial
+    l.layout_row_internal(mut w, y, disambiguator)?
+    let out = l.row_state
+    l.row_state = previous
+    out
+}
+fn GridLay.layout_row(mut l: GridLay, mut w: World, y: u64, disambiguator: u64) needs { Io } fails { Err } {
+    l.layout_row_with_state(mut w, y, disambiguator, GlRowState { })?
+    ()
+}
+
+fn GridLay.layout_row_internal(mut l: GridLay, mut w: World, y: u64, disambiguator: u64) needs { Io } fails { Err } {
+    // Skip to the next region if the current one is full, but only for content rows outside of unbreakable groups.
+    let is_content_row = !l.is_gutter(y)
+    if l.unbreakable_rows_left == 0 && l.regions.is_full() && is_content_row { l.finish_region(mut w, false)? }
+
+    if is_content_row {
+        // Gutter rows have no rowspans or possibly unbreakable cells.
+        l.check_for_rowspans(w, disambiguator, y)
+        l.check_for_unbreakable_rows(mut w, y)?
+    }
+
+    // Don't layout gutter rows at the top of a region.
+    if is_content_row || !l.lrows.is_empty() {
+        match l.row(w, y) {
+            .Fraction(v) => {
+                if !l.row_state.in_active_repeatable { l.flush_orphans() }
+                l.lrows.push(GlRow { is_fr: true, fr: v, y, dis: disambiguator })
+            },
+            .Relative(v) => l.layout_relative_row(mut w, disambiguator, .Relative(v), y)?,
+            _ => l.layout_auto_row(mut w, disambiguator, y)?,
+        }
+    }
+
+    if l.unbreakable_rows_left > 0 { l.unbreakable_rows_left -= 1 }
+}
+
+// ---------------------------------------------------------------- columns
+
+fn GridLay.measure_columns(mut l: GridLay, mut w: World) needs { Io } fails { Err } {
+    // Sums of the resolved relative tracks and of the fractions.
+    let rel = 0.0f64
+    let fr = 0.0f64
+    let base = l.regions.base().x
+    for x in 0..l.ncols {
+        match l.col(w, x) {
+            .Auto => (),
+            .Fraction(v) => { fr += v },
+            v => {
+                let resolved = w.res_rel(v, l.st, base)
+                l.rcols[x] = resolved
+                rel = abs_add(rel, resolved)
+            },
+        }
+    }
+
+    // Size that is not used by fixed-size columns.
+    let available = abs_sub(l.regions.size.x, rel)
+    if available >= 0.0 {
+        let (auto, count) = l.measure_auto_columns(mut w, available)?
+        // If there is remaining space, distribute it to fractional columns, otherwise shrink auto columns.
+        let remaining = abs_sub(available, auto)
+        if remaining >= 0.0 { l.grow_fractional_columns(w, remaining, fr) } else { l.shrink_auto_columns(w, available, count) }
+    }
+
+    let width = 0.0f64
+    for c in l.rcols { width = abs_add(width, c) }
+    l.width = width
+}
+
+// Total width spanned by the cell among resolved columns, including spanned gutter columns.
+fn GridLay.cell_spanned_width(l: GridLay, cell: GridCell, x: u64) -> f64 {
+    let end = std.num.min(x + l.eff_span(cell.colspan), l.rcols.len())
+    let sum = 0.0f64
+    for i in x..end { sum = abs_add(sum, l.rcols[i]) }
+    sum
+}
+
+fn GridLay.measure_auto_columns(mut l: GridLay, mut w: World, available: f64) -> (f64, u64) needs { Io } fails { Err } {
+    let auto = 0.0f64
+    let count: u64 = 0
+    // All fractional columns lie in first_frac ..= last_frac.
+    let has_frac = false
+    let first_frac: u64 = 0
+    let last_frac: u64 = 0
+    for x in 0..l.ncols {
+        if l.col(w, x) is .Fraction(_) {
+            if !has_frac { first_frac = x }
+            has_frac = true
+            last_frac = x
+        }
+    }
+    let base_y = l.regions.base().y
+
+    // Determine size of auto columns by laying out all cells in those columns, measuring them and finding the largest.
+    for x in 0..l.ncols {
+        if !(l.col(w, x) is .Auto) { continue }
+        let resolved = 0.0f64
+        for y in 0..l.nrows {
+            // We get the parent cell in case this is a merged position.
+            let .Some(parent) = w.grid(l.g).parent_cell_position(x, y) else { continue }
+            // Don't check the width of rowspans more than once.
+            if parent.y != y { continue }
+            let .Some(cell) = l.cell(w, parent.x, parent.y) else { continue }
+            let colspan = l.eff_span(cell.colspan)
+            if colspan > 1 {
+                // A colspan only affects the size of the last spanned auto column.
+                let i = std.num.min(parent.x + colspan, l.ncols)
+                while i > parent.x && !(l.col(w, i - 1) is .Auto) { i -= 1 }
+                if i != x + 1 { continue }
+                // As a heuristic, a colspan won't affect the size of auto columns if it already spans all fractional
+                // columns, since those expand to provide all remaining space (only in finite regions).
+                if is_finite(l.regions.size.x) && has_frac && parent.x <= first_frac && last_frac < parent.x + colspan { continue }
+            }
+
+            // Sum the heights of spanned rows to find the expected available height for the cell, unless it spans a
+            // fractional or auto row.
+            let rowspan = l.eff_span(cell.rowspan)
+            let height = 0.0f64
+            for i in y..std.num.min(y + rowspan, l.nrows) {
+                let track = l.row(w, i)
+                if track is .Auto | .Fraction(_) { height = base_y; break }
+                height = abs_add(height, w.res_rel(track, l.st, base_y))
+            }
+
+            // Don't expand this auto column more than the cell actually needs, given the already resolved columns.
+            let already_covered_width = l.cell_spanned_width(cell, parent.x)
+            let pod = Regions.one(Region { size: Point { x: available, y: height }, expand: Expand { x: false, y: false } })
+            let locator = l.cell_locator(w, parent.x, parent.y, 0)
+            let frames = layout_cell(mut w, cell, locator, l.st, pod, l.row_state.is_being_repeated)?
+            resolved = fmax(resolved, abs_sub(w.fsize(frames[0]).x, already_covered_width))
+        }
+        l.rcols[x] = resolved
+        auto = abs_add(auto, resolved)
+        count += 1
+    }
+    (auto, count)
+}
+
+// Fr::share
+fn gl_share(v: f64, total: f64, remaining: f64) -> f64 {
+    let ratio = if total == 0.0 { 0.0 } else { v / total }
+    if is_finite(ratio) && is_finite(remaining) { fmax(abs_mul(remaining, ratio), 0.0) } else { 0.0 }
+}
+
+fn GridLay.grow_fractional_columns(mut l: GridLay, w: World, remaining: f64, fr: f64) {
+    if fr == 0.0 { return }
+    for x in 0..l.ncols { if l.col(w, x) is .Fraction(v) { l.rcols[x] = gl_share(v, fr, remaining) } }
+}
+
+// Redistribute space to auto columns so that each gets a fair share.
+fn GridLay.shrink_auto_columns(mut l: GridLay, w: World, available: f64, count: u64) {
+    let fair = -INF
+    let redistribute = available
+    let overlarge = count
+    let changed = true
+    // Iteratively remove columns that don't need to be shrunk.
+    while changed && overlarge > 0 {
+        changed = false
+        let last = fair
+        fair = redistribute / overlarge.to_f64()
+        for x in 0..l.ncols {
+            // Remove an auto column if it is not overlarge, but also hasn't already been removed.
+            let r = l.rcols[x]
+            if l.col(w, x) is .Auto && r <= fair && r > last {
+                redistribute = abs_sub(redistribute, r)
+                overlarge -= 1
+                changed = true
+            }
+        }
+    }
+    for x in 0..l.ncols { if l.col(w, x) is .Auto && l.rcols[x] > fair { l.rcols[x] = fair } }
+}
+
+// ---------------------------------------------------------------- rows
+
+// Layout a row with automatic height. Such a row may break across multiple regions.
+fn GridLay.layout_auto_row(mut l: GridLay, mut w: World, disambiguator: u64, y: u64) needs { Io } fails { Err } {
+    // Determine the size for each region of the row. If the first region ends up empty for some column, skip the
+    // region and remeasure.
+    let resolved: Vec<f64> = []
+    let left = l.unbreakable_rows_left
+    if !l.measure_auto_row(mut w, disambiguator, y, true, left, GlRowGroup.new(), mut resolved)? {
+        l.finish_region(mut w, false)?
+        resolved.clear()
+        let left = l.unbreakable_rows_left
+        l.measure_auto_row(mut w, disambiguator, y, false, left, GlRowGroup.new(), mut resolved)?
+    }
+
+    // Nothing to layout.
+    if resolved.is_empty() { return }
+
+    // Layout into a single region.
+    if resolved.len() == 1 {
+        let first = resolved[0]
+        let frame = l.layout_single_row(mut w, disambiguator, first, y)?
+        l.push_row(w, frame, y, true)
+        // Add to header height if we are in a header row.
+        if l.row_state.has_height { l.row_state.height = abs_add(l.row_state.height, first) }
+        return
+    }
+
+    // Expand all but the last region. Skip the first region if the space is eaten up by an fr row.
+    let len = resolved.len()
+    let skip = false
+    for r in l.lrows { if r.is_fr { skip = true; break } }
+    for i in 0..len - 1 {
+        // Regions::iter: size, backlog, then `last` forever.
+        let height = if i == 0 { l.regions.size.y }
+            else if i <= l.regions.backlog_n.to_u64() { w.x.lengths[l.regions.backlog_lo.to_u64() + i - 1] }
+            else if l.regions.has_last { l.regions.last }
+            else { break }
+        if i == 0 && skip { continue }
+        // Subtract header and footer heights from the region height when it's not the first. Ignore non-repeating
+        // headers as they only appear on the first region.
+        resolved[i] = fmax(resolved[i], abs_sub(height, if i > 0 { abs_add(l.repeating_header_height, l.footer_height) } else { 0.0 }))
+    }
+
+    // Layout into multiple regions.
+    let frames = l.layout_multi_row(mut w, disambiguator, resolved, y)?
+    let n = frames.len()
+    for i in 0..n {
+        l.push_row(w, frames[i], y, i + 1 == n)
+        if i + 1 < n { l.finish_region(mut w, false)? }
+    }
+}
+
+// Measure the region sizes of an auto row into `resolved` (empty at the start). Returns false if the current region
+// should be skipped, which only happens with `can_skip`. If `unbreakable_rows_left` is positive, there is at most one
+// size. `group`: the previous rows of the unbreakable row group that is being simulated.
+fn GridLay.measure_auto_row(l: GridLay, mut w: World, disambiguator: u64, y: u64, can_skip: bool, unbreakable_rows_left: u64, group: GlRowGroup, mut resolved: Vec<f64>) -> bool needs { Io } fails { Err } {
+    let breakable = unbreakable_rows_left == 0
+    let pending_rowspans: Vec<GlPendingRowspan> = []
+    let sizes: Vec<f64> = []
+    let shared = GlSharedRegions { }
+
+    for x in 0..l.ncols {
+        // Get the parent cell in case this is a merged position. Skip gutter columns.
+        let .Some(parent) = w.grid(l.g).parent_cell_position(x, y) else { continue }
+        // Only check the height of a colspan once.
+        if parent.x != x { continue }
+        let .Some(cell) = l.cell(w, parent.x, parent.y) else { continue }
+        let rowspan = l.eff_span(cell.rowspan)
+        if rowspan > 1 {
+            // A rowspan should only affect the height of its last spanned auto row.
+            let i = std.num.min(parent.y + rowspan, l.nrows)
+            while i > parent.y && !(l.row(w, i - 1) is .Auto) { i -= 1 }
+            if i != y + 1 { continue }
+        }
+
+        let data = l.prepare_auto_row_cell_measurement(mut w, parent, cell, breakable, group, mut shared)
+        let size = Point { x: data.width, y: data.height }
+        let pod = if !breakable {
+            // Force the cell to fit into a single region when the row is unbreakable, even when it is a breakable
+            // rowspan, as a best effort.
+            let p = Regions.one(Region { size, expand: l.regions.expand })
+            p.full = data.full
+            // Best effort to conciliate a breakable rowspan which started at a previous region going through an
+            // unbreakable auto row: go through previously laid out regions, but stop at this one.
+            if data.frames_in_previous_regions > 0 { p.backlog_lo = data.backlog_lo; p.backlog_n = data.backlog_n }
+            p
+        } else {
+            let p = l.regions
+            p.size = size
+            p.backlog_lo = data.backlog_lo
+            p.backlog_n = data.backlog_n
+            p.full = data.full
+            p.has_last = data.has_last
+            p.last = data.last
+            p
+        }
+
+        let locator = l.cell_locator(w, parent.x, parent.y, disambiguator)
+        let frames = layout_cell(mut w, cell, locator, l.st, pod, l.row_state.is_being_repeated)?
+        let skip = data.frames_in_previous_regions
+
+        // Skip the first region if one cell in it is empty. Then, remeasure.
+        if can_skip && breakable && skip < frames.len() && gl_is_empty_frame(w, frames[skip]) {
+            for i in skip + 1..frames.len() { if !gl_is_empty_frame(w, frames[i]) { return false } }
+        }
+
+        // Skip frames from previous regions if applicable.
+        sizes.clear()
+        for i in skip..frames.len() { sizes.push(w.fsize(frames[i]).y) }
+
+        // Don't expand this row more than the cell needs: subtract the already resolved heights of its spanned rows
+        // and the heights of fixed-size rows which weren't laid out yet. Upcoming fractional rows are ignored.
+        // Upcoming gutter rows might be removed, so we need to simulate them.
+        if rowspan > 1 && l.prepare_rowspan_sizes(mut w, y, mut sizes, cell, parent.y, rowspan, unbreakable_rows_left, data) {
+            pending_rowspans.push(GlPendingRowspan { y: parent.y, rowspan, sizes: std.mem.take(mut sizes) })
+            continue
+        }
+        for i in 0..sizes.len() {
+            // New heights are maximal by virtue of being new.
+            if i < resolved.len() { resolved[i] = fmax(resolved[i], sizes[i]) } else { resolved.push(sizes[i]) }
+        }
+    }
+
+    // Simulate the upcoming regions in order to predict how much we need to expand this auto row for rowspans which
+    // span gutter.
+    if !pending_rowspans.is_empty() {
+        l.simulate_and_measure_rowspans_in_auto_row(mut w, y, mut resolved, pending_rowspans, unbreakable_rows_left, group.height, disambiguator)?
+    }
+    true
+}
+
+// Frames that only contain tags also count as empty.
+fn gl_is_empty_frame(w: World, f: FrameId) -> bool {
+    for p in w.fr(f).items { if !(p.item is .Tag(_)) { return false } }
+    true
+}
+
+// Layout a row with relative height. It cannot break across regions, but it may force a region break.
+fn GridLay.layout_relative_row(mut l: GridLay, mut w: World, disambiguator: u64, v: Value, y: u64) needs { Io } fails { Err } {
+    let resolved = w.res_rel(v, l.st, l.regions.base().y)
+    let frame = l.layout_single_row(mut w, disambiguator, resolved, y)?
+    // Add to header height if we are in a header row.
+    if l.row_state.has_height { l.row_state.height = abs_add(l.row_state.height, resolved) }
+
+    // Skip to fitting region, but only if we aren't part of an unbreakable row group.
+    let height = w.fsize(frame).y
+    while l.unbreakable_rows_left == 0 && !fits(l.regions.size.y, height) && l.may_progress_with_repeats() {
+        l.finish_region(mut w, false)?
+        // Don't skip multiple regions for gutter and don't push a row.
+        if l.is_gutter(y) { return }
+    }
+    l.push_row(w, frame, y, true)
+}
+
+// Layout a row with fixed height and return its frame.
+fn GridLay.layout_single_row(mut l: GridLay, mut w: World, disambiguator: u64, height: f64, y: u64) -> FrameId needs { Io } fails { Err } {
+    if !is_finite(l.width) { return w.bail(l.span, "cannot create grid with infinite width")? }
+    if !is_finite(height) { return w.bail(l.span, "cannot create grid with infinite height")? }
+
+    let output = w.soft(Point { x: l.width, y: height })
+    let offset = 0.0f64
+    // Cells at breakable auto rows have lengths relative to the entire page, unlike cells in unbreakable auto rows.
+    let page_relative = l.row(w, y) is .Auto && l.unbreakable_rows_left == 0
+    for x in 0..l.ncols {
+        if l.cell(w, x, y) is .Some(cell) {
+            // Rowspans have a separate layout step
+            if cell.rowspan == 1 {
+                let width = l.cell_spanned_width(cell, x)
+                let pod = Regions.one(Region { size: Point { x: width, y: height }, expand: Expand { x: true, y: true } })
+                if page_relative { pod.full = l.regions.full }
+                let locator = l.cell_locator(w, x, y, disambiguator)
+                let frames = layout_cell(mut w, cell, locator, l.st, pod, l.row_state.is_being_repeated)?
+                // In RTL cells expand to the left, thus the position must additionally be offset by the cell's width.
+                let dx = if l.is_rtl { abs_sub(l.width, abs_add(offset, width)) } else { offset }
+                w.push_frame(output, Point { x: dx, y: 0.0 }, frames[0])
+            }
+        }
+        offset = abs_add(offset, l.rcols[x])
+    }
+    output
+}
+
+// Layout a row spanning multiple regions.
+fn GridLay.layout_multi_row(mut l: GridLay, mut w: World, disambiguator: u64, heights: [f64], y: u64) -> Vec<FrameId> needs { Io } fails { Err } {
+    let outputs = Vec.with_capacity<FrameId>(heights.len())
+    for h in heights { outputs.push(w.soft(Point { x: l.width, y: h })) }
+
+    let pod = Regions.one(Region { size: Point { x: l.width, y: heights[0] }, expand: Expand { x: true, y: true } })
+    pod.full = l.regions.full
+    pod = w.set_backlog(pod, heights[1..heights.len()])
+
+    let offset = 0.0f64
+    for x in 0..l.ncols {
+        if l.cell(w, x, y) is .Some(cell) {
+            // Rowspans have a separate layout step
+            if cell.rowspan == 1 {
+                let width = l.cell_spanned_width(cell, x)
+                pod.size.x = width
+                // Push the frames into the individual output frames.
+                let locator = l.cell_locator(w, x, y, disambiguator)
+                let frames = layout_cell(mut w, cell, locator, l.st, pod, l.row_state.is_being_repeated)?
+                let dx = if l.is_rtl { abs_sub(l.width, abs_add(offset, width)) } else { offset }
+                for i in 0..std.num.min(outputs.len(), frames.len()) { w.push_frame(outputs[i], Point { x: dx, y: 0.0 }, frames[i]) }
+            }
+        }
+        offset = abs_add(offset, l.rcols[x])
+    }
+    outputs
+}
+
+// Push a row frame into the current region. `is_last`: this is the last frame of this row.
+fn GridLay.push_row(mut l: GridLay, w: World, frame: FrameId, y: u64, is_last: bool) {
+    // There is now a row after the rows equipped with orphan prevention, so no need to keep moving them anymore.
+    if !l.row_state.in_active_repeatable { l.flush_orphans() }
+    l.regions.size.y = abs_sub(l.regions.size.y, w.fsize(frame).y)
+    l.lrows.push(GlRow { is_fr: false, frame, y, last: is_last })
+}
+
+// ---------------------------------------------------------------- regions
+
+// Finish rows for one region.
+fn GridLay.finish_region(mut l: GridLay, mut w: World, last: bool) needs { Io } fails { Err } {
+    // The latest rows have orphan prevention (headers) and no other rows were placed, so remove those rows and try
+    // again in a new region, unless this is the last region.
+    if l.lrows_orphan_snapshot is .Some(snapshot) {
+        l.lrows_orphan_snapshot = .None
+        if !last {
+            l.lrows.truncate(snapshot)
+            l.repeated_header_rows = std.num.min(l.repeated_header_rows, snapshot)
+            // Removed all repeated headers.
+            if snapshot == 0 { l.last_repeated_header_end = 0 }
+        }
+    }
+
+    // Remove the last row in the region if it is a gutter row.
+    let count = l.lrows.len()
+    if count > 0 && l.is_gutter(l.lrows[count - 1].y) {
+        l.lrows.truncate(count - 1)
+        l.repeated_header_rows = std.num.min(l.repeated_header_rows, count - 1)
+    }
+
+    // If no rows other than the footer have been laid out so far (e.g. due to header orphan prevention), and there
+    // are rows beside the footer, then don't lay it out at all. Also don't lay it out twice.
+    let has_footer_start = false
+    let footer_start: u64 = 0
+    if l.repeated_footer() is .Some(footer) {
+        let would_be_widow = l.lrows.is_empty() && l.could_progress_at_top
+        if !would_be_widow {
+            let before = true
+            for r in l.lrows { if r.y >= footer.start { before = false; break } }
+            if before {
+                has_footer_start = true
+                footer_start = footer.start
+                let d = l.finished.len()
+                l.layout_footer(mut w, footer, d, true)?
+            }
+        }
+    }
+
+    // Determine the height of existing rows in the region.
+    let used = 0.0f64
+    let fr = 0.0f64
+    for r in l.lrows { if r.is_fr { fr += r.fr } else { used = abs_add(used, w.fsize(r.frame).y) } }
+
+    // Determine the size of the grid in this region, expanding fully if there are fr rows.
+    let size = Point { x: fmin(l.width, l.initial.x), y: fmin(used, l.initial.y) }
+    if fr > 0.0 && is_finite(l.initial.y) { size.y = l.initial.y }
+
+    // The frame for the region.
+    let output = w.soft(size)
+    let pos_y = 0.0f64
+    let lrows = std.mem.take(mut l.lrows)
+    let rrows = Vec.with_capacity<RowPiece>(lrows.len())
+    let current_region = l.finished.len()
+    let repeated_header_row_height = 0.0f64
+
+    // Rowspans by first row: `waiting` in order of y (`next` is the first one not reached yet), `active` those that
+    // started, in the order of l.rowspans.
+    let waiting = Vec.with_capacity<u64>(l.rowspans.len())
+    let sorted = true
+    for i in 0..l.rowspans.len() {
+        if i > 0 && l.rowspans[i].y < l.rowspans[i - 1].y { sorted = false }
+        waiting.push(i)
+    }
+    if !sorted {
+        let ys = Vec.with_capacity<u64>(waiting.len())
+        for r in l.rowspans { ys.push(r.y) }
+        waiting.sort_by { (a: u64, b: u64) -> Ordering => if ys[a] != ys[b] { ys[a].cmp(ys[b]) } else { a.cmp(b) } }
+    }
+    let next: u64 = 0
+    let active: Vec<u64> = []
+
+    // Place finished rows and layout fractional rows.
+    for i in 0..lrows.len() {
+        let row = lrows[i]
+        let y = row.y
+        let frame = if row.is_fr {
+            let remaining = abs_sub(l.regions.full, used)
+            let height = gl_share(row.fr, fr, remaining)
+            l.layout_single_row(mut w, row.dis, height, y)?
+        } else { row.frame }
+        let is_last = row.is_fr || row.last
+        let height = w.fsize(frame).y
+        if i < l.repeated_header_rows { repeated_header_row_height = abs_add(repeated_header_row_height, height) }
+
+        while next < waiting.len() && l.rowspans[waiting[next]].y <= y {
+            let id = waiting[next]
+            let k = active.len()
+            active.push(id)
+            while k > 0 && active[k - 1] > id { active[k] = active[k - 1]; k -= 1 }
+            active[k] = id
+            next += 1
+        }
+
+        // Ensure rowspans which span this row will have enough space to be laid out over it later.
+        for id in active {
+            let ry = l.rowspans[id].y
+            if !(ry <= y && y < ry + l.rowspans[id].rowspan) { continue }
+            if l.rowspans[id].has_max_row && y <= l.rowspans[id].max_resolved_row { continue }
+            if l.rowspans[id].first_region > current_region {
+                // The rowspan starts at this region, precisely at this row. In other regions, it will start at dy = 0.
+                l.rowspans[id].first_region = current_region
+                l.rowspans[id].dy = pos_y
+                // The full size of the pod must later be the full size of the first region.
+                l.rowspans[id].region_full = l.regions.full
+            }
+            // The last height is the one for the current region.
+            while l.rowspans[id].heights.len() + l.rowspans[id].first_region < current_region + 1 { l.rowspans[id].heights.push(0.0) }
+            let at = l.rowspans[id].heights.len() - 1
+            l.rowspans[id].heights[at] = abs_add(l.rowspans[id].heights[at], height)
+            if is_last {
+                // Do not extend the rowspan through this row again, even if it is repeated in a future region.
+                l.rowspans[id].has_max_row = true
+                l.rowspans[id].max_resolved_row = y
+            }
+        }
+
+        // Layout any rowspans which end at this row, but only if this is this row's last frame. Any rowspans ending
+        // before this row are laid out even on this row's first frame. In a footer row, only lay out rowspans which
+        // are contained within the footer.
+        let kept: u64 = 0
+        for k in 0..active.len() {
+            let id = active[k]
+            let start = l.rowspans[id].y
+            let end = start + l.rowspans[id].rowspan
+            let ends = (!has_footer_start || y < footer_start || start >= footer_start) && (end < y + 1 || end == y + 1 && is_last)
+            if ends {
+                let rowspan = l.rowspans[id].clone()
+                l.rowspans[id].done = true
+                l.layout_rowspan(mut w, rowspan, .Some(output), repeated_header_row_height)?
+            } else {
+                active[kept] = id
+                kept += 1
+            }
+        }
+        active.truncate(kept)
+
+        w.push_frame(output, Point { x: 0.0, y: pos_y }, frame)
+        rrows.push(RowPiece { height, y })
+        pos_y = abs_add(pos_y, height)
+    }
+    l.rowspans.retain { r => !r.done }
+
+    let info = GlHeaderInfo { repeated_amount: l.repeated_header_rows, last_repeated_header_end: l.last_repeated_header_end, repeated_height: repeated_header_row_height }
+    l.finish_region_internal(w, output, move rrows, info)
+
+    if !last {
+        l.repeated_header_rows = 0
+        l.last_repeated_header_end = 0
+        l.repeating_header_height = 0.0
+        l.repeating_header_heights.clear()
+
+        let disambiguator = l.finished.len()
+        if l.repeated_footer() is .Some(footer) { l.prepare_footer(mut w, footer, disambiguator)? }
+
+        // Ensure rows don't try to overrun the footer. Header layout will only subtract this again if it has to skip
+        // regions to fit headers.
+        l.regions.size.y = abs_sub(l.regions.size.y, l.footer_height)
+        l.initial_after_repeats = l.regions.size.y
+
+        // Add headers to the new region.
+        if !l.repeating_headers.is_empty() || l.pending_lo < l.pending_hi { l.layout_active_headers(mut w)? }
+    }
+}
+
+// Advances to the next region, registering the finished output and resolved rows for the current region.
+fn GridLay.finish_region_internal(mut l: GridLay, w: World, output: FrameId, move rows: Vec<RowPiece>, info: GlHeaderInfo) {
+    l.finished.push(output)
+    l.rrows.push(move rows)
+    l.regions = w.next_region(l.regions)
+    l.initial = l.regions.size
+    // Repeats haven't been laid out yet; this is gradually updated when preparing footers and repeating headers.
+    l.initial_after_repeats = l.initial.y
+    l.could_progress_at_top = l.regions.may_progress()
+    if !l.headers.is_empty() { l.finished_header_rows.push(info) }
+}
+
+// ---------------------------------------------------------------- show rules (typst-layout/src/rules.rs)
+
+pub fn show_grid(mut w: World, c: Content, st: Chain) -> Content needs { Io } fails { Err } { w.block_layouter(LAY_GRID, c) }
+pub fn show_table(mut w: World, c: Content, st: Chain) -> Content needs { Io } fails { Err } { w.block_layouter(LAY_TABLE, c) }
+pub fn show_grid_cell(mut w: World, c: Content, st: Chain) -> Content needs { Io } fails { Err } {
+    let inset = w.field(c, GRID_CELL_INSET, st)
+    let align = w.field(c, GRID_CELL_ALIGN, st)
+    gl_show_cell(mut w, w.body(c, GRID_CELL_BODY), inset, align)
+}
+pub fn show_table_cell(mut w: World, c: Content, st: Chain) -> Content needs { Io } fails { Err } {
+    let inset = w.field(c, TABLE_CELL_INSET, st)
+    let align = w.field(c, TABLE_CELL_ALIGN, st)
+    gl_show_cell(mut w, w.body(c, TABLE_CELL_BODY), inset, align)
+}
+fn gl_show_cell(mut w: World, body: Content, inset: Value, align: Value) -> Content {
+    let out = body
+    if inset is .Sides(q) {
+        let s = w.quad_at(q)
+        let left = to_rel(s.a)
+        let top = to_rel(s.b)
+        let right = to_rel(s.c)
+        let bottom = to_rel(s.d)
+        // Only pad if some inset is not 0pt.
+        if !(left.is_zero() && top.is_zero() && right.is_zero() && bottom.is_zero()) {
+            let span = w.span_of(out)
+            out = w.elem(E_PAD, span, [fv(PAD_LEFT, .Relative(left)), fv(PAD_TOP, .Relative(top)), fv(PAD_RIGHT, .Relative(right)), fv(PAD_BOTTOM, .Relative(bottom)), fv(PAD_BODY, .Content(out))])
+        }
+    }
+    if align is .Alignment(_) { out = w.set(out, ALIGN_ALIGNMENT, align) }
+    out
+}

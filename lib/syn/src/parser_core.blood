@@ -1,0 +1,642 @@
+// Ports crates/typst-syntax/src/parser.rs: the `Parser` struct, tokens, newline modes,
+// checkpoints, memoization and error recovery.
+//
+// Finished nodes live on `stack`; wrapping moves a range of the stack into the `nodes` arena and
+// replaces it by one inner node, so children are contiguous and nothing is allocated per token.
+namespace syn
+
+// Picked by gut feeling.
+const MAX_DEPTH: u64 = 256
+
+/// A pending warning; it is kept if a node with this position and kind ends up in the tree.
+priv struct Warn { kind: Kind, off: u32, len: u32, e: SynError }
+
+/// How to proceed with parsing when at a newline.
+@derive(Copy, Eq) priv enum Nl {
+    /// Continue at newlines.
+    Continue,
+    /// Stop at any newline.
+    Stop,
+    /// Continue only if there is a continuation with `else` or `.` (code only).
+    Contextual,
+    /// Stop only at a parbreak, not normal newlines (markup only).
+    StopParBreak,
+    /// Require that the token's column be greater than a column (markup only).
+    Column { min: u32 },
+}
+
+const NO_COLUMN: u32 = 0xFFFFFFFF
+
+/// A single token returned from the lexer with a record of preceding trivia.
+@derive(Copy) priv struct Token {
+    /// The kind under inspection; a fake `End` when stopped at a newline.
+    kind: Kind
+    /// Whether the preceding trivia contained a newline, and a paragraph break.
+    newline: bool
+    parbreak: bool
+    /// The column of the token in its line, or `NO_COLUMN`.
+    column: u32
+    /// The token's node, ready to be eaten.
+    node: Node
+    n_trivia: u32
+    start: u32
+    prev_end: u32
+}
+
+/// State needed to restore the current token and the lexer.
+@derive(Copy) priv struct PartialState { cursor: u64, mode: Mode, tok: Token }
+
+@derive(Copy) priv struct Checkpoint { node_len: u64, arena_len: u64, memos: u64, state: PartialState }
+
+@derive(Copy) priv struct Memo { from: u64, to: u64, state: PartialState }
+
+/// An entry of a scope of names that must be unique; the text is in the source, or in `P.extra`
+/// for string keys with escapes.
+@derive(Copy) priv struct Seen { hash: u64, off: u32, len: u32, extra: bool }
+
+@derive(Copy) priv struct Scope { base: u64, id: u64 }
+
+priv struct P {
+    s: view str
+    b: [u8]
+    // Lexer state.
+    at: u64
+    mode: Mode
+    newline: bool = false
+    err: u32 = 0
+    // Parser state.
+    nl: Nl
+    tok: Token
+    depth: u64 = 0
+    stack: Vec<Node>
+    nodes: Vec<Node>
+    diags: Vec<Diag> = []
+    warns: Vec<Warn> = []
+    seen: Vec<Seen> = []
+    seen_big: Set<u64> = Set.new<u64>()
+    scopes: u64 = 0
+    extra: Vec<u8> = []
+    memo_nodes: Vec<Node> = []
+    memos: Map<u64, Memo> = Map.new<u64, Memo>()
+}
+
+const NO_NODE: Node = Node { kind: .End, erroneous: false, off: 0, len: 0, first: 0, n: 0 }
+const NO_TOKEN: Token = Token { kind: .End, newline: false, parbreak: false, column: NO_COLUMN, node: NO_NODE, n_trivia: 0, start: 0, prev_end: 0 }
+
+fn stop_at(nl: Nl, tok: Token, kind: Kind) -> bool {
+    match nl {
+        .Continue => false,
+        .Stop => true,
+        .Contextual => kind != .Else && kind != .Dot,
+        .StopParBreak => tok.parbreak,
+        // Without a column, the newline doesn't start one and we continue parsing.
+        .Column(min) => tok.column != NO_COLUMN && tok.column <= min,
+    }
+}
+
+/// The number of characters until the most recent newline before `index`.
+fn column(b: [u8], index: u64) -> u32 {
+    let k: u64 = index
+    let n: u32 = 0
+    while k > 0 {
+        let c: Ch = ch_before(b, k)
+        if is_newline(c.c) { break }
+        k -= c.n
+        n += 1
+    }
+    n
+}
+
+/// Moves the lexer forward and prepares the current token, pushing trivia on the stack.
+fn advance(mut p: P) {
+    let prev_end: u64 = p.at
+    let start: u64 = prev_end
+    let nd: Node = lex_next(mut p)
+    if !nd.kind.is_trivia() {
+        p.tok = Token { kind: nd.kind, newline: false, parbreak: false, column: NO_COLUMN, node: nd, n_trivia: 0, start: start.to_u32(), prev_end: start.to_u32() }
+        return
+    }
+    let n_trivia: u32 = 0
+    let newline: bool = false
+    let parbreak: bool = false
+    while true {
+        if p.newline { newline = true }
+        if nd.kind is .Parbreak { parbreak = true }
+        n_trivia += 1
+        p.stack.push(nd)
+        start = p.at
+        nd = lex_next(mut p)
+        if !nd.kind.is_trivia() { break }
+    }
+    let t: Token = Token { kind: nd.kind, newline, parbreak, column: NO_COLUMN, node: nd, n_trivia, start: start.to_u32(), prev_end: prev_end.to_u32() }
+    if newline {
+        if p.mode == .Markup { t.column = column(p.b, start) }
+        if stop_at(p.nl, t, nd.kind) { t.kind = .End }
+    }
+    p.tok = t
+}
+
+// ---------------------------------------------------------------- Current token
+
+@inline(always) fn at_kind(p: P, k: Kind) -> bool { p.tok.kind == k }
+@inline(always) fn at_set(p: P, s: KindSet) -> bool { s.contains(p.tok.kind) }
+@inline(always) fn directly_at(p: P, k: Kind) -> bool { p.tok.kind == k && p.tok.n_trivia == 0 }
+@inline(always) fn marker(p: P) -> u64 { p.stack.len() }
+@inline(always) fn before_trivia(p: P) -> u64 { p.stack.len() - p.tok.n_trivia.to_u64() }
+
+fn current_column(p: P) -> u32 {
+    if p.tok.column != NO_COLUMN { return p.tok.column }
+    column(p.b, p.tok.start.to_u64())
+}
+
+/// Whether the current token's text is the two given bytes.
+fn text_is(p: P, x: u8, y: u8) -> bool {
+    let k: u64 = p.tok.start.to_u64()
+    p.at == k + 2 && p.b[k] == x && p.b[k + 1] == y
+}
+
+// ---------------------------------------------------------------- Eating and wrapping
+
+@inline(always)
+fn push_node(mut p: P, nd: Node) { p.nodes.push(nd) }
+
+/// Saves the current token to the stack and lexes the next one.
+fn eat(mut p: P) {
+    p.stack.push(p.tok.node)
+    advance(mut p)
+}
+
+@inline
+fn eat_if(mut p: P, k: Kind) -> bool {
+    if p.tok.kind != k { return false }
+    eat(mut p)
+    true
+}
+
+fn convert_and_eat(mut p: P, k: Kind) {
+    p.tok.node.kind = k
+    eat(mut p)
+}
+
+/// Detaches the parsed trivia from the token so that wrapping will include it.
+fn flush_trivia(mut p: P) {
+    p.tok.n_trivia = 0
+    p.tok.prev_end = p.tok.start
+}
+
+/// The source offset of stack position `i`.
+fn offset_of(p: P, i: u64) -> u32 { if i < p.stack.len() { p.stack[i].off } else { p.tok.start } }
+
+/// Replaces `stack[from..to]` by one node.
+fn splice(mut p: P, from: u64, to: u64, nd: Node) {
+    let len: u64 = p.stack.len()
+    if from == to {
+        p.stack.push(nd)
+        let i: u64 = len
+        while i > from {
+            p.stack[i] = p.stack[i - 1]
+            i -= 1
+        }
+        p.stack[from] = nd
+        return
+    }
+    p.stack[from] = nd
+    let k: u64 = from + 1
+    if k == to { return }
+    for i in to..len {
+        p.stack[k] = p.stack[i]
+        k += 1
+    }
+    p.stack.truncate(k)
+}
+
+/// Wraps the nodes from a marker up to (but excluding) the current token's trivia.
+fn wrap(mut p: P, marker: u64, kind: Kind) {
+    let to: u64 = before_trivia(p)
+    let from: u64 = if marker < to { marker } else { to }
+    let first: u32 = p.nodes.len().to_u32()
+    let off: u32 = offset_of(p, from)
+    let end: u32 = off
+    let bad: bool = false
+    for i in from..to {
+        let nd: Node = p.stack[i]
+        end += nd.len
+        if nd.erroneous { bad = true }
+        p.nodes.push(nd)
+    }
+    splice(mut p, from, to, Node { kind, erroneous: bad, off, len: end - off, first, n: (to - from).to_u32() })
+}
+
+/// Wraps like `wrap`, but into an error node.
+fn wrap_error(mut p: P, marker: u64, move msg: str) {
+    let to: u64 = before_trivia(p)
+    let from: u64 = if marker < to { marker } else { to }
+    let len: u64 = 0
+    for i in from..to { len += p.stack[i].len.to_u64() }
+    let end: u64 = p.tok.prev_end.to_u64()
+    let nd: Node = error_node(mut p, end - len, end, move msg)
+    splice(mut p, from, to, nd)
+}
+
+/// Enters a newline mode, returning the previous one for `nl_end`.
+@inline
+fn nl_begin(mut p: P, mode: Nl) -> Nl {
+    let previous: Nl = p.nl
+    p.nl = mode
+    previous
+}
+
+/// Leaves a newline mode; restores the token's actual kind or inserts a fake end.
+@inline
+fn nl_end(mut p: P, mode: Nl, previous: Nl) {
+    p.nl = previous
+    if p.tok.newline && mode != previous {
+        let actual: Kind = p.tok.node.kind
+        p.tok.kind = if stop_at(previous, p.tok, actual) { .End } else { actual }
+    }
+}
+
+/// Sets the syntax mode for subsequent tokens, returning the previous one for `mode_end`.
+@inline
+fn mode_begin(mut p: P, mode: Mode) -> Mode {
+    let previous: Mode = p.mode
+    p.mode = mode
+    previous
+}
+
+/// Leaves a syntax mode (after `nl_end`), lexing the final token again if necessary.
+@inline
+fn mode_end(mut p: P, mode: Mode, previous: Mode) {
+    if mode == previous { return }
+    p.mode = previous
+    p.at = p.tok.prev_end.to_u64()
+    p.stack.truncate(before_trivia(p))
+    advance(mut p)
+}
+
+// ---------------------------------------------------------------- Checkpoints and memoization
+
+fn partial_state(p: P) -> PartialState { PartialState { cursor: p.at, mode: p.mode, tok: p.tok } }
+
+fn checkpoint(p: P) -> Checkpoint {
+    Checkpoint { node_len: p.stack.len(), arena_len: p.nodes.len(), memos: p.memos.len(), state: partial_state(p) }
+}
+
+fn restore_partial(mut p: P, s: PartialState) {
+    p.at = s.cursor
+    p.mode = s.mode
+    p.tok = s.tok
+}
+
+fn restore(mut p: P, c: Checkpoint) {
+    p.stack.truncate(c.node_len)
+    // Memoized nodes may refer to children created since the checkpoint.
+    if p.memos.len() == c.memos { p.nodes.truncate(c.arena_len) }
+    restore_partial(mut p, c.state)
+}
+
+/// Copies the diagnostic of an error node, so that later hints don't leak into memoized nodes.
+fn fork_error(mut p: P, nd: Node) -> Node {
+    if nd.kind != .Error { return nd }
+    let d: Diag = p.diags[nd.first.to_u64()].clone()
+    let copy: Node = nd
+    copy.first = p.diags.len().to_u32()
+    p.diags.push(move d)
+    copy
+}
+
+/// Stores the nodes since `prev_len` and the parser state under a key.
+fn memoize(mut p: P, key: u64, prev_len: u64) {
+    let state: PartialState = partial_state(p)
+    state.tok.node = fork_error(mut p, state.tok.node)
+    let from: u64 = p.memo_nodes.len()
+    for i in prev_len..p.stack.len() {
+        let nd: Node = p.stack[i]
+        let copy: Node = fork_error(mut p, nd)
+        p.memo_nodes.push(copy)
+    }
+    p.memos.insert(key, Memo { from, to: p.memo_nodes.len(), state })
+}
+
+/// Tries to continue from a memoized result for the current position.
+fn restore_memo(mut p: P) -> bool {
+    if p.memos.len() == 0 { return false }
+    let .Some(m) = p.memos.get_cloned(p.tok.start.to_u64()) else { return false }
+    for i in m.from..m.to {
+        let nd: Node = p.memo_nodes[i]
+        let copy: Node = fork_error(mut p, nd)
+        p.stack.push(copy)
+    }
+    let state: PartialState = m.state
+    state.tok.node = fork_error(mut p, state.tok.node)
+    restore_partial(mut p, state)
+    true
+}
+
+// ---------------------------------------------------------------- Unique names
+
+fn scope_begin(mut p: P) -> Scope {
+    p.scopes += 1
+    Scope { base: p.seen.len(), id: p.scopes }
+}
+
+@inline
+fn scope_end(mut p: P, s: Scope) { p.seen.truncate(s.base) }
+
+@overflow(wrap)
+fn hash_bytes(b: [u8], from: u64, to: u64) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in from..to { h = (h ^ b[i].to_u64()) * 0x100000001b3 }
+    h ^ (h >> 32)
+}
+
+@overflow(wrap)
+fn scope_key(s: Scope, hash: u64) -> u64 { hash ^ (s.id * 0x9E3779B97F4A7C15) }
+
+fn seen_eq(p: P, a: Seen, b: Seen) -> bool {
+    if a.hash != b.hash || a.len != b.len { return false }
+    let x: [u8] = if a.extra { p.extra } else { p.b }
+    let y: [u8] = if b.extra { p.extra } else { p.b }
+    for i in 0..a.len.to_u64() {
+        if x[a.off.to_u64() + i] != y[b.off.to_u64() + i] { return false }
+    }
+    true
+}
+
+const BIG_SCOPE: u64 = 24
+
+/// Adds a name to a scope; returns whether it was new.
+fn seen_insert(mut p: P, s: Scope, off: u64, len: u64, extra: bool) -> bool {
+    let hash: u64 = if extra { hash_bytes(p.extra, off, off + len) } else { hash_bytes(p.b, off, off + len) }
+    let e: Seen = Seen { hash, off: off.to_u32(), len: len.to_u32(), extra }
+    let n: u64 = p.seen.len() - s.base
+    if n >= BIG_SCOPE {
+        if n == BIG_SCOPE {
+            for i in s.base..p.seen.len() {
+                let key: u64 = scope_key(s, p.seen[i].hash)
+                p.seen_big.insert(key)
+            }
+        }
+        p.seen.push(e)
+        return p.seen_big.insert(scope_key(s, hash))
+    }
+    for i in s.base..p.seen.len() {
+        if seen_eq(p, p.seen[i], e) { return false }
+    }
+    p.seen.push(e)
+    true
+}
+
+// ---------------------------------------------------------------- Errors
+
+/// Converts the node at a stack position to an error, if it isn't already one.
+fn convert_to_error(mut p: P, i: u64, move msg: str) {
+    let nd: Node = p.stack[i]
+    if nd.kind is .Error { return }
+    let off: u64 = nd.off.to_u64()
+    p.stack[i] = error_node(mut p, off, off + nd.len.to_u64(), move msg)
+}
+
+/// Converts a node to an error stating that `thing` was expected but its kind was found.
+fn node_expected(mut p: P, i: u64, thing: str) {
+    let nd: Node = p.stack[i]
+    if nd.kind is .Error { return }
+    let found: str = nd.kind.name()
+    convert_to_error(mut p, i, "expected $thing, found $found")
+    if nd.kind.is_keyword() && (thing == "identifier" || thing == "pattern") {
+        let text: str = p.s[nd.off.to_u64()..nd.off.to_u64() + nd.len.to_u64()]
+        p.diags[p.stack[i].first.to_u64()].hints.push("keyword `$text` is not allowed as an identifier; try `${text}_` instead")
+    }
+}
+
+/// Converts a node to an error stating it was unexpected.
+fn node_unexpected(mut p: P, i: u64) {
+    if p.stack[i].kind is .Error { return }
+    let found: str = p.stack[i].kind.name()
+    convert_to_error(mut p, i, "unexpected $found")
+}
+
+/// Consumes the given kind or produces an error.
+fn expect(mut p: P, k: Kind) -> bool {
+    if p.tok.kind == k {
+        eat(mut p)
+        return true
+    }
+    if k is .Ident && p.tok.kind.is_keyword() {
+        trim_errors(mut p)
+        let m: u64 = marker(p)
+        eat(mut p)
+        node_expected(mut p, m, k.name())
+    } else {
+        expected(mut p, k.name())
+    }
+    false
+}
+
+/// Consumes the closing delimiter or produces an error for the opening delimiter at `open`.
+fn expect_closing(mut p: P, open: u64, k: Kind) -> bool {
+    if eat_if(mut p, k) { return true }
+    convert_to_error(mut p, open, "unclosed delimiter")
+    false
+}
+
+/// Produces an error that `thing` was expected. An erroneous token is eaten instead.
+fn expected(mut p: P, thing: str) {
+    if p.tok.kind is .Error {
+        trim_errors(mut p)
+        eat(mut p)
+    } else {
+        let m: u64 = before_trivia(p)
+        // Only complain once if the last non-trivia node is an error.
+        if m == 0 || p.stack[m - 1].kind != .Error { expected_at(mut p, m, thing) }
+    }
+}
+
+/// Produces an error that `thing` was expected at a stack position.
+fn expected_at(mut p: P, m: u64, thing: str) {
+    let off: u64 = offset_of(p, m).to_u64()
+    let nd: Node = error_node(mut p, off, off, "expected $thing")
+    splice(mut p, m, m, nd)
+}
+
+/// Adds a hint to a trailing error.
+fn hint(mut p: P, text: str) {
+    let m: u64 = before_trivia(p)
+    let nd: Node = p.stack[m - 1]
+    assert nd.kind is .Error
+    p.diags[nd.first.to_u64()].hints.push(text.clone())
+}
+
+/// Consumes the next token (if any) and produces an error stating that it was unexpected.
+fn unexpected(mut p: P) {
+    trim_errors(mut p)
+    let m: u64 = marker(p)
+    eat(mut p)
+    node_unexpected(mut p, m)
+}
+
+/// Removes trailing errors with zero length.
+fn trim_errors(mut p: P) {
+    let end: u64 = before_trivia(p)
+    let start: u64 = end
+    while start > 0 && p.stack[start - 1].kind is .Error && p.stack[start - 1].len == 0 { start -= 1 }
+    if start == end { return }
+    let k: u64 = start
+    for i in end..p.stack.len() {
+        p.stack[k] = p.stack[i]
+        k += 1
+    }
+    p.stack.truncate(k)
+}
+
+/// Generates an error for an exceeded maximum depth, eating at least one token and balancing
+/// delimiters until the stop set (if any) is reached.
+@cold
+fn depth_error(mut p: P, stop: Option<KindSet>) {
+    let m: u64 = marker(p)
+    let balance: u64 = 0
+    let previous: Nl = nl_begin(mut p, .Continue)
+    while true {
+        if at_set(p, S_OPENING) {
+            balance += 1
+        } else if at_set(p, S_CLOSING) && balance > 0 {
+            balance -= 1
+        }
+        eat(mut p)
+        let at_stop: bool = match stop {
+            .Some(s) => at_set(p, s),
+            .None => true,
+        }
+        if (balance == 0 && at_stop) || at_kind(p, .End) { break }
+    }
+    nl_end(mut p, .Continue, previous)
+    wrap_error(mut p, m, "maximum parsing depth exceeded")
+}
+
+// ---------------------------------------------------------------- Entry points
+
+fn new_parser(src: str, mode: Mode) -> P {
+    let b: [u8] = src
+    assert b.len < 0xFFFFFFFF
+    P {
+        s: src, b, at: 0, mode, nl: .Continue, tok: NO_TOKEN,
+        stack: Vec.with_capacity<Node>(256),
+        nodes: Vec.with_capacity<Node>(b.len / 3 + 16),
+    }
+}
+
+/// What remains of the parser once the source is no longer borrowed.
+priv struct Finished { nodes: Vec<Node>, root: u32, errors: Vec<SynError>, warnings: Vec<SynError> }
+
+fn finish(mut p: P, kind: Kind) -> Finished {
+    assert at_kind(p, .End)
+    // Trailing trivia belongs to the root.
+    flush_trivia(mut p)
+    wrap(mut p, 0, kind)
+    let top: Node = p.stack[0]
+    if top.n == 0 { top.off = 0 }
+    let root: u32 = p.nodes.len().to_u32()
+    p.nodes.push(top)
+    let errors: Vec<SynError> = []
+    if top.erroneous { collect_errors(p, root, mut errors) }
+    let warnings: Vec<SynError> = []
+    if p.warns.len() > 0 { collect_warnings(p, root, mut warnings) }
+    Finished { nodes: std.mem.take(mut p.nodes), root, errors: move errors, warnings: move warnings }
+}
+
+/// Collects the errors below `root` in tree order.
+@cold
+fn collect_errors(p: P, root: u32, mut out: Vec<SynError>) {
+    let todo: Vec<u32> = [root]
+    while todo.try_pop() is .Some(i) {
+        let nd: Node = p.nodes[i.to_u64()]
+        if nd.kind is .Error {
+            let d: Diag = p.diags[nd.first.to_u64()].clone()
+            let Diag { msg, hints } = move d
+            out.push(SynError { off: nd.off, len: nd.len, msg: move msg, hints: move hints })
+            continue
+        }
+        let c: u32 = nd.first + nd.n
+        while c > nd.first {
+            c -= 1
+            if p.nodes[c.to_u64()].erroneous { todo.push(c) }
+        }
+    }
+}
+
+/// Keeps the warnings whose node is part of the final tree, once each, in tree order.
+@cold
+fn collect_warnings(p: P, root: u32, mut out: Vec<SynError>) {
+    let order: Vec<(u32, u32, u64)> = []
+    for i in 0..p.warns.len() {
+        if warned_node_exists(p, root, p.warns[i]) { order.push((p.warns[i].off, p.warns[i].kind.id().to_u32(), i)) }
+    }
+    order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+    for i in 0..order.len() {
+        if i > 0 && order[i].0 == order[i - 1].0 && order[i].1 == order[i - 1].1 { continue }
+        out.push(p.warns[order[i].2].e.clone())
+    }
+}
+
+fn warned_node_exists(p: P, root: u32, w: Warn) -> bool {
+    let nd: Node = p.nodes[root.to_u64()]
+    while true {
+        if nd.kind == w.kind && nd.off == w.off && nd.len == w.len { return true }
+        // Find the last child that starts at or before the offset and isn't empty.
+        let lo: u32 = nd.first
+        let hi: u32 = nd.first + nd.n
+        if nd.kind is .Error || lo == hi { return false }
+        while lo < hi {
+            let mid: u32 = lo + (hi - lo) / 2
+            let c: Node = p.nodes[mid.to_u64()]
+            if c.off + c.len <= w.off { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == nd.first + nd.n { return false }
+        nd = p.nodes[lo.to_u64()]
+    }
+    false
+}
+
+fn into_tree(move src: str, move f: Finished) -> Tree {
+    let Finished { nodes, root, errors, warnings } = move f
+    Tree { src: move src, nodes: move nodes, root, errors: move errors, warnings: move warnings }
+}
+
+/// Parses a source file as top-level markup.
+pub fn parse(move src: str) -> Tree {
+    let f: Finished = parse_markup_view(src)
+    into_tree(move src, move f)
+}
+
+fn parse_markup_view(src: str) -> Finished {
+    let p: P = new_parser(src, .Markup)
+    advance(mut p)
+    markup_exprs(mut p, true, S_END)
+    finish(mut p, .Markup)
+}
+
+/// Parses top-level code.
+pub fn parse_code(move src: str) -> Tree {
+    let f: Finished = parse_code_view(src)
+    into_tree(move src, move f)
+}
+
+fn parse_code_view(src: str) -> Finished {
+    let p: P = new_parser(src, .Code)
+    advance(mut p)
+    code_exprs(mut p, S_END)
+    finish(mut p, .Code)
+}
+
+/// Parses top-level math.
+pub fn parse_math(move src: str) -> Tree {
+    let f: Finished = parse_math_view(src)
+    into_tree(move src, move f)
+}
+
+fn parse_math_view(src: str) -> Finished {
+    let p: P = new_parser(src, .Math)
+    advance(mut p)
+    math_exprs(mut p, S_END)
+    finish(mut p, .Math)
+}

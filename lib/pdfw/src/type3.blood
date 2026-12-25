@@ -1,0 +1,235 @@
+// Type 3 fonts: color, bitmap and SVG glyphs. Ports krilla/src/text/{type3,glyph/mod,glyph/bitmap,glyph/svg}.rs.
+namespace pdfw
+
+/// A glyph the caller has to draw from its SVG document, see `Doc.next_svg_glyph`.
+@derive(Copy)
+pub struct SvgGlyph {
+    pub font: u32
+    pub glyph: u16
+    /// Range of the document in the font file; it may be gzip compressed and hold several glyphs
+    /// (the wanted one has the id "glyphN").
+    pub start: u64
+    pub len: u64
+    /// Value of `context-fill` and `currentColor`.
+    pub color: Color
+    pub upem: f32
+}
+
+/// Draws the Type 3 glyphs of a font up to the next one with an SVG document, which the caller has to draw between
+/// `begin_svg_glyph` and `end_svg_glyph`. Call in a loop before `embed_font`.
+pub fn Doc.next_svg_glyph(mut d: Doc, font: u32, data: [u8]) -> Option<SvgGlyph> fails { PdfError } {
+    let i = font.to_u64()
+    while d.fonts[i].t3_done < d.fonts[i].type3.len() {
+        let k = d.fonts[i].t3_done
+        let c = d.fonts[i].type3[k].procs.len()
+        if d.fonts[i].type3[k].r == 0 || c == d.fonts[i].type3[k].glyphs.len() {
+            d.write_type3(i, k)
+            d.fonts[i].t3_done = k + 1
+            continue
+        }
+        let g = d.fonts[i].type3[k].glyphs[c]
+        if d.fonts[i].has_svg && !g.declined && !d.fonts[i].face.is_color_glyph(data, g.id) {
+            if d.fonts[i].face.glyph_svg_image(data, g.id) is .Some(s) {
+                return .Some(SvgGlyph {
+                    font: font, glyph: g.id, start: s.data.off, len: s.data.len,
+                    color: .Rgb((g.color >> 16).to_u8(), ((g.color >> 8) & 255).to_u8(), (g.color & 255).to_u8()),
+                    upem: d.fonts[i].upem,
+                })
+            }
+        }
+        d.begin_stream()
+        if !d.draw_color_glyph(i, data, g.id, g.color, Transform {})? {
+            if d.glyph_path(i, data, g.id, Transform {}) { d.draw_built(.Some(Fill {}), .None) }
+        }
+        let s = d.take_stream()
+        d.glyph_proc(i, move s)
+    }
+    .None
+}
+
+/// Starts drawing an SVG glyph. The surface is in font units with y pointing down and the origin on the
+/// baseline; krilla's caller scales the document to upem x upem.
+pub fn Doc.begin_svg_glyph(mut d: Doc) {
+    d.begin_stream()
+    d.push_transform(Transform {})
+    d.push_transform(Transform.scale(1.0, -1.0))
+}
+
+/// Ends it. With `drawn` false the glyph falls back to its bitmap or outline.
+pub fn Doc.end_svg_glyph(mut d: Doc, g: SvgGlyph, drawn: bool) {
+    d.pop()
+    d.pop()
+    let s = d.take_stream()
+    let i = g.font.to_u64()
+    if drawn {
+        d.glyph_proc(i, move s)
+        return
+    }
+    let k = d.fonts[i].t3_done
+    let c = d.fonts[i].type3[k].procs.len()
+    d.fonts[i].type3[k].glyphs[c].declined = true
+}
+
+/// Draws a color or bitmap glyph in font units under `base`. False when the glyph has none of these.
+fn Doc.draw_color_glyph(mut d: Doc, font: u64, data: [u8], glyph: u16, color: u32, base: Transform) -> bool fails { PdfError } {
+    if !d.fonts[font].has_svg && d.fonts[font].is_plain(data, glyph) { return false }
+    d.push_transform(base)
+    d.push_transform(Transform.scale(1.0, -1.0))
+    let done = d.draw_colr(font, data, glyph, color)
+    if !done { done = d.draw_bitmap_glyph(font, data, glyph)? }
+    d.pop()
+    d.pop()
+    done
+}
+
+fn Doc.draw_bitmap_glyph(mut d: Doc, font: u64, data: [u8], glyph: u16) -> bool fails { PdfError } {
+    let .Some(im) = d.fonts[font].face.glyph_raster_image(data, glyph, 65535) else { return false }
+    if im.format != .Png { return false }
+    // A glyph is drawn once for every text colour, always with the same image.
+    let key = (font << 16) | glyph.to_u64()
+    let (id, w, h) = match d.glyph_images.lookup(key) {
+        .Some(x) => x,
+        .None => {
+            let img = png_decode(im.data.of(data)) catch { _ => return false }
+            let color: Vec<u8> = []
+            let alpha: Vec<u8> = []
+            split_alpha(img.data, img.channels, img.sixteen, mut color, mut alpha)
+            let space: ImageSpace = if img.channels <= 2 { .Luma } else { .Rgb }
+            let made = (d.raster(img.w, img.h, space, img.sixteen, move color, move alpha, std.mem.take(mut img.icc), false), img.w.to_f32(), img.h.to_f32())
+            let _ = d.glyph_images.insert(key, made)
+            made
+        },
+    }
+    let upem = d.fonts[font].upem
+    let k = upem / im.pixels_per_em.to_f32()
+    let sbix = d.fonts[font].face.has_table(data, sfnt.tag("sbix"))
+    let t = Transform {}
+    if sbix {
+        // The image sits on the lower left corner of the glyph's bounding box.
+        let bx: f32 = 0.0
+        let by: f32 = 0.0
+        if d.fonts[font].has_glyf {
+            if d.fonts[font].face.glyph_hor_side_bearing(data, glyph) is .Some(v) { bx = v.to_f32() }
+            if d.fonts[font].face.glyph_bounding_box(data, glyph) is .Some(b) { by = b.y_min.to_f32() }
+        }
+        t = Transform.translate(-bx, by).concat(Transform.scale(k, k))
+            .concat(Transform.translate(-(im.x.to_f32()), -(im.y.to_f32())))
+            .concat(Transform.translate(0.0, -h))
+            .concat(Transform.translate(0.0, 0.128 * upem / k))
+    } else {
+        let top = im.y.to_f32() + im.height.to_f32()
+        t = Transform.scale(k, k).concat(Transform.translate(-(im.x.to_f32()), -top))
+    }
+    d.push_transform(t)
+    d.draw_image(id, w, h)?
+    d.pop()
+    true
+}
+
+fn stretch_name(w: u16) -> str {
+    match w {
+        1 => "UltraCondensed"
+        2 => "ExtraCondensed"
+        3 => "Condensed"
+        4 => "SemiCondensed"
+        6 => "SemiExpanded"
+        7 => "Expanded"
+        8 => "ExtraExpanded"
+        9 => "UltraExpanded"
+        _ => "Normal"
+    }
+}
+
+fn weight_class(w: u16) -> i64 {
+    if w < 150 { return 100 }
+    if w >= 850 { return 900 }
+    ((w.to_i64() + 50) / 100) * 100
+}
+
+/// The char proc of the next glyph of the current Type 3 font, which shows the stream `s`.
+fn Doc.glyph_proc(mut d: Doc, font: u64, move s: Stream) {
+    let k = d.fonts[font].t3_done
+    let c = Content.new(d.sc.set.pretty)
+    c.num(d.fonts[font].type3[k].widths[d.fonts[font].type3[k].procs.len()])
+    c.num(0.0)
+    c.op("d0")
+    if s.content.len() > 0 {
+        d.fonts[font].type3[k].bb = d.fonts[font].type3[k].bb.expand(s.bbox)
+        let x = d.sc.xobject(mut s, false, false, .None, false)
+        let xi = d.fonts[font].type3[k].res.xo.reg(x)
+        c.rname(120, xi)
+        c.op("Do")
+    }
+    d.sc.lim.merge(c.lim)
+    let r = d.sc.w.new_ref()
+    d.sc.w.stream(r, CAT_S_FONTS, std.bytes.Bytes.into_vec(std.mem.take(mut c.b)), .Content)
+    d.sc.w.end_stream()
+    d.fonts[font].type3[k].procs.push(r)
+}
+
+fn Doc.write_type3(mut d: Doc, font: u64, k: u64) {
+    let root = d.fonts[font].type3[k].r
+    if root == 0 { return }
+    let n = d.fonts[font].type3[k].glyphs.len()
+    let bb = d.fonts[font].type3[k].bb
+    let res = std.mem.replace(mut d.fonts[font].type3[k].res, Res.new())
+    let procs = std.mem.take(mut d.fonts[font].type3[k].procs)
+    let desc: u32 = 0
+    if d.sc.version().at_least(.V15) { desc = d.sc.w.new_ref() }
+    let cmap = d.sc.w.new_ref()
+    let base = d.fonts[font].trimmed_name(12)
+    if desc != 0 {
+        d.sc.w.obj(desc, CAT_FONTS)
+        d.sc.w.dict()
+        d.sc.w.kname("Type", "FontDescriptor")
+        d.sc.w.kname("FontName", base)
+        d.sc.w.kint("Flags", d.fonts[font].flags())
+        d.sc.w.krect("FontBBox", bb)
+        d.sc.w.kreal("ItalicAngle", d.fonts[font].face.italic_angle())
+        d.sc.w.kreal("Ascent", bb.b)
+        d.sc.w.kreal("Descent", bb.t)
+        d.sc.w.key("FontFamily")
+        d.sc.w.bytes(base)
+        d.sc.w.kname("FontStretch", stretch_name(d.fonts[font].face.width()))
+        d.sc.w.kint("FontWeight", weight_class(d.fonts[font].face.weight()))
+        d.sc.w.end_dict()
+        d.sc.w.end()
+    }
+    let rid = d.sc.res_object(res)
+    d.sc.w.obj(root, CAT_FONTS)
+    d.sc.w.dict()
+    d.sc.w.kname("Type", "Font")
+    d.sc.w.kname("Subtype", "Type3")
+    d.sc.w.kres(rid)
+    d.sc.w.kname("Name", base)
+    d.sc.w.krect("FontBBox", bb)
+    d.sc.w.kref("ToUnicode", cmap)
+    d.sc.w.kmatrix("FontMatrix", Transform.scale(1.0 / d.fonts[font].upem, 1.0 / d.fonts[font].upem))
+    d.sc.w.kint("FirstChar", 0)
+    d.sc.w.kint("LastChar", n.to_i64() - 1)
+    d.sc.w.kreals("Widths", d.fonts[font].type3[k].widths)
+    if desc != 0 { d.sc.w.kref("FontDescriptor", desc) }
+    d.sc.w.key("CharProcs")
+    d.sc.w.dict()
+    for i in 0..n { d.sc.w.kref("g$i", procs[i]) }
+    d.sc.w.end_dict()
+    d.sc.w.key("Encoding")
+    d.sc.w.dict()
+    d.sc.w.kname("Type", "Encoding")
+    d.sc.w.key("Differences")
+    d.sc.w.arr()
+    d.sc.w.int(0)
+    for i in 0..n { d.sc.w.name("g$i") }
+    d.sc.w.end_arr()
+    d.sc.w.end_dict()
+    d.sc.w.end_dict()
+    d.sc.w.end()
+    let c = CMap.new(false)
+    for i in 0..n {
+        let t = d.fonts[font].type3[k].texts[i]
+        d.sc.cmap_entry(
+            mut c, font.to_u32(), i.to_u32(), false, t, d.fonts[font].arena.view_range(t.at.to_u64(), (t.at + t.len).to_u64()),
+        )
+    }
+    d.sc.cmap_stream(cmap, mut c)
+}

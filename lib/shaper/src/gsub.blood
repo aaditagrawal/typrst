@@ -1,0 +1,201 @@
+namespace shaper
+
+// Port of rustybuzz `hb/ot_layout_gsub_table.rs` and `hb/ot_layout/GSUB/*.rs`.
+
+@inline
+pub fn apply_subst_lookup(font: Font, d: [u8], mut b: Buf, mut c: Ctx, l: Lookup) -> bool {
+    let g = b.info[b.idx].glyph & 0xFFFF
+    if !l.digest.may_have_glyph(g) {
+        return false
+    }
+    let i = l.first.to_u64()
+    let end = i + l.count.to_u64()
+    while i < end {
+        if font.gsub.subs[i].digest.may_have_glyph(g) {
+            let s = font.gsub.subs[i]
+            let ci = coverage(d, s.cov, g)
+            if ci >= 0 && apply_subst(font, d, mut b, mut c, s, g, ci.to_u32()) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn apply_subst(font: Font, d: [u8], mut b: Buf, mut c: Ctx, s: Sub, g: u32, index: u32) -> bool {
+    let end = font.gsub.tab.end
+    let o = s.off
+    match s.kind {
+        1 => {
+            if s.fmt == 1 {
+                subst_glyph(font, d, mut b, mut c, (g + be16(d, o + 4)) & 0xFFFF)
+                return true
+            }
+            if index >= be16(d, o + 4) {
+                return false
+            }
+            subst_glyph(font, d, mut b, mut c, be16(d, o + 6 + index.to_u64() * 2))
+            true
+        }
+        2 => {
+            let q = set_at(d, end, o, o + 4, index)
+            q != 0 && apply_sequence(font, d, mut b, mut c, q)
+        }
+        3 => {
+            let q = set_at(d, end, o, o + 4, index)
+            q != 0 && apply_alternate(font, d, mut b, mut c, q)
+        }
+        4 => {
+            let q = set_at(d, end, o, o + 4, index)
+            q != 0 && apply_ligature_set(font, d, mut b, mut c, q, end)
+        }
+        8 => apply_reverse_chain(font, d, mut b, mut c, o, index)
+        _ => apply_context_sub(font, d, mut b, mut c, end, s, index)
+    }
+}
+
+fn apply_sequence(font: Font, d: [u8], mut b: Buf, mut c: Ctx, q: u64) -> bool {
+    let n = be16(d, q).to_u64()
+    if n == 0 {
+        b.delete_glyph()
+        return true
+    }
+    if n == 1 {
+        subst_glyph(font, d, mut b, mut c, be16(d, q + 2))
+        return true
+    }
+    let guess: u32 = if b.info[b.idx].is_ligature() { GP_BASE } else { 0 }
+    let id = b.info[b.idx].lig_id()
+    for i in 0..n {
+        if id == 0 {
+            b.info[b.idx].lig = (i & 15).to_u8()
+        }
+        let g = be16(d, q + 2 + i * 2)
+        set_glyph_class(font, d, mut b, mut c, g, guess, false, true)
+        b.output_glyph(g)
+    }
+    b.skip_glyph()
+    true
+}
+
+fn apply_alternate(font: Font, d: [u8], mut b: Buf, mut c: Ctx, q: u64) -> bool {
+    let n = be16(d, q)
+    if n == 0 {
+        return false
+    }
+    let shift = c.mask.trailing_zeros()
+    let alt = (c.mask & b.info[b.idx].mask) >> shift
+    if alt == 255 && c.random {
+        b.unsafe_to_break(0, b.len)
+        c.random_state = ((c.random_state.to_u64() * 48271) & 0xFFFFFFFF).to_u32() % 2147483647
+        alt = c.random_state % n + 1
+    }
+    if alt == 0 || alt > n {
+        return false
+    }
+    subst_glyph(font, d, mut b, mut c, be16(d, q + alt.to_u64() * 2))
+    true
+}
+
+fn apply_ligature_set(font: Font, d: [u8], mut b: Buf, mut c: Ctx, q: u64, end: u64) -> bool {
+    let second = second_glyph(font, d, b, c)
+    for i in 0..be16(d, q).to_u64() {
+        let v = be16(d, q + 2 + i * 2).to_u64()
+        let o = q + v
+        let n = be16(d, o + 2).to_u64()
+        if v == 0 || n == 0 || !fits(end, o, 4) || !fits(end, o + 4, (n - 1) * 2) {
+            return false
+        }
+        if n == 1 {
+            subst_glyph(font, d, mut b, mut c, be16(d, o))
+            return true
+        }
+        if second != -1 && be16(d, o + 4).to_i64() != second {
+            continue
+        }
+        if try_ligature(font, d, mut b, mut c, o + 4, n - 1, be16(d, o)) {
+            return true
+        }
+    }
+    false
+}
+
+fn apply_reverse_chain(font: Font, d: [u8], mut b: Buf, mut c: Ctx, o: u64, index: u32) -> bool {
+    let nback = be16(d, o + 4).to_u64()
+    let back = o + 6
+    let p = back + nback * 2
+    let nahead = be16(d, p).to_u64()
+    let ahead = p + 2
+    p = ahead + nahead * 2
+    if index >= be16(d, p) || c.nesting != 0 {
+        return false
+    }
+    let g = be16(d, p + 2 + index.to_u64() * 2)
+    let start: u64 = 0
+    let end: u64 = 0
+    if match_backtrack(font, d, b, c, nback, Matcher { kind: M_COVERAGE, base: o, arr: back }, mut start) {
+        if match_lookahead(font, d, b, c, nahead, Matcher { kind: M_COVERAGE, base: o, arr: ahead }, b.idx + 1, mut end) {
+            b.unsafe_to_break_from_outbuffer(start, end)
+            set_glyph_class(font, d, mut b, mut c, g, 0, false, false)
+            b.info[b.idx].glyph = g
+            return true
+        }
+    }
+    b.unsafe_to_concat_from_outbuffer(start, end)
+    false
+}
+
+/// Applies one substitution lookup to the whole buffer.
+pub fn subst_string(font: Font, d: [u8], mut b: Buf, mut c: Ctx, l: Lookup) {
+    if b.len == 0 || c.mask == 0 {
+        return
+    }
+    c.props = l.props
+    if l.reverse {
+        b.idx = b.len - 1
+        loop {
+            let x = b.info[b.idx]
+            if x.mask & c.mask != 0 && check_props(font, d, x, c.props) {
+                apply_subst_lookup(font, d, mut b, mut c, l)
+            }
+            if b.idx == 0 {
+                break
+            }
+            b.idx -= 1
+        }
+        return
+    }
+    // A lookup without candidates leaves the buffer alone.
+    let i = next_candidate(b, 0, c.mask, l.digest)
+    if i == b.len {
+        b.idx = 0
+        b.out_len = 0
+        b.have_positions = false
+        return
+    }
+    b.clear_output()
+    while b.idx < b.len && b.successful {
+        if i > b.idx {
+            b.next_glyphs(i - b.idx)
+            if i == b.len || !b.successful {
+                break
+            }
+        }
+        if !(check_props(font, d, b.info[b.idx], c.props) && apply_subst_lookup(font, d, mut b, mut c, l)) {
+            b.next_glyph()
+        }
+        i = next_candidate(b, b.idx, c.mask, l.digest)
+    }
+    let _ = b.sync()
+}
+
+/// The next glyph a lookup may apply to.
+@inline
+pub fn next_candidate(b: Buf, start: u64, mask: u32, dg: Digest) -> u64 {
+    let i = start
+    while i < b.len && (b.info[i].mask & mask == 0 || !dg.may_have_glyph(b.info[i].glyph & 0xFFFF)) {
+        i += 1
+    }
+    i
+}

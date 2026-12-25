@@ -1,0 +1,189 @@
+namespace ty
+
+// typst-layout/src/flow/mod.rs: layout of content into a frame or fragment.
+
+@derive(Copy, Eq) pub enum FlowMode {
+    // A root flow with block-level elements. Like `Block`, but can
+    // additionally host footnotes and line numbers.
+    Root,
+    // A flow whose children are block-level elements.
+    Block,
+    // A flow whose children are inline-level elements.
+    Inline,
+}
+
+// A control flow event during flow layout. Fatal errors are `Err`.
+@derive(Copy) pub enum FlowStop {
+    // Indicates that the current subregion should be finished. Can be caused
+    // by a lack of space (`false`) or an explicit column break (`true`).
+    Finish { forced: bool },
+    // Indicates that the given scope should be relayouted.
+    Relayout { parent: bool },
+}
+
+// Shared configuration for the whole flow and its collected children.
+struct FlowCfg {
+    mode: FlowMode,
+    // The styles shared by the whole flow, used for footnotes and line numbers.
+    shared: Chain,
+    count: u32, width: f64, gutter: f64, dir: Dir,
+    // Settings for footnotes.
+    separator: Content, note_clearance: f64, note_gap: f64, note_expand: bool,
+    // Settings for line numbers.
+    has_lines: bool, lines_per_page: bool, line_clearance: f64,
+    children: Vec<Child>, blocks: Vec<BlockChild>, places: Vec<PlacedChild>,
+}
+
+// Lays out content into a single region, producing a single frame.
+pub fn layout_frame(mut w: World, c: Content, loc: Locator, st: Chain, reg: Region) -> FrameId needs { Io } fails { Err } {
+    layout_fragment_impl(mut w, c, loc, st, Regions.one(reg), 1, Rel { })?[0]
+}
+
+// Lays out content into multiple regions.
+pub fn layout_fragment(mut w: World, c: Content, loc: Locator, st: Chain, regions: Regions) -> Vec<FrameId> needs { Io } fails { Err } {
+    layout_fragment_impl(mut w, c, loc, st, regions, 1, Rel { })?
+}
+
+// Layout the columns.
+//
+// This is different from just laying out into column-sized regions as the
+// columns can interact due to parent-scoped placed elements.
+pub fn layout_columns(mut w: World, elem: Content, loc: Locator, st: Chain, regions: Regions) -> Vec<FrameId> needs { Io } fails { Err } {
+    let count = w.int_field(elem, COLUMNS_COUNT, st)
+    let g = w.field(elem, COLUMNS_GUTTER, st)
+    let gutter = w.resolve_rel(g, st)
+    layout_fragment_impl(mut w, w.body(elem, COLUMNS_BODY), loc, st, regions, count.to_u32(), gutter)?
+}
+
+const MAX_LAYOUT_DEPTH: u32 = 72
+
+fn layout_fragment_impl(mut w: World, c: Content, loc: Locator, st: Chain, regions: Regions, columns: u32, gutter: Rel) -> Vec<FrameId> needs { Io } fails { Err } {
+    let span = w.span_of(c)
+    if !is_finite(regions.size.x) && regions.expand.x { return w.bail(span, "cannot expand into infinite width")? }
+    if !is_finite(regions.size.y) && regions.expand.y { return w.bail(span, "cannot expand into infinite height")? }
+
+    let key = w.flow_hash_elem(columns.to_u64() + 16, c, st)
+    if columns != 1 { key = flow_hash_f64(flow_hash_f64(key, gutter.rel), gutter.abs) }
+    key = w.flow_hash_regions(key, regions)
+    if w.flow_recall(key, loc, false) is .Some(hit) { return hit }
+    let mark = w.memo_begin()
+
+    // Route::extend + check_layout_depth
+    w.route.layouts += 1
+    let r = try fragment_uncached(mut w, c, loc, st, regions, columns, gutter)
+    w.route.layouts -= 1
+    let out = r?
+    w.flow_store(key, loc, mark, out, false)
+    out
+}
+// Route::check_layout_depth. The nesting counters of all kinds add up, as in Rust.
+fn World.check_layout_depth(mut w: World, span: Span) fails { Err } {
+    if w.route_len() > MAX_LAYOUT_DEPTH {
+        w.hinted<()>(span, "maximum layout depth exceeded", "try to reduce the amount of nesting in your layout")?
+    }
+}
+fn fragment_uncached(mut w: World, c: Content, loc: Locator, st: Chain, regions: Regions, columns: u32, gutter: Rel) -> Vec<FrameId> needs { Io } fails { Err } {
+    w.check_layout_depth(w.span_of(c))?
+    let split = loc.split()
+    let children = w.realize(.Fragment, mut split, c, st)?
+    let mode: FlowMode = if children.kind == .Inline { .Inline } else { .Block }
+    layout_flow(mut w, children.pairs, mut split, st, regions, columns, gutter, mode)?
+}
+
+// Lays out realized content into regions, potentially with columns.
+pub fn layout_flow(mut w: World, pairs: [Pair], mut loc: SplitLocator, shared: Chain, regions: Regions, columns: u32, gutter: Rel, mode: FlowMode) -> Vec<FrameId> needs { Io } fails { Err } {
+    w.flow_sync()
+    // Prepare configuration that is shared across the whole flow.
+    let fl = flow_config(mut w, shared, regions, columns, gutter, mode)
+
+    // Collect the elements into pre-processed children. These are much easier
+    // to handle than the raw elements.
+    let base = Point { x: fl.width, y: regions.full }
+    flow_collect(mut w, mut fl, pairs, loc.next(0), base, regions.expand.x)?
+
+    let work = Work { next: 0, floats: [], notes: [], note_spill: [], tags: [], skips: 0 }
+    let skips = FlowSkips { log: [], set: Set.new<u64>() }
+    let finished: Vec<FrameId> = []
+    let r = regions
+
+    // This loop runs once per region produced by the flow layout.
+    loop {
+        let frame = flow_compose(mut w, fl, mut work, mut skips, loc.next(0), r)?
+        finished.push(frame)
+        // Terminate the loop when everything is processed, though draining the
+        // backlog if necessary.
+        if work.done(fl) && (!r.expand.y || r.backlog_n == 0) { break }
+        r = w.next_region(r)
+    }
+    finished
+}
+
+// Determine the flow's configuration.
+fn flow_config(mut w: World, shared: Chain, regions: Regions, columns: u32, column_gutter: Rel, mode: FlowMode) -> FlowCfg {
+    let count = if is_finite(regions.size.x) { columns } else { 1 }
+    let gutter = rel_to(column_gutter, regions.size.x)
+    let width = flow_nz((regions.size.x * RAW - gutter * RAW * (count - 1).to_f64()) / count.to_f64()) / RAW
+    let fl = FlowCfg {
+        mode, shared, count, width, gutter, dir: .Ltr,
+        separator: EMPTY, note_clearance: 0.0, note_gap: 0.0, note_expand: regions.expand.x,
+        has_lines: mode == .Root, lines_per_page: false, line_clearance: 0.0,
+        children: [], blocks: [], places: [],
+    }
+    if count > 1 { fl.dir = w.text_dir(shared) }
+    // Footnotes and line numbers exist in the root flow only.
+    if mode == .Root {
+        let sep = w.prop(shared, FOOTNOTE_ENTRY_SEPARATOR)
+        fl.separator = w.flow_artifact(if sep is .Content(s) { s } else { EMPTY }, "other")
+        let clearance = w.prop(shared, FOOTNOTE_ENTRY_CLEARANCE)
+        fl.note_clearance = w.res_len(clearance, shared)
+        let gap = w.prop(shared, FOOTNOTE_ENTRY_GAP)
+        fl.note_gap = w.res_len(gap, shared)
+        let scope = w.prop(shared, PAR_LINE_NUMBERING_SCOPE)
+        fl.lines_per_page = w.kw(scope) == K_PAGE
+        let page_width = if w.bool_prop(shared, PAGE_FLIPPED) { w.prop(shared, PAGE_HEIGHT) } else { w.prop(shared, PAGE_WIDTH) }
+        let size = w.font_size(shared)
+        // `auto` gives zero.
+        let v = 0.026 * w.res_len(page_width, shared)
+        fl.line_clearance = fmin(fmax(v, fmax(Length { em: 0.75 }.at(size), 0.0)), fmax(Length { em: 2.5 }.at(size), 0.0))
+    }
+    move fl
+}
+// Content::artifact
+fn World.flow_artifact(mut w: World, c: Content, kind: str) -> Content {
+    let k = w.sv(kind)
+    w.elem(E_ARTIFACT, w.span_of(c), [fv(ARTIFACT_KIND, k), fv(ARTIFACT_BODY, .Content(c))])
+}
+
+// The work that is left to do by flow layout.
+struct Work {
+    // Index of the first child that we haven't processed yet.
+    next: u64,
+    // Leftovers from a breakable block.
+    spill: Option<MultiSpill> = Option.None,
+    // Queued floats that didn't fit in previous regions (indices into FlowCfg.places).
+    floats: Vec<u32>,
+    // Queued footnotes that didn't fit in previous regions.
+    notes: Vec<Content>,
+    // Spilled frames of a footnote that didn't fully fit. Similar to `spill`; empty = none.
+    note_spill: Vec<FrameId>,
+    // Queued tags that will be attached to the next frame.
+    tags: Vec<Tag>,
+    // Length of FlowSkips.log.
+    skips: u64,
+}
+// Whether all work is done. This means we can terminate flow layout.
+fn Work.done(k: Work, fl: FlowCfg) -> bool {
+    k.next >= fl.children.len() && k.spill.is_none() && k.floats.is_empty() && k.note_spill.is_empty() && k.notes.is_empty()
+}
+
+// Identifies floats and footnotes that can be skipped if visited because
+// they were already handled and incorporated as column or page level
+// insertions. The set only grows along with the work, so a checkpoint is a length.
+struct FlowSkips { log: Vec<Loc>, set: Set<u64> }
+fn FlowSkips.add(mut s: FlowSkips, mut k: Work, locs: [Loc]) {
+    for l in locs { if s.set.insert(l.v) { s.log.push(l) } }
+    k.skips = s.log.len()
+}
+fn FlowSkips.restore(mut s: FlowSkips, len: u64) {
+    while s.log.len() > len { if s.log.try_pop() is .Some(l) { s.set.remove(l.v) } }
+}

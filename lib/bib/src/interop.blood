@@ -1,0 +1,379 @@
+// Port of hayagriva 0.10.1: src/interop.rs and the BibLaTeX part of src/io.rs.
+namespace bib
+
+/// Error of `parse_bibtex`. `start` and `end` are byte positions in the source.
+pub struct BibtexError {
+    start: u64,
+    end: u64,
+    /// `ParseErrorKind` or `TypeErrorKind` as text.
+    message: str,
+    /// Whether a field was malformed for its type, as opposed to a syntax error.
+    is_type: bool
+}
+
+/// `io::from_biblatex_str`: parses BibTeX or BibLaTeX. Fails with the first error.
+pub fn parse_bibtex(src: str) -> Library fails { BibtexError } {
+    let r = try Bibliography.parse(src)
+    let tex = match r {
+        .Ok(b) => b
+        .Err(e) => fail BibtexError { start: e.span.start, end: e.span.end, message: e.kind.message(), is_type: false }
+    }
+    let out: Vec<Entry> = []
+    for e in tex.entries {
+        let r = try convert_entry(e)
+        match r {
+            .Ok(x) => out.push(x)
+            .Err(t) => fail BibtexError { start: t.span.start, end: t.span.end, message: t.kind.message(), is_type: true }
+        }
+    }
+    Library { entries: out }
+}
+
+/// How an entry is mapped (`tex_kinds!`).
+@derive(Copy)
+priv struct EntryKind {
+    kind: EntryType,
+    /// The type of the parent, if the entry is a part of something.
+    parent: Option<EntryType>,
+    /// Whether a multi-volume work is added as outermost parent.
+    multi: bool
+}
+
+priv fn entry_kind(t: TexEntryType) -> EntryKind {
+    match t {
+        .Article => EntryKind { kind: .Article, parent: .Some(.Periodical), multi: false }
+        .Book => EntryKind { kind: .Book, parent: .None, multi: true }
+        .Booklet => EntryKind { kind: .Misc, parent: .None, multi: false }
+        .InBook => EntryKind { kind: .Chapter, parent: .Some(.Book), multi: true }
+        .InCollection => EntryKind { kind: .Anthos, parent: .Some(.Anthology), multi: true }
+        .InProceedings => EntryKind { kind: .Article, parent: .Some(.Proceedings), multi: true }
+        .Manual => EntryKind { kind: .Reference, parent: .None, multi: false }
+        .MastersThesis | .PhdThesis | .Thesis => EntryKind { kind: .Thesis, parent: .None, multi: false }
+        .Misc => EntryKind { kind: .Misc, parent: .None, multi: false }
+        .Proceedings => EntryKind { kind: .Proceedings, parent: .None, multi: true }
+        .Report | .TechReport => EntryKind { kind: .Report, parent: .None, multi: true }
+        .Unpublished => EntryKind { kind: .Manuscript, parent: .None, multi: true }
+        .MvBook => EntryKind { kind: .Book, parent: .None, multi: false }
+        .BookInBook => EntryKind { kind: .Book, parent: .Some(.Book), multi: true }
+        .SuppBook => EntryKind { kind: .Misc, parent: .Some(.Book), multi: true }
+        .Periodical => EntryKind { kind: .Periodical, parent: .None, multi: true }
+        .SuppPeriodical => EntryKind { kind: .Misc, parent: .Some(.Periodical), multi: true }
+        .Collection => EntryKind { kind: .Anthology, parent: .None, multi: true }
+        .SuppCollection => EntryKind { kind: .Misc, parent: .Some(.Anthology), multi: true }
+        .Reference => EntryKind { kind: .Reference, parent: .None, multi: true }
+        .MvReference => EntryKind { kind: .Reference, parent: .None, multi: false }
+        .InReference => EntryKind { kind: .Entry, parent: .Some(.Reference), multi: true }
+        .MvProceedings => EntryKind { kind: .Proceedings, parent: .None, multi: false }
+        .MvCollection => EntryKind { kind: .Anthology, parent: .None, multi: false }
+        .Patent => EntryKind { kind: .Patent, parent: .None, multi: false }
+        .Online => EntryKind { kind: .Web, parent: .None, multi: false }
+        .Dataset => EntryKind { kind: .Repository, parent: .None, multi: false }
+        .Software | .Set | .XData | .Unknown(_) => EntryKind { kind: .Misc, parent: .None, multi: false }
+    }
+}
+
+/// `ed_role` with the text of an `editortype` field; `None` means a plain editor.
+priv fn editor_role(kind: str, t: TexEntryType) -> Option<PersonRole> {
+    let role = to_lowercase(kind)
+    match role {
+        "editor" | "continuator" | "redactor" | "reviser" => .None
+        "compiler" => .Some(.Compiler)
+        "founder" => .Some(.Founder)
+        "collaborator" => .Some(.Collaborator)
+        "organizer" => .Some(.Organizer)
+        "director" => .Some(.Director)
+        "producer" => .Some(.Producer)
+        "scriptwriter" => .Some(.Writer)
+        _ => {
+            if t is .Unknown(name) {
+                if role == "writer" && name == "video" { return .Some(.Writer) }
+                if role == "none" && (name == "video" || name == "music") { return .Some(.CastMember) }
+            }
+            .Some(.Unknown(role))
+        }
+    }
+}
+
+priv fn to_format(chunks: Vec<TexChunk>) -> FormatString { FormatString { value: to_chunked(chunks), short: .None } }
+
+priv fn plain_format(s: str) -> FormatString { FormatString { value: ChunkedString.normal(s), short: .None } }
+
+/// A field as formattable string.
+priv fn TexEntry.format(e: TexEntry, key: str) -> Option<FormatString> {
+    if e.get(key) is .Some(c) { return .Some(to_format(c)) }
+    .None
+}
+
+/// A field as plain text.
+priv fn TexEntry.text(e: TexEntry, key: str) -> Option<str> {
+    if e.get(key) is .Some(c) { return .Some(format_verbatim(c)) }
+    .None
+}
+
+/// `MaybeTyped<Numeric>` from chunks.
+priv fn TexEntry.number(e: TexEntry, key: str) -> Option<MaybeTyped<Numeric>> {
+    if e.get(key) is .Some(c) { return .Some(maybe_numeric(format_verbatim(c))) }
+    .None
+}
+
+/// `MaybeTyped<Numeric>` from `PermissiveType<i64>`: this also accepts roman numerals.
+priv fn TexEntry.integer(e: TexEntry, key: str) -> Option<MaybeTyped<Numeric>> {
+    let .Some(s) = e.text(key) else { return .None }
+    if parse_tex_int(s) is .Some(v) { return .Some(.Typed(Numeric.new(wrap_i32(v)))) }
+    .Some(maybe_numeric(s))
+}
+
+/// `as i32`
+@overflow(wrap)
+priv fn wrap_i32(v: i64) -> i32 { v.to_i32() }
+
+/// A list of organizations joined with commas.
+priv fn comma_list(chunks: Vec<TexChunk>) -> FormatString {
+    let value = ChunkedString.new()
+    let first = true
+    for item in split_and_list(chunks) {
+        if !first { value.push_str(", ", .Normal) }
+        first = false
+        // The chunks of an item are appended as they are, without merging them with the comma.
+        value.extend(to_chunked(item))
+    }
+    FormatString { value, short: .None }
+}
+
+priv fn to_date(d: TexDate) -> Date {
+    Date { year: d.value.year, month: d.value.month, day: d.value.day, approximate: d.uncertain || d.approximate, season: .None }
+}
+
+/// `Entry::add_affiliated_persons` for a field with names.
+priv fn add_affiliated(mut item: Entry, e: TexEntry, key: str, role: PersonRole) {
+    let .Some(c) = e.get(key) else { return }
+    let group = PersonsWithRoles { names: parse_tex_persons(c), role: role.clone() }
+    let a = std.mem.replace(mut item.affiliated, .None) ?? []
+    a.push(group)
+    item.affiliated = .Some(a)
+}
+
+/// `TryFrom<&tex::Entry> for Entry`
+priv fn convert_entry(e: TexEntry) -> Entry fails { TypeError } {
+    let how = entry_kind(e.entry_type)
+    let item = Entry.new(e.key, how.kind)
+    // The entry that contains this one and the multi-volume work around it. They are linked at the end.
+    let has_book = how.parent.is_some()
+    let book = Entry.new(e.key, how.parent ?? how.kind)
+    let has_mv = how.multi && e.has_field("maintitle") && e.has_field("volume")
+    let mv = Entry.new(e.key, how.parent ?? how.kind)
+
+    if e.get("author") is .Some(c) { item.authors = .Some(parse_tex_persons(c)) }
+    let editors: Vec<Person> = []
+    let others: Vec<PersonsWithRoles> = []
+    for suffix in ["", "a", "b", "c"] {
+        let .Some(c) = e.get("editor${suffix}") else { continue }
+        let names = parse_tex_persons(c)
+        let role: Option<PersonRole> = .None
+        if e.get("editor${suffix}type") is .Some(t) { role = editor_role(format_verbatim(t), e.entry_type) }
+        if role is .Some(r) {
+            others.push(PersonsWithRoles { names, role: r.clone() })
+        } else {
+            for n in move names { editors.push(n) }
+        }
+    }
+    if !editors.is_empty() { item.editors = .Some(editors) }
+    if !others.is_empty() { item.affiliated = .Some(others) }
+
+    add_affiliated(mut item, e, "holder", .Holder)
+    if has_book && e.get("bookauthor") is .Some(c) { book.authors = .Some(parse_tex_persons(c)) }
+    add_affiliated(mut item, e, "annotator", .Annotator)
+    add_affiliated(mut item, e, "commentator", .Commentator)
+    add_affiliated(mut item, e, "translator", .Translator)
+
+    // The first language or the langid. Unknown languages are ignored.
+    let language: Option<str> = .None
+    if e.get("language") is .Some(c) {
+        language = tex_language(format_verbatim(split_and_list(c)[0]))
+    } else if e.text("langid") is .Some(s) {
+        language = tex_language(s)
+    }
+    if language is .Some(tag) { item.language = LanguageIdentifier.parse(tag) }
+
+    add_affiliated(mut item, e, "afterword", .Afterword)
+    add_affiliated(mut item, e, "foreword", .Foreword)
+    add_affiliated(mut item, e, "introduction", .Introduction)
+
+    if e.get("title") is .Some(c) {
+        let short: Option<ChunkedString> = .None
+        if e.get("shorttitle") is .Some(s) { short = .Some(to_chunked(s)) }
+        item.title = .Some(FormatString { value: to_chunked(c), short })
+    }
+    if has_mv { mv.title = e.format("maintitle") }
+    if has_book {
+        if e.entry_type == .Article {
+            if e.either("journaltitle", "journal") is .Some(c) { book.title = .Some(to_format(c)) }
+        } else {
+            book.title = e.format("booktitle")
+        }
+    }
+
+    let conference: Vec<Entry> = []
+    if e.entry_type == .Proceedings || e.entry_type == .MvProceedings || e.entry_type == .InProceedings {
+        let when = e.date_field("event")?
+        let missing = when is .Missing
+        if !missing || e.has_field("eventtitle") || e.has_field("venue") {
+            let c = Entry.new(e.key, .Conference)
+            if when is .Typed(d) { c.date = .Some(to_date(d)) }
+            c.title = e.format("eventtitle")
+            c.location = e.format("venue")
+            conference.push(c)
+        }
+    }
+
+    if e.date_field("")? is .Typed(d) { item.date = .Some(to_date(d)) }
+
+    let edition = e.integer("edition")
+    if has_book { book.edition = edition } else { item.edition = edition }
+
+    if e.entry_type == .Article || e.entry_type == .Proceedings {
+        let issue = e.number("issue")
+        if has_book { book.issue = issue } else { item.issue = issue }
+        if e.format("issuetitle") is .Some(t) {
+            if has_book { book.title = .Some(t.clone()) } else { item.title = .Some(t.clone()) }
+        }
+    }
+
+    // `number` is the issue of a journal or the number of a book in a series, but the record
+    // number of patents, reports, manuals and datasets.
+    if e.number("number") is .Some(n) {
+        if has_book {
+            book.issue = .Some(n.clone())
+        } else {
+            match item.entry_type {
+                .Report | .Patent | .Entry | .Reference => item.set_keyed_serial_number("serial", maybe_numeric_to_str(n))
+                _ => item.issue = .Some(n.clone())
+            }
+        }
+    }
+
+    let volume = e.integer("volume")
+    if has_book { book.volume = volume } else { item.volume = volume }
+
+    if has_mv && e.get("volumes") is .Some(c) {
+        let span = chunks_span(c)
+        let .Some(v) = parse_tex_int(format_verbatim(c)) else {
+            fail TypeError { span, kind: if span.start >= span.end { .MissingNumber } else { .InvalidNumber } }
+        }
+        mv.volume_total = .Some(Numeric.new(wrap_i32(v)))
+    }
+
+    for key in ["version", "doi", "isbn", "issn"] {
+        if e.text(key) is .Some(s) { item.set_keyed_serial_number(key, s) }
+    }
+    if e.text("eprint") is .Some(s) {
+        if e.either("eprinttype", "archiveprefix") is .Some(c) {
+            let t = to_lowercase(format_verbatim(c))
+            if t == "arxiv" {
+                item.set_keyed_serial_number("arxiv", s)
+            } else if t == "pubmed" {
+                item.set_keyed_serial_number("pmid", s)
+            }
+        }
+    }
+    for key in ["isan", "ismn", "iswc"] {
+        if e.text(key) is .Some(s) { item.set_keyed_serial_number(key, s) }
+    }
+
+    if e.text("url") is .Some(s) {
+        if Url.parse(s) is .Some(u) {
+            let visit: Option<Date> = .None
+            if e.date_field("url")? is .Typed(d) { visit = .Some(to_date(d)) }
+            item.url = .Some(QualifiedUrl { value: u.clone(), visit_date: visit })
+        }
+    }
+
+    let location: Option<FormatString> = .None
+    if e.either("location", "address") is .Some(c) { location = .Some(to_format(c)) }
+    let publisher: Option<FormatString> = .None
+    if e.get("publisher") is .Some(c) { publisher = .Some(comma_list(c)) }
+    if publisher.is_some() || location.is_some() {
+        let p = Publisher { name: publisher, location }
+        if has_book { book.publisher = .Some(p) } else { item.publisher = .Some(p) }
+    }
+
+    let organization: Option<FormatString> = .None
+    if e.get("organization") is .Some(c) {
+        organization = .Some(comma_list(c))
+    } else if e.either("institution", "school") is .Some(c) {
+        organization = .Some(to_format(c))
+    }
+    if has_book { book.organization = organization } else { item.organization = organization }
+
+    let how_published = e.format("howpublished")
+    if has_book { book.note = how_published } else { item.note = how_published }
+
+    if e.get("pages") is .Some(c) {
+        if parse_tex_ranges(c) is .Some(list) {
+            let ranges: Vec<PageRangesPart> = []
+            for r in list {
+                let start = Numeric.new(wrap_i32(r.start.to_i64()))
+                ranges.push(if r.start == r.end {
+                    .SinglePage(start)
+                } else {
+                    .Range { start, end: Numeric.new(wrap_i32(r.end.to_i64())) }
+                })
+            }
+            item.page_range = .Some(.Typed(PageRanges { ranges }))
+        } else {
+            item.page_range = .Some(maybe_pages(format_verbatim(c)))
+        }
+    }
+
+    if e.text("pagetotal") is .Some(s) {
+        let r = try Numeric.parse(s)
+        if r is .Ok(n) {
+            if has_book { book.page_total = .Some(n) } else { item.page_total = .Some(n) }
+        }
+    }
+
+    if e.format("note") is .Some(n) { item.note = .Some(n.clone()) }
+    if item.note.is_none() {
+        if e.either("annotation", "annote") is .Some(c) {
+            item.note = .Some(to_format(c))
+        } else {
+            item.note = e.format("addendum")
+        }
+    }
+    item.abstract_ = e.format("abstract")
+
+    if e.text("type") is .Some(s) {
+        item.genre = .Some(plain_format(s))
+    } else {
+        // The default genres of the BibLaTeX manual, section 2.1.2.
+        match e.entry_type {
+            .MastersThesis => item.genre = .Some(plain_format("Master's thesis"))
+            .PhdThesis => item.genre = .Some(plain_format("Doctoral dissertation"))
+            .TechReport => item.genre = .Some(plain_format("technical report"))
+            _ => {}
+        }
+    }
+    item.chapter = e.number("chapter")
+
+    // Link the parents: the containing work first, then the conference, then the series.
+    let series: Vec<Entry> = []
+    if e.format("series") is .Some(t) {
+        let s = Entry.new(e.key, if has_book || has_mv { mv.entry_type } else { item.entry_type })
+        s.title = .Some(t.clone())
+        series.push(s)
+    }
+    let outer: Vec<Entry> = []
+    if has_mv {
+        mv.parents = std.mem.replace(mut series, [])
+        outer.push(mv)
+    }
+    if has_book {
+        outer.append_move(std.mem.replace(mut series, []))
+        book.parents = outer
+        outer = [book]
+    }
+    item.parents = outer
+    item.parents.append_move(conference)
+    item.parents.append_move(series)
+    item
+}

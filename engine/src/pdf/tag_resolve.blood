@@ -1,0 +1,344 @@
+namespace ty
+
+// typst-pdf/src/tags/resolve/{mod,accumulator}.rs: the finished tag tree from the groups.
+// The nodes are kept as events, so that nothing has to be moved while nested groups are collected.
+
+@derive(Copy) enum TgEv { Open(u32), Leaf(pdfw.Identifier), Close }
+@derive(Copy, Eq) enum TgNesting { Grouping, Block, Table, Inline }
+// Accumulator. `span`: a span that collects marked content is open, since grouping elements may not contain it directly.
+struct TgAcc { nesting: TgNesting, span: bool = false, any: bool = false, leaves: bool = false, children: Vec<u32> }
+struct TgResolver {
+    ev: Vec<TgEv>, tags: Vec<pdfw.Tag>, accs: Vec<TgAcc>, lang: TgLocale, bbox: Option<TgBBox> = Option.None,
+    last_heading: u32 = 0, flatten: bool = false,
+}
+
+// ---- Accumulator, on the innermost entry of `accs`
+fn TgResolver.nest(mut r: TgResolver, nesting: TgNesting) { r.flush_span(); r.accs.push(TgAcc { nesting, children: [] }) }
+fn TgResolver.flush_span(mut r: TgResolver) {
+    let k = r.accs.len() - 1
+    if r.accs[k].span { r.accs[k].span = false; r.ev.push(.Close) }
+}
+fn TgResolver.open(mut r: TgResolver, move tag: pdfw.Tag) -> u32 {
+    let id = r.tags.len().to_u32()
+    r.tags.push(move tag)
+    r.ev.push(.Open(id))
+    id
+}
+// Notes a finished group in the innermost accumulator.
+fn TgResolver.child(mut r: TgResolver, tag: u32) {
+    let k = r.accs.len() - 1
+    r.accs[k].any = true
+    r.accs[k].children.push(tag)
+    // Inline elements need block placement inside of grouping elements.
+    let t = tag.to_u64()
+    if r.accs[k].nesting == .Grouping && tg_nesting(r.tags[t].kind) == .Inline {
+        for i in 0..r.tags[t].attrs.len() { if r.tags[t].attrs[i] is .Placement(_) { r.tags[t].attrs[i] = .Placement(.Block); return } }
+        r.tags[t].attrs.push(.Placement(.Block))
+    }
+}
+fn TgResolver.leaf(mut r: TgResolver, id: pdfw.Identifier) {
+    let k = r.accs.len() - 1
+    r.accs[k].any = true
+    if r.accs[k].nesting != .Grouping { r.accs[k].leaves = true }
+    else if !r.accs[k].span {
+        let tag = r.open(tg_tag1(.Span, .Placement(.Block)))
+        r.accs[k].span = true
+        r.accs[k].children.push(tag)
+    }
+    r.ev.push(.Leaf(id))
+}
+
+pub fn World.tg_resolve(mut w: World, mut t: PdfTags, disabled: bool) -> PdfTagsDone fails { Err } {
+    if !t.finished_traversal() { w.tg_internal(NO_SPAN, "tree traversal didn't complete properly")? }
+    let empty = pdfw.TagTree.new(.None)
+    if disabled { return PdfTagsDone { lang: t.list[0].lang.lang, country: t.list[0].lang.country, tree: move empty } }
+
+    // context::finish
+    for i in 0..t.figures.len() { w.tg_build_figure(mut t, i) }
+    for i in 0..t.tables.len() { w.tg_build_table(mut t, i) }
+    for i in 0..t.grids.len() { t.build_grid(i) }
+
+    let r = TgResolver { ev: [], tags: [], accs: [TgAcc { nesting: .Grouping, children: [] }], lang: t.list[0].lang }
+    w.tg_resolve_nodes(mut t, mut r, TG_ROOT)?
+    r.flush_span()
+    if !t.errors.is_empty() {
+        let errors = std.mem.take(mut t.errors)
+        for e in errors { w.errs.push(e.clone()) }
+        fail Err { }
+    }
+    let tree = move empty
+    for e in r.ev {
+        match e {
+            .Open(i) => tree.open(r.tags[i.to_u64()].clone()),
+            .Leaf(id) => tree.leaf(id),
+            .Close => tree.close(),
+        }
+    }
+    PdfTagsDone { lang: r.lang.lang, country: r.lang.country, tree: move tree }
+}
+
+fn World.tg_resolve_nodes(mut w: World, mut t: PdfTags, mut r: TgResolver, group: u32) fails { Err } {
+    let g = group.to_u64()
+    for i in 0..t.list[g].nodes.len() {
+        match t.list[g].nodes[i] {
+            .Group(id) => w.tg_resolve_group(mut t, mut r, id)?,
+            .Leaf(id) => r.leaf(id),
+            .Annotation(k) => {
+                let id = t.annotations[k.to_u64()]
+                if id == .Dummy { w.tg_internal(t.list[g].span, "annotation wasn't initialized")? }
+                r.leaf(id)
+            },
+            .Text(k) => r.text(t.texts[k.to_u64()]),
+        }
+    }
+}
+
+fn World.tg_resolve_group(mut w: World, mut t: PdfTags, mut r: TgResolver, id: u32) fails { Err } {
+    let g = id.to_u64()
+    let kind = t.list[g].kind
+    let bbox_id = kind.bbox()
+    let tag = w.tg_group_tag(mut t, mut r, id)
+    let tagged = tag.is_some()
+
+    // The language, bounding box and accumulator of the parent stay in use if this group doesn't have its own.
+    let parent_lang = r.lang
+    let parent_bbox = r.bbox
+    let own_lang = tagged && kind.has_lang()
+    if own_lang { r.lang = t.list[g].lang }
+    if bbox_id != TG_INVALID { r.bbox = .Some(t.bboxes[bbox_id.to_u64()]) }
+    let at: u32 = 0
+    let start: u64 = 0
+    let prev_flatten = r.flatten
+    if tag is .Some(tag) {
+        // If a tag has an alternative description, flatten the children tags, only retaining link tags, because they are
+        // required. The inner tags won't be ingested by AT anyway, but would still have to comply with all rules.
+        for a in tag.attrs { if a is .Alt(_) { r.flatten = true } }
+        r.nest(tg_nesting(tag.kind))
+        start = r.ev.len()
+        at = r.open(tag.clone())
+    }
+    // In PDF 1.7, don't include artifacts in the tag tree.
+    if kind.is_artifact() { tg_resolve_artifact(t, mut r.bbox, id) } else { w.tg_resolve_nodes(mut t, mut r, id)? }
+    r.flatten = prev_flatten
+
+    // Try to propagate the group's language to the parent tag.
+    let lang = TgLocale { }
+    if own_lang {
+        let mine = r.lang
+        r.lang = parent_lang
+        lang = tg_propagate_lang(mut r.lang, mine)
+    }
+    // Update the parent bbox.
+    let bbox: Option<TgBBox> = .None
+    if bbox_id != TG_INVALID {
+        bbox = r.bbox
+        r.bbox = parent_bbox
+        if r.bbox is .Some(p) && bbox is .Some(b) { p.expand_page(b); r.bbox = .Some(p) }
+    }
+    // If this isn't a tagged group the children have already been inserted directly into the parent.
+    if !tagged { return }
+
+    r.flush_span()
+    let .Some(acc) = r.accs.try_pop() else { return }
+    // Omit the weak group if it is empty.
+    if t.list[g].weak && !acc.any { r.ev.truncate(start); r.tags.truncate(at.to_u64()); return }
+    r.ev.push(.Close)
+
+    let k = at.to_u64()
+    if lang.lang.i != 0 { r.tags[k].attrs.push(.Lang(w.tg_lang(lang))) }
+    if bbox is .Some(b) && b.has {
+        if r.tags[k].kind is .Table | .Figure | .Formula {
+            r.tags[k].attrs.push(.BBox(b.page, pdfw.Rect.ltrb(b.min.x.to_f32(), b.min.y.to_f32(), b.max.x.to_f32(), b.max.y.to_f32())))
+        }
+    }
+    if t.ua { tg_validate_children(mut t, r.tags, k, acc) }
+    r.child(at)
+}
+// Locale::rfc_3066
+pub fn World.tg_lang(w: World, l: TgLocale) -> str {
+    if l.country.i == 0 { return w.name(l.lang).to_owned() }
+    "${w.name(l.lang)}-${w.name(l.country)}"
+}
+
+// resolve_text
+fn TgResolver.text(mut r: TgResolver, x: TgText) {
+    let a = x.attrs
+    let depth: u64 = 0
+    if a.emph { r.nest(.Inline); let _ = r.open(tg_tag(.Em)); depth += 1 }
+    if a.strong { r.nest(.Inline); let _ = r.open(tg_tag(.Strong)); depth += 1 }
+    if a.script || a.background != 0 || a.deco.is_some() {
+        let tag = tg_tag(.Span)
+        if a.script { tag.attrs.push(.LineHeight(.Custom(a.lineheight))); tag.attrs.push(.BaselineShift(a.baseline_shift)) }
+        if a.background == 2 { tag.attrs.push(.BackgroundColor(a.bg)) }
+        if a.deco is .Some(d) { tag.attrs.push(.DecorationType(d)) }
+        if a.deco_color is .Some(c) { tag.attrs.push(.DecorationColor(c)) }
+        if a.deco_thickness is .Some(d) { tag.attrs.push(.DecorationThickness(d)) }
+        r.nest(.Inline)
+        let _ = r.open(move tag)
+        depth += 1
+    }
+    for id in x.ids { r.leaf(id) }
+    if depth == 0 { return }
+    // The tags are the last `depth` ones, outermost first.
+    let first = r.tags.len() - depth
+    while depth > 0 {
+        depth -= 1
+        let _ = r.accs.try_pop()
+        r.ev.push(.Close)
+        r.child((first + depth).to_u32())
+    }
+}
+
+// resolve_artifact_node: only resolves bounding boxes.
+fn tg_resolve_artifact(t: PdfTags, mut parent: Option<TgBBox>, group: u32) {
+    for n in t.list[group.to_u64()].nodes {
+        let .Group(id) = n else { continue }
+        let b = t.kind(id).bbox()
+        if b == TG_INVALID { tg_resolve_artifact(t, mut parent, id); continue }
+        let own: Option<TgBBox> = .Some(t.bboxes[b.to_u64()])
+        tg_resolve_artifact(t, mut own, id)
+        if parent is .Some(p) && own is .Some(o) { p.expand_page(o); parent = .Some(p) }
+    }
+}
+
+// build_group_tag
+fn World.tg_group_tag(mut w: World, mut t: PdfTags, mut r: TgResolver, id: u32) -> Option<pdfw.Tag> {
+    let g = id.to_u64()
+    let kind = t.list[g].kind
+    let tag = match kind {
+        .Root | .Artifact(_) | .LogicalParent(_) | .LogicalChild { .. } | .TextAttr(_) | .Transparent => return .None,
+        .Outline(_) => tg_tag(.TOC),
+        .OutlineEntry(_) => tg_tag(.TOCI),
+        .Table { id: table, .. } => w.tg_table_tag(t, table),
+        .TableCell { tag, .. } => t.take_tag(tag),
+        .Grid(_) | .GridCell(_) => tg_tag(.Div),
+        .List { numbering, .. } => tg_tag1(.L, .Numbering(numbering)),
+        .ListItemLabel | .TermsItemLabel => tg_tag(.Lbl),
+        .ListItemBody | .TermsItemBody(_) => tg_tag(.LBody),
+        .BibEntry => tg_tag(.BibEntry),
+        // An enclosing tag if there is a caption.
+        .FigureWrapper(f) => if t.figures[f.to_u64()].captions.is_empty() { return .None } else { tg_tag(.Div) },
+        .Figure { id: f, .. } => {
+            let fig = t.figures[f.to_u64()].tag
+            if fig == .None { return .None }
+            w.tg_alt_tag(if fig == .Figure { .Figure } else { .Div }, t.figures[f.to_u64()].elem, FIGURE_ALT, true)
+        },
+        .FigureCaption(_) => tg_tag(.Caption),
+        .Image { elem, .. } => w.tg_alt_tag(.Figure, elem, IMAGE_ALT, true),
+        .Formula { elem, .. } => { let block = w.field(elem, EQUATION_BLOCK, Chain { }) is .Bool(true); w.tg_alt_tag(.Formula, elem, EQUATION_ALT, block) },
+        .Link(_) => tg_tag(.Link),
+        .CodeBlock => tg_tag1(.Code, .Placement(.Block)),
+        .CodeBlockLine | .Par => tg_tag(.P),
+        .Standard(tag) => t.take_tag(tag),
+    }
+    let span = t.list[g].span
+    tag.loc = span.v
+    if r.flatten && !(kind is .Link(_)) { return .None }
+
+    // Check that no heading levels were skipped.
+    if tag.kind is .Hn(next) {
+        let prev = r.last_heading
+        if t.ua && next > prev + 1 {
+            if prev == 0 { t.error(span, "PDF/UA-1 error: the first heading must be of level 1", []) }
+            else { t.error(span, "PDF/UA-1 error: skipped from heading level $prev to $next", ["heading levels must be consecutive"]) }
+        }
+        r.last_heading = next
+    }
+    .Some(move tag)
+}
+fn PdfTags.take_tag(mut t: PdfTags, tag: u32) -> pdfw.Tag { std.mem.replace(mut t.store[tag.to_u64()], tg_tag(.NonStruct)) }
+fn World.tg_alt_tag(mut w: World, kind: pdfw.TagKind, elem: Content, f: Fld, block: bool) -> pdfw.Tag {
+    let tag = tg_tag(kind)
+    if w.field(elem, f, Chain { }) is .Str(s) { let alt = w.owned(s); tag.attrs.push(.Alt(move alt)) }
+    if block { tag.attrs.push(.Placement(.Block)) }
+    tag
+}
+
+// element_kind
+fn tg_nesting(k: pdfw.TagKind) -> TgNesting {
+    match k {
+        .Part | .Article | .Section | .Div | .BlockQuote | .Caption | .TOC | .TOCI | .Index | .NonStruct | .Terms => .Grouping,
+        .P | .Hn(_) | .L | .LI | .Lbl | .LBody | .Table | .Title => .Block,
+        .THead | .TBody | .TFoot | .TR | .TH | .TD => .Table,
+        .Span | .InlineQuote | .Note | .Reference | .BibEntry | .Code | .Link | .Annot | .Figure | .Formula | .Form | .Datetime | .Strong | .Em => .Inline,
+    }
+}
+
+// Whether a tag may contain another one; only some tags are restricted.
+fn tg_restricted(k: pdfw.TagKind) -> bool { k is .TOC | .TOCI | .L | .LI | .Table | .THead | .TBody | .TFoot | .TR }
+fn tg_may_contain(k: pdfw.TagKind, c: pdfw.TagKind) -> bool {
+    match k {
+        .TOC => c is .TOC | .TOCI,
+        .TOCI => c is .TOC | .Reference | .NonStruct | .P | .Lbl,
+        .L => c is .Caption | .L | .LI,
+        .LI => c is .Lbl | .LBody,
+        .Table => c is .Caption | .THead | .TBody | .TFoot | .TR,
+        .THead | .TBody | .TFoot => c is .TR,
+        .TR => c is .TD | .TH,
+        _ => true,
+    }
+}
+fn tg_validate_children(mut t: PdfTags, tags: [pdfw.Tag], at: u64, acc: TgAcc) {
+    let kind = tags[at].kind
+    if !tg_restricted(kind) { return }
+    let parent = tg_name(kind)
+    let parent_span = Span { v: tags[at].loc }
+    let msg = "${tg_validators(t.validators)} error: invalid $parent structure"
+    let captions: Vec<Span> = []
+    let detached = false
+    for c in acc.children {
+        let child = tags[c.to_u64()].kind
+        let span = Span { v: tags[c.to_u64()].loc }
+        if !tg_may_contain(kind, child) {
+            t.error(span.or(parent_span), msg, ["$parent may not contain ${tg_name(child)}", "this is probably caused by a show rule"])
+        } else if child is .Caption { captions.push(span); if span.is_detached() { detached = true } }
+    }
+    if captions.len() > 1 {
+        if detached { captions = [parent_span] }
+        for s in captions { t.error(s, msg, ["$parent may not contain multiple ${tg_name(.Caption)} tags", "avoid manually calling `figure.caption`"]) }
+    }
+    if acc.leaves { t.error(parent_span, msg, ["$parent may not contain marked content directly", "this is probably caused by a show rule"]) }
+}
+fn tg_name(k: pdfw.TagKind) -> str {
+    match k {
+        .Part => "part (Part)",
+        .Article => "article (Art)",
+        .Section => "section (Section)",
+        .Div => "division (Div)",
+        .BlockQuote => "block quote (BlockQuote)",
+        .Caption => "caption (Caption)",
+        .TOC => "outline (TOC)",
+        .TOCI => "outline entry (TOCI)",
+        .Index => "index (Index)",
+        .P => "paragraph (P)",
+        .Hn(_) => "heading (Hn)",
+        .L => "list (L)",
+        .LI => "list item (LI)",
+        .Lbl => "label (Lbl)",
+        .LBody => "list body (LBody)",
+        .Table => "table (Table)",
+        .TR => "table row (TR)",
+        .TH => "table header cell (TH)",
+        .TD => "table data cell (TD)",
+        .THead => "table header (THead)",
+        .TBody => "table body (TBody)",
+        .TFoot => "table footer (TFoot)",
+        .Span => "span (Span)",
+        .InlineQuote => "inline quote (Quote)",
+        .Note => "note (Note)",
+        .Reference => "reference (Reference)",
+        .BibEntry => "bibliography entry (BibEntry)",
+        .Code => "raw text (Code)",
+        .Link => "link (Link)",
+        .Annot => "annotation (Annot)",
+        .Figure => "figure (Figure)",
+        .Formula => "equation (Formula)",
+        .Form => "form field (Form)",
+        .NonStruct => "non structural element (NonStruct)",
+        .Datetime => "date time (Span)",
+        .Terms => "terms (P)",
+        .Title => "title (Title)",
+        .Strong => "strong (Strong/Span)",
+        .Em => "emph (Em/Span)",
+    }
+}

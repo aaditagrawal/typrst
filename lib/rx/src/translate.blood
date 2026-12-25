@@ -1,0 +1,343 @@
+/// AST to IR: port of regex-syntax 0.8.5 `hir/translate.rs` plus the parts of `hir/mod.rs` that
+/// matter for matching (dropped empties, clamped empty repetitions).
+namespace rx
+
+/// Look-around codes; `Ir.a` of `Ik.Look`.
+const L_START: u32 = 0
+const L_END: u32 = 1
+const L_START_LF: u32 = 2
+const L_END_LF: u32 = 3
+const L_START_CRLF: u32 = 4
+const L_END_CRLF: u32 = 5
+const L_WORD: u32 = 6
+const L_NOT_WORD: u32 = 7
+const L_WORD_START: u32 = 8
+const L_WORD_END: u32 = 9
+const L_WORD_START_HALF: u32 = 10
+const L_WORD_END_HALF: u32 = 11
+/// Added to a word code for its ASCII-only variant.
+const L_ASCII: u32 = 6
+
+@derive(Copy, Eq)
+enum Ik { Empty, Lit, Class, Look, Rep, Cap, Concat, Alt }
+
+/// Lit: a = scalar. Class: a = set. Look: a = code. Rep: a = child. Cap: a = child, b = index.
+/// Concat/Alt: kids[a..a+b]. `minlen` is the least number of scalars, `nonempty` false when the
+/// expression can only match the empty string.
+@derive(Copy)
+struct Ir {
+    k: Ik,
+    a: u32 = 0,
+    b: u32 = 0,
+    min: u32 = 0,
+    max: u32 = 0,
+    greedy: bool = true,
+    can_empty: bool = true,
+    only_empty: bool = true,
+}
+
+struct Translator {
+    ast: Parser,
+    flags: u32,
+    nodes: Vec<Ir>,
+    kids: Vec<u32>,
+    sets: Vec<Vec<Range>>,
+}
+
+fn Translator.new(move ast: Parser) -> Translator {
+    Translator { ast, flags: F_U, nodes: [], kids: [], sets: [] }
+}
+
+fn Translator.add(mut t: Translator, n: Ir) -> u32 {
+    let id: u32 = t.nodes.len().to_u32()
+    t.nodes.push(n)
+    id
+}
+
+fn Translator.has(t: Translator, f: u32) -> bool { (t.flags & f) != 0 }
+
+fn Translator.class(mut t: Translator, move set: Vec<Range>) -> u32 {
+    if set.len() == 1 && set[0].lo == set[0].hi {
+        return t.add(Ir { k: .Lit, a: set[0].lo, can_empty: false, only_empty: false })
+    }
+    for i in 0..t.sets.len() {
+        if t.sets[i] == set { return t.add(Ir { k: .Class, a: i.to_u32(), can_empty: false, only_empty: false }) }
+    }
+    let a: u32 = t.sets.len().to_u32()
+    t.sets.push(move set)
+    t.add(Ir { k: .Class, a, can_empty: false, only_empty: false })
+}
+
+fn Translator.set_flags(mut t: Translator, n: Ast) { t.flags = (t.flags | n.on) & ~n.off }
+
+fn Translator.go(mut t: Translator, id: u32) -> u32 fails { SyntaxError } {
+    let n: Ast = t.ast.nodes[id.to_u64()]
+    match n.k {
+        .Flags => {
+            t.set_flags(n)
+            t.add(Ir { k: .Empty })
+        }
+        .Lit => t.literal(n)?
+        .Dot => {
+            if !t.has(F_U) { err(.InvalidUtf8, n.span)? }
+            let set: Vec<Range> = if t.has(F_S) { [Range { lo: 0, hi: SCALAR_MAX }] }
+                else if t.has(F_CRLF) { [Range { lo: 0, hi: 9 }, Range { lo: 11, hi: 12 }, Range { lo: 14, hi: SCALAR_MAX }] }
+                else { [Range { lo: 0, hi: 9 }, Range { lo: 11, hi: SCALAR_MAX }] }
+            t.class(move set)
+        }
+        .Assert => t.add(Ir { k: .Look, a: t.look(n.a) })
+        .Perl => {
+            let set: Vec<Range> = t.perl(n)?
+            t.class(move set)
+        }
+        .UniClass => {
+            let set: Vec<Range> = t.uni(n)?
+            t.class(move set)
+        }
+        .Bracketed => {
+            let set: Vec<Range> = t.bracketed(n)?
+            t.class(move set)
+        }
+        .Rep => {
+            let child: u32 = t.go(n.a)?
+            t.repetition(n, child)
+        }
+        .Group => {
+            let old: u32 = t.flags
+            t.set_flags(n)
+            let child: u32 = t.go(n.a)?
+            t.flags = old
+            if n.b == NO_MAX { return child }
+            let c: Ir = t.nodes[child.to_u64()]
+            t.add(Ir { k: .Cap, a: child, b: n.b, can_empty: c.can_empty, only_empty: c.only_empty })
+        }
+        .Concat => {
+            let kids: Vec<u32> = []
+            let can: bool = true
+            let only: bool = true
+            for i in 0..n.b {
+                let x: u32 = t.go(t.ast.kids[(n.a + i).to_u64()])?
+                let c: Ir = t.nodes[x.to_u64()]
+                if c.k == Ik.Empty { continue }
+                can = can && c.can_empty
+                only = only && c.only_empty
+                kids.push(x)
+            }
+            t.list(.Concat, kids, can, only)
+        }
+        .Alt => {
+            let kids: Vec<u32> = []
+            let can: bool = false
+            let only: bool = true
+            let single: bool = true
+            for i in 0..n.b {
+                let x: u32 = t.go(t.ast.kids[(n.a + i).to_u64()])?
+                let c: Ir = t.nodes[x.to_u64()]
+                can = can || c.can_empty
+                only = only && c.only_empty
+                single = single && (c.k == Ik.Lit || c.k == Ik.Class)
+                kids.push(x)
+            }
+            if single {
+                let set: Vec<Range> = []
+                for x in kids {
+                    let c: Ir = t.nodes[x.to_u64()]
+                    if c.k == Ik.Lit { set.push(Range { lo: c.a, hi: c.a }) }
+                    else { for r in t.sets[c.a.to_u64()] { set.push(r) } }
+                }
+                canonicalize(mut set)
+                return t.class(move set)
+            }
+            t.list(.Alt, kids, can, only)
+        }
+        _ => t.add(Ir { k: .Empty })
+    }
+}
+
+fn Translator.list(mut t: Translator, k: Ik, kids: Vec<u32>, can: bool, only: bool) -> u32 {
+    if kids.len() == 0 { return t.add(Ir { k: .Empty }) }
+    if kids.len() == 1 { return kids[0] }
+    let a: u32 = t.kids.len().to_u32()
+    for x in kids { t.kids.push(x) }
+    t.add(Ir { k, a, b: kids.len().to_u32(), can_empty: can, only_empty: only })
+}
+
+fn Translator.repetition(mut t: Translator, n: Ast, child: u32) -> u32 {
+    let c: Ir = t.nodes[child.to_u64()]
+    let min: u32 = n.min
+    let max: u32 = n.max
+    if c.only_empty {
+        min = std.num.min(min, 1)
+        max = std.num.min(max, 1)
+    }
+    if min == 0 && max == 0 { return t.add(Ir { k: .Empty }) }
+    if min == 1 && max == 1 { return child }
+    let greedy: bool = n.greedy != t.has(F_SWAP)
+    t.add(Ir { k: .Rep, a: child, min, max, greedy, can_empty: min == 0 || c.can_empty, only_empty: c.only_empty })
+}
+
+fn Translator.look(t: Translator, a: u32) -> u32 {
+    if a == A_START_TEXT { return L_START }
+    if a == A_END_TEXT { return L_END }
+    if a == A_START_LINE || a == A_END_LINE {
+        let base: u32 = if !t.has(F_M) { L_START } else if t.has(F_CRLF) { L_START_CRLF } else { L_START_LF }
+        return base + a
+    }
+    let code: u32 = L_WORD + (a - A_WORD)
+    if t.has(F_U) { code } else { code + L_ASCII }
+}
+
+/// The scalar a literal stands for; only `\xNN` can name a raw byte in byte mode.
+fn Translator.scalar(t: Translator, n: Ast) -> u32 fails { SyntaxError } {
+    if !t.has(F_U) && n.neg && n.a >= 128 { err(.InvalidUtf8, n.span)? }
+    n.a
+}
+
+fn Translator.literal(mut t: Translator, n: Ast) -> u32 fails { SyntaxError } {
+    let c: u32 = t.scalar(n)?
+    if t.has(F_I) {
+        let set: Vec<Range> = [Range { lo: c, hi: c }]
+        if t.has(F_U) { case_fold(mut set) } else { case_fold_ascii(mut set) }
+        return t.class(move set)
+    }
+    t.add(Ir { k: .Lit, a: c, can_empty: false, only_empty: false })
+}
+
+/// Case folding and negation, then the byte-mode check that the class stays ASCII.
+fn Translator.finish_set(t: Translator, move set: Vec<Range>, neg: bool, span: Span) -> Vec<Range> fails { SyntaxError } {
+    let uni: bool = t.has(F_U)
+    if t.has(F_I) {
+        if uni { case_fold(mut set) } else { case_fold_ascii(mut set) }
+    }
+    if neg { set = set_negate(set, if uni { SCALAR_MAX } else { 255 }) }
+    if !uni && set.len() > 0 && set[set.len() - 1].hi > 127 { err(.InvalidUtf8, span)? }
+    set
+}
+
+fn Translator.perl(t: Translator, n: Ast) -> Vec<Range> fails { SyntaxError } {
+    let set: Vec<Range> = []
+    if t.has(F_U) {
+        let key: str = if n.a == 'd' { "gc:Decimal_Number" } else if n.a == 's' { "b:White_Space" } else { "perl:Word" }
+        dir_push(key, mut set)
+        if n.neg { set = set_negate(set, SCALAR_MAX) }
+        return set
+    }
+    set = ascii_set(if n.a == 'd' { 5 } else if n.a == 's' { 10 } else { 12 })
+    if n.neg { err(.InvalidUtf8, n.span)? }
+    set
+}
+
+/// The set of `[:name:]`, by its position in `ASCII_NAMES`.
+fn ascii_set(code: u32) -> Vec<Range> {
+    let r: str = match code {
+        0 => "09AZaz"
+        1 => "AZaz"
+        2 => "\0\x7f"
+        3 => "\t\t  "
+        4 => "\0\x1f\x7f\x7f"
+        5 => "09"
+        6 => "!~"
+        7 => "az"
+        8 => " ~"
+        9 => "!/:@[`{~"
+        10 => "\t\r  "
+        11 => "AZ"
+        12 => "09AZ__az"
+        _ => "09AFaf"
+    }
+    let out: Vec<Range> = []
+    for i in 0..r.len() / 2 { out.push(Range { lo: r.byte(2 * i).to_u32(), hi: r.byte(2 * i + 1).to_u32() }) }
+    out
+}
+
+fn Translator.uni(t: Translator, n: Ast) -> Vec<Range> fails { SyntaxError } {
+    if !t.has(F_U) { err(.UnicodeNotAllowed, n.span)? }
+    let i: u64 = n.a.to_u64()
+    let set: Vec<Range> = try {
+        if n.b == 1 { class_by_value(t.ast.names[i], t.ast.names[i + 1])? } else { class_named(t.ast.names[i])? }
+    } catch {
+        QueryError.NoProperty => {
+            err(.UnicodePropertyNotFound, n.span)?
+            []
+        }
+        QueryError.NoValue => {
+            err(.UnicodePropertyValueNotFound, n.span)?
+            []
+        }
+    }
+    t.finish_set(move set, n.neg, n.span)?
+}
+
+fn Translator.bracketed(t: Translator, n: Ast) -> Vec<Range> fails { SyntaxError } {
+    let set: Vec<Range> = []
+    t.item(n.a, mut set)?
+    canonicalize(mut set)
+    t.finish_set(move set, n.neg, n.span)?
+}
+
+/// Adds the scalars of a class item to `out`, which is canonical again after the last item.
+fn Translator.item(t: Translator, id: u32, mut out: Vec<Range>) fails { SyntaxError } {
+    let n: Ast = t.ast.nodes[id.to_u64()]
+    match n.k {
+        .SetLit => {
+            let c: u32 = t.class_scalar(n)?
+            out.push(Range { lo: c, hi: c })
+        }
+        .SetRange => {
+            let lo: u32 = t.class_scalar(t.ast.nodes[n.min.to_u64()])?
+            let hi: u32 = t.class_scalar(t.ast.nodes[n.max.to_u64()])?
+            out.push(Range { lo, hi })
+        }
+        .SetAscii => {
+            let set: Vec<Range> = t.finish_set(ascii_set(n.a), n.neg, n.span)?
+            for r in set { out.push(r) }
+        }
+        .SetUni => {
+            let set: Vec<Range> = t.uni(n)?
+            for r in set { out.push(r) }
+        }
+        .SetPerl => {
+            let set: Vec<Range> = t.perl(n)?
+            for r in set { out.push(r) }
+        }
+        .SetBracketed => {
+            let set: Vec<Range> = t.bracketed(n)?
+            for r in set { out.push(r) }
+        }
+        .SetUnion => {
+            for i in 0..n.b { t.item(t.ast.kids[(n.a + i).to_u64()], mut out)? }
+        }
+        .SetOp => {
+            let l: Vec<Range> = []
+            let r: Vec<Range> = []
+            t.item(n.a, mut l)?
+            canonicalize(mut l)
+            t.item(n.b, mut r)?
+            canonicalize(mut r)
+            if t.has(F_I) {
+                if t.has(F_U) {
+                    case_fold(mut l)
+                    case_fold(mut r)
+                } else {
+                    case_fold_ascii(mut l)
+                    case_fold_ascii(mut r)
+                }
+            }
+            let set: Vec<Range> = if n.min == 0 { set_intersect(l, r) }
+                else if n.min == 1 { set_difference(l, r) }
+                else {
+                    let both: Vec<Range> = set_intersect(l, r)
+                    set_union(mut l, r)
+                    set_difference(l, both)
+                }
+            for x in set { out.push(x) }
+        }
+        _ => {}
+    }
+}
+
+fn Translator.class_scalar(t: Translator, n: Ast) -> u32 fails { SyntaxError } {
+    let c: u32 = t.scalar(n)?
+    if !t.has(F_U) && c >= 128 { err(.UnicodeNotAllowed, n.span)? }
+    c
+}

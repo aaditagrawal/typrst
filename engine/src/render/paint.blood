@@ -1,0 +1,146 @@
+namespace ty
+
+// Port of typst-render/src/paint.rs.
+
+// What a path is filled with; `pixmap` is 1 + an index into RenderState.pixmaps, 0 for a solid color.
+@derive(Copy) struct RenderPaint {
+    color: raster.Color = raster.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, pixmap: u32 = 0, repeat: bool = false,
+    transform: raster.Transform = raster.Transform { sx: 1.0, kx: 0.0, ky: 0.0, sy: 1.0, tx: 0.0, ty: 0.0 }, anti_alias: bool = true,
+}
+// Fills or strokes a path.
+fn RenderState.draw(rs: RenderState, mut canvas: raster.Pixmap, path: raster.Path, p: RenderPaint, rule: raster.FillRule, stroke: Option<raster.Stroke>, ts: raster.Transform, at: RenderAt) {
+    let paint = raster.Paint { shader: raster.Shader.Solid(p.color), anti_alias: p.anti_alias }
+    if p.pixmap != 0 {
+        let mode: raster.SpreadMode = if p.repeat { .Repeat } else { .Pad }
+        paint.shader = raster.Shader.Pattern(raster.Pattern.new(rs.pixmaps[(p.pixmap - 1).to_u64()].as_ref(), mode, .Nearest, 1.0, p.transform))
+    }
+    if stroke is .Some(s) { canvas.stroke_path(path, paint, s, ts, rs.mask(at)) } else { canvas.fill_path(path, paint, rule, ts, rs.mask(at)) }
+}
+
+priv fn render_unit(x: f32) -> f32 { if x > 0.0 { if x < 1.0 { x } else { 1.0 } } else { 0.0 } }
+fn World.sk_color(w: World, c: Color) -> raster.Color {
+    let r = w.color_to_rgb(c)
+    raster.Color { r: render_unit(r.a), g: render_unit(r.b), b: render_unit(r.c), a: render_unit(r.d) }
+}
+// into_format::<u8, u8>, which rounds to even.
+priv fn render_format_u8(x: f32) -> u8 { let v = (x * 255.0).round_ties_even(); if v > 0.0 { if v < 255.0 { v.to_u8() } else { 255 } } else { 0 } }
+// to_sk_color_u8(..).premultiply(), r in the lowest byte
+fn World.sk_color_u8(w: World, c: Color) -> [u8; 4] {
+    let r = w.color_to_rgb(c)
+    raster.premultiply_rgba8([render_format_u8(r.a), render_format_u8(r.b), render_format_u8(r.c), render_format_u8(r.d)])
+}
+
+// to_sk_paint
+fn sk_paint(mut w: World, mut rs: RenderState, paint: Paint, at: RenderAt, on_text: bool, shape: Option<Shape>, stroke_in_bbox: bool) -> RenderPaint fails { Err } {
+    if paint is .Solid(c) { return RenderPaint { color: w.sk_color(c) } }
+    let size = Point { }
+    let fill_ts = raster.Transform.identity()
+    let offset = Point { }
+    let scale = pt(1.0, 1.0)
+    let mapped = false
+    if shape is .Some(s) {
+        let (min, max) = w.shape_bbox(s, stroke_in_bbox)
+        size = max.sub(min)
+        fill_ts = raster.Transform.from_translate(min.x.to_f32(), min.y.to_f32())
+        // Mirrored rectangles.
+        if s.geometry is .Rect(q) {
+            mapped = true
+            scale = pt(q.x.signum(), q.y.signum())
+            offset = pt((if scale.x < 0.0 { -size.x } else { 0.0 }) * at.ppp.to_f64(), (if scale.y < 0.0 { -size.y } else { 0.0 }) * at.ppp.to_f64())
+        }
+    }
+    let parent = w.unwrap_relative(paint, on_text) == .Parent
+    if parent {
+        size = at.size
+        fill_ts = at.container.post_concat(sk_invert(at.transform))
+        offset = Point { }
+        scale = pt(1.0, 1.0)
+        mapped = false
+    }
+    match paint {
+        .Gradient(g) => {
+            let least = at.ppp.ceil()
+            let gw = (size.x.to_f32().abs() * at.ppp).ceil()
+            let gh = (size.y.to_f32().abs() * at.ppp).ceil()
+            let i = gradient_pixmap(mut w, mut rs, g, (if gw > least { gw } else { least }).to_u32(), (if gh > least { gh } else { least }).to_u32(), mapped, offset, scale)?
+            RenderPaint {
+                pixmap: 1 + i, transform: fill_ts.pre_scale(size.x.signum().to_f32() / at.ppp, size.y.signum().to_f32() / at.ppp),
+                anti_alias: w.x.gradients[g.to_u64()].anti_alias,
+            }
+        },
+        .Tiling(t) => {
+            let i = tiling_pixmap(mut w, mut rs, at.ppp, t)?
+            let o = w.x.tilings[t.to_u64()].offset
+            RenderPaint {
+                pixmap: 1 + i, repeat: true,
+                transform: fill_ts.pre_translate(o.x.to_f32(), o.y.to_f32()).pre_scale(1.0 / at.ppp, 1.0 / at.ppp).pre_translate((-offset.x).to_f32(), (-offset.y).to_f32()),
+            }
+        },
+        .Solid(c) => RenderPaint { color: w.sk_color(c) },
+    }
+}
+
+// `cached`: the gradient sampled at every pixel.
+priv fn gradient_pixmap(mut w: World, mut rs: RenderState, g: u32, gw_in: u32, gh_in: u32, mapped: bool, offset: Point, scale: Point) -> u32 fails { Err } {
+    let gw = std.num.max(gw_in, 1)
+    let gh = std.num.max(gh_in, 1)
+    let key = RenderKey { a: 1 << 60 | g.to_u64(), b: gw.to_u64() << 32 | gh.to_u64() }
+    if mapped { key.c = offset.x.to_bits(); key.d = offset.y.to_bits(); key.e = (if scale.x < 0.0 { 3 } else { 1 }) | (if scale.y < 0.0 { 4 } else { 0 }) }
+    if rs.pixmap_of.lookup(key) is .Some(i) { return i }
+    let .Some(out) = raster.Pixmap.new(gw, gh) else { return w.err("failed to create an image of ${gw} x ${gh} pixels")? }
+    let wf = gw.to_f32()
+    let hf = gh.to_f32()
+    let ox = offset.x.to_f32()
+    let oy = offset.y.to_f32()
+    let sx = scale.x.to_f32()
+    let sy = scale.y.to_f32()
+    let k = g.to_u64()
+    if w.x.gradients[k].kind == .Linear {
+        // Gradient::sample_at with the constant parts taken out of the loop; neighbors often have the same color.
+        let angle = correct_aspect_ratio(w.x.gradients[k].angle, (wf / hf).to_f64())
+        let s = ty.libm.sin(angle)
+        let c = ty.libm.cos(angle)
+        let factor = s.abs() + c.abs()
+        let flip_x = angle > std.f64.HALF_PI && angle < 3.0 * std.f64.HALF_PI
+        let flip_y = angle > std.f64.PI
+        let last: f64 = -1.0e300
+        let color: u32 = 0
+        for y in 0..gh {
+            let py = (y.to_f32() + oy) * sy / hf
+            if flip_y { py = 1.0 - py }
+            let ty_ = py.to_f64() * s.abs()
+            let row = y.to_u64() * gw.to_u64() * 4
+            for x in 0..gw {
+                let px = (x.to_f32() + ox) * sx / wf
+                if flip_x { px = 1.0 - px }
+                let t = (px.to_f64() * c.abs() + ty_) / factor
+                if t != last { last = t; color = w.gradient_pixel(w.gradient_sample(g, t)) }
+                std.bytes.store_u32_le_slice(mut out.data, row + x.to_u64() * 4, color)
+            }
+        }
+    } else {
+        for y in 0..gh {
+            for x in 0..gw {
+                let color = w.gradient_sample_at(g, (x.to_f32() + ox) * sx, (y.to_f32() + oy) * sy, wf, hf)
+                std.bytes.store_u32_le_slice(mut out.data, (y.to_u64() * gw.to_u64() + x.to_u64()) * 4, w.gradient_pixel(color))
+            }
+        }
+    }
+    rs.add_pixmap(key, move out)
+}
+priv fn World.gradient_pixel(w: World, c: Color) -> u32 { raster.pack_rgba(w.sk_color(c).premultiply().to_rgba8()) }
+
+// render_tiling_frame
+fn tiling_pixmap(mut w: World, mut rs: RenderState, ppp: f32, t: u32) -> u32 fails { Err } {
+    let key = RenderKey { a: 2 << 60 | t.to_u64(), b: ppp.to_bits().to_u64() }
+    if rs.pixmap_of.lookup(key) is .Some(i) { return i }
+    let k = t.to_u64()
+    let size = w.x.tilings[k].size
+    let full = size.add(w.x.tilings[k].spacing)
+    let frame = w.x.tilings[k].frame
+    let tw = std.num.max((full.x.to_f32() * ppp).round(), 1.0).to_u32()
+    let th = std.num.max((full.y.to_f32() * ppp).round(), 1.0).to_u32()
+    let .Some(canvas) = raster.Pixmap.new(tw, th) else { return w.err("failed to create an image of ${tw} x ${th} pixels")? }
+    render_frame(mut w, mut rs, mut canvas, RenderAt.new(size, raster.Transform.from_scale(ppp, ppp), ppp), frame)?
+    rs.add_pixmap(key, move canvas)
+}

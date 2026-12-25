@@ -1,0 +1,201 @@
+namespace sfnt
+
+// Unhinted outlines and advances at a variation location, with FreeType's integer arithmetic.
+// PDF export and the subsetter use these; layout uses `Face`. Ports the parts of skrifa 0.42
+// they reach: src/{metrics,variation}.rs, src/outline/{mod,path}.rs.
+
+@derive(Copy, Eq)
+enum ScalerKind { Empty, Glyf, Cff, Unsupported }
+
+/// What `Scaler.draw` found.
+@derive(Copy, Eq)
+pub enum Drawn {
+    /// The font has no such outline.
+    Missing
+    /// The outline is malformed; part of it may have been emitted.
+    Failed
+    Done
+}
+
+/// Draws glyphs of one font at one location. Holds offsets and reusable buffers; pass the font
+/// bytes it was made from to every method.
+pub struct Scaler {
+    kind: ScalerKind = .Empty
+    /// Normalized coordinates, one per axis.
+    location: Vec<i16>
+    /// The same, but empty at the default location.
+    coords: Vec<i16>
+    num_glyphs: u32
+    head: Span
+    hmtx: Span
+    h_metrics: u64
+    // Glyf fonts.
+    loca: Span = Span {}
+    glyf: Span = Span {}
+    long_loca: bool = false
+    gvar: Option<Span> = .None
+    // Advance deltas.
+    hvar: Option<Span> = .None
+    hvar_store: FixedStore = FixedStore { base: 0, count: 0, list: 0, axes: 0, regions: 0 }
+    hvar_scalars: Vec<i32> = Vec.new<i32>()
+    cff: PsFont = PsFont {}
+    /// 16.16 factor from font units to 26.6 pixels for glyf outlines, 0 to stay in font units.
+    size: i32 = 0
+    glyph: GlyfBuf = GlyfBuf {}
+    ps: PsEval = PsEval {}
+}
+
+/// Prepares a font for drawing at the given user space coordinates; axes without a value use
+/// their default.
+pub fn Scaler.new(data: [u8], index: u32, coords: [Variation]) -> Scaler fails { Bad } {
+    if u32_at(data, 0)? != MAGIC_TTCF && index != 0 { fail Bad {} }
+    let f = SubFace.parse(data, index)?
+    let fvar = f.span(data, "fvar")
+    let location: Vec<i16> = Vec.new<i16>()
+    if fvar.len > 0 { location = user_to_normalized(fvar.of(data), f.span(data, "avar").of(data), coords) }
+    let effective: Vec<i16> = Vec.new<i16>()
+    for i in 0..location.len() {
+        if location[i] != 0 {
+            effective = location.clone()
+            break
+        }
+    }
+    let maxp = f.span(data, "maxp")
+    let num_glyphs: u32 = if maxp.len >= 6 { std.bytes.load_u16_be(data, maxp.off + 4).to_u32() } else { 0u32 }
+    let hhea = f.span(data, "hhea")
+    let hmtx = f.span(data, "hmtx")
+    let h_metrics: u64 = 0
+    if hhea.len >= 36 { h_metrics = std.bytes.load_u16_be(data, hhea.off + 34).to_u64() }
+    // A cut-off array of metrics is unusable, and so are the bearings that would follow it.
+    if h_metrics * 4 > hmtx.len {
+        h_metrics = 0
+        hmtx = Span {}
+    }
+    let s = Scaler { location: location, coords: effective, num_glyphs: num_glyphs, head: f.span(data, "head"), hmtx: hmtx, h_metrics: h_metrics }
+
+    let hvar = f.span(data, "HVAR")
+    if hvar.len >= 20 {
+        s.hvar = .Some(hvar)
+        let d = hvar.of(data)
+        if s.coords.len() > 0 {
+            s.hvar_store = FixedStore.parse(d, off32_at(d, 4)?) catch { _ => s.hvar_store }
+            s.hvar_scalars = s.hvar_store.scalars(d, s.coords.view_of())
+        }
+    }
+    if f.table(data, tag("gvar")) is .Some(g) {
+        if g.len >= 20 { s.gvar = .Some(g) }
+    }
+    if s.head.len >= 54 { s.long_loca = std.bytes.load_u16_be(data, s.head.off + 50) == 1 }
+
+    let usable = s.head.len >= 54 && hhea.len >= 36 && f.table(data, tag("hmtx")) != .None
+    if f.table(data, tag("VARC")) != .None {
+        s.kind = .Unsupported
+    } else if usable && f.table(data, tag("glyf")) != .None && f.table(data, tag("loca")) != .None {
+        s.kind = .Glyf
+        s.glyf = f.span(data, "glyf")
+        s.loca = f.span(data, "loca")
+    } else if usable {
+        let upem = std.bytes.load_u16_be(data, s.head.off + 18)
+        let ok = true
+        let table = f.span(data, "CFF2")
+        s.cff = PsFont.parse(data, table, true, upem, s.coords.view_of()) catch { _ => { ok = false; PsFont {} } }
+        if !ok {
+            ok = true
+            table = f.span(data, "CFF ")
+            s.cff = PsFont.parse(data, table, false, upem, s.coords.view_of()) catch { _ => { ok = false; PsFont {} } }
+        }
+        if ok { s.kind = .Cff }
+    }
+    s
+}
+
+/// The table, or an empty range.
+fn SubFace.span(f: SubFace, data: [u8], name: str) -> Span {
+    if f.table(data, tag(name)) is .Some(s) { s } else { Span {} }
+}
+
+/// Whether the location is the default instance.
+pub fn Scaler.is_default(s: Scaler) -> bool { s.coords.len() == 0 }
+
+/// The normalized 2.14 coordinates, one per axis.
+pub fn Scaler.location(s: Scaler) -> [i16] { s.location.view_of() }
+
+fn Scaler.plain_advance(s: Scaler, data: [u8], glyph: u16) -> i32 {
+    if s.h_metrics == 0 { return 0 }
+    let g = glyph.to_u64()
+    let i = if g < s.h_metrics { g } else { s.h_metrics - 1 }
+    std.bytes.load_u16_be(data, s.hmtx.off + i * 4).to_i32()
+}
+
+fn Scaler.plain_bearing(s: Scaler, data: [u8], glyph: u16) -> i32 {
+    let g = glyph.to_u64()
+    let p = if g < s.h_metrics { g * 4 + 2 } else { s.h_metrics * 2 + g * 2 }
+    let v: i16 = i16_at(s.hmtx.of(data), p) catch { _ => 0i16 }
+    v.to_i32()
+}
+
+/// The advance width in font units, `None` for glyphs outside the font.
+pub fn Scaler.advance_width(s: Scaler, data: [u8], glyph: u16) -> Option<f32> {
+    if glyph.to_u32() >= s.num_glyphs { return .None }
+    let v = s.plain_advance(data, glyph)
+    if s.coords.len() > 0 {
+        if s.hvar is .Some(t) {
+            v += s.hvar_delta(t.of(data), glyph) catch { _ => 0i32 }
+        } else if s.gvar is .Some(g) {
+            let p: PhantomShift = s.phantom_deltas(data, g, glyph) catch { _ => PhantomShift {} }
+            v += fx_round(fx_sub(p.x1, p.x0))
+        }
+    }
+    // Metrics pass through 16.16 numbers, where advances above 32767 wrap around.
+    .Some(fx_to_f32(fx_from_int(v)))
+}
+
+fn Scaler.hvar_delta(s: Scaler, d: [u8], glyph: u16) -> i32 fails { Bad } {
+    let map = off32_at(d, 8)?
+    let ix: (u64, u64) = if map == 0 || u8_at(d, map)? > 1 { (0u64, glyph.to_u64()) } else { fixed_index_map(d, map, glyph.to_u64())? }
+    s.hvar_store.delta(d, ix.0, ix.1, s.hvar_scalars.view_of())?
+}
+
+/// Appends the outline of a glyph to `out`, in font units, y up.
+pub fn Scaler.draw(mut s: Scaler, data: [u8], glyph: u16, mut out: Vec<Seg>) -> Drawn {
+    match s.kind {
+        .Empty => .Missing,
+        .Unsupported => .Failed,
+        .Glyf => s.draw_glyf(data, glyph, mut out),
+        .Cff => s.draw_cff(data, glyph, mut out),
+    }
+}
+
+/// The box around all points of the outline including control points. `None` when there are none.
+pub fn Scaler.control_box(mut s: Scaler, data: [u8], glyph: u16, mut scratch: Vec<Seg>) -> Option<RectF> {
+    scratch.clear()
+    if s.draw(data, glyph, mut scratch) != .Done { return .None }
+    let r = RectF {}
+    for i in 0..scratch.len() {
+        match scratch[i] {
+            .Move { x, y } | .Line { x, y } => r.extend(x, y),
+            .Quad { x1, y1, x, y } => { r.extend(x1, y1); r.extend(x, y) },
+            .Curve { x1, y1, x2, y2, x, y } => { r.extend(x1, y1); r.extend(x2, y2); r.extend(x, y) },
+            .Close => {},
+        }
+    }
+    if r.is_default() { .None } else { .Some(r) }
+}
+
+/// The glyph's bounding box: from the glyf header when the font has no variations.
+pub fn Scaler.bounds(mut s: Scaler, data: [u8], glyph: u16, mut scratch: Vec<Seg>) -> Option<RectF> {
+    if glyph.to_u32() >= s.num_glyphs { return .None }
+    if s.kind != .Glyf || s.gvar != .None { return s.control_box(data, glyph, mut scratch) }
+    let g: Span = s.glyph_span(data, glyph) catch { _ => return .None }
+    if g.len == 0 { return .Some(RectF { x_min: 0.0f32, y_min: 0.0f32, x_max: 0.0f32, y_max: 0.0f32 }) }
+    let p = g.off + 2
+    .Some(RectF {
+        x_min: std.bytes.load_u16_be(data, p).to_i16().to_f32()
+        y_min: std.bytes.load_u16_be(data, p + 2).to_i16().to_f32()
+        x_max: std.bytes.load_u16_be(data, p + 4).to_i16().to_f32()
+        y_max: std.bytes.load_u16_be(data, p + 6).to_i16().to_f32()
+    })
+}
+
+/// The number of glyphs in the font.
+pub fn Scaler.glyph_count(s: Scaler) -> u32 { s.num_glyphs }

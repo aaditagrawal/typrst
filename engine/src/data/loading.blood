@@ -1,0 +1,202 @@
+namespace ty
+
+// Ports typst-library/src/loading/{read,csv,json,toml,yaml,cbor,xml}.rs and the (de)serialization of
+// Value. The formats themselves are in lib/data.
+
+pub fn cl_data_source(mut w: World, v: Value, c: u16) -> Value fails { Err } { w.cast_info(v, c)? }
+pub fn cl_encoding(mut w: World, v: Value, c: u16) -> Value fails { Err } { w.cast_info(v, c)? }
+pub fn cl_delimiter(mut w: World, v: Value, c: u16) -> Value fails { Err } {
+    let x = w.cast(v, C_CHAR)?
+    let .Str(s) = x else { return w.mismatch(v, c)? }
+    let t: [u8] = w.s(s)
+    if t.len() == 0 || t[0] >= 128 { return w.err("delimiter must be an ASCII character")? }
+    x
+}
+pub fn cl_row_type(mut w: World, v: Value, c: u16) -> Value fails { Err } {
+    let x = w.cast_info(v, c)?
+    if x is .Type(t) { if t == T_ARRAY || t == T_DICTIONARY { return x } }
+    w.err("expected `array` or `dictionary`")?
+}
+
+// ---------------------------------------------------------------- Tree -> Value
+fn World.tree_value(mut w: World, t: data.Tree, id: u32) -> Value {
+    match t.node(id) {
+        .None => .None,
+        .Bool(b) => .Bool(b),
+        .Int(i) => .Int(i),
+        .Float(x) => .Float(x),
+        .Str { at, len } => { let s = std.text.from_utf8_lossy(t.raw(at, len)); w.sv(s) },
+        .Bytes { at, len } => .Bytes(w.blob(t.raw(at, len).to_vec())),
+        .Datetime(d) => .Datetime(narrow_datetime(d)),
+        .Array { first, n } => {
+            let items = Vec.with_capacity<Value>(n.to_u64())
+            for i in 0..n { items.push(w.tree_value(t, t.kid(first + i))) }
+            w.arr(items)
+        },
+        .Map { first, n } => {
+            // Children are built first, so that the entries stay adjacent.
+            let items = Vec.with_capacity<Entry>(n.to_u64())
+            for i in 0..n {
+                let key = w.sym(t.str_of(t.kid(first + 2 * i)))
+                items.push(Entry { key, val: w.tree_value(t, t.kid(first + 2 * i + 1)) })
+            }
+            .Dict(w.dict(items))
+        },
+    }
+}
+
+// Value -> Tree (impl Serialize for Value). `readable`: serializer.is_human_readable().
+fn World.value_tree(mut w: World, v: Value, readable: bool) -> data.Tree {
+    let t = data.Tree.new()
+    t.root = w.value_node(v, readable, mut t)
+    t
+}
+fn World.dict_node(mut w: World, func: str, d: Dict, readable: bool, mut t: data.Tree) -> u32 {
+    let ids: Vec<u32> = []
+    if !func.is_empty() { ids.push(t.add_str("func")); ids.push(t.add_str(func)) }
+    for i in 0..w.dlen(d) {
+        let e = w.dent(d, i)
+        ids.push(t.add_str(w.name(e.key)))
+        ids.push(w.value_node(e.val, readable, mut t))
+    }
+    t.add_map(ids)
+}
+fn World.value_node(mut w: World, value: Value, readable: bool, mut t: data.Tree) -> u32 {
+    let v = w.expose(value)
+    match v {
+        .None => t.add(.None),
+        .Bool(b) => t.add(.Bool(b)),
+        .Int(i) => t.add(.Int(i)),
+        .Float(x) => t.add(.Float(x)),
+        .Str(s) => t.add_str(w.s(s)),
+        .Symbol(s) => { let x = w.symbol_text(s); t.add_str(w.s(x)) },
+        .Bytes(b) => if readable { t.add_str(w.repr(v)) } else { t.add_bytes(w.bytes(b)) },
+        .Array(a) => {
+            let ids: Vec<u32> = []
+            for i in 0..w.alen(a) { let x = w.aget(a, i); ids.push(w.value_node(x, readable, mut t)) }
+            t.add_array(ids)
+        },
+        .Dict(d) => w.dict_node("", d, readable, mut t),
+        .Content(c) => {
+            let name = elem_name(w.node(c).elem)
+            let d = w.content_fields(c)
+            w.dict_node(name, d, readable, mut t)
+        },
+        _ => { let s = w.repr(v); t.add_str(s) },
+    }
+}
+
+// ---------------------------------------------------------------- loading
+pub fn f_read(mut w: World, cx: Ctx, a: Args, b: u64) -> Value needs { Io } fails { Err } {
+    let src = w.stack[b]
+    let span = w.spans[b]
+    let blob = w.load_bytes(src, span)?
+    if w.stack[b + 1] is .None { return .Bytes(blob) }
+    let text = w.load_text(src, blob, span)?
+    w.sv(text)
+}
+
+// The position of a decoder's error.
+fn data_pos(e: data.DataError) -> LoadPos {
+    LoadPos { has_range: e.has_offset, lo: e.offset, hi: if e.end < e.offset { e.offset } else { e.end }, has_line: e.line != 0, line: e.line, col: e.column }
+}
+
+pub fn f_csv(mut w: World, cx: Ctx, a: Args, b: u64) -> Value needs { Io } fails { Err } {
+    let src = w.stack[b]
+    let span = w.spans[b]
+    let blob = w.load_bytes(src, span)?
+    let delimiter: u8 = ','
+    if w.stack[b + 1] is .Str(s) { let d: [u8] = w.s(s); delimiter = d[0] }
+    let headers = w.stack[b + 2] is .Type(T_DICTIONARY)
+    let t = data.csv.decode(w.bytes(blob), delimiter, headers) catch {
+        e => { return w.load_error(src, blob, span, data_pos(e), "failed to parse CSV (${e.msg})")? }
+    }
+    w.tree_value(t, t.root)
+}
+
+pub fn f_json(mut w: World, cx: Ctx, a: Args, b: u64) -> Value needs { Io } fails { Err } {
+    let src = w.stack[b]
+    let span = w.spans[b]
+    let blob = w.load_bytes(src, span)?
+    if has_bom(w.bytes(blob)) {
+        let mark = w.errs.len()
+        try { return w.load_error(src, blob, span, LoadPos { has_line: true, line: 1, col: 1 }, "failed to parse JSON (unexpected Byte Order Mark)")? } catch { Err { .. } => {
+            w.hint(mark, "JSON requires UTF-8 without a BOM")
+            fail Err { }
+        } }
+    }
+    let t = data.json.decode(w.bytes(blob)) catch {
+        e => { return w.load_error(src, blob, span, LoadPos { has_line: true, line: e.line, col: e.column }, "failed to parse JSON (${e.msg})")? }
+    }
+    w.tree_value(t, t.root)
+}
+
+// The seam to the TOML decoder, also used for package manifests.
+fn data_toml(text: str) -> data.Tree fails { data.DataError } { data.toml.decode(text)? }
+
+pub fn f_toml(mut w: World, cx: Ctx, a: Args, b: u64) -> Value needs { Io } fails { Err } {
+    let src = w.stack[b]
+    let span = w.spans[b]
+    let blob = w.load_bytes(src, span)?
+    let text = w.load_text(src, blob, span)?
+    let t = data_toml(text) catch {
+        e => { return w.load_error(src, blob, span, LoadPos { has_line: false, ..data_pos(e) }, "failed to parse TOML (${e.msg})")? }
+    }
+    w.tree_value(t, t.root)
+}
+
+pub fn f_yaml(mut w: World, cx: Ctx, a: Args, b: u64) -> Value needs { Io } fails { Err } {
+    let src = w.stack[b]
+    let span = w.spans[b]
+    let blob = w.load_bytes(src, span)?
+    let t = data.yaml.decode(w.bytes(blob)) catch {
+        e => { return w.load_error(src, blob, span, data_pos(e), "failed to parse YAML (${e.msg})")? }
+    }
+    w.tree_value(t, t.root)
+}
+
+pub fn f_cbor(mut w: World, cx: Ctx, a: Args, b: u64) -> Value needs { Io } fails { Err } {
+    let src = w.stack[b]
+    let span = w.spans[b]
+    let blob = w.load_bytes(src, span)?
+    let t = data.cbor.decode(w.bytes(blob)) catch {
+        e => { return w.load_error_binary(src, span, "failed to parse CBOR (${e.msg})")? }
+    }
+    w.tree_value(t, t.root)
+}
+
+// ---------------------------------------------------------------- encoding
+fn World.encode_failed<T>(mut w: World, span: Span, what: str, msg: str) -> T fails { Err } { w.bail(span, "failed to encode value as ${what} (${msg})")? }
+
+pub fn f_json_encode(mut w: World, cx: Ctx, a: Args, b: u64) -> Value needs { Io } fails { Err } {
+    let pretty = w.par_bool(b + 1)
+    let t = w.value_tree(w.stack[b], true)
+    w.sv(data.json.encode(t, pretty))
+}
+pub fn f_cbor_encode(mut w: World, cx: Ctx, a: Args, b: u64) -> Value needs { Io } fails { Err } {
+    let t = w.value_tree(w.stack[b], false)
+    let out = data.cbor.encode(t)
+    .Bytes(w.blob(out.view_of().to_vec()))
+}
+
+pub fn f_xml(mut w: World, cx: Ctx, a: Args, b: u64) -> Value needs { Io } fails { Err } {
+    let src = w.stack[b]
+    let span = w.spans[b]
+    let blob = w.load_bytes(src, span)?
+    let text = w.load_text(src, blob, span)?
+    let t = data.xml.decode(text) catch {
+        e => { return w.load_error(src, blob, span, LoadPos { has_line: true, line: e.line, col: e.column }, "failed to parse XML (${e.msg})")? }
+    }
+    w.tree_value(t, t.root)
+}
+pub fn f_toml_encode(mut w: World, cx: Ctx, a: Args, b: u64) -> Value needs { Io } fails { Err } {
+    let pretty = w.par_bool(b + 1)
+    let span = w.spans[b]
+    let t = w.value_tree(w.stack[b], true)
+    let out = data.toml.encode(t, pretty) catch { data.DataError { msg, .. } => { return w.encode_failed(span, "TOML", msg)? } }
+    w.sv(out)
+}
+pub fn f_yaml_encode(mut w: World, cx: Ctx, a: Args, b: u64) -> Value needs { Io } fails { Err } {
+    let t = w.value_tree(w.stack[b], true)
+    w.sv(data.yaml.encode(t))
+}

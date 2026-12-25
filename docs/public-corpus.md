@@ -1,5 +1,9 @@
 # Public Typst compatibility check
 
+> This page describes the small renderer, `--engine native`. The default engine
+> compiles these documents like Typst 0.15.1 does. Where the page says that a
+> document is delegated to Typst, the small renderer refuses it.
+
 This opt-in test compares `typrst build` in automatic mode with `typst compile`.
 It measures compatibility. Many inputs invoke the official compiler, so the
 success rate does not predict a speedup.

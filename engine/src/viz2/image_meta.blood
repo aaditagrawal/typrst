@@ -1,0 +1,268 @@
+namespace ty
+
+// Image headers and metadata: format detection, EXIF (a port of the needed part of kamadak-exif 0.6),
+// pixel density and ICC profiles (visualize/image/{mod,raster}.rs).
+
+fn be16(d: [u8], i: u64) -> u32 { d[i].to_u32() << 8 | d[i + 1].to_u32() }
+fn be32(d: [u8], i: u64) -> u32 { be16(d, i) << 16 | be16(d, i + 2) }
+fn le32(d: [u8], i: u64) -> u32 { d[i].to_u32() | d[i + 1].to_u32() << 8 | d[i + 2].to_u32() << 16 | d[i + 3].to_u32() << 24 }
+fn tiff16(d: [u8], i: u64, le: bool) -> u32 { if le { d[i].to_u32() | d[i + 1].to_u32() << 8 } else { be16(d, i) } }
+fn tiff32(d: [u8], i: u64, le: bool) -> u32 { if le { le32(d, i) } else { be32(d, i) } }
+fn starts_at(d: [u8], at: u64, tag: [u8]) -> bool {
+    if at + tag.len() > d.len() { return false }
+    for k in 0..tag.len() { if d[at + k] != tag[k] { return false } }
+    true
+}
+fn find_bytes(d: [u8], needle: [u8], limit: u64) -> bool {
+    let n = if d.len() < limit { d.len() } else { limit }
+    if needle.len() > n { return false }
+    for i in 0..n - needle.len() + 1 {
+        if d[i] == needle[0] && starts_at(d, i, needle) { return true }
+    }
+    false
+}
+
+const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+
+// ImageFormat::detect
+pub fn detect_image_format(d: [u8]) -> Option<ImageFormat> {
+    if starts_at(d, 0, PNG_SIG) { return .Some(.Png) }
+    if d.len() >= 3 && d[0] == 255 && d[1] == 216 && d[2] == 255 { return .Some(.Jpg) }
+    if starts_at(d, 0, b"GIF87a") || starts_at(d, 0, b"GIF89a") { return .Some(.Gif) }
+    if starts_at(d, 0, b"RIFF") && starts_at(d, 8, b"WEBP") { return .Some(.Webp) }
+    if d.len() >= 2 && d[0] == 31 && d[1] == 139 { return .Some(.Svg) }
+    if find_bytes(d, b"http://www.w3.org/2000/svg", 2048) { return .Some(.Svg) }
+    if find_bytes(d, b"%PDF-", 2048) { return .Some(.Pdf) }
+    .None
+}
+// determine_format_from_path. The extension follows the last dot of the file name, unless it is the first character.
+pub fn image_format_of_path(path: str) -> Option<ImageFormat> {
+    let at: u64 = 0
+    let dot: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 47 { at = i + 1; dot = 0 } else if b == 46 && i > at { dot = i }
+    }
+    if dot == 0 { return .None }
+    match path[dot + 1..path.len()] {
+        "png" => .Some(.Png),
+        "jpg" | "jpeg" => .Some(.Jpg),
+        "gif" => .Some(.Gif),
+        "webp" => .Some(.Webp),
+        "svg" | "svgz" => .Some(.Svg),
+        "pdf" => .Some(.Pdf),
+        _ => .None,
+    }
+}
+
+// ------------------------------------------------------------------- EXIF
+@derive(Copy) pub struct ExifData { orientation: Option<u32> = Option.None, dpi: Option<f64> = Option.None }
+@derive(Copy) struct ExifTags { orientation: Option<u32> = Option.None, x: Option<f64> = Option.None, y: Option<f64> = Option.None }
+
+fn exif_unit(typ: u32) -> u64 {
+    match typ { 1 | 2 | 6 | 7 => 1, 3 | 8 => 2, 4 | 9 | 11 | 13 => 4, 5 | 10 | 12 => 8, _ => 0 }
+}
+// Value::get_uint(0) of the value at `at`.
+fn exif_uint(d: [u8], at: u64, typ: u32, n: u64, le: bool) -> Option<u32> {
+    if n == 0 { return .None }
+    match typ {
+        1 => .Some(d[at].to_u32()),
+        3 => .Some(tiff16(d, at, le)),
+        4 => .Some(tiff32(d, at, le)),
+        _ => .None,
+    }
+}
+// Parses one IFD and returns the offset of the next one; None if anything in it is malformed.
+fn exif_ifd(d: [u8], start: u64, le: bool, tiff: bool, first: bool, mut t: ExifTags) -> Option<u64> {
+    let at = start
+    if d.len() < at || d.len() - at < 2 { return .None }
+    let count = tiff16(d, at, le)
+    at += 2
+    for _ in 0..count {
+        if d.len() - at < 12 { return .None }
+        let tag = tiff16(d, at, le)
+        let typ = tiff16(d, at + 2, le)
+        let n = tiff32(d, at + 4, le).to_u64()
+        let len = exif_unit(typ) * n
+        let val = at + 8
+        if len > 4 {
+            val = tiff32(d, at + 8, le).to_u64()
+            if d.len() < val || d.len() - val < len { return .None }
+        }
+        at += 12
+        // Exif and GPS pointers in the main IFD; the interoperability pointer in the Exif IFD.
+        if (tiff && (tag == 34665 || tag == 34853)) || (!tiff && tag == 40965) {
+            let .Some(ofs) = exif_uint(d, val, typ, n, le) else { return .None }
+            // Child IFDs of the GPS IFD have no pointers, but tag 40965 does not occur there either.
+            let .Some(next) = exif_child(d, ofs.to_u64(), le, tag == 34665) else { return .None }
+            if next != 0 { return .None }
+            continue
+        }
+        if !tiff || !first { continue }
+        match tag {
+            274 => t.orientation = exif_uint(d, val, typ, n, le),
+            282 => t.x = exif_rational(d, val, typ, n, le),
+            283 => t.y = exif_rational(d, val, typ, n, le),
+            _ => {},
+        }
+    }
+    if d.len() - at < 4 { return .None }
+    .Some(tiff32(d, at, le).to_u64())
+}
+// Validates an Exif, GPS or interoperability IFD.
+fn exif_child(d: [u8], start: u64, le: bool, exif: bool) -> Option<u64> {
+    let at = start
+    if d.len() < at || d.len() - at < 2 { return .None }
+    let count = tiff16(d, at, le)
+    at += 2
+    for _ in 0..count {
+        if d.len() - at < 12 { return .None }
+        let tag = tiff16(d, at, le)
+        let typ = tiff16(d, at + 2, le)
+        let n = tiff32(d, at + 4, le).to_u64()
+        let len = exif_unit(typ) * n
+        let val = at + 8
+        if len > 4 {
+            val = tiff32(d, at + 8, le).to_u64()
+            if d.len() < val || d.len() - val < len { return .None }
+        }
+        at += 12
+        if exif && tag == 40965 {
+            let .Some(ofs) = exif_uint(d, val, typ, n, le) else { return .None }
+            let .Some(next) = exif_child(d, ofs.to_u64(), le, false) else { return .None }
+            if next != 0 { return .None }
+        }
+    }
+    if d.len() - at < 4 { return .None }
+    .Some(tiff32(d, at, le).to_u64())
+}
+fn exif_rational(d: [u8], at: u64, typ: u32, n: u64, le: bool) -> Option<f64> {
+    if typ != 5 || n == 0 { return .None }
+    .Some(tiff32(d, at, le).to_f64() / tiff32(d, at + 4, le).to_f64())
+}
+pub fn parse_exif(d: [u8]) -> Option<ExifData> {
+    if d.len() < 8 { return .None }
+    let order = be16(d, 0)
+    if order != 19789 && order != 18761 { return .None }
+    let le = order == 18761
+    if tiff16(d, 2, le) != 42 { return .None }
+    let at = tiff32(d, 4, le).to_u64()
+    let t = ExifTags { }
+    let i: u32 = 0
+    while at != 0 {
+        if i >= 8 { return .None }
+        let .Some(next) = exif_ifd(d, at, le, true, i == 0, mut t) else { return .None }
+        at = next
+        i += 1
+    }
+    // f64::partial_cmp: the later one wins if they do not compare.
+    let dpi = match t.x {
+        .Some(x) => match t.y { .Some(y) => if x > y { Option.Some(x) } else { Option.Some(y) }, .None => t.x },
+        .None => t.y,
+    }
+    .Some(ExifData { orientation: t.orientation, dpi })
+}
+
+// The range of the TIFF data in a container; (0, 0) if there is none.
+pub fn exif_range(d: [u8]) -> (u64, u64) {
+    if starts_at(d, 0, b"MM\x00*") || starts_at(d, 0, b"II*\x00") { return (0, d.len()) }
+    if d.len() >= 2 && d[0] == 255 && d[1] == 216 {
+        let i: u64 = 2
+        loop {
+            while i < d.len() && d[i] != 255 { i += 1 }
+            while i < d.len() && d[i] == 255 { i += 1 }
+            if i >= d.len() { return (0, 0) }
+            let code = d[i]
+            i += 1
+            if code == 0 || code == 1 || (code >= 208 && code <= 215) { continue }
+            if code == 216 || code == 217 || i + 2 > d.len() { return (0, 0) }
+            let len = be16(d, i).to_u64()
+            if len < 2 || i + len > d.len() { return (0, 0) }
+            if code == 225 && len >= 8 && starts_at(d, i + 2, b"Exif\x00\x00") { return (i + 8, i + len) }
+            i += len
+        }
+    }
+    if starts_at(d, 0, PNG_SIG) {
+        let i: u64 = 8
+        while i + 8 <= d.len() {
+            let len = be32(d, i).to_u64()
+            if starts_at(d, i + 4, b"eXIf") { return if i + 8 + len <= d.len() { (i + 8, i + 8 + len) } else { (0, 0) } }
+            i += len + 12
+        }
+        return (0, 0)
+    }
+    webp_chunk(d, b"EXIF")
+}
+fn webp_chunk(d: [u8], tag: [u8]) -> (u64, u64) {
+    if !(starts_at(d, 0, b"RIFF") && starts_at(d, 8, b"WEBP")) { return (0, 0) }
+    let i: u64 = 12
+    while i + 8 <= d.len() {
+        let len = le32(d, i + 4).to_u64()
+        if starts_at(d, i, tag) { return if i + 8 + len <= d.len() { (i + 8, i + 8 + len) } else { (0, 0) } }
+        i += 8 + len + len % 2
+    }
+    (0, 0)
+}
+pub fn image_exif(d: [u8]) -> Option<ExifData> {
+    let (lo, hi) = exif_range(d)
+    if hi == 0 { return .None }
+    parse_exif(d[lo..hi])
+}
+
+// ---------------------------------------------------------- pixel density
+fn jpeg_dpi(d: [u8]) -> Option<f64> {
+    if d.len() < 18 || !starts_at(d, 0, [255, 216, 255, 224, 0]) || !starts_at(d, 6, b"JFIF\x00") || d[11] != 1 || be16(d, 4) < 16 { return .None }
+    let x = be16(d, 14)
+    let y = be16(d, 16)
+    let dpu = (if x > y { x } else { y }).to_f64()
+    match d[13] { 1 => .Some(dpu), 2 => .Some(dpu * 2.54), _ => .None }
+}
+fn png_dpi(d: [u8]) -> Option<f64> {
+    if !starts_at(d, 0, PNG_SIG) { return .None }
+    let i: u64 = 8
+    while i + 12 <= d.len() {
+        let len = be32(d, i).to_u64()
+        if starts_at(d, i + 4, b"IDAT") { return .None }
+        if starts_at(d, i + 4, b"pHYs") {
+            if len != 9 || i + 21 > d.len() || d[i + 16] != 1 { return .None }
+            let x = be32(d, i + 8)
+            let y = be32(d, i + 12)
+            return .Some((if x > y { x } else { y }).to_f64() * 0.0254)
+        }
+        i += len + 12
+    }
+    .None
+}
+pub fn image_dpi(d: [u8], exif: Option<ExifData>) -> Option<f64> {
+    let dpi: Option<f64> = if exif is .Some(e) { e.dpi } else { .None }
+    if dpi is .None { dpi = jpeg_dpi(d) }
+    if dpi is .None { dpi = png_dpi(d) }
+    if dpi is .Some(x) { if x > 0.0 { .Some(x) } else { .None } } else { .None }
+}
+
+// The embedded ICC profile; empty if there is none.
+pub fn image_icc(d: [u8], format: ImageFormat) -> Vec<u8> {
+    match format {
+        .Jpg => pdfw.jpeg_icc(d),
+        .Png => png_icc(d),
+        .Webp => { let (lo, hi) = webp_chunk(d, b"ICCP"); d[lo..hi].to_vec() },
+        _ => [],
+    }
+}
+fn png_icc(d: [u8]) -> Vec<u8> {
+    let i: u64 = 8
+    while i + 12 <= d.len() {
+        let len = be32(d, i).to_u64()
+        let lo = i + 8
+        if lo + len > d.len() || starts_at(d, i + 4, b"IDAT") { return [] }
+        if starts_at(d, i + 4, b"iCCP") {
+            let at = lo
+            while at < lo + len && d[at] != 0 { at += 1 }
+            // A name of 1 to 79 bytes, a zero byte and the compression method.
+            if at == lo || at - lo > 79 || at + 2 > lo + len || d[at + 1] != 0 { return [] }
+            return (try std.compress.deflate.inflate_zlib(d[at + 2..lo + len], std.compress.deflate.Options { max_out: 268435456 })).ok() ?? []
+        }
+        i += len + 12
+    }
+    []
+}

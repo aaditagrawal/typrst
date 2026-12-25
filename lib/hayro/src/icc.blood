@@ -1,0 +1,174 @@
+namespace hayro
+
+// What moxcms 0.8 computes on 64 bit ARM for an ICC profile with curves (and a matrix) to sRGB:
+// the tables of `create_transform_f32` and `create_transform_8bit`.
+
+struct Icc {
+    n: u32
+    // One table for each component, for values (16384 entries) and for bytes (256).
+    fine: Vec<i32>, coarse: Vec<i32>
+    fine_matrix: [i64; 9], coarse_matrix: [i32; 9]
+    // The sRGB curve in 32768 and 4096 steps; for gray the result for each entry.
+    fine_out: Vec<u8>, coarse_out: Vec<u8>
+}
+const FINE: u64 = 16384
+// XYZ (D50) to linear sRGB: the inverse of ColorProfile::new_srgb's colorants.
+const XYZ_INVERSE: [f64; 9] = [3.135943378956365, -1.6186452789750818, -0.4908807523764971, -0.9786401066803626, 1.9160019559094803, 0.03346461697728637,
+    0.07198041691508121, -0.22910802546197928, 1.405380592091505]
+
+priv fn be32(d: [u8], at: u64) -> u64 { std.bytes.load_u32_be(d, at).to_u64() }
+priv fn fixed(d: [u8], at: u64) -> f64 { std.bytes.load_u32_be(d, at).to_i32().to_f64() / 65536.0 }
+priv fn icc_tag(d: [u8], name: str) -> Option<(u64, u64)> {
+    let want: [u8] = name
+    let count = be32(d, 128)
+    for i in 0..count {
+        let p = 132 + i * 12
+        if p + 12 > d.len() { return .None }
+        if d[p..p + 4] == want {
+            let at = be32(d, p + 4)
+            let size = be32(d, p + 8)
+            return if size >= 12 && at + size <= d.len() { .Some((at, size)) } else { .None }
+        }
+    }
+    .None
+}
+// ToneReprCurve::build_linearize_table with `n` entries.
+priv fn curve_table(d: [u8], at: u64, size: u64, n: u64) -> Option<Vec<f32>> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let step = 1.0 / (n - 1).to_f64()
+    if d[at..at + 4] == b"curv" {
+        let count = be32(d, at + 8)
+        if 12 + count * 2 > size { return .None }
+        if count == 0 { for i in 0..n { out.push((i.to_f64() * step).to_f32()) }; return .Some(out) }
+        if count == 1 {
+            let g = std.bytes.load_u16_be(d, at + 12).to_f64() / 256.0
+            for i in 0..n { out.push(std.f64.pow(i.to_f64() * step, g.to_f32().to_f64()).to_f32()) }
+            return .Some(out)
+        }
+        for i in 0..n {
+            let v = i.to_f64() * step * (count - 1).to_f64()
+            let hi = v.ceil().to_u64()
+            let lo = v.floor().to_u64()
+            if hi >= count { hi = count - 1 }
+            if lo >= count { lo = count - 1 }
+            let rest = v.ceil() - v
+            let a = std.bytes.load_u16_be(d, at + 12 + hi * 2).to_f64()
+            let b = std.bytes.load_u16_be(d, at + 12 + lo * 2).to_f64()
+            out.push(std.f64.fma(a, 1.0 - rest, b * rest).to_f32() * (1.0f32 / 65535.0f32))
+        }
+        return .Some(out)
+    }
+    if d[at..at + 4] != b"para" { return .None }
+    let kind = std.bytes.load_u16_be(d, at + 8).to_u64()
+    if kind > 4 { return .None }
+    let sizes: [u64; 5] = [1, 3, 4, 5, 7]
+    let k = sizes[kind]
+    if 12 + k * 4 > size { return .None }
+    let p: [f32; 7] = [0.0; 7]
+    for i in 0..k { p[i] = fixed(d, at + 12 + i * 4).to_f32() }
+    // g, a, b, c, d, e, f
+    let c: [f32; 7] = match kind {
+        0 => [p[0], 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        1 => [p[0], p[1], p[2], 0.0, -p[2] / p[1], 0.0, 0.0],
+        2 => [p[0], p[1], p[2], 0.0, -p[2] / p[1], p[3], p[3]],
+        _ => p,
+    }
+    let fine_step: f32 = 1.0f32 / (n - 1).to_f32()
+    for i in 0..n {
+        let x = i.to_f32() * fine_step
+        let y = if x < c[4] { c[3] * x + c[6] } else { powf(c[1] * x + c[2], c[0]) + c[5] }
+        out.push(if !(y > 0.0) { 0.0 } else if y > 1.0 { 1.0 } else { y })
+    }
+    .Some(out)
+}
+priv fn srgb_out(v: f64) -> f64 {
+    if v < 0.0030412825601275209 { v * 12.92 } else if v < 1.0 { std.f64.fma(1.0550107189475866, std.f64.pow(v, 1.0 / 2.4), -0.0550107189475866) } else { 1.0 }
+}
+priv fn out_table(n: u64, whole: bool) -> Vec<u8> {
+    let t: Vec<u8> = Vec.with_capacity(n)
+    let step = 1.0 / (n - 1).to_f64()
+    for i in 0..n {
+        let v = srgb_out(i.to_f64() * step)
+        t.push(if whole { (v * 255.0).to_f32().round().to_u8() } else { to_u8(v.to_f32()) })
+    }
+    t
+}
+priv fn fused(lin: Vec<f32>, out: Vec<u8>) -> Vec<u8> {
+    let top = (out.len() - 1).to_f32()
+    let t: Vec<u8> = Vec.with_capacity(lin.len())
+    for v in lin { t.push(out[(v * top).round().to_u64()]) }
+    t
+}
+// ICCProfile::new for profiles of 1 or 3 components with curves; the others are not read.
+fn Icc.open(d: [u8], n: u32) -> Option<Icc> {
+    if d.len() < 132 || d[20..24] != b"XYZ " { return .None }
+    if d[16..20] != (if n == 1 { b"GRAY" } else { b"RGB " }) { return .None }
+    let o = Icc { n, fine: [], coarse: [], fine_matrix: [0; 9], coarse_matrix: [0; 9], fine_out: out_table(32768, false), coarse_out: out_table(4096, true) }
+    if n == 1 {
+        let .Some((at, size)) = icc_tag(d, "kTRC") else { return .None }
+        let .Some(a) = curve_table(d, at, size, FINE) else { return .None }
+        let .Some(b) = curve_table(d, at, size, 256) else { return .None }
+        o.fine_out = fused(a, o.fine_out)
+        o.coarse_out = fused(b, o.coarse_out)
+        return .Some(o)
+    }
+    if n != 3 || icc_tag(d, "A2B0") is .Some(_) || icc_tag(d, "A2B1") is .Some(_) || icc_tag(d, "A2B2") is .Some(_) { return .None }
+    let source: [f64; 9] = [0.0; 9]
+    let last: u64 = 0
+    let curves: [str; 3] = ["rTRC", "gTRC", "bTRC"]
+    let colorants: [str; 3] = ["rXYZ", "gXYZ", "bXYZ"]
+    let fine_scale = 32767.0 * (32767.0 / 16383.0)
+    let coarse_scale: f32 = 255.0f32 * (4095.0f32 / 255.0f32)
+    for i in 0..3 {
+        let .Some((p, plen)) = icc_tag(d, colorants[i]) else { return .None }
+        if plen < 20 || d[p..p + 4] != b"XYZ " { return .None }
+        for j in 0..3 { source[j * 3 + i] = fixed(d, p + 8 + j * 4) }
+        let .Some((at, size)) = icc_tag(d, curves[i]) else { return .None }
+        if i > 0 && at == last {
+            for k in 0..FINE { let v = o.fine[(i - 1) * FINE + k]; o.fine.push(v) }
+            for k in 0..256 { let v = o.coarse[(i - 1) * 256 + k]; o.coarse.push(v) }
+            continue
+        }
+        last = at
+        let .Some(a) = curve_table(d, at, size, FINE) else { return .None }
+        let .Some(b) = curve_table(d, at, size, 256) else { return .None }
+        for v in a { o.fine.push((v.to_f64() * fine_scale).round().to_i32()) }
+        for v in b { o.coarse.push((v * coarse_scale).round().to_i32()) }
+    }
+    for i in 0..3 {
+        for j in 0..3 {
+            let v = std.f64.fma(XYZ_INVERSE[i * 3 + 2], source[6 + j], std.f64.fma(XYZ_INVERSE[i * 3 + 1], source[3 + j], XYZ_INVERSE[i * 3] * source[j])).to_f32()
+            if !(v.abs() < 1.9) { return .None }
+            o.fine_matrix[i * 3 + j] = (v.to_f64() * 1073741824.0).trunc().to_i64()
+            o.coarse_matrix[i * 3 + j] = (v * 8192.0f32).trunc().to_i32()
+        }
+    }
+    .Some(o)
+}
+priv fn fine_index(v: f32) -> u64 { let x = v * 16383.0f32; if !(x > 0.0) { 0 } else if x >= 16383.0 { 16383 } else { x.to_u64() } }
+fn Icc.convert(o: Icc, v: Vec<f32>, mut out: Vec<u8>) {
+    if o.n == 1 { for x in v { let g = o.fine_out[fine_index(x)]; out.push(g); out.push(g); out.push(g) }; return }
+    let k: u64 = 0
+    while k + 3 <= v.len() {
+        let c: [i64; 3] = [o.fine[fine_index(v[k])].to_i64(), o.fine[FINE + fine_index(v[k + 1])].to_i64(), o.fine[2 * FINE + fine_index(v[k + 2])].to_i64()]
+        for i in 0..3 {
+            let sum: i64 = 0
+            // Each product is rounded on its own, like SQRDMLAH.
+            for j in 0..3 { sum += (c[j] * o.fine_matrix[i * 3 + j] + 1073741824) >> 31 }
+            out.push(o.fine_out[if sum < 0 { 0 } else if sum > 32767 { 32767 } else { sum.to_u64() }])
+        }
+        k += 3
+    }
+}
+fn Icc.convert_bytes(o: Icc, v: Vec<u8>, mut out: Vec<u8>) {
+    if o.n == 1 { for x in v { let g = o.coarse_out[x.to_u64()]; out.push(g); out.push(g); out.push(g) }; return }
+    let k: u64 = 0
+    while k + 3 <= v.len() {
+        let c: [i32; 3] = [o.coarse[v[k].to_u64()], o.coarse[256 + v[k + 1].to_u64()], o.coarse[512 + v[k + 2].to_u64()]]
+        for i in 0..3 {
+            let sum = (c[0] * o.coarse_matrix[i * 3] + c[1] * o.coarse_matrix[i * 3 + 1] + c[2] * o.coarse_matrix[i * 3 + 2] + 4096) >> 13
+            out.push(o.coarse_out[if sum < 0 { 0 } else if sum > 4095 { 4095 } else { sum.to_u64() }])
+        }
+        k += 3
+    }
+}

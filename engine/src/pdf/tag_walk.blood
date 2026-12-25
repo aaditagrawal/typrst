@@ -1,0 +1,258 @@
+namespace ty
+
+// typst-pdf/src/tags/tree/mod.rs: follows the logical tree while the pages are drawn. Every start tag, end tag and group
+// with a parent steps to the next progression, in the same order as in tag_build.blood.
+
+pub fn PdfTags.current(t: PdfTags) -> u32 { t.progressions[t.prog_cursor] }
+// The lowest link ancestor in the tree: (group, LinkMarker).
+pub fn PdfTags.parent_link(t: PdfTags) -> Option<(u32, Content)> {
+    let cur = t.current()
+    while cur != TG_INVALID {
+        if t.list[cur.to_u64()].kind is .Link(elem) { return .Some((cur, elem)) }
+        cur = t.list[cur.to_u64()].parent
+    }
+    .None
+}
+// The highest artifact ancestor in the tree.
+pub fn PdfTags.parent_artifact(t: PdfTags) -> Option<pdfw.Artifact> {
+    let k = t.states.len() - 1
+    if t.states[k].artifact_group == TG_INVALID { .None } else { .Some(t.states[k].artifact) }
+}
+pub fn PdfTags.in_artifact(t: PdfTags) -> bool { t.states[t.states.len() - 1].artifact_group != TG_INVALID }
+pub fn PdfTags.finished_traversal(t: PdfTags) -> bool {
+    t.prog_cursor + 1 == t.progressions.len() && t.break_cursor == t.breaks.len() && t.unfinished_cursor == t.unfinished.len()
+}
+
+// Never fails: a background artifact without bounding box is turned into another kind for PDF 1.7 before.
+pub fn tg_begin_artifact(mut d: pdfw.Doc, a: pdfw.Artifact) {
+    try { d.begin_artifact(a)? } catch { _ => { assert false } }
+}
+
+// The previous and next group, if this moves into another one.
+fn PdfTags.step(mut t: PdfTags) -> Option<(u32, u32)> {
+    let prev = t.current()
+    t.prog_cursor += 1
+    let next = t.current()
+    if prev == next { .None } else { .Some((prev, next)) }
+}
+fn PdfTags.consume_break(mut t: PdfTags) -> Option<TgBreak> {
+    if t.break_cursor >= t.breaks.len() { return .None }
+    let b = t.breaks[t.break_cursor]
+    if b.prog_idx.to_u64() != t.prog_cursor { return .None }
+    t.break_cursor += 1
+    .Some(b)
+}
+
+pub fn World.tg_step_start(mut w: World, mut g: PdfCx, fc: PdfFrame) {
+    let .Some(s) = g.tags.step() else { return }
+    if g.tags.consume_break() is .Some(b) { w.tg_step_break(mut g, fc, s.0, s.1, b); return }
+    let top = g.tags.states.len() - 1
+    let started = g.tags.open_group(top, s.1, fc.page_size(), g.opts.version)
+    if started is .Some(a) { tg_begin_artifact(mut g.d, a) }
+}
+pub fn World.tg_step_end(mut w: World, mut g: PdfCx, fc: PdfFrame) {
+    let .Some(s) = g.tags.step() else { return }
+    if g.tags.consume_break() is .Some(b) { w.tg_step_break(mut g, fc, s.0, s.1, b) } else { let _ = w.tg_close_group(mut g, s.0) }
+}
+
+// This can move to a completely different position in the tree.
+pub fn World.tg_enter_logical_child(mut w: World, mut g: PdfCx, fc: PdfFrame) {
+    let .Some(s) = g.tags.step() else { return }
+    // Close any artifact in the previous location.
+    if g.tags.in_artifact() { g.d.end_tagged() }
+    // The traversal state for the new location in the tree.
+    let chain: Vec<u32> = []
+    let cur = s.1
+    while cur != TG_INVALID { chain.push(cur); cur = g.tags.list[cur.to_u64()].parent }
+    g.tags.states.push(TgState.new())
+    tg_open_groups(mut g, fc, chain)
+}
+// This moves back to the previous location in the tree.
+pub fn World.tg_leave_logical_child(mut w: World, mut g: PdfCx) {
+    let .Some(s) = g.tags.step() else { return }
+    // The stack within a logical child could also be unfinished, then the logical child is closed.
+    let close = s.0
+    let k = g.tags.unfinished_cursor
+    if k < g.tags.unfinished.len() && g.tags.unfinished[k].prog_idx.to_u64() == g.tags.prog_cursor {
+        close = g.tags.unfinished[k].group
+        g.tags.unfinished_cursor += 1
+    }
+    let _ = w.tg_close_group(mut g, close)
+    // Close any artifact in the logical child.
+    if g.tags.in_artifact() { g.d.end_tagged() }
+    g.tags.states.truncate(g.tags.states.len() - 1)
+    // Reopen any artifact in the restored location of the tree.
+    if g.tags.parent_artifact() is .Some(a) { tg_begin_artifact(mut g.d, a) }
+}
+
+fn World.tg_step_break(mut w: World, mut g: PdfCx, fc: PdfFrame, prev: u32, next: u32, b: TgBreak) {
+    let cur = prev
+    for _ in 0..b.num_closed { cur = w.tg_close_group(mut g, cur) }
+    let chain: Vec<u32> = []
+    cur = next
+    for _ in 0..b.num_opened { chain.push(cur); cur = g.tags.list[cur.to_u64()].parent }
+    tg_open_groups(mut g, fc, chain)
+}
+
+// GroupKind::to_artifact
+fn tg_artifact(kind: TgKind, page_size: Option<Point>, version: pdfw.Version) -> Option<pdfw.Artifact> {
+    let .Artifact(k) = kind else { return .None }
+    if k == .Background && version == .V17 {
+        // PDF 1.7 requires a bounding box for background artifacts.
+        return .Some(if page_size is .Some(s) { pdfw.Artifact { kind: .Background, bbox: .Some(pdfw.Rect.ltrb(0.0, 0.0, s.x.to_f32(), s.y.to_f32())) } }
+            else { pdfw.Artifact { kind: .Other } })
+    }
+    .Some(pdfw.Artifact { kind: k })
+}
+// Updates the traversal state `top` when moving into a group. Returns the artifact to start.
+fn PdfTags.open_group(mut t: PdfTags, top: u64, id: u32, page_size: Option<Point>, version: pdfw.Version) -> Option<pdfw.Artifact> {
+    let kind = t.list[id.to_u64()].kind
+    let started: Option<pdfw.Artifact> = .None
+    if t.states[top].artifact_group == TG_INVALID {
+        started = tg_artifact(kind, page_size, version)
+        if started is .Some(a) { t.states[top].artifact_group = id; t.states[top].artifact = a }
+    }
+    let bbox = kind.bbox()
+    if bbox != TG_INVALID { t.states[top].bbox_stack.push(bbox) }
+    if kind is .TextAttr(attr) {
+        t.states[top].resolved = false
+        t.states[top].attrs.push(TgAttrItem { id, attr })
+    }
+    started
+}
+// open_multiple_groups. `chain`: innermost group first.
+fn tg_open_groups(mut g: PdfCx, fc: PdfFrame, chain: [u32]) {
+    let top = g.tags.states.len() - 1
+    let size = fc.page_size()
+    let k = chain.len()
+    let started: Option<pdfw.Artifact> = .None
+    while k > 0 {
+        k -= 1
+        if g.tags.open_group(top, chain[k], size, g.opts.version) is .Some(a) { started = .Some(a) }
+    }
+    if started is .Some(a) { tg_begin_artifact(mut g.d, a) }
+}
+
+fn PdfTags.semantic_parent(t: PdfTags, direct_parent: u32) -> u32 {
+    let p = direct_parent
+    while !t.list[p.to_u64()].kind.is_semantic() { p = t.list[p.to_u64()].parent }
+    p
+}
+// The list, table or grid with the given kind of a semantic parent, as in GroupKind::as_*.
+fn PdfTags.as_list(t: PdfTags, id: u32) -> u32 { if t.list[id.to_u64()].kind is .List { id, .. } { id } else { TG_INVALID } }
+
+// Inserts a finished group into the tree and returns its parent.
+fn World.tg_close_group(mut w: World, mut g: PdfCx, id: u32) -> u32 {
+    let kind = g.tags.kind(id)
+    let direct = g.tags.parent_of(id)
+
+    // TraversalState::pop_group
+    let top = g.tags.states.len() - 1
+    if g.tags.states[top].artifact_group == id {
+        g.tags.states[top].artifact_group = TG_INVALID
+        g.d.end_tagged()
+    }
+    let bbox = kind.bbox()
+    let nb = g.tags.states[top].bbox_stack.len()
+    if bbox != TG_INVALID && nb > 0 && g.tags.states[top].bbox_stack[nb - 1] == bbox { g.tags.states[top].bbox_stack.truncate(nb - 1) }
+    g.tags.states[top].resolved = false
+    let na = g.tags.states[top].attrs.len()
+    if na > 0 && g.tags.states[top].attrs[na - 1].id == id { g.tags.states[top].attrs.truncate(na - 1) }
+
+    w.tg_insert(mut g.tags, id, kind, direct)
+    direct
+}
+fn World.tg_insert(mut w: World, mut t: PdfTags, id: u32, kind: TgKind, direct: u32) {
+    match kind {
+        .LogicalParent(elem) => {
+            let loc = w.node(elem).loc
+            // Insert logical children when closing the logical parent, so they are at the end of the group. There might be
+            // multiple parent groups with the same location, only insert the children for the first one.
+            if t.locations.lookup(loc.v) is .Some(l) {
+                if l.id == id && t.logical_children.contains(loc.v) {
+                    let children = t.logical_children.lookup(loc.v) ?? []
+                    for c in children { t.push_group(id, c) }
+                }
+            }
+            t.push_group(direct, id)
+        },
+        .LogicalChild { inherit, parent } => {
+            if !inherit {
+                // If this logical child doesn't inherit its parent's styles and is not inside of an artifact, inserting it
+                // into a parent that is inside of an artifact would discard it. Then ignore the logical parent.
+                let discarded = false
+                let cur = t.parent_of(parent)
+                while cur != TG_INVALID {
+                    if t.kind(cur).is_artifact() { discarded = true; break }
+                    cur = t.parent_of(cur)
+                }
+                if discarded && !t.in_artifact() { t.push_group(direct, id) }
+            } else if !(t.kind(direct) is .LogicalParent(_)) { t.push_group(direct, id) }
+            // A LogicalParent inserts its children at its end, see above.
+        },
+        .OutlineEntry(entry) => {
+            let sp = t.semantic_parent(direct)
+            if t.kind(sp) is .Outline(ctx) {
+                t.set_parent(id, sp)
+                let level = if w.get(entry, OUTLINE_ENTRY_LEVEL) is .Int(l) { l.to_u64() } else { 1 }
+                t.outline_insert(ctx, sp, level, id)
+            } else { t.push_group(direct, id) }
+        },
+        // The nesting of the following is validated later.
+        .TableCell { cell, tag } => {
+            let sp = t.semantic_parent(direct)
+            if t.kind(sp) is .Table { id: table, .. } { t.set_parent(id, sp); w.tg_insert_table_cell(mut t, table, cell, tag, id) } else { t.push_group(direct, id) }
+        },
+        .GridCell(cell) => {
+            let sp = t.semantic_parent(direct)
+            if t.kind(sp) is .Grid(grid) { t.set_parent(id, sp); w.tg_insert_grid_cell(mut t, grid, cell, id) } else { t.push_group(direct, id) }
+        },
+        .ListItemLabel => {
+            let sp = t.semantic_parent(direct)
+            let list = t.as_list(sp)
+            if list != TG_INVALID { t.set_parent(id, sp); t.list_push_label(list, sp, id) } else { t.push_group(direct, id) }
+        },
+        .ListItemBody => {
+            let sp = t.semantic_parent(direct)
+            let list = t.as_list(sp)
+            if list != TG_INVALID { t.set_parent(id, sp); t.list_push_body(list, sp, id) } else { t.push_group(direct, id) }
+        },
+        .TermsItemLabel => {
+            let sp = t.semantic_parent(direct)
+            if t.kind(sp) is .TermsItemBody(_) { t.list[sp.to_u64()].kind = .TermsItemBody(id) } else { t.push_group(direct, id) }
+        },
+        .TermsItemBody(label) => {
+            let sp = t.semantic_parent(direct)
+            let list = t.as_list(sp)
+            if list != TG_INVALID {
+                t.set_parent(id, sp)
+                if label != TG_INVALID { t.set_parent(label, sp); t.list_push_label(list, sp, label) }
+                t.list_push_body(list, sp, id)
+            } else { t.push_group(direct, id) }
+        },
+        .BibEntry => {
+            let sp = t.semantic_parent(direct)
+            let list = t.as_list(sp)
+            if list != TG_INVALID { t.set_parent(id, sp); t.list_push_bib_entry(list, sp, id) } else { t.push_group(direct, id) }
+        },
+        .Figure { id: figure, .. } => {
+            // Insert the wrapper and push the figure into it.
+            let span = t.list[id.to_u64()].span
+            let wrapper = t.new_virtual(direct, span, .FigureWrapper(figure))
+            t.push_group(direct, wrapper)
+            t.set_parent(id, wrapper)
+            t.push_group(wrapper, id)
+        },
+        .FigureCaption(_) => {
+            let sp = t.semantic_parent(direct)
+            if t.kind(sp) is .Figure { id: figure, .. } { t.figures[figure.to_u64()].captions.push(id) } else { t.push_group(direct, id) }
+        },
+        .Link(_) => {
+            // Wrap link in reference tag if inside an outline entry.
+            let parent = direct
+            if t.kind(direct) is .OutlineEntry(_) { parent = t.push_tag(parent, .Reference) }
+            t.push_group(parent, id)
+        },
+        _ => t.push_group(direct, id),
+    }
+}

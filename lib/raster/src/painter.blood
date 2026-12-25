@@ -1,0 +1,199 @@
+// Ports tiny-skia 0.12: painter.rs.
+namespace raster
+
+const MAX_TILE: u32 = 8191
+
+pub struct Paint {
+    shader: Shader = Shader.Solid(BLACK), blend_mode: BlendMode = BlendMode.SourceOver, anti_alias: bool = true, force_hq: bool = false,
+}
+pub fn Paint.solid(c: Color) -> Paint { Paint { shader: Shader.Solid(c) } }
+
+@derive(Copy)
+pub struct PixmapPaint { opacity: f32 = 1.0, blend_mode: BlendMode = BlendMode.SourceOver, quality: FilterQuality = FilterQuality.Nearest }
+
+fn is_fillable(path: Path) -> bool {
+    let b = path.bounds
+    if nearly_zero(b.width()) || nearly_zero(b.height()) { return false }
+    let m: f32 = 3.402823466e+38 * 0.25
+    b.left >= -m && b.top >= -m && b.right <= m && b.bottom <= m
+}
+
+fn fill_one(path: Path, rule: FillRule, is_aa: bool, clip: ScreenRect, mut b: Blitter) {
+    if is_aa { scan_path_aa(path, rule, clip, mut b) } else { scan_path(path, rule, clip, mut b) }
+}
+
+// Mask fills on images larger than 8191: only the destination offset changes between tiles.
+fn fill_tiles(mut path: Path, rule: FillRule, is_aa: bool, mut b: Blitter, _ts: Transform, width: u32, height: u32) {
+    let y: u32 = 0
+    while y < height {
+        let x: u32 = 0
+        while x < width {
+            let clip = ScreenRect { x: 0, y: 0, w: umin(width - x, MAX_TILE), h: umin(height - y, MAX_TILE) }
+            if !shift_path(mut path, -x.to_f32(), -y.to_f32()) { return }
+            b.ctx.base = y.to_u64() * width.to_u64() + x.to_u64()
+            fill_one(path, rule, is_aa, clip, mut b)
+            if !shift_path(mut path, x.to_f32(), y.to_f32()) { return }
+            x += MAX_TILE
+        }
+        y += MAX_TILE
+    }
+}
+
+fn shift_path(mut path: Path, dx: f32, dy: f32) -> bool {
+    let empty = Path { verbs: Vec.new(), points: Vec.new(), bounds: Rect { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 } }
+    let p = std.mem.replace(mut path, move empty)
+    let .Some(q) = (move p).transform(Transform.from_translate(dx, dy)) else { return false }
+    path = move q
+    true
+}
+
+@derive(Copy)
+struct DrawOp { rule: FillRule, cap: LineCap, is_hairline: bool, opacity: f32 }
+
+// Draws `path`, given in pixels, with the shader placed by `st`.
+fn draw_device_path(mut p: Pixmap, path: Path, paint: Paint, st: Transform, op: DrawOp, mask: Option<view Mask>) {
+    if p.width <= MAX_TILE && p.height <= MAX_TILE {
+        let .Some(b) = Blitter.new(paint, st, op.opacity, mask, [], p.width, p.height) else { return }
+        b.dst = std.mem.take(mut p.data)
+        draw_op(path, op, paint.anti_alias, ScreenRect { x: 0, y: 0, w: p.width, h: p.height }, mut b)
+        p.data = b.take_dst()
+        return
+    }
+    let cur = path.clone()
+    let cs = st
+    let y: u32 = 0
+    while y < p.height {
+        let x: u32 = 0
+        while x < p.width {
+            let clip = ScreenRect { x: 0, y: 0, w: umin(p.width - x, MAX_TILE), h: umin(p.height - y, MAX_TILE) }
+            if !shift_path(mut cur, -x.to_f32(), -y.to_f32()) { return }
+            cs = cs.post_concat(Transform.from_translate(-x.to_f32(), -y.to_f32()))
+            // Upstream skips the back translation when a tile has no blitter; no blitter means no tile draws.
+            let .Some(b) = Blitter.new(paint, cs, op.opacity, mask, [], p.width, p.height) else { return }
+            b.ctx.base = y.to_u64() * p.width.to_u64() + x.to_u64()
+            b.ctx.mask_base = b.ctx.base
+            b.dst = std.mem.take(mut p.data)
+            draw_op(cur, op, paint.anti_alias, clip, mut b)
+            p.data = b.take_dst()
+            if !shift_path(mut cur, x.to_f32(), y.to_f32()) { return }
+            cs = cs.post_concat(Transform.from_translate(x.to_f32(), y.to_f32()))
+            x += MAX_TILE
+        }
+        y += MAX_TILE
+    }
+}
+
+fn draw_op(path: Path, op: DrawOp, is_aa: bool, clip: ScreenRect, mut b: Blitter) {
+    if op.is_hairline { scan_hairline(path, op.cap, clip, is_aa, mut b) } else { fill_one(path, op.rule, is_aa, clip, mut b) }
+}
+
+/// Fills a rectangle; the fast path applies when `ts` is the identity.
+pub fn Pixmap.fill_rect(mut p: Pixmap, rect: Rect, paint: Paint, ts: Transform, mask: Option<view Mask>) {
+    if ts.is_identity() && p.width <= MAX_TILE && p.height <= MAX_TILE {
+        let .Some(b) = Blitter.new(paint, paint.shader.transform_of(), 1.0, mask, [], p.width, p.height) else { return }
+        let clip = ScreenRect { x: 0, y: 0, w: p.width, h: p.height }
+        b.dst = std.mem.take(mut p.data)
+        if paint.anti_alias { scan_rect_aa(rect, clip, mut b) } else { scan_rect(rect, clip, mut b) }
+        p.data = b.take_dst()
+        return
+    }
+    p.fill_path(PathBuilder.from_rect(rect), paint, FillRule.Winding, ts, mask)
+}
+
+/// Fills `path` with `paint`; the mask, when given, must have the pixmap's size.
+pub fn Pixmap.fill_path(mut p: Pixmap, path: Path, paint: Paint, rule: FillRule, ts: Transform, mask: Option<view Mask>) {
+    let op = DrawOp { rule, cap: LineCap.Butt, is_hairline: false, opacity: 1.0 }
+    let st = paint.shader.transform_of()
+    if ts.is_identity() {
+        if is_fillable(path) { draw_device_path(mut p, path, paint, st, op, mask) }
+        return
+    }
+    let .Some(q) = path.clone().transform(ts) else { return }
+    if is_fillable(q) { draw_device_path(mut p, q, paint, st.post_concat(ts), op, mask) }
+}
+
+fn hair_fast_len(p: Point) -> f32 {
+    let x = p.x.abs()
+    let y = p.y.abs()
+    if x < y { y + x * 0.5 } else { x + y * 0.5 }
+}
+
+// Coverage of a stroke thin enough to be drawn as a hairline.
+fn treat_as_hairline(is_aa: bool, width: f32, ts: Transform) -> Option<f32> {
+    if width == 0.0 { return .Some(1.0) }
+    if !is_aa { return .None }
+    let t = ts
+    t.tx = 0.0
+    t.ty = 0.0
+    let pts = [Point.new(width, 0.0), Point.new(0.0, width)]
+    t.map_points(mut pts)
+    let a = hair_fast_len(pts[0])
+    let b = hair_fast_len(pts[1])
+    if a <= 1.0 && b <= 1.0 { .Some(f32_ave(a, b)) } else { .None }
+}
+
+/// Strokes `path`; strokes of at most one device pixel are drawn as hairlines.
+pub fn Pixmap.stroke_path(mut p: Pixmap, path: Path, paint: Paint, stroke: Stroke, ts: Transform, mask: Option<view Mask>) {
+    if stroke.width < 0.0 { return }
+    let res_scale = compute_resolution_scale(ts)
+    if stroke.dash is .Some(dash) {
+        let .Some(d) = path.dash(dash, res_scale) else { return }
+        stroke_undashed(mut p, d, paint, stroke, res_scale, ts, mask)
+        return
+    }
+    stroke_undashed(mut p, path, paint, stroke, res_scale, ts, mask)
+}
+
+fn stroke_undashed(mut p: Pixmap, path: Path, paint: Paint, stroke: Stroke, res_scale: f32, ts: Transform, mask: Option<view Mask>) {
+    let .Some(coverage) = treat_as_hairline(paint.anti_alias, stroke.width, ts) else {
+        let .Some(outline) = path.stroke(stroke, res_scale) else { return }
+        p.fill_path(outline, paint, FillRule.Winding, ts, mask)
+        return
+    }
+    let op = DrawOp { rule: FillRule.Winding, cap: stroke.line_cap, is_hairline: true, opacity: 1.0 }
+    if coverage != 1.0 && paint.blend_mode.should_pre_scale_coverage() {
+        let scale = (coverage * 256.0).to_i32()
+        op.opacity = ((255 * scale) >> 8).to_f32() / 255.0
+    }
+    let st = paint.shader.transform_of()
+    if ts.is_identity() {
+        draw_device_path(mut p, path, paint, st, op, mask)
+        return
+    }
+    let .Some(q) = path.clone().transform(ts) else { return }
+    draw_device_path(mut p, q, paint, st.post_concat(ts), op, mask)
+}
+
+/// Draws another pixmap with its top-left corner at (x, y).
+pub fn Pixmap.draw_pixmap(mut p: Pixmap, x: i32, y: i32, src: PixmapRef, paint: PixmapPaint, ts: Transform, mask: Option<view Mask>) {
+    let .Some(r) = IntRect.from_xywh(x, y, src.width, src.height) else { return }
+    if ts.is_identity() && mask is .None && paint.blend_mode == BlendMode.SourceOver && p.width <= MAX_TILE && p.height <= MAX_TILE {
+        p.put_over(x.to_i64(), y.to_i64(), src, norm_clamped(paint.opacity))
+        return
+    }
+    let pattern = Pattern.new(src, SpreadMode.Pad, paint.quality, paint.opacity, Transform.from_translate(x.to_f32(), y.to_f32()))
+    let pt = Paint { shader: Shader.Pattern(pattern), blend_mode: paint.blend_mode, anti_alias: false }
+    p.fill_rect(r.to_rect(), pt, ts, mask)
+}
+
+/// Multiplies all pixels with the mask.
+pub fn Pixmap.apply_mask(mut p: Pixmap, mask: Mask) {
+    if p.width != mask.width || p.height != mask.height { return }
+    for i in 0..mask.data.len() {
+        let m = mask.data[i].to_u32()
+        if m == 255 { continue }
+        blend_run(mut p.data, i, 1, m, LANES, LANES, 0)
+    }
+}
+
+// draw_pixmap without scaling: every pixel meets its counterpart, so the pattern stages are not needed.
+fn Pixmap.put_over(mut p: Pixmap, x: i64, y: i64, src: PixmapRef, opacity: f32) {
+    let x0 = if x > 0 { x } else { 0 }
+    let y0 = if y > 0 { y } else { 0 }
+    let x1 = if x + src.width.to_i64() < p.width.to_i64() { x + src.width.to_i64() } else { p.width.to_i64() }
+    let y1 = if y + src.height.to_i64() < p.height.to_i64() { y + src.height.to_i64() } else { p.height.to_i64() }
+    if x0 >= x1 { return }
+    for row in y0..y1 {
+        over_row(src.data, (row - y).to_u64() * src.width.to_u64() + (x0 - x).to_u64(), mut p.data, row.to_u64() * p.width.to_u64() + x0.to_u64(), (x1 - x0).to_u64(), opacity)
+    }
+}

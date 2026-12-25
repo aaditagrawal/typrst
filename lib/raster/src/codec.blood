@@ -1,0 +1,295 @@
+// Ports the image decoding of typst-library/src/visualize/image/raster.rs and the subset of
+// kamadak-exif 0.6 (reader.rs, jpeg.rs, png.rs, webp.rs, tiff.rs) it needs.
+namespace raster.codec
+
+@derive(Copy, Eq, Show)
+pub enum Format { Png, Jpg, Gif, Webp }
+
+/// A decoded image. The EXIF orientation is already applied to `pixels`; `exif_rotation` is its raw value.
+pub struct Decoded { format: Format, pixels: Pixels, icc: Vec<u8>, dpi: Option<f64>, exif_rotation: Option<u32> }
+
+fn starts(d: [u8], at: u64, what: [u8]) -> bool { at + what.len() <= d.len() && std.bytes.eq(d[at..at + what.len()], what) }
+
+/// The exchange format of `d`, `.None` when it is not a supported raster image.
+pub fn detect(d: [u8]) -> Option<Format> {
+    if starts(d, 0, PNG_SIGNATURE) { return .Some(Format.Png) }
+    if starts(d, 0, [255, 216, 255]) { return .Some(Format.Jpg) }
+    if starts(d, 0, b"GIF89a") || starts(d, 0, b"GIF87a") { return .Some(Format.Gif) }
+    if starts(d, 0, b"RIFF") && starts(d, 8, b"WEBP") { return .Some(Format.Webp) }
+    .None
+}
+
+/// Only the pixels, without applying the EXIF orientation.
+pub fn decode_upright(d: [u8], format: Format) -> Pixels fails { Error } {
+    let icc: Vec<u8> = Vec.new()
+    let png_dpi: Option<f64> = .None
+    match format {
+        .Png => decode_png(d, mut icc, mut png_dpi)?,
+        .Jpg => decode_jpeg(d, mut icc)?,
+        .Gif => decode_gif(d, mut icc)?,
+        .Webp => decode_webp(d, mut icc)?,
+    }
+}
+
+/// Decodes an image with its metadata. An empty `icc` means there is no profile.
+pub fn decode(d: [u8], format: Format) -> Decoded fails { Error } {
+    let icc: Vec<u8> = Vec.new()
+    let png_dpi: Option<f64> = .None
+    let pixels = match format {
+        .Png => decode_png(d, mut icc, mut png_dpi)?,
+        .Jpg => decode_jpeg(d, mut icc)?,
+        .Gif => decode_gif(d, mut icc)?,
+        .Webp => decode_webp(d, mut icc)?,
+    }
+    let exif = read_exif(d)
+    let rotation = exif.orientation
+    if rotation is .Some(r) { if r >= 2 && r <= 8 { pixels = pixels.oriented(r) } }
+    let dpi = exif.dpi()
+    if dpi is .None { dpi = jpeg_dpi(d) }
+    if dpi is .None { dpi = png_dpi }
+    if dpi is .Some(v) { if !(v > 0.0) { dpi = .None } }
+    Decoded { format, pixels: move pixels, icc: move icc, dpi, exif_rotation: rotation }
+}
+
+/// Wraps raw 8-bit samples; `color` is one of the 8-bit types. The error is typst's full message.
+pub fn from_raw(data: [u8], color: ColorType, width: u32, height: u32) -> Result<Pixels, str> {
+    if width == 0 || height == 0 { return .Err("zero-sized images are not allowed") }
+    let area = width.to_u64() * height.to_u64()
+    if area > 4294967295 || area * color.channels() > 4294967295 { return .Err("pixel dimensions are too large") }
+    if area * color.channels() != data.len() { return .Err("pixel dimensions and pixel data do not match") }
+    .Ok(Pixels.from_u8(width, height, color, data.to_vec()))
+}
+
+fn jpeg_dpi(d: [u8]) -> Option<f64> {
+    if !starts(d, 0, [255, 216, 255, 224, 0]) || !starts(d, 6, b"JFIF\x00") || !starts(d, 11, [1]) { return .None }
+    if be16(d, 4) < 16 || d.len() < 18 { return .None }
+    let x = be16(d, 14)
+    let y = be16(d, 16)
+    let dpu = (if x > y { x } else { y }).to_f64()
+    if d[13] == 1 { .Some(dpu) } else if d[13] == 2 { .Some(dpu * 2.54) } else { .None }
+}
+
+// pkg image caps rasters at 2^26 pixels.
+fn caps() -> image.Caps { image.Caps { max_pixels: 67108864, max_chunks: 1048576 } }
+
+fn package_error(e: image.Error, name: str) -> Error {
+    match e {
+        .PixelLimit { w: _, h: _ } => Error.Limits,
+        .Unsupported => Error.Failed { msg: "Format error decoding ${name}: unsupported feature" },
+        .Malformed => Error.Failed { msg: "Format error decoding ${name}: malformed data" },
+    }
+}
+
+fn decode_gif(d: [u8], mut icc: Vec<u8>) -> Pixels fails { Error } {
+    let img = try { image.decode(d, caps())? } catch { e => fail package_error(e, "Gif") }
+    icc = gif_icc(d)
+    clear_around_frame(d, img.w.to_u64(), img.h.to_u64(), mut img.pixels)
+    Pixels.from_u8(img.w, img.h, ColorType.Rgba8, move img.pixels)
+}
+
+// The image crate leaves everything outside the first frame transparent instead of using the background colour.
+fn clear_around_frame(d: [u8], w: u64, h: u64, mut px: [u8]) {
+    let at: u64 = 13
+    if d.len() > 10 && d[10] >= 128 { at += 3 * (2u64 << (d[10] & 7).to_u64()) }
+    while at + 2 < d.len() && d[at] == 33 {
+        at += 2
+        while at < d.len() && d[at] != 0 { at += 1 + d[at].to_u64() }
+        at += 1
+    }
+    if at + 9 > d.len() || d[at] != 44 { return }
+    let x0 = le16(d, at + 1)
+    let y0 = le16(d, at + 3)
+    let x1 = x0 + le16(d, at + 5)
+    let y1 = y0 + le16(d, at + 7)
+    if x0 == 0 && y0 == 0 && x1 >= w && y1 >= h { return }
+    for y in 0..h {
+        for x in 0..w {
+            if y >= y0 && y < y1 && x >= x0 && x < x1 { continue }
+            std.bytes.store_u32_le_slice(mut px, (y * w + x) * 4, 0)
+        }
+    }
+}
+
+// The ICCRGBG1012 application extension before the first frame.
+fn gif_icc(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    if d.len() < 13 { return out }
+    let at: u64 = 13
+    if d[10] >= 128 { at += 3 * (2u64 << (d[10] & 7).to_u64()) }
+    while at + 2 < d.len() && d[at] == 33 {
+        let is_icc = d[at + 1] == 255 && starts(d, at + 2, b"\x0bICCRGBG1012")
+        if is_icc { out = Vec.new() }
+        at += 2
+        let block: u64 = 0
+        while at < d.len() && d[at] != 0 {
+            let end = at + 1 + d[at].to_u64()
+            if end > d.len() { return out }
+            if is_icc && block > 0 { out.push_bytes(d[at + 1..end]) }
+            block += 1
+            at = end
+        }
+        at += 1
+    }
+    out
+}
+
+fn le16(d: [u8], at: u64) -> u64 { d[at].to_u64() | (d[at + 1].to_u64() << 8) }
+fn le32(d: [u8], at: u64) -> u32 { d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16) | (d[at + 3].to_u32() << 24) }
+
+// The payload range of a RIFF chunk after the first one.
+fn webp_chunk(d: [u8], kind: [u8]) -> Option<(u64, u64)> {
+    let at: u64 = 12
+    while at + 8 <= d.len() {
+        let size = le32(d, at + 4).to_u64()
+        if starts(d, at, kind) { return if at + 8 + size <= d.len() { .Some((at + 8, at + 8 + size)) } else { .None } }
+        at += 8 + size + size % 2
+    }
+    .None
+}
+
+fn decode_webp(d: [u8], mut icc: Vec<u8>) -> Pixels fails { Error } {
+    // image-webp upsamples chroma like libwebp's fancy path.
+    let img = try { image.decode(d, caps())? } catch { e => fail package_error(e, "WebP") }
+    let has_alpha = if starts(d, 12, b"VP8X") {
+        if webp_chunk(d, b"ICCP") is .Some(r) { icc = d[r.0..r.1].to_vec() }
+        d[20] & 16 != 0
+    } else {
+        starts(d, 12, b"VP8L") && (d[24] >> 4) & 1 != 0
+    }
+    if has_alpha { return Pixels.from_u8(img.w, img.h, ColorType.Rgba8, move img.pixels) }
+    let n = img.w.to_u64() * img.h.to_u64()
+    let rgb = Vec.zeroed_u8(n * 3)
+    for i in 0..n {
+        rgb[i * 3] = img.pixels[i * 4]
+        rgb[i * 3 + 1] = img.pixels[i * 4 + 1]
+        rgb[i * 3 + 2] = img.pixels[i * 4 + 2]
+    }
+    Pixels.from_u8(img.w, img.h, ColorType.Rgb8, move rgb)
+}
+
+@derive(Copy)
+struct Exif { orientation: Option<u32>, x: Option<f64>, y: Option<f64>, is_le: bool }
+
+fn Exif.dpi(e: Exif) -> Option<f64> {
+    match (e.x, e.y) {
+        (.Some(a), .Some(b)) => if a > b { .Some(a) } else { .Some(b) },
+        (.Some(a), .None) => .Some(a),
+        (_, b) => b,
+    }
+}
+
+const NO_EXIF: Exif = Exif { orientation: .None, x: .None, y: .None, is_le: false }
+
+fn read_exif(d: [u8]) -> Exif {
+    let .Some(r) = exif_range(d) else { return NO_EXIF }
+    let t = d[r.0..r.1]
+    if t.len() < 8 { return NO_EXIF }
+    let e = NO_EXIF
+    if t[0] == 73 && t[1] == 73 { e.is_le = true } else if t[0] != 77 || t[1] != 77 { return NO_EXIF }
+    if e.u16_at(t, 2) != 42 { return NO_EXIF }
+    let at = e.u32_at(t, 4).to_u64()
+    let index: u32 = 0
+    while at != 0 {
+        if index >= 8 { return NO_EXIF }
+        let .Some(next) = e.directory(t, at, 0, index) else { return NO_EXIF }
+        at = next
+        index += 1
+    }
+    e
+}
+
+fn Exif.u16_at(e: Exif, d: [u8], at: u64) -> u32 { if e.is_le { d[at].to_u32() | (d[at + 1].to_u32() << 8) } else { be16(d, at) } }
+fn Exif.u32_at(e: Exif, d: [u8], at: u64) -> u32 { if e.is_le { le32(d, at) } else { be32(d, at) } }
+
+fn Exif.uint(e: Exif, d: [u8], kind: u32, count: u64, at: u64) -> Option<u32> {
+    if count == 0 { return .None }
+    if kind == 1 { return .Some(d[at].to_u32()) }
+    if kind == 3 { return .Some(e.u16_at(d, at)) }
+    if kind == 4 { return .Some(e.u32_at(d, at)) }
+    .None
+}
+
+fn Exif.rational(e: Exif, d: [u8], kind: u32, count: u64, at: u64) -> Option<f64> {
+    if kind != 5 || count == 0 { return .None }
+    .Some(e.u32_at(d, at).to_f64() / e.u32_at(d, at + 4).to_f64())
+}
+
+// Reads one directory (context 0 TIFF, 1 EXIF, 2 other) and returns the offset of the next, `.None` when damaged.
+fn Exif.directory(mut e: Exif, d: [u8], start: u64, context: u32, index: u32) -> Option<u64> {
+    let at = start
+    if d.len() < at || d.len() - at < 2 { return .None }
+    let count = e.u16_at(d, at)
+    at += 2
+    for _k in 0..count {
+        if d.len() - at < 12 { return .None }
+        let tag = e.u16_at(d, at)
+        let kind = e.u16_at(d, at + 2)
+        let n = e.u32_at(d, at + 4).to_u64()
+        let unit: u64 = match kind { 1 => 1, 2 => 1, 6 => 1, 7 => 1, 3 => 2, 8 => 2, 4 => 4, 9 => 4, 11 => 4, 5 => 8, 10 => 8, 12 => 8, _ => 0 }
+        let value = at + 8
+        if unit * n > 4 {
+            value = e.u32_at(d, at + 8).to_u64()
+            if d.len() < value || d.len() - value < unit * n { return .None }
+        }
+        at += 12
+        let is_child = (context == 0 && (tag == 0x8769 || tag == 0x8825)) || (context == 1 && tag == 0xA005)
+        if is_child {
+            let .Some(child) = e.uint(d, kind, n, value) else { return .None }
+            let .Some(next) = e.directory(d, child.to_u64(), if tag == 0x8769 { 1 } else { 2 }, index) else { return .None }
+            if next != 0 { return .None }
+        } else if context == 0 && index == 0 {
+            if tag == 0x112 { e.orientation = e.uint(d, kind, n, value) }
+            if tag == 0x11A { e.x = e.rational(d, kind, n, value) }
+            if tag == 0x11B { e.y = e.rational(d, kind, n, value) }
+        }
+    }
+    if d.len() - at < 4 { return .None }
+    .Some(e.u32_at(d, at).to_u64())
+}
+
+fn exif_range(d: [u8]) -> Option<(u64, u64)> {
+    if starts(d, 0, [255, 216]) { return jpeg_exif(d) }
+    if starts(d, 0, PNG_SIGNATURE) {
+        let at: u64 = 8
+        while at + 8 <= d.len() {
+            let len = be32(d, at).to_u64()
+            if starts(d, at + 4, b"eXIf") { return if at + 8 + len <= d.len() { .Some((at + 8, at + 8 + len)) } else { .None } }
+            at += len + 12
+        }
+        return .None
+    }
+    if starts(d, 0, b"RIFF") && starts(d, 8, b"WEBP") {
+        let left = le32(d, 4).to_u64()
+        if left < 4 { return .None }
+        left -= 4
+        let at: u64 = 12
+        while left >= 8 && at + 8 <= d.len() {
+            left -= 8
+            let size = le32(d, at + 4).to_u64()
+            if size > left { return .None }
+            left -= size
+            if starts(d, at, b"EXIF") { return if at + 8 + size <= d.len() { .Some((at + 8, at + 8 + size)) } else { .None } }
+            if size % 2 != 0 && left > 0 { left -= 1; size += 1 }
+            at += 8 + size
+        }
+    }
+    .None
+}
+
+fn jpeg_exif(d: [u8]) -> Option<(u64, u64)> {
+    let at: u64 = 2
+    while true {
+        while at < d.len() && d[at] != 255 { at += 1 }
+        while at < d.len() && d[at] == 255 { at += 1 }
+        if at >= d.len() { return .None }
+        let code = d[at]
+        at += 1
+        if code <= 1 || (code >= 208 && code <= 215) { continue }
+        if code == 216 || code == 217 || at + 2 > d.len() { return .None }
+        let len = be16(d, at).to_u64()
+        if len < 2 || at + len > d.len() { return .None }
+        if code == 225 && starts(d[at + 2..at + len], 0, b"Exif\x00\x00") { return .Some((at + 8, at + len)) }
+        at += len
+    }
+    .None
+}

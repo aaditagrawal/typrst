@@ -1,0 +1,940 @@
+/// The tokens of YAML input as libyaml finds them (unsafe-libyaml 0.2.11 `reader.rs` and
+/// `scanner.rs`, which serde_yaml 0.9 runs on), with its messages, marks and quirks: input is
+/// checked in blocks of 16 KiB, columns count characters, simple keys span at most 1024 bytes.
+namespace data.yaml
+
+@derive(Copy)
+struct Mark { index: u64 = 0, line: u64 = 0, column: u64 = 0 }
+
+@derive(Copy, Eq)
+enum Tok {
+    StreamStart, StreamEnd, Version, TagDirective, DocStart, DocEnd, BlockSeqStart, BlockMapStart, BlockEnd,
+    FlowSeqStart, FlowSeqEnd, FlowMapStart, FlowMapEnd, BlockEntry, FlowEntry, Key, Value, Alias, Anchor, Tag, Scalar,
+}
+
+/// `a` is the text of a scalar or anchor, or a tag's handle; `b` a tag's suffix or prefix.
+@derive(Copy)
+struct Token { kind: Tok, start: Mark, end: Mark, a: Span = Span {}, b: Span = Span {}, plain: bool = false, major: u32 = 0, minor: u32 = 0 }
+
+/// A range of `Parser.text`.
+@derive(Copy)
+struct Span { at: u32 = 0, len: u32 = 0 }
+
+@derive(Copy)
+struct SimpleKey { possible: bool, required: bool, token: u64, mark: Mark }
+
+const RAW: u64 = 16384
+
+/// Scanner and parser state. `pos` is the byte the mark stands on; `checked` bytes are decoded, of
+/// which `unread` characters lie ahead; `raw_end` is the end of the block read last.
+struct Parser {
+    b: Vec<u8>, pos: u64 = 0, checked: u64 = 0, raw_end: u64 = 0, eof: bool = false, unread: u64 = 0,
+    mark: Mark = Mark {}, text: std.bytes.Bytes,
+    tokens: Vec<Token> = [], head: u64 = 0, parsed: u64 = 0, available: bool = false,
+    started: bool = false, flow_level: u64 = 0, indent: i64 = -1, indents: Vec<i64> = [],
+    keys: Vec<SimpleKey> = [], not_keys: u64 = 0, key_allowed: bool = false,
+    leading: std.bytes.Bytes, trailing: std.bytes.Bytes, spaces: std.bytes.Bytes,
+    state: State = .StreamStart, states: Vec<State> = [], marks: Vec<Mark> = [], tags: Vec<TagPair> = [],
+}
+
+fn place(m: Mark) -> str { " at line ${m.line + 1} column ${m.column + 1}" }
+
+/// `libyaml/error.rs`: the text and place of an error.
+fn located(problem: str, at: Mark, context: str, context_mark: Mark) -> data.DataError {
+    let msg: str = problem.clone()
+    if at.line != 0 || at.column != 0 { msg = "${msg}${place(at)}" }
+    if context.len() > 0 {
+        msg = "${msg}, ${context}"
+        let c: Mark = context_mark
+        if (c.line != 0 || c.column != 0) && (c.line != at.line || c.column != at.column) { msg = "${msg}${place(c)}" }
+    }
+    data.DataError { msg, line: at.line + 1, column: at.column + 1, has_offset: true, offset: at.index, end: at.index }
+}
+
+fn Parser.scan_error(p: Parser, context: str, start: Mark, problem: str) -> data.DataError {
+    located(problem, p.mark, context, start)
+}
+
+fn reader_error(problem: str, at: u64) -> data.DataError {
+    let msg: str = if at != 0 { "${problem} at position ${at}" } else { problem.clone() }
+    data.DataError { msg, line: 1, column: 1, has_offset: true, offset: 0, end: 0 }
+}
+
+// Reader.
+
+fn Parser.at(p: Parser, k: u64) -> u8 { if p.pos + k < p.b.len() { p.b[p.pos + k] } else { 0 } }
+fn Parser.cur(p: Parser) -> u8 { if p.pos < p.b.len() { p.b[p.pos] } else { 0 } }
+
+/// CACHE: makes sure `n` characters ahead are decoded.
+fn Parser.cache(mut p: Parser, n: u64) -> () fails { data.DataError } {
+    if p.unread < n { p.fill(n)? }
+}
+
+fn Parser.fill(mut p: Parser, n: u64) -> () fails { data.DataError } {
+    if p.eof && p.checked == p.raw_end { return }
+    let first: bool = true
+    while p.unread < n {
+        if !first || p.checked == p.raw_end {
+            let full: bool = p.raw_end - p.checked == RAW
+            if !p.eof && !full {
+                let next: u64 = p.checked + RAW
+                if next > p.b.len() { next = p.b.len() }
+                if next == p.raw_end { p.eof = true }
+                p.raw_end = next
+            }
+        }
+        first = false
+        while p.checked < p.raw_end {
+            let c: u8 = p.b[p.checked]
+            if c < 0x80 {
+                if c < 0x20 && c != '\t' && c != '\n' && c != '\r' || c == 0x7f {
+                    fail reader_error("control characters are not allowed", p.checked)
+                }
+                p.checked += 1
+                p.unread += 1
+                continue
+            }
+            let w: u64 = if c & 0xe0 == 0xc0 { 2 } else if c & 0xf0 == 0xe0 { 3 } else if c & 0xf8 == 0xf0 { 4 } else { 0 }
+            if w == 0 { fail reader_error("invalid leading UTF-8 octet", p.checked) }
+            if w > p.raw_end - p.checked {
+                if p.eof { fail reader_error("incomplete UTF-8 octet sequence", p.checked) }
+                break
+            }
+            let v: u32 = c.to_u32() & (if w == 2 { 0x1f } else if w == 3 { 0xf } else { 7 })
+            for k in 1..w {
+                let o: u8 = p.b[p.checked + k]
+                if o & 0xc0 != 0x80 { fail reader_error("invalid trailing UTF-8 octet", p.checked + k) }
+                v = v << 6 | (o & 0x3f).to_u32()
+            }
+            if !(w == 2 && v >= 0x80 || w == 3 && v >= 0x800 || w == 4 && v >= 0x10000) {
+                fail reader_error("invalid length of a UTF-8 sequence", p.checked)
+            }
+            if v >= 0xd800 && v <= 0xdfff || v > 0x10ffff { fail reader_error("invalid Unicode character", p.checked) }
+            if !(v == 0x85 || v >= 0xa0 && v <= 0xfffd || v >= 0x10000) {
+                fail reader_error("control characters are not allowed", p.checked)
+            }
+            p.checked += w
+            p.unread += 1
+        }
+        if p.eof {
+            p.unread += 1
+            return
+        }
+    }
+}
+
+fn width(c: u8) -> u64 { if c < 0x80 { 1 } else if c & 0xe0 == 0xc0 { 2 } else if c & 0xf0 == 0xe0 { 3 } else if c & 0xf8 == 0xf0 { 4 } else { 0 } }
+
+fn Parser.skip(mut p: Parser) {
+    let w: u64 = width(p.cur())
+    p.mark.index += w
+    p.mark.column += 1
+    if p.unread > 0 { p.unread -= 1 }
+    p.pos += w
+}
+
+fn Parser.skip_line(mut p: Parser) {
+    let n: u64 = p.break_len()
+    if n == 0 { return }
+    let chars: u64 = if n == 2 && p.cur() == '\r' { 2 } else { 1 }
+    p.mark.index += n
+    p.mark.column = 0
+    p.mark.line += 1
+    p.unread = if p.unread > chars { p.unread - chars } else { 0 }
+    p.pos += n
+}
+
+/// The bytes of a line break at `k`, 0 if there is none.
+fn Parser.break_at(p: Parser, k: u64) -> u64 {
+    let c: u8 = p.at(k)
+    if c == '\n' || c == '\r' { return 1 }
+    if c == 0xc2 && p.at(k + 1) == 0x85 { return 2 }
+    if c == 0xe2 && p.at(k + 1) == 0x80 && (p.at(k + 2) == 0xa8 || p.at(k + 2) == 0xa9) { return 3 }
+    0
+}
+
+/// As above for the current place, a CRLF being one break.
+fn Parser.break_len(p: Parser) -> u64 {
+    let c: u8 = p.cur()
+    if c == '\n' || c > '\r' && c < 0xc2 { return if c == '\n' { 1 } else { 0 } }
+    if c == '\r' && p.at(1) == '\n' { return 2 }
+    p.break_at(0)
+}
+
+fn Parser.blank(p: Parser) -> bool { p.cur() == ' ' || p.cur() == '\t' }
+fn Parser.breakz(p: Parser) -> bool { p.pos >= p.b.len() || p.break_len() > 0 }
+fn Parser.blankz(p: Parser) -> bool { p.blank() || p.breakz() }
+fn Parser.blankz_at(p: Parser, k: u64) -> bool {
+    let c: u8 = p.at(k)
+    c == ' ' || c == '\t' || c == 0 || p.break_at(k) > 0
+}
+
+/// READ: appends the current character to the text.
+fn Parser.read(mut p: Parser) {
+    let c: u8 = p.cur()
+    if c < 0x80 { p.text.push_byte(c) } else {
+        for k in 0..width(c) { p.text.push_byte(p.at(k)) }
+    }
+    p.skip()
+}
+
+/// READ_LINE: a break as it is kept, normalized but for U+2028 and U+2029.
+fn Parser.read_line(mut p: Parser, trailing: bool) {
+    let n: u64 = p.break_len()
+    if n == 3 {
+        for k in 0..3 {
+            let c: u8 = p.at(k)
+            if trailing { p.trailing.push_byte(c) } else { p.leading.push_byte(c) }
+        }
+    } else if n > 0 {
+        if trailing { p.trailing.push_byte('\n') } else { p.leading.push_byte('\n') }
+    }
+    p.skip_line()
+}
+
+fn alpha(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_' || c == '-' }
+
+fn hex(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u32() } else { 99 }
+}
+
+fn Parser.join_leading(mut p: Parser) {
+    for k in 0..p.leading.len() { p.text.push_byte(p.leading.byte(k)) }
+    p.leading.truncate(0)
+}
+fn Parser.join_trailing(mut p: Parser) {
+    for k in 0..p.trailing.len() { p.text.push_byte(p.trailing.byte(k)) }
+    p.trailing.truncate(0)
+}
+
+/// The text written since `at`.
+fn Parser.since(p: Parser, at: u64) -> Span { Span { at: at.to_u32(), len: (p.text.len() - at).to_u32() } }
+
+// Token queue.
+
+fn Parser.peek(mut p: Parser) -> Token fails { data.DataError } {
+    if !p.available { p.fetch_more()? }
+    p.tokens[p.head]
+}
+
+fn Parser.drop_token(mut p: Parser) {
+    p.available = false
+    p.parsed += 1
+    p.head += 1
+    if p.head == p.tokens.len() {
+        p.tokens.clear()
+        p.head = 0
+    }
+}
+
+fn Parser.fetch_more(mut p: Parser) -> () fails { data.DataError } {
+    loop {
+        let more: bool = p.head == p.tokens.len()
+        if !more {
+            p.stale_keys()?
+            for i in p.not_keys..p.keys.len() {
+                if p.keys[i].possible && p.keys[i].token == p.parsed {
+                    more = true
+                    break
+                }
+            }
+        }
+        if !more { break }
+        p.fetch_next()?
+    }
+    p.available = true
+}
+
+fn Parser.push_at(mut p: Parser, kind: Tok, start: Mark) {
+    let end: Mark = p.mark
+    p.tokens.push(Token { kind, start, end })
+}
+
+/// Queues the indicator of `n` characters here.
+fn Parser.indicator(mut p: Parser, kind: Tok, n: u64) {
+    let start: Mark = p.mark
+    for _ in 0..n { p.skip() }
+    p.push_at(kind, start)
+}
+
+fn Parser.fetch_next(mut p: Parser) -> () fails { data.DataError } {
+    p.cache(1)?
+    if !p.started {
+        p.indent = 0 - 1
+        p.keys.push(SimpleKey { possible: false, required: false, token: 0, mark: Mark {} })
+        p.not_keys = 1
+        p.key_allowed = true
+        p.started = true
+        p.push_at(.StreamStart, p.mark)
+        return
+    }
+    p.to_next_token()?
+    p.stale_keys()?
+    p.unroll(p.mark.column.to_i64())
+    p.cache(4)?
+    if p.pos >= p.b.len() { return p.stream_end()? }
+    let c: u8 = p.cur()
+    if p.mark.column == 0 {
+        if c == '%' { return p.fetch_directive()? }
+        if (c == '-' || c == '.') && p.at(1) == c && p.at(2) == c && p.blankz_at(3) {
+            p.unroll(0 - 1)
+            p.remove_key()?
+            p.key_allowed = false
+            p.indicator(if c == '-' { .DocStart } else { .DocEnd }, 3)
+            return
+        }
+    }
+    let flow: bool = p.flow_level != 0
+    match c {
+        '[' => return p.flow_start(.FlowSeqStart)?,
+        '{' => return p.flow_start(.FlowMapStart)?,
+        ']' => return p.flow_end(.FlowSeqEnd)?,
+        '}' => return p.flow_end(.FlowMapEnd)?,
+        ',' => {
+            p.remove_key()?
+            p.key_allowed = true
+            p.indicator(.FlowEntry, 1)
+            return
+        }
+        '-' => {
+            if p.blankz_at(1) {
+                if !flow { p.open_block(.BlockSeqStart, "block sequence entries are not allowed in this context")? }
+                p.remove_key()?
+                p.key_allowed = true
+                p.indicator(.BlockEntry, 1)
+                return
+            }
+        }
+        '?' => {
+            if flow || p.blankz_at(1) {
+                if !flow { p.open_block(.BlockMapStart, "mapping keys are not allowed in this context")? }
+                p.remove_key()?
+                p.key_allowed = !flow
+                p.indicator(.Key, 1)
+                return
+            }
+        }
+        ':' => { if flow || p.blankz_at(1) { return p.fetch_value()? } }
+        '*' => return p.fetch_anchor(.Alias)?,
+        '&' => return p.fetch_anchor(.Anchor)?,
+        '!' => return p.fetch_tag()?,
+        '|' => { if !flow { return p.block_scalar(true)? } }
+        '>' => { if !flow { return p.block_scalar(false)? } }
+        '\'' => return p.flow_scalar(true)?,
+        '"' => return p.flow_scalar(false)?,
+        _ => {}
+    }
+    let special: bool = p.blankz() || match c {
+        '-' | '?' | ':' | ',' | '[' | ']' | '{' | '}' | '#' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`' => true,
+        _ => false,
+    }
+    if !special || c == '-' && p.at(1) != ' ' && p.at(1) != '\t' || !flow && (c == '?' || c == ':') && !p.blankz_at(1) {
+        return p.plain_scalar()?
+    }
+    fail p.scan_error("while scanning for the next token", p.mark, "found character that cannot start any token")
+}
+
+// Simple keys and indentation.
+
+fn Parser.stale_keys(mut p: Parser) -> () fails { data.DataError } {
+    for i in p.not_keys..p.keys.len() {
+        let k: SimpleKey = p.keys[i]
+        if k.possible && (k.mark.line < p.mark.line || k.mark.index + 1024 < p.mark.index) {
+            if k.required { fail p.scan_error("while scanning a simple key", k.mark, "could not find expected ':'") }
+            p.keys[i].possible = false
+            if p.not_keys == i { p.not_keys += 1 }
+        }
+    }
+}
+
+fn Parser.save_key(mut p: Parser) -> () fails { data.DataError } {
+    let required: bool = p.flow_level == 0 && p.indent == p.mark.column.to_i64()
+    if p.key_allowed {
+        let key: SimpleKey = SimpleKey { possible: true, required, token: p.parsed + (p.tokens.len() - p.head), mark: p.mark }
+        p.remove_key()?
+        let last: u64 = p.keys.len() - 1
+        p.keys[last] = key
+        if p.not_keys == p.keys.len() { p.not_keys -= 1 }
+    }
+}
+
+fn Parser.remove_key(mut p: Parser) -> () fails { data.DataError } {
+    let last: u64 = p.keys.len() - 1
+    let k: SimpleKey = p.keys[last]
+    if k.possible && k.required { fail p.scan_error("while scanning a simple key", k.mark, "could not find expected ':'") }
+    p.keys[last].possible = false
+}
+
+/// Opens a block collection at `column`; its token goes before token `number` (-1: at the end).
+fn Parser.roll(mut p: Parser, column: i64, number: i64, kind: Tok, mark: Mark) {
+    if p.flow_level != 0 || p.indent >= column { return }
+    p.indents.push(p.indent)
+    p.indent = column
+    let t: Token = Token { kind, start: mark, end: mark }
+    if number < 0 { p.tokens.push(t) } else { p.insert(number.to_u64(), t) }
+}
+
+/// Puts a token before the one of that number, which is still queued.
+fn Parser.insert(mut p: Parser, number: u64, t: Token) {
+    let at: u64 = p.head + (number - p.parsed)
+    p.tokens.push(t)
+    let i: u64 = p.tokens.len() - 1
+    while i > at {
+        p.tokens[i] = p.tokens[i - 1]
+        i -= 1
+    }
+    p.tokens[at] = t
+}
+
+fn Parser.unroll(mut p: Parser, column: i64) {
+    if p.flow_level != 0 { return }
+    while p.indent > column {
+        p.push_at(.BlockEnd, p.mark)
+        p.indent = p.indents.try_pop() ?? 0 - 1
+    }
+}
+
+fn Parser.open_block(mut p: Parser, kind: Tok, problem: str) -> () fails { data.DataError } {
+    if !p.key_allowed { fail p.scan_error("", p.mark, problem) }
+    p.roll(p.mark.column.to_i64(), 0 - 1, kind, p.mark)
+}
+
+// Tokens of one or a few characters.
+
+fn Parser.stream_end(mut p: Parser) -> () fails { data.DataError } {
+    if p.mark.column != 0 {
+        p.mark.column = 0
+        p.mark.line += 1
+    }
+    p.unroll(0 - 1)
+    p.remove_key()?
+    p.key_allowed = false
+    p.push_at(.StreamEnd, p.mark)
+}
+
+fn Parser.flow_start(mut p: Parser, kind: Tok) -> () fails { data.DataError } {
+    p.save_key()?
+    p.keys.push(SimpleKey { possible: false, required: false, token: 0, mark: Mark {} })
+    p.flow_level += 1
+    p.key_allowed = true
+    p.indicator(kind, 1)
+}
+
+fn Parser.flow_end(mut p: Parser, kind: Tok) -> () fails { data.DataError } {
+    p.remove_key()?
+    if p.flow_level != 0 {
+        p.flow_level -= 1
+        if p.not_keys == p.keys.len() { p.not_keys -= 1 }
+        p.keys.truncate(p.keys.len() - 1)
+    }
+    p.key_allowed = false
+    p.indicator(kind, 1)
+}
+
+fn Parser.fetch_value(mut p: Parser) -> () fails { data.DataError } {
+    let last: u64 = p.keys.len() - 1
+    let k: SimpleKey = p.keys[last]
+    if k.possible {
+        p.insert(k.token, Token { kind: .Key, start: k.mark, end: k.mark })
+        p.roll(k.mark.column.to_i64(), k.token.to_i64(), .BlockMapStart, k.mark)
+        p.keys[last].possible = false
+        p.key_allowed = false
+    } else {
+        let flow: bool = p.flow_level != 0
+        if !flow { p.open_block(.BlockMapStart, "mapping values are not allowed in this context")? }
+        p.key_allowed = !flow
+    }
+    p.indicator(.Value, 1)
+}
+
+fn Parser.to_next_token(mut p: Parser) -> () fails { data.DataError } {
+    loop {
+        p.cache(1)?
+        if p.mark.column == 0 && p.cur() == 0xef && p.at(1) == 0xbb && p.at(2) == 0xbf { p.skip() }
+        p.cache(1)?
+        while p.cur() == ' ' || (p.flow_level != 0 || !p.key_allowed) && p.cur() == '\t' {
+            p.skip()
+            p.cache(1)?
+        }
+        if p.cur() == '#' { p.to_line_end()? }
+        if p.break_len() == 0 { break }
+        p.cache(2)?
+        p.skip_line()
+        if p.flow_level == 0 { p.key_allowed = true }
+    }
+}
+
+fn Parser.to_line_end(mut p: Parser) -> () fails { data.DataError } {
+    while !p.breakz() {
+        p.skip()
+        p.cache(1)?
+    }
+}
+
+fn Parser.blanks(mut p: Parser) -> () fails { data.DataError } {
+    p.cache(1)?
+    while p.blank() {
+        p.skip()
+        p.cache(1)?
+    }
+}
+
+/// The rest of a directive or block scalar header.
+fn Parser.header_end(mut p: Parser, context: str, start: Mark) -> () fails { data.DataError } {
+    p.blanks()?
+    if p.cur() == '#' { p.to_line_end()? }
+    if !p.breakz() { fail p.scan_error(context, start, "did not find expected comment or line break") }
+    if p.break_len() > 0 {
+        p.cache(2)?
+        p.skip_line()
+    }
+}
+
+// Directives, anchors, tags.
+
+fn Parser.fetch_directive(mut p: Parser) -> () fails { data.DataError } {
+    p.unroll(0 - 1)
+    p.remove_key()?
+    p.key_allowed = false
+    let scanning: str = "while scanning a directive"
+    let start: Mark = p.mark
+    p.skip()
+    let at: u64 = p.text.len()
+    p.cache(1)?
+    while alpha(p.cur()) {
+        p.read()
+        p.cache(1)?
+    }
+    if p.text.len() == at { fail p.scan_error(scanning, start, "could not find expected directive name") }
+    if !p.blankz() { fail p.scan_error(scanning, start, "found unexpected non-alphabetical character") }
+    let name: Span = p.since(at)
+    let t: Token = Token { kind: .Version, start, end: start }
+    if p.is(name, "YAML") {
+        p.blanks()?
+        t.major = p.version_number(start)?
+        if p.cur() != '.' { fail p.scan_error("while scanning a %YAML directive", start, "did not find expected digit or '.' character") }
+        p.skip()
+        t.minor = p.version_number(start)?
+    } else if p.is(name, "TAG") {
+        let tag: str = "while scanning a %TAG directive"
+        t.kind = .TagDirective
+        p.blanks()?
+        t.a = p.tag_handle(true, start)?
+        p.cache(1)?
+        if !p.blank() { fail p.scan_error(tag, start, "did not find expected whitespace") }
+        p.blanks()?
+        t.b = p.tag_uri(true, true, Span {}, start)?
+        p.cache(1)?
+        if !p.blankz() { fail p.scan_error(tag, start, "did not find expected whitespace or line break") }
+    } else { fail p.scan_error(scanning, start, "found unknown directive name") }
+    t.end = p.mark
+    p.header_end(scanning, start)?
+    p.tokens.push(t)
+}
+
+fn Parser.is(p: Parser, s: Span, text: str) -> bool {
+    let b: [u8] = p.text.view_range(s.at.to_u64(), s.at.to_u64() + s.len.to_u64())
+    b == std.bytes.of_str(text)[..]
+}
+
+fn Parser.version_number(mut p: Parser, start: Mark) -> u32 fails { data.DataError } {
+    let context: str = "while scanning a %YAML directive"
+    let v: u32 = 0
+    let n: u64 = 0
+    p.cache(1)?
+    while p.cur() >= '0' && p.cur() <= '9' {
+        n += 1
+        if n > 9 { fail p.scan_error(context, start, "found extremely long version number") }
+        v = v * 10 + (p.cur() - '0').to_u32()
+        p.skip()
+        p.cache(1)?
+    }
+    if n == 0 { fail p.scan_error(context, start, "did not find expected version number") }
+    v
+}
+
+fn Parser.fetch_anchor(mut p: Parser, kind: Tok) -> () fails { data.DataError } {
+    p.save_key()?
+    p.key_allowed = false
+    let start: Mark = p.mark
+    p.skip()
+    let at: u64 = p.text.len()
+    p.cache(1)?
+    while alpha(p.cur()) {
+        p.read()
+        p.cache(1)?
+    }
+    let follows: bool = p.blankz() || match p.cur() {
+        '?' | ':' | ',' | ']' | '}' | '%' | '@' | '`' => true,
+        _ => false,
+    }
+    if p.text.len() == at || !follows {
+        fail p.scan_error(
+            if kind == .Anchor { "while scanning an anchor" } else { "while scanning an alias" }, start,
+            "did not find expected alphabetic or numeric character",
+        )
+    }
+    p.tokens.push(Token { kind, start, end: p.mark, a: p.since(at) })
+}
+
+fn Parser.fetch_tag(mut p: Parser) -> () fails { data.DataError } {
+    p.save_key()?
+    p.key_allowed = false
+    let start: Mark = p.mark
+    let handle: Span = Span {}
+    let suffix: Span = Span {}
+    p.cache(2)?
+    if p.at(1) == '<' {
+        p.skip()
+        p.skip()
+        suffix = p.tag_uri(true, false, Span {}, start)?
+        if p.cur() != '>' { fail p.scan_error("while scanning a tag", start, "did not find the expected '>'") }
+        p.skip()
+    } else {
+        handle = p.tag_handle(false, start)?
+        if handle.len > 1 && p.text.byte((handle.at + handle.len - 1).to_u64()) == '!' {
+            suffix = p.tag_uri(false, false, Span {}, start)?
+        } else {
+            suffix = p.tag_uri(false, false, handle, start)?
+            handle.len = 1
+            if suffix.len == 0 {
+                suffix = handle
+                handle = Span {}
+            }
+        }
+    }
+    p.cache(1)?
+    if !p.blankz() && (p.flow_level == 0 || p.cur() != ',') {
+        fail p.scan_error("while scanning a tag", start, "did not find expected whitespace or line break")
+    }
+    p.tokens.push(Token { kind: .Tag, start, end: p.mark, a: handle, b: suffix })
+}
+
+fn Parser.tag_handle(mut p: Parser, directive: bool, start: Mark) -> Span fails { data.DataError } {
+    p.cache(1)?
+    if p.cur() != '!' {
+        fail p.scan_error(if directive { "while scanning a tag directive" } else { "while scanning a tag" }, start, "did not find expected '!'")
+    }
+    let at: u64 = p.text.len()
+    p.read()
+    p.cache(1)?
+    while alpha(p.cur()) {
+        p.read()
+        p.cache(1)?
+    }
+    if p.cur() == '!' { p.read() } else if directive && p.text.len() != at + 1 {
+        fail p.scan_error("while parsing a tag directive", start, "did not find expected '!'")
+    }
+    p.since(at)
+}
+
+/// A tag's URI after the text of `head` but for its `!`. The result ends at the first NUL.
+fn Parser.tag_uri(mut p: Parser, uri_char: bool, directive: bool, head: Span, start: Mark) -> Span fails { data.DataError } {
+    let context: str = if directive { "while parsing a %TAG directive" } else { "while parsing a tag" }
+    let n: u64 = head.len.to_u64()
+    let at: u64 = p.text.len()
+    if n > 1 { p.copy_span(Span { at: head.at + 1, len: head.len - 1 }) }
+    p.cache(1)?
+    loop {
+        let c: u8 = p.cur()
+        let ok: bool = alpha(c) || match c {
+            ';' | '/' | '?' | ':' | '@' | '&' | '=' | '+' | '$' | '.' | '%' | '!' | '~' | '*' | '\'' | '(' | ')' => true,
+            ',' | '[' | ']' => uri_char,
+            _ => false,
+        }
+        if !ok { break }
+        if c == '%' { p.uri_escapes(context, start)? } else { p.read() }
+        n += 1
+        p.cache(1)?
+    }
+    if n == 0 { fail p.scan_error(context, start, "did not find expected tag URI") }
+    let s: Span = p.since(at)
+    for k in 0..s.len {
+        if p.text.byte((s.at + k).to_u64()) == 0 {
+            s.len = k
+            break
+        }
+    }
+    s
+}
+
+/// One character as `%` escapes.
+fn Parser.uri_escapes(mut p: Parser, context: str, start: Mark) -> () fails { data.DataError } {
+    let left: u64 = 0
+    loop {
+        p.cache(3)?
+        let hi: u32 = hex(p.at(1))
+        let lo: u32 = hex(p.at(2))
+        if p.cur() != '%' || hi > 15 || lo > 15 { fail p.scan_error(context, start, "did not find URI escaped octet") }
+        let o: u8 = (hi * 16 + lo).to_u8()
+        if left == 0 {
+            left = width(o)
+            if left == 0 { fail p.scan_error(context, start, "found an incorrect leading UTF-8 octet") }
+        } else if o & 0xc0 != 0x80 { fail p.scan_error(context, start, "found an incorrect trailing UTF-8 octet") }
+        p.text.push_byte(o)
+        for _ in 0..3 { p.skip() }
+        left -= 1
+        if left == 0 { break }
+    }
+}
+
+// Scalars.
+
+fn Parser.block_scalar(mut p: Parser, literal: bool) -> () fails { data.DataError } {
+    let context: str = "while scanning a block scalar"
+    p.remove_key()?
+    p.key_allowed = true
+    let start: Mark = p.mark
+    p.skip()
+    p.cache(1)?
+    let chomp: u8 = 0
+    let increment: i64 = 0
+    for _ in 0..2 {
+        let c: u8 = p.cur()
+        if chomp == 0 && (c == '+' || c == '-') {
+            chomp = c
+            p.skip()
+            p.cache(1)?
+        } else if increment == 0 && c >= '0' && c <= '9' {
+            if c == '0' { fail p.scan_error(context, start, "found an indentation indicator equal to 0") }
+            increment = (c - '0').to_i64()
+            p.skip()
+            p.cache(1)?
+        } else { break }
+    }
+    p.header_end(context, start)?
+    let end: Mark = p.mark
+    let indent: i64 = 0
+    if increment != 0 { indent = if p.indent >= 0 { p.indent + increment } else { increment } }
+    p.leading.truncate(0)
+    p.trailing.truncate(0)
+    let at: u64 = p.text.len()
+    p.block_breaks(mut indent, start, mut end)?
+    p.cache(1)?
+    let leading_blank: bool = false
+    while p.mark.column.to_i64() == indent && p.pos < p.b.len() {
+        let blank: bool = p.blank()
+        if !literal && p.leading.len() > 0 && p.leading.byte(0) == '\n' && !leading_blank && !blank {
+            if p.trailing.len() == 0 { p.text.push_byte(' ') }
+            p.leading.truncate(0)
+        } else { p.join_leading() }
+        p.join_trailing()
+        leading_blank = blank
+        while !p.breakz() {
+            p.read()
+            p.cache(1)?
+        }
+        p.cache(2)?
+        p.read_line(false)
+        p.block_breaks(mut indent, start, mut end)?
+    }
+    if chomp != '-' { p.join_leading() }
+    if chomp == '+' { p.join_trailing() }
+    p.tokens.push(Token { kind: .Scalar, start, end, a: p.since(at) })
+}
+
+/// The indentation and breaks between a block scalar's lines; finds the indentation if it is 0.
+fn Parser.block_breaks(mut p: Parser, mut indent: i64, start: Mark, mut end: Mark) -> () fails { data.DataError } {
+    let widest: i64 = 0
+    end = p.mark
+    loop {
+        p.cache(1)?
+        while (indent == 0 || p.mark.column.to_i64() < indent) && p.cur() == ' ' {
+            p.skip()
+            p.cache(1)?
+        }
+        let column: i64 = p.mark.column.to_i64()
+        if column > widest { widest = column }
+        if (indent == 0 || column < indent) && p.cur() == '\t' {
+            fail p.scan_error("while scanning a block scalar", start, "found a tab character where an indentation space is expected")
+        }
+        if p.break_len() == 0 { break }
+        p.cache(2)?
+        p.read_line(true)
+        end = p.mark
+    }
+    if indent == 0 {
+        indent = widest
+        if indent < p.indent + 1 { indent = p.indent + 1 }
+        if indent < 1 { indent = 1 }
+    }
+}
+
+fn Parser.doc_indicator(p: Parser) -> bool {
+    let c: u8 = p.cur()
+    p.mark.column == 0 && (c == '-' || c == '.') && p.at(1) == c && p.at(2) == c && p.blankz_at(3)
+}
+
+/// Blanks and breaks inside a scalar; true if there was a break. `indent` (if not negative) is what
+/// a tab after a break may not fall short of.
+fn Parser.folds(mut p: Parser, broken: bool, indent: i64, start: Mark) -> bool fails { data.DataError } {
+    let leading: bool = broken
+    loop {
+        if p.blank() {
+            if leading && p.mark.column.to_i64() < indent && p.cur() == '\t' {
+                fail p.scan_error("while scanning a plain scalar", start, "found a tab character that violates indentation")
+            }
+            if !leading { p.spaces.push_byte(p.cur()) }
+            p.skip()
+        } else if p.break_len() > 0 {
+            p.cache(2)?
+            if !leading {
+                p.spaces.truncate(0)
+                p.read_line(false)
+                leading = true
+            } else { p.read_line(true) }
+        } else { break }
+        p.cache(1)?
+    }
+    leading
+}
+
+/// Writes what `folds` collected.
+fn Parser.join_folds(mut p: Parser, leading: bool) {
+    if leading {
+        if p.leading.len() > 0 && p.leading.byte(0) == '\n' {
+            if p.trailing.len() == 0 { p.text.push_byte(' ') } else { p.join_trailing() }
+            p.leading.truncate(0)
+        } else {
+            p.join_leading()
+            p.join_trailing()
+        }
+    } else {
+        for k in 0..p.spaces.len() { p.text.push_byte(p.spaces.byte(k)) }
+        p.spaces.truncate(0)
+    }
+}
+
+fn Parser.clear_folds(mut p: Parser) {
+    p.leading.truncate(0)
+    p.trailing.truncate(0)
+    p.spaces.truncate(0)
+}
+
+fn Parser.flow_scalar(mut p: Parser, single: bool) -> () fails { data.DataError } {
+    let context: str = "while scanning a quoted scalar"
+    p.save_key()?
+    p.key_allowed = false
+    let start: Mark = p.mark
+    p.skip()
+    p.clear_folds()
+    let at: u64 = p.text.len()
+    let quote: u8 = if single { '\'' } else { '"' }
+    loop {
+        p.cache(4)?
+        if p.doc_indicator() { fail p.scan_error(context, start, "found unexpected document indicator") }
+        if p.pos >= p.b.len() { fail p.scan_error(context, start, "found unexpected end of stream") }
+        p.cache(2)?
+        let leading: bool = false
+        while !p.blankz() {
+            let c: u8 = p.cur()
+            if single && c == '\'' && p.at(1) == '\'' {
+                p.text.push_byte('\'')
+                p.skip()
+                p.skip()
+            } else if c == quote { break } else if !single && c == '\\' {
+                if p.break_at(1) > 0 {
+                    p.cache(3)?
+                    p.skip()
+                    p.skip_line()
+                    leading = true
+                    break
+                }
+                p.escape(start)?
+            } else { p.read() }
+            p.cache(2)?
+        }
+        p.cache(1)?
+        if p.cur() == quote { break }
+        leading = p.folds(leading, 0 - 1, start)?
+        p.join_folds(leading)
+    }
+    p.skip()
+    p.tokens.push(Token { kind: .Scalar, start, end: p.mark, a: p.since(at) })
+}
+
+fn Parser.escape(mut p: Parser, start: Mark) -> () fails { data.DataError } {
+    let context: str = "while parsing a quoted scalar"
+    let digits: u64 = 0
+    let v: u32 = 0
+    match p.at(1) {
+        '0' => {}
+        'a' => v = 7,
+        'b' => v = 8,
+        't' | '\t' => v = 9,
+        'n' => v = 10,
+        'v' => v = 11,
+        'f' => v = 12,
+        'r' => v = 13,
+        'e' => v = 27,
+        ' ' => v = 32,
+        '"' => v = 34,
+        '/' => v = 47,
+        '\\' => v = 92,
+        'N' => v = 0x85,
+        '_' => v = 0xa0,
+        'L' => v = 0x2028,
+        'P' => v = 0x2029,
+        'x' => digits = 2,
+        'u' => digits = 4,
+        'U' => digits = 8,
+        _ => fail p.scan_error(context, start, "found unknown escape character"),
+    }
+    p.skip()
+    p.skip()
+    if digits > 0 {
+        p.cache(digits)?
+        let value: u64 = 0
+        for k in 0..digits {
+            let h: u32 = hex(p.at(k))
+            if h > 15 { fail p.scan_error(context, start, "did not find expected hexadecimal number") }
+            value = value * 16 + h.to_u64()
+        }
+        if value >= 0xd800 && value <= 0xdfff || value > 0x10ffff {
+            fail p.scan_error(context, start, "found invalid Unicode character escape code")
+        }
+        v = value.to_u32()
+        for _ in 0..digits { p.skip() }
+    }
+    let _ = p.text.push_scalar(v)
+}
+
+fn Parser.plain_scalar(mut p: Parser) -> () fails { data.DataError } {
+    p.save_key()?
+    p.key_allowed = false
+    let start: Mark = p.mark
+    let end: Mark = start
+    let indent: i64 = p.indent + 1
+    let flow: bool = p.flow_level != 0
+    let leading: bool = false
+    p.clear_folds()
+    let at: u64 = p.text.len()
+    loop {
+        p.cache(4)?
+        if p.doc_indicator() || p.cur() == '#' { break }
+        while !p.blankz() {
+            let c: u8 = p.cur()
+            if c == ':' {
+                let next: u8 = p.at(1)
+                if flow && (next == ',' || next == '?' || next == '[' || next == ']' || next == '{' || next == '}') {
+                    fail p.scan_error("while scanning a plain scalar", start, "found unexpected ':'")
+                }
+                if p.blankz_at(1) { break }
+            }
+            if flow && (c == ',' || c == '[' || c == ']' || c == '{' || c == '}') { break }
+            if leading || p.spaces.len() > 0 {
+                p.join_folds(leading)
+                leading = false
+            }
+            p.read()
+            end = p.mark
+            p.cache(2)?
+        }
+        if !p.blank() && p.break_len() == 0 { break }
+        p.cache(1)?
+        leading = p.folds(leading, indent, start)?
+        if !flow && p.mark.column.to_i64() < indent { break }
+    }
+    p.tokens.push(Token { kind: .Scalar, start, end, a: p.since(at), plain: true })
+    if leading { p.key_allowed = true }
+}

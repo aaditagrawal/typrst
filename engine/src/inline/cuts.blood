@@ -1,0 +1,395 @@
+namespace ty
+
+// Line breaking without building every line. Port-specific: Typst builds a line for every (start, end) pair it looks at.
+//
+// Of nearly all lines only the measurements matter, and only to decide which lines are worth keeping. `inl_cuts` sums
+// up the paragraph once. The difference of two sums is the width of a line up to a rounding error for which
+// `Cut.gauge` gives an upper bound. When a decision is clear beyond that error it is the one that the real line would
+// lead to; otherwise, and for lines that need reshaping or adjusted ends, the real line is built. All results come
+// from real lines.
+
+// Sums are fixed-point numbers with 40 fractional bits: adding them is exact, so that errors don't grow with the length of the paragraph.
+priv const CUT_ONE: f64 = 1099511627776.0
+priv const CUT_INV: f64 = 1.0 / 1099511627776.0
+priv const CUT_MAX: f64 = 10000.0
+
+// A breakpoint (or the start of the text, at index 0), as the start and as the end of a line. Sums are over everything before it.
+@derive(Copy) pub struct Cut {
+    end: u32, layout: u32,                // the end of the text with and without trailing whitespace
+    starts: bool, ends: bool,             // whether the sums describe lines that start or end here
+    clipped: bool,                        // whether the text of the line ends before a linebreak character
+    justify: bool, dash: Dash,            // of a line that ends here
+    n: u32, negative: u32,                // number of glyphs and other items, and of items with a negative width
+    width: i64, stretch: i64, shrink: i64, just: u32,
+    e_width: i64, e_stretch: i64, e_shrink: i64, e_just: u32,   // without trailing whitespace glyphs
+    hyphen: f64,
+}
+// The measurements of a line and the largest possible difference to those of the real one.
+@derive(Copy) pub struct Gauge { ok: bool, width: f64 = 0.0, stretch: f64 = 0.0, shrink: f64 = 0.0, just: u64 = 0, err: f64 = 0.0 }
+
+// Sums up the paragraph, with the stretch and shrink if `full`. Returns false if its lines are not just slices of it.
+fn inl_cuts(mut w: World, mut p: Prep, full: bool) -> bool needs { Io } {
+    if p.has_bidi || p.cfg.dir != .Ltr || p.cfg.tracking_limits || p.bps.len() < 3 { return false }
+    p.cuts.clear()
+    p.cuts.push(Cut { end: 0, layout: 0, starts: true, ends: false, clipped: false, justify: false, dash: .None, n: 0, negative: 0, width: 0, stretch: 0, shrink: 0, just: 0,
+        e_width: 0, e_stretch: 0, e_shrink: 0, e_just: 0, hyphen: 0.0 })
+    let prev: u32 = 0
+    for i in 0..p.bps.len() {
+        let bp = p.bps[i]
+        if bp.end <= prev { return false }
+        prev = bp.end
+        let c = p.cuts[0]
+        c.end = bp.end
+        let shaping: u32 = 0
+        {
+            let b: [u8] = p.text
+            let last = inl_last_char(b, 0, bp.end.to_u64())
+            c.dash = inl_dash(bp, last)
+            c.justify = last == 0x2028 || p.cfg.justify && bp.kind != .Mandatory
+            let t = inl_trim(b, 0, bp.end.to_u64(), bp.kind)
+            c.layout = t.0.to_u32()
+            shaping = t.1.to_u32()
+        }
+        c.ends = true
+        c.clipped = shaping < bp.end
+        if c.clipped {
+            let it = p.items[inl_item_at(p, shaping)]
+            if it.item is .Text(t) && it.lo < shaping { c.ends = inl_safe_to_break(w, p, p.texts[t.to_u64()], shaping) != 4294967295 }
+        }
+        p.cuts.push(c)
+    }
+
+    let count = p.cuts.len()
+    let a: u64 = 1        // the next cut for which the text without trailing whitespace is to be summed up
+    let b: u64 = 1        // the next cut that isn't reached yet
+    let next = p.cuts[1].layout
+    let n: u32 = 0
+    let negative: u32 = 0
+    let slack = 0.0
+    let weak_end: u32 = 0 // the end of the last weak spacing
+    let weak = false
+    let just: u32 = 0
+    let width: i64 = 0
+    let stretch: i64 = 0
+    let shrink: i64 = 0
+    let other: i64 = 0    // the width of the items that are not text
+    let hy_style: u32 = 4294967295
+    let hy_width = 0.0
+    for i in 0..p.items.len() {
+        let it = p.items[i]
+        let st: u32 = 4294967295
+        match it.item {
+            .Text(t) => {
+                let x = p.texts[t.to_u64()]
+                if x.rtl { return false }
+                st = x.st
+                let low: u32 = 0
+                for k in (x.g0 + x.k0).to_u64()..(x.g0 + x.k1).to_u64() {
+                    let g = if x.own { p.glyphs[k] } else { w.x.inline.runs[k] }
+                    let at = x.gbase + g.lo
+                    if at >= next {
+                        while a < count && p.cuts[a].layout <= at {
+                            p.cuts[a].e_width = width; p.cuts[a].e_stretch = stretch; p.cuts[a].e_shrink = shrink; p.cuts[a].e_just = just
+                            a += 1
+                        }
+                        while b < count && p.cuts[b].end <= at {
+                            // Lines can be sliced from the shaped text only where that is safe (inl_safe_to_break).
+                            // The start of the text itself is always safe and was handled at the end of the last item.
+                            let safe = p.cuts[b].end == at && g.safe
+                            inl_reach(mut p.cuts[b], safe, n, negative, width, stretch, shrink, just, other)
+                            if weak && weak_end >= p.cuts[b].layout { p.cuts[b].ends = false }
+                            if p.cuts[b].dash == .Soft { p.cuts[b].hyphen = inl_hyphen_width(mut w, mut p, x, mut hy_style, mut hy_width) }
+                            b += 1
+                        }
+                        next = if a < count { p.cuts[a].layout } else { 4294967295 }
+                        if b < count && p.cuts[b].end < next { next = p.cuts[b].end }
+                    }
+                    // Not in logical order.
+                    if g.lo < low { return false }
+                    low = g.lo
+                    // Lines with CJ characters or punctuation at the ends are adjusted.
+                    if g.c >= 0xB7 && (g.is_cj() || g.is_cjk_punct()) { return false }
+                    let v = g.adv * g.size
+                    if !(v >= 0.0 && v < CUT_MAX) { return false }
+                    width += (v * CUT_ONE).to_i64()
+                    n += 1
+                    if full {
+                        let s = g.stretch * g.size
+                        let z = (g.shl + g.shr) * g.size
+                        if !(s >= 0.0 && s < CUT_MAX && z >= 0.0 && z < CUT_MAX) { return false }
+                        stretch += (s * CUT_ONE).to_i64()
+                        shrink += (z * CUT_ONE).to_i64()
+                        if g.justifiable { just += 1 }
+                    }
+                }
+            },
+            .Absolute { .. } | .Frame(_) => {
+                let v = match it.item { .Absolute { v, .. } => v, .Frame(f) => w.fsize(f).x, _ => 0.0 }
+                if !(inl_abs(v) < CUT_MAX) { return false }
+                if v < 0.0 { negative += 1; slack -= v }
+                // Weak spacing is trimmed at the start and end of a line.
+                if it.item is .Absolute { weak: true, .. } {
+                    if p.cuts[b - 1].end == it.lo || p.cuts[b - 1].n == n { p.cuts[b - 1].starts = false }
+                    weak = true
+                    weak_end = it.hi
+                }
+                other += (v * CUT_ONE).to_i64()
+                n += 1
+            },
+            _ => (),
+        }
+        while a < count && p.cuts[a].layout <= it.hi {
+            p.cuts[a].e_width = width; p.cuts[a].e_stretch = stretch; p.cuts[a].e_shrink = shrink; p.cuts[a].e_just = just
+            a += 1
+        }
+        while b < count && p.cuts[b].end <= it.hi {
+            let safe = p.cuts[b].end == it.hi
+            inl_reach(mut p.cuts[b], safe, n, negative, width, stretch, shrink, just, other)
+            // Also with trimmed whitespace or a line break between the spacing and the cut.
+            if weak && weak_end >= p.cuts[b].layout { p.cuts[b].ends = false }
+            if p.cuts[b].dash == .Soft {
+                if it.item is .Text(t) { let x = p.texts[t.to_u64()]; p.cuts[b].hyphen = inl_hyphen_width(mut w, mut p, x, mut hy_style, mut hy_width) }
+                else { p.cuts[b].ends = false }
+            }
+            b += 1
+        }
+        next = if a < count { p.cuts[a].layout } else { 4294967295 }
+        if b < count && p.cuts[b].end < next { next = p.cuts[b].end }
+        // The sums must stay far from overflowing.
+        if n > 700000 || slack > CUT_MAX { return false }
+    }
+    a == count && b == count
+}
+@inline priv fn inl_reach(mut c: Cut, safe: bool, n: u32, negative: u32, width: i64, stretch: i64, shrink: i64, just: u32, other: i64) {
+    c.n = n
+    c.negative = negative
+    c.width = width + other
+    c.stretch = stretch
+    c.shrink = shrink
+    c.just = just
+    c.e_width += other
+    c.starts = safe
+    if !safe && !c.clipped { c.ends = false }
+}
+// The width of the hyphen that inl_line adds after a text.
+priv fn inl_hyphen_width(mut w: World, mut p: Prep, x: ShapedText, mut style: u32, mut width: f64) -> f64 needs { Io } {
+    if x.st != style {
+        let n = p.glyphs.len()
+        style = x.st
+        width = if inl_hyphen(mut w, mut p, x, x.base, true) is .Some(h) { h.width } else { 0.0 }
+        p.glyphs.truncate(n)
+    }
+    width
+}
+
+// Measures the line between two cuts.
+@inline fn Cut.gauge(z: Cut, a: Cut) -> Gauge {
+    // A hard dash at the end of the last line may be repeated at the start of this one.
+    if !a.starts || !z.ends || a.dash == .Hard || z.layout <= a.end { return Gauge { ok: false } }
+    let width = (z.e_width - a.width).to_f64() * CUT_INV + z.hyphen
+    // Every glyph and item was rounded to a multiple of 2^-40 (9.1e-13), and its product and its addition in the real line are
+    // each off by at most 2^-53 (1.1e-16) of the sum so far, five times for items. That sum exceeds the width by at most
+    // the negative widths, 2 * CUT_MAX.
+    let n = (z.n - a.n + 4).to_f64()
+    let err = n * (1.0e-12 + (inl_abs(width) + 2.0 * CUT_MAX * (if z.negative != a.negative { 1.0 } else { 0.0 })) * 1.0e-15)
+    Gauge { ok: true, width, stretch: (z.e_stretch - a.stretch).to_f64() * CUT_INV, shrink: (z.e_shrink - a.shrink).to_f64() * CUT_INV, just: (z.e_just - a.just).to_u64(), err }
+}
+
+// ---- costs of measured lines
+// The ratio and cost of a line. The real cost differs by at most `err`. If not `clear`, a real line is needed.
+@derive(Copy) priv struct LineCost { clear: bool, ratio: f64 = 0.0, cost: f64 = 0.0, err: f64 = 0.0 }
+
+// inl_raw_ratio and inl_raw_cost with an estimate of the error. Comparisons of the ratio with zero and with the smallest
+// allowed ratio have the same result as for the real line.
+@inline priv fn inl_judge(m: CostMetrics, width: f64, g: Gauge, bp: Breakpoint, justify: bool, unbreakable: bool, consecutive_dash: bool) -> LineCost {
+    let unclear = LineCost { clear: false }
+    if !g.ok { return unclear }
+    let delta = width - g.width
+    let e = 4.0 * (g.err + 1.0e-15 * inl_abs(width))
+    // inl_raw_ratio treats very small differences as zero.
+    if e > 1.0e-6 || inl_abs(delta) < 1.0e-5 { return unclear }
+    let half = m.font_size / 2.0 * (if g.just > 1 { g.just.to_f64() } else { 1.0 })
+    if !(half > 0.01) { return unclear }
+    // d is a bound for the error of the ratio: an error of e / 4 in both parts of the division x / y changes the
+    // result by at most e / 4 * (1 + x / y) / y, and here x / y is below 2.1.
+    let r: f64 = 0.0
+    let d: f64 = 0.0
+    if delta > 0.0 {
+        let adjust = g.stretch
+        if adjust < 1.0e-3 && delta < 1.0e-2 { return unclear }
+        // Both formulas agree where one takes over from the other.
+        if delta > adjust { r = 1.0 + (delta - adjust) / half; d = e / half; if delta - adjust < 1.0e-5 { d += e / adjust } }
+        else { r = delta / adjust; d = e / adjust; if adjust - delta < 1.0e-5 { d += e / half } }
+        if r > 10.0 { d = if r > 10.1 { 0.0 } else { d }; r = 10.0 }
+    } else {
+        let adjust = g.shrink
+        if adjust < 1.0e-3 {
+            if delta > -1.0e-2 { return unclear }
+            r = -2.0
+        } else {
+            r = delta / adjust
+            d = e / adjust
+            if r < -2.0 { d = if r < -2.1 { 0.0 } else { d }; r = -2.0 }
+        }
+    }
+    if d > 0.0 {
+        d += 1.0e-14
+        if d > 0.01 || inl_abs(r - m.min_ratio) <= d || inl_abs(r) <= d { return unclear }
+    }
+    let t = inl_demerit(m, bp, r, justify, unbreakable, consecutive_dash, false)
+    let err: f64 = 0.0
+    if d > 0.0 && r >= m.min_ratio && (bp.kind != .Mandatory || justify || r < 0.0) {
+        // 100 * |(r + d)^3 - r^3| <= 100 * 3 * 3 * d * max(r, d)^2
+        let dt = 1000.0 * d * (r * r + d * d) + 1.0e-14 * inl_abs(t)
+        err = 2.1 * inl_abs(t) * dt + dt * dt
+    }
+    LineCost { clear: true, ratio: r, cost: t * t, err }
+}
+
+@derive(Copy) priv struct RealLine { line: Line, ratio: f64, cost: f64 }
+// Builds the line from entry k to breakpoint i.
+priv fn inl_real(mut w: World, mut p: Prep, k: u64, i: u64, width: f64, m: CostMetrics, prev_end: u32) -> RealLine needs { Io } {
+    let bp = p.bps[i]
+    let pred = p.exact[k].line
+    let start = p.exact[k].end
+    // The likely good layout has this line already? The previous line only matters if it ends with a hard dash.
+    let r = p.ready_at
+    let line = if pred.dash != .Hard && r < p.ready.len() && p.ready[r].bp.to_u64() == i && p.ready[r].start == start && !p.ready[r].dashed { p.ready[r].line }
+        else { inl_line(mut w, mut p, start.to_u64(), bp.end.to_u64(), bp, pred) }
+    let ratio = inl_raw_ratio(m, width, line.width, line.stretch, line.shrink, line.just)
+    RealLine { line, ratio, cost: inl_raw_cost(m, bp, ratio, line.justify, prev_end == start, pred.dash != .None && line.dash != .None, false) }
+}
+
+// inl_linebreak_bounded with measured lines. Real lines are built where a decision is not clear and for the entries of
+// the table, so that the total costs in the table are exact.
+fn inl_linebreak_measured(mut w: World, mut p: Prep, width: f64, m: CostMetrics, bound: f64) -> bool needs { Io } {
+    p.exact.clear()
+    p.exact.push(ExactEntry { pred: 0, total: 0.0, line: Line { }, end: 0, cut: 0 })
+    let limit = bound + INL_BOUND_EPS
+    p.ready_at = 0
+    let no_bonus = m.hyph_cost >= 0.0 && m.runt_cost >= 0.0
+    let active: u64 = 0
+    let prev_end: u32 = 0
+    for i in 0..p.bps.len() {
+        let bp = p.bps[i]
+        let z_dash = p.cuts[i + 1].dash != .None
+        let z_justify = p.cuts[i + 1].justify
+        let z_negative = p.cuts[i + 1].negative
+        let z_layout = p.cuts[i + 1].layout
+        while p.ready_at < p.ready.len() && p.ready[p.ready_at].bp.to_u64() < i { p.ready_at += 1 }
+        // The optimal predecessor. An error of zero stands for an exact cost.
+        let has_best = false
+        let best: u64 = 0
+        let best_total: f64 = 0.0
+        let best_err: f64 = 0.0
+        let best_built = false
+        let best_line = Line { }
+        // A lower bound for the cost of all following line attempts.
+        let has_lower = false
+        let lower: f64 = 0.0
+        let lower_err: f64 = 0.0
+        let lower_at: u64 = 0
+        // The same without penalties that depend on the start of the line. Shorter slices are stretched at least as much, and
+        // their error is not larger. So their real cost isn't below this, and a line that is too expensive even then can't become the best one.
+        let least: f64 = 0.0
+        for k in active..p.exact.len() {
+            let total0 = p.exact[k].total
+            if least > 0.0 && has_best && total0 + least > best_total + best_err + 1.0e-12 * (total0 + best_total) {
+                let c = p.exact[k].cut.to_u64()
+                if p.cuts[c].starts && p.cuts[c].dash != .Hard && p.cuts[c].end < z_layout { continue }
+            }
+            let m0 = p.litems.len()
+            let m1 = p.texts.len()
+            let m2 = p.glyphs.len()
+            if has_lower {
+                let d = total0 + lower - limit
+                let e: f64 = if lower_err == 0.0 { 0.0 } else { lower_err + 1.0e-15 * total0 }
+                if d > e { continue }
+                if e > 0.0 && d >= -e {
+                    lower = inl_real(mut w, mut p, lower_at, i, width, m, prev_end).cost
+                    lower_err = 0.0
+                    p.litems.truncate(m0)
+                    p.texts.truncate(m1)
+                    p.glyphs.truncate(m2)
+                    if total0 + lower > limit { continue }
+                }
+            }
+            let a = p.exact[k].cut.to_u64()
+            let g = p.cuts[i + 1].gauge(p.cuts[a])
+            let penalized = prev_end == p.exact[k].end || z_dash && p.cuts[a].dash != .None
+            let v = inl_judge(m, width, g, bp, z_justify, prev_end == p.exact[k].end, z_dash && p.cuts[a].dash != .None)
+            let negative = z_negative != p.cuts[a].negative
+            let built = false
+            let line = Line { }
+            if !v.clear {
+                let r = inl_real(mut w, mut p, k, i, width, m, prev_end)
+                v = LineCost { clear: true, ratio: r.ratio, cost: r.cost }
+                line = r.line
+                negative = line.negative
+                built = true
+            }
+            // From here on like inl_linebreak_bounded.
+            if v.ratio < m.min_ratio && active == k { active += 1 }
+            if v.ratio > 0.0 && !negative && !built && !penalized && no_bonus { least = v.cost - v.err }
+            if v.ratio > 0.0 && !has_lower && !negative { has_lower = true; lower = v.cost; lower_err = v.err; lower_at = k }
+            let top = built       // whether this line is the last one that was built
+            let take = false
+            while true {
+                let total = total0 + v.cost
+                let e: f64 = if v.err == 0.0 { 0.0 } else { v.err + 1.0e-15 * total }
+                if total - limit > e { break }
+                let clear = e == 0.0 || total - limit < -e
+                if clear && has_best {
+                    if best_err > 0.0 { e += best_err + 1.0e-15 * best_total }
+                    if total - best_total > e { break }
+                    clear = e == 0.0 || total - best_total < -e
+                    if !clear && best_err > 0.0 {
+                        let r = inl_real(mut w, mut p, best, i, width, m, prev_end)
+                        best_line = r.line
+                        best_total = p.exact[best].total + r.cost
+                        best_err = 0.0
+                        best_built = true
+                        top = false
+                        // Keep it when the line of this attempt is dropped.
+                        m0 = p.litems.len()
+                        m1 = p.texts.len()
+                        m2 = p.glyphs.len()
+                        continue
+                    }
+                }
+                if clear { take = true; break }
+                let r = inl_real(mut w, mut p, k, i, width, m, prev_end)
+                v = LineCost { clear: true, ratio: r.ratio, cost: r.cost }
+                line = r.line
+                built = true
+                top = true
+            }
+            if take {
+                has_best = true
+                best = k
+                best_total = total0 + v.cost
+                best_err = v.err
+                best_built = built
+                best_line = line
+            } else if top {
+                p.litems.truncate(m0)
+                p.texts.truncate(m1)
+                p.glyphs.truncate(m2)
+            }
+        }
+        // If this is a mandatory break, all breakpoints before this one become inactive since no line can span over the
+        // mandatory break.
+        if bp.kind == .Mandatory { active = p.exact.len() }
+        if has_best {
+            if !best_built {
+                let r = inl_real(mut w, mut p, best, i, width, m, prev_end)
+                best_line = r.line
+                best_total = p.exact[best].total + r.cost
+            }
+            p.exact.push(ExactEntry { pred: best.to_u32(), total: best_total, line: best_line, end: bp.end, cut: i.to_u32() + 1 })
+        }
+        prev_end = bp.end
+    }
+    inl_retrace(mut p)
+}
+@inline(always) priv fn inl_abs(x: f64) -> f64 { if x < 0.0 { -x } else { x } }

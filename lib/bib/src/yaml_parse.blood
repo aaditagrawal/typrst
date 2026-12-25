@@ -1,0 +1,481 @@
+// Port of unsafe-libyaml 0.2: src/parser.rs (tokens to events) and serde_yaml 0.9: src/loader.rs
+// (the events of one document).
+namespace bib
+
+@derive(Copy, Eq)
+priv enum EventKind { StreamStart, StreamEnd, DocumentStart, DocumentEnd, Alias, Scalar, SeqStart, SeqEnd, MapStart, MapEnd, Void }
+
+priv struct Event {
+    kind: EventKind,
+    mark: Mark,
+    /// End of the source text of a scalar.
+    end: u64 = 0,
+    style: Style = .Plain,
+    /// Value of a scalar or name of an alias.
+    text: str = "",
+    anchor: str = "",
+    tag: Option<str> = .None,
+    /// For aliases the anchor's id; for collections the event that closes them.
+    link: u64 = 0,
+    /// Whether the value is a verbatim part of the source (a borrowed string in the original).
+    borrowed: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum ParseState {
+    StreamStart, ImplicitDocumentStart, DocumentStart, DocumentContent, DocumentEnd,
+    BlockNode,
+    BlockSeqFirst, BlockSeqEntry, IndentlessSeqEntry,
+    BlockMapFirst, BlockMapKey, BlockMapValue,
+    FlowSeqFirst, FlowSeqEntry, FlowSeqMapKey, FlowSeqMapValue, FlowSeqMapEnd,
+    FlowMapFirst, FlowMapKey, FlowMapValue, FlowMapEmptyValue,
+    End
+}
+
+priv struct TagPrefix { handle: str, prefix: str }
+
+priv struct YamlParser {
+    scan: Scanner,
+    state: ParseState = .StreamStart,
+    states: Vec<ParseState> = [],
+    marks: Vec<Mark> = [],
+    tags: Vec<TagPrefix> = []
+}
+
+/// Kind of the next token.
+@inline
+priv fn YamlParser.peek(mut p: YamlParser, s: str) -> Tok fails { YamlError } {
+    if !p.scan.token_available { scanner_fetch(mut p.scan, s)? }
+    p.scan.tokens[p.scan.head].kind
+}
+
+@inline
+priv fn YamlParser.start(p: YamlParser) -> Mark { p.scan.tokens[p.scan.head].start }
+
+@inline
+priv fn YamlParser.end(p: YamlParser) -> Mark { p.scan.tokens[p.scan.head].end }
+
+/// Removes the next token.
+@inline
+priv fn YamlParser.take(mut p: YamlParser) -> Token {
+    let c = p.scan.head
+    p.scan.token_available = false
+    p.scan.tokens_parsed += 1
+    p.scan.head = c + 1
+    std.mem.replace(mut p.scan.tokens[c], Token { kind: .StreamEnd, start: Mark {}, end: Mark {} })
+}
+
+priv fn YamlParser.pop_state(mut p: YamlParser) { p.state = p.states.pop() ?? .End }
+
+priv fn empty_scalar(mark: Mark) -> Event { Event { kind: .Scalar, mark, end: mark.index } }
+
+priv fn next_event(mut p: YamlParser, s: str) -> Event fails { YamlError } {
+    match p.state {
+        .StreamStart => {
+            let _ = p.peek(s)?
+            let mark = p.start()
+            let _ = p.take()
+            p.state = .ImplicitDocumentStart
+            Event { kind: .StreamStart, mark }
+        }
+        .ImplicitDocumentStart => p.document_start(s, true)?
+        .DocumentStart => p.document_start(s, false)?
+        .DocumentContent => {
+            match p.peek(s)? {
+                .VersionDirective | .TagDirective | .DocumentStart | .DocumentEnd | .StreamEnd => {
+                    p.pop_state()
+                    empty_scalar(p.start())
+                }
+                _ => p.node(s, true, false)?
+            }
+        }
+        .DocumentEnd => {
+            let k = p.peek(s)?
+            let mark = p.start()
+            if k == .DocumentEnd { let _ = p.take() }
+            p.tags.clear()
+            p.state = .DocumentStart
+            Event { kind: .DocumentEnd, mark }
+        }
+        .BlockNode => p.node(s, true, false)?
+        .BlockSeqFirst => p.block_sequence_entry(s, true)?
+        .BlockSeqEntry => p.block_sequence_entry(s, false)?
+        .IndentlessSeqEntry => p.indentless_sequence_entry(s)?
+        .BlockMapFirst => p.block_mapping_key(s, true)?
+        .BlockMapKey => p.block_mapping_key(s, false)?
+        .BlockMapValue => p.block_mapping_value(s)?
+        .FlowSeqFirst => p.flow_sequence_entry(s, true)?
+        .FlowSeqEntry => p.flow_sequence_entry(s, false)?
+        .FlowSeqMapKey => {
+            match p.peek(s)? {
+                .Value | .FlowEntry | .FlowSequenceEnd => {
+                    let mark = p.end()
+                    let _ = p.take()
+                    p.state = .FlowSeqMapValue
+                    empty_scalar(mark)
+                }
+                _ => {
+                    p.states.push(.FlowSeqMapValue)
+                    p.node(s, false, false)?
+                }
+            }
+        }
+        .FlowSeqMapValue => p.flow_value(s, .FlowSequenceEnd, .FlowSeqMapEnd)?
+        .FlowSeqMapEnd => {
+            let _ = p.peek(s)?
+            p.state = .FlowSeqEntry
+            Event { kind: .MapEnd, mark: p.start() }
+        }
+        .FlowMapFirst => p.flow_mapping_key(s, true)?
+        .FlowMapKey => p.flow_mapping_key(s, false)?
+        .FlowMapValue => p.flow_value(s, .FlowMappingEnd, .FlowMapKey)?
+        .FlowMapEmptyValue => {
+            let _ = p.peek(s)?
+            p.state = .FlowMapKey
+            empty_scalar(p.start())
+        }
+        .End => Event { kind: .StreamEnd, mark: Mark {} }
+    }
+}
+
+priv fn parser_error(problem: str, at: Mark) -> YamlError { syntax_error(problem, at, "", at) }
+
+priv fn YamlParser.document_start(mut p: YamlParser, s: str, implicit: bool) -> Event fails { YamlError } {
+    let k = p.peek(s)?
+    if !implicit {
+        while k == .DocumentEnd {
+            let _ = p.take()
+            k = p.peek(s)?
+        }
+    }
+    let mark = p.start()
+    if k == .StreamEnd {
+        p.state = .End
+        let _ = p.take()
+        return Event { kind: .StreamEnd, mark }
+    }
+    let bare = implicit && k != .VersionDirective && k != .TagDirective && k != .DocumentStart
+    p.directives(s)?
+    p.states.push(.DocumentEnd)
+    if bare {
+        p.state = .BlockNode
+    } else {
+        if p.peek(s)? != .DocumentStart { fail parser_error("did not find expected <document start>", p.start()) }
+        p.state = .DocumentContent
+        let _ = p.take()
+    }
+    Event { kind: .DocumentStart, mark }
+}
+
+priv fn YamlParser.directives(mut p: YamlParser, s: str) fails { YamlError } {
+    let has_version = false
+    loop {
+        let k = p.peek(s)?
+        let mark = p.start()
+        if k == .VersionDirective {
+            if has_version { fail parser_error("found duplicate %YAML directive", mark) }
+            let t = p.take()
+            if t.major != 1u32 || (t.minor != 1u32 && t.minor != 2u32) { fail parser_error("found incompatible YAML document", mark) }
+            has_version = true
+        } else if k == .TagDirective {
+            let t = p.take()
+            if p.tag_prefix(t.text) is .Some(_x) { fail parser_error("found duplicate %TAG directive", mark) }
+            p.tags.push(TagPrefix { handle: t.text, prefix: t.suffix })
+        } else {
+            break
+        }
+    }
+    if p.tag_prefix("!") is .None { p.tags.push(TagPrefix { handle: "!", prefix: "!" }) }
+    if p.tag_prefix("!!") is .None { p.tags.push(TagPrefix { handle: "!!", prefix: "tag:yaml.org,2002:" }) }
+}
+
+priv fn YamlParser.tag_prefix(p: YamlParser, handle: str) -> Option<str> {
+    for t in p.tags {
+        if t.handle == handle { return .Some(t.prefix.clone()) }
+    }
+    .None
+}
+
+priv fn YamlParser.node(mut p: YamlParser, s: str, block: bool, indentless: bool) -> Event fails { YamlError } {
+    let k = p.peek(s)?
+    let mark = p.start()
+    if k == .Alias {
+        p.pop_state()
+        let t = p.take()
+        return Event { kind: .Alias, mark, text: t.text }
+    }
+    let anchor = ""
+    let tag: Option<str> = .None
+    let handle = ""
+    let tag_mark = mark
+    let has_tag = false
+    let end = mark
+    // An anchor and a tag in either order.
+    for _i in 0..2u64 {
+        if k == .Anchor && anchor.len() == 0 {
+            end = p.end()
+            let t = p.take()
+            anchor = t.text
+        } else if k == .Tag && !has_tag {
+            tag_mark = p.start()
+            end = p.end()
+            let t = p.take()
+            handle = t.text
+            tag = .Some(t.suffix)
+            has_tag = true
+        } else {
+            break
+        }
+        k = p.peek(s)?
+    }
+    if has_tag && handle.len() > 0 {
+        let .Some(prefix) = p.tag_prefix(handle) else { fail syntax_error("found undefined tag handle", tag_mark, "while parsing a node", mark) }
+        prefix.push(std.mem.replace(mut tag, .None) ?? "")
+        tag = .Some(prefix)
+    }
+    let kind: EventKind = .SeqStart
+    if indentless && k == .BlockEntry {
+        p.state = .IndentlessSeqEntry
+    } else if k == .Scalar {
+        p.pop_state()
+        let t = p.take()
+        return Event { kind: .Scalar, mark, end: t.end.index, style: t.style, text: t.text, anchor, tag }
+    } else if k == .FlowSequenceStart {
+        p.state = .FlowSeqFirst
+    } else if k == .FlowMappingStart {
+        p.state = .FlowMapFirst
+        kind = .MapStart
+    } else if block && k == .BlockSequenceStart {
+        p.state = .BlockSeqFirst
+    } else if block && k == .BlockMappingStart {
+        p.state = .BlockMapFirst
+        kind = .MapStart
+    } else if anchor.len() > 0 || has_tag {
+        p.pop_state()
+        return Event { kind: .Scalar, mark, end: end.index, anchor, tag }
+    } else {
+        fail syntax_error("did not find expected node content", p.start(), if block { "while parsing a block node" } else { "while parsing a flow node" }, mark)
+    }
+    Event { kind, mark, anchor, tag }
+}
+
+/// Enters a collection: remembers its start and removes its first token.
+priv fn YamlParser.open(mut p: YamlParser, s: str) fails { YamlError } {
+    let _ = p.peek(s)?
+    p.marks.push(p.start())
+    let _ = p.take()
+}
+
+/// Leaves a collection at the token that ends it.
+priv fn YamlParser.close(mut p: YamlParser, kind: EventKind) -> Event {
+    p.pop_state()
+    let _ = try p.marks.pop()
+    let mark = p.start()
+    let _ = p.take()
+    Event { kind, mark }
+}
+
+priv fn YamlParser.collection_error(mut p: YamlParser, problem: str, context: str) -> YamlError {
+    let opened = p.marks.pop() ?? Mark {}
+    syntax_error(problem, p.start(), context, opened)
+}
+
+priv fn YamlParser.block_sequence_entry(mut p: YamlParser, s: str, first: bool) -> Event fails { YamlError } {
+    if first { p.open(s)? }
+    let k = p.peek(s)?
+    if k == .BlockEntry {
+        let mark = p.end()
+        let _ = p.take()
+        k = p.peek(s)?
+        if k != .BlockEntry && k != .BlockEnd {
+            p.states.push(.BlockSeqEntry)
+            return p.node(s, true, false)?
+        }
+        p.state = .BlockSeqEntry
+        return empty_scalar(mark)
+    }
+    if k == .BlockEnd { return p.close(.SeqEnd) }
+    fail p.collection_error("did not find expected '-' indicator", "while parsing a block collection")
+}
+
+priv fn YamlParser.indentless_sequence_entry(mut p: YamlParser, s: str) -> Event fails { YamlError } {
+    let k = p.peek(s)?
+    if k == .BlockEntry {
+        let mark = p.end()
+        let _ = p.take()
+        k = p.peek(s)?
+        if k != .BlockEntry && k != .Key && k != .Value && k != .BlockEnd {
+            p.states.push(.IndentlessSeqEntry)
+            return p.node(s, true, false)?
+        }
+        p.state = .IndentlessSeqEntry
+        return empty_scalar(mark)
+    }
+    p.pop_state()
+    Event { kind: .SeqEnd, mark: p.start() }
+}
+
+priv fn YamlParser.block_mapping_key(mut p: YamlParser, s: str, first: bool) -> Event fails { YamlError } {
+    if first { p.open(s)? }
+    let k = p.peek(s)?
+    if k == .Key { return p.block_mapping_node(s, .BlockMapValue)? }
+    if k == .BlockEnd { return p.close(.MapEnd) }
+    fail p.collection_error("did not find expected key", "while parsing a block mapping")
+}
+
+priv fn YamlParser.block_mapping_value(mut p: YamlParser, s: str) -> Event fails { YamlError } {
+    if p.peek(s)? == .Value { return p.block_mapping_node(s, .BlockMapKey)? }
+    p.state = .BlockMapKey
+    empty_scalar(p.start())
+}
+
+/// The node after a key or value indicator.
+priv fn YamlParser.block_mapping_node(mut p: YamlParser, s: str, then: ParseState) -> Event fails { YamlError } {
+    let mark = p.end()
+    let _ = p.take()
+    let k = p.peek(s)?
+    if k != .Key && k != .Value && k != .BlockEnd {
+        p.states.push(then)
+        return p.node(s, true, true)?
+    }
+    p.state = then
+    empty_scalar(mark)
+}
+
+priv fn YamlParser.flow_sequence_entry(mut p: YamlParser, s: str, first: bool) -> Event fails { YamlError } {
+    if first { p.open(s)? }
+    let k = p.peek(s)?
+    if k != .FlowSequenceEnd {
+        if !first {
+            if k != .FlowEntry { fail p.collection_error("did not find expected ',' or ']'", "while parsing a flow sequence") }
+            let _ = p.take()
+            k = p.peek(s)?
+        }
+        if k == .Key {
+            let mark = p.start()
+            p.state = .FlowSeqMapKey
+            let _ = p.take()
+            return Event { kind: .MapStart, mark }
+        }
+        if k != .FlowSequenceEnd {
+            p.states.push(.FlowSeqEntry)
+            return p.node(s, false, false)?
+        }
+    }
+    p.close(.SeqEnd)
+}
+
+/// A value in a flow collection that ends with `closing`.
+priv fn YamlParser.flow_value(mut p: YamlParser, s: str, closing: Tok, then: ParseState) -> Event fails { YamlError } {
+    if p.peek(s)? == .Value {
+        let _ = p.take()
+        let k = p.peek(s)?
+        if k != .FlowEntry && k != closing {
+            p.states.push(then)
+            return p.node(s, false, false)?
+        }
+    }
+    p.state = then
+    empty_scalar(p.start())
+}
+
+priv fn YamlParser.flow_mapping_key(mut p: YamlParser, s: str, first: bool) -> Event fails { YamlError } {
+    if first { p.open(s)? }
+    let k = p.peek(s)?
+    if k != .FlowMappingEnd {
+        if !first {
+            if k != .FlowEntry { fail p.collection_error("did not find expected ',' or '}'", "while parsing a flow mapping") }
+            let _ = p.take()
+            k = p.peek(s)?
+        }
+        if k == .Key {
+            let _ = p.take()
+            k = p.peek(s)?
+            if k != .Value && k != .FlowEntry && k != .FlowMappingEnd {
+                p.states.push(.FlowMapValue)
+                return p.node(s, false, false)?
+            }
+            p.state = .FlowMapValue
+            return empty_scalar(p.start())
+        }
+        if k != .FlowMappingEnd {
+            p.states.push(.FlowMapEmptyValue)
+            return p.node(s, false, false)?
+        }
+    }
+    p.close(.MapEnd)
+}
+
+/// The events of one document. After a syntax error the events before it stay usable.
+priv struct YamlDocument {
+    events: Vec<Event> = [],
+    error: Option<YamlError> = .None,
+    /// Event index by alias id.
+    aliases: Vec<u64> = []
+}
+
+/// Loads the first document.
+priv fn load_document(mut p: YamlParser, s: str) -> YamlDocument {
+    let doc = YamlDocument {}
+    let anchors = std.Map.new<str, u64>()
+    let open: Vec<u64> = []
+    loop {
+        let r = try next_event(mut p, s)
+        match r {
+            .Err(e) => {
+                doc.error = .Some(copy_error(e))
+                return doc
+            }
+            .Ok(_x) => {}
+        }
+        let .Ok(e) = r else { return doc }
+        let at = doc.events.len()
+        match e.kind {
+            .StreamStart | .DocumentStart => continue
+            .StreamEnd => {
+                if at == 0 { doc.events.push(Event { kind: .Void, mark: e.mark }) }
+                return doc
+            }
+            .DocumentEnd => return doc
+            .Alias => {
+                match anchors.lookup_str(e.text) {
+                    .Some(id) => e.link = id
+                    .None => {
+                        let m = "unknown anchor"
+                        if e.mark.line != 0 || e.mark.column != 0 { m.push(" at ${mark_text(e.mark)}") }
+                        doc.error = .Some(error_at(m, e.mark))
+                        return doc
+                    }
+                }
+            }
+            .SeqEnd | .MapEnd => {
+                let start = open.pop() ?? 0
+                doc.events[start].link = at
+            }
+            _ => {
+                if e.anchor.len() > 0 {
+                    // As in the original, redefining an anchor can reuse an id.
+                    let id: u64 = anchors.len()
+                    anchors.insert(std.mem.replace(mut e.anchor, ""), id)
+                    if id < doc.aliases.len() { doc.aliases[id] = at } else { doc.aliases.push(at) }
+                }
+                if e.kind == .Scalar {
+                    let quote: u64 = if e.style == .Plain { 0 } else { 1 }
+                    let n = e.text.len()
+                    if e.style != .Literal && e.style != .Folded && e.end >= e.mark.index + quote + n {
+                        let to = e.end - quote
+                        e.borrowed = s.is_char_boundary(to - n) && s.is_char_boundary(to) && s[to - n..to] == e.text
+                    }
+                } else {
+                    e.link = 0xFFFFFFFFFFFFFFFFu64
+                    open.push(at)
+                }
+            }
+        }
+        doc.events.push(e)
+    }
+}
+
+priv fn copy_error(e: YamlError) -> YamlError {
+    YamlError { message: e.message.clone(), has_location: e.has_location, index: e.index, line: e.line, column: e.column }
+}

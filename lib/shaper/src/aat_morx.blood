@@ -1,0 +1,571 @@
+namespace shaper
+
+// Port of rustybuzz `hb/aat_map.rs` and `hb/aat_layout_morx_table.rs`.
+
+const DELETED: u32 = 0xFFFF
+
+/// Chain flags for one cluster range (`range_flags_t`), stored range by range.
+struct AatMap {
+    first: Vec<u32>
+    last: Vec<u32>
+    /// `flags[range * chains + chain]`
+    flags: Vec<u32>
+}
+
+@derive(Copy)
+struct AatFeature {
+    kind: u32
+    setting: u32
+    exclusive: bool
+}
+
+@derive(Copy)
+struct AatEvent {
+    at: u32
+    start: bool
+    f: AatFeature
+}
+
+fn AatFeature.greater(a: AatFeature, b: AatFeature) -> bool {
+    if a.kind != b.kind {
+        return a.kind > b.kind
+    }
+    !a.exclusive && a.setting & ~1 != b.setting & ~1 && a.setting > b.setting
+}
+
+/// Compiles user features to chain flags.
+fn compile_aat_map(font: Font, d: [u8], features: [Feature]) -> AatMap {
+    let m = AatMap { first: Vec.new(), last: Vec.new(), flags: Vec.new() }
+    let events: Vec<AatEvent> = Vec.new()
+    if font.aat.feat.off != 0 {
+        for f in features {
+            aat_events(font, d, f, mut events)
+        }
+    }
+    // Stable sort by position, ends before starts.
+    for i in 1..events.len() {
+        let e = events[i]
+        let j = i
+        while j > 0 && (events[j - 1].at > e.at || (events[j - 1].at == e.at && events[j - 1].start && !e.start)) {
+            events[j] = events[j - 1]
+            j -= 1
+        }
+        events[j] = e
+    }
+    events.push(AatEvent { at: std.u32.MAX, start: false, f: AatFeature { kind: 0, setting: 0, exclusive: false } })
+    let active: Vec<AatFeature> = Vec.new()
+    let last: u32 = 0
+    for k in 0..events.len() {
+        let e = events[k]
+        if e.at != last {
+            let cur = current_features(active)
+            m.first.push(last)
+            m.last.push(e.at - 1)
+            compile_flags(font, d, cur, mut m.flags)
+            last = e.at
+        }
+        if e.start {
+            active.push(e.f)
+        } else {
+            for i in 0..active.len() {
+                if active[i].kind == e.f.kind && active[i].setting == e.f.setting && active[i].exclusive == e.f.exclusive {
+                    let _ = active.remove(i) ?? e.f
+                    break
+                }
+            }
+        }
+    }
+    if m.last.len() > 0 {
+        m.last[m.last.len() - 1] = std.u32.MAX
+    }
+    m
+}
+
+fn push_events(mut v: Vec<AatEvent>, f: Feature, a: AatFeature) {
+    v.push(AatEvent { at: f.start, start: true, f: a })
+    v.push(AatEvent { at: f.end, start: false, f: a })
+}
+
+fn aat_events(
+font: Font, d: [u8], f: Feature, mut events: Vec<AatEvent>) {
+    if f.start == f.end {
+        return
+    }
+    if f.tag == tag("aalt") {
+        if font.aat.feature_state(d, 17) == 0 {
+            return
+        }
+        push_events(mut events, f, AatFeature { kind: 17, setting: f.value & 0xFFFF, exclusive: true })
+    }
+    for i in 0..AAT_FEATURES.len() / 8 {
+        let o = i * 8
+        if be32(AAT_FEATURES, o) != f.tag {
+            continue
+        }
+        let kind = AAT_FEATURES[o + 4].to_u32()
+        let on = AAT_FEATURES[o + 5].to_u32()
+        let state = font.aat.feature_state(d, kind)
+        if state == 0 && kind == 37 && on == 1 {
+            state = font.aat.feature_state(d, 3)
+        }
+        if state != 0 {
+            push_events(mut events, f, AatFeature { kind, setting: if f.value != 0 { on } else { AAT_FEATURES[o + 6].to_u32() }, exclusive: state == 2 })
+        }
+        return
+    }
+}
+
+fn current_features(active: Vec<AatFeature>) -> Vec<AatFeature> {
+    let v = active.clone()
+    if v.len() == 0 {
+        return v
+    }
+    for i in 1..v.len() {
+        let e = v[i]
+        let j = i
+        while j > 0 && v[j - 1].greater(e) {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = e
+    }
+    let j: u64 = 0
+    for i in 1..v.len() {
+        if v[i].kind != v[j].kind || (!v[i].exclusive && v[i].setting & ~1 != v[j].setting & ~1) {
+            j += 1
+            v[j] = v[i]
+        }
+    }
+    v.truncate(j + 1)
+    v
+}
+
+fn has_aat_feature(v: Vec<AatFeature>, kind: u32, setting: u32) -> bool {
+    for i in 0..v.len() {
+        if v[i].kind == kind && v[i].setting == setting {
+            return true
+        }
+    }
+    false
+}
+
+fn compile_flags(font: Font, d: [u8], v: Vec<AatFeature>, mut out: Vec<u32>) {
+    for c in 0..font.aat.chains.len() {
+        let chain = font.aat.chains[c]
+        let flags = chain.default_flags
+        for i in 0..chain.feature_count.to_u64() {
+            let o = chain.features + i * 12
+            let kind = be16(d, o)
+            let setting = be16(d, o + 2)
+            if has_aat_feature(v, kind, setting) || (kind == 3 && setting == 3 && has_aat_feature(v, 37, 1)) {
+                flags = (flags & be32(d, o + 8)) | be32(d, o + 4)
+            }
+        }
+        out.push(flags)
+    }
+}
+
+pub fn remove_deleted_glyphs(mut b: Buf) {
+    let j: u64 = 0
+    for i in 0..b.len {
+        if b.info[i].glyph == DELETED {
+            b.drop_inplace(i, j)
+        } else {
+            b.keep_inplace(i, j)
+            j += 1
+        }
+    }
+    b.len = j
+}
+
+pub fn zero_deleted_glyphs(mut b: Buf) {
+    for i in 0..b.len {
+        if b.info[i].glyph == DELETED {
+            b.pos[i].xa = 0
+            b.pos[i].ya = 0
+            b.pos[i].xo = 0
+            b.pos[i].yo = 0
+        }
+    }
+}
+
+/// Applies the `morx` table.
+pub fn apply_morx(font: Font, d: [u8], mut b: Buf, m: AatMap) {
+    b.unsafe_to_concat(0, NO_END)
+    let ranges = m.first.len()
+    let chains = font.aat.chains.len()
+    for k in 0..chains {
+        let c = font.aat.chains[k]
+        for i in c.first.to_u64()..(c.first + c.count).to_u64() {
+            let s = font.aat.morx[i]
+            if ranges == 1 && s.flags & m.flags[k] == 0 {
+                continue
+            }
+            if s.coverage & 0x20 == 0 && !b.dir.horizontal() != (s.coverage & 0x80 != 0) {
+                continue
+            }
+            let back = s.coverage & 0x40 != 0
+            let reverse = if s.coverage & 0x10 != 0 { back } else { back != b.dir.backward() }
+            if reverse {
+                b.reverse()
+            }
+            if s.kind == 4 {
+                apply_noncontextual(font, d, mut b, s, m, k)
+            } else {
+                drive(font, d, mut b, s, m, k)
+            }
+            if reverse {
+                b.reverse()
+            }
+        }
+    }
+}
+
+/// Moves `range` to the one holding the cluster of the current glyph; whether the subtable is on there.
+@inline
+fn range_on(b: Buf, m: AatMap, chains: u64, k: u64, flags: u32, mut range: u64) -> bool {
+    if b.idx < b.len {
+        let c = b.info[b.idx].cluster
+        while c < m.first[range] {
+            range -= 1
+        }
+        while c > m.last[range] {
+            range += 1
+        }
+    }
+    m.flags[range * chains + k] & flags != 0
+}
+
+fn apply_noncontextual(font: Font, d: [u8], mut b: Buf, s: MorxSub, m: AatMap, k: u64) {
+    let range: u64 = 0
+    let ranged = m.first.len() > 1
+    for i in 0..b.len {
+        if ranged && !range_on(b, m, font.aat.chains.len(), k, s.flags, mut range) {
+            continue
+        }
+        let v = alookup(d, s.off, s.end, font.aat.glyphs, b.info[i].glyph & 0xFFFF)
+        if v >= 0 {
+            b.info[i].glyph = v.to_u32()
+            if font.gdef.classes != 0 {
+                b.info[i].gprops = font.glyph_props(d, v.to_u32()).to_u16()
+            }
+        }
+    }
+}
+
+/// State of a `morx` state machine.
+@derive(Copy)
+struct Drive {
+    start: u64 = 0
+    end: u64 = 0
+    mark: u64 = 0
+    mark_set: bool = false
+    /// Ligature components; their positions are in `Buf.mp`.
+    matches: u64 = 0
+}
+
+const LIG_MATCHES: u64 = 64
+
+fn is_actionable(b: Buf, s: MorxSub, x: Drive, e: Entry) -> bool {
+    match s.kind {
+        0 => e.flags & 0x000F != 0 && x.start < x.end
+        1 => !(b.idx == b.len && !x.mark_set) && (e.a != 0xFFFF || e.b != 0xFFFF)
+        2 => e.flags & 0x2000 != 0
+        _ => e.flags & 0x03FF != 0 && (e.a != 0xFFFF || e.b != 0xFFFF)
+    }
+}
+
+fn drive(font: Font, d: [u8], mut b: Buf, s: MorxSub, m: AatMap, k: u64) {
+    let in_place = s.kind < 2
+    let extra: u64 = if s.kind == 0 { 0 } else if s.kind == 2 { 1 } else { 2 }
+    let x = Drive {}
+    if !in_place {
+        b.clear_output()
+    }
+    let state: u32 = 0
+    let range: u64 = 0
+    let ranged = m.first.len() > 1
+    b.idx = 0
+    loop {
+        if ranged && !range_on(b, m, font.aat.chains.len(), k, s.flags, mut range) {
+            if b.idx == b.len || !b.successful {
+                break
+            }
+            state = 0
+            b.next_glyph()
+            continue
+        }
+        let class: u32 = if b.idx < b.len { s.st.class(d, b.info[b.idx].glyph & 0xFFFF) } else { 0 }
+        let e = s.st.entry(d, state, class, extra) ?? break
+        let advance = e.flags & 0x4000 == 0
+        if b.idx < b.len && b.backtrack_len() > 0 {
+            let safe = false
+            if !is_actionable(b, s, x, e) {
+                safe = state == 0 || (!advance && e.state == 0)
+                if !safe {
+                    let w = s.st.entry(d, 0, class, extra)
+                    if w is .Some(v) {
+                        safe = !is_actionable(b, s, x, v) && e.state == v.state && advance == (v.flags & 0x4000 == 0)
+                    }
+                }
+                if safe {
+                    let w = s.st.entry(d, state, 0, extra)
+                    safe = false
+                    if w is .Some(v) {
+                        safe = !is_actionable(b, s, x, v)
+                    }
+                }
+            }
+            if !safe {
+                b.unsafe_to_break_from_outbuffer(b.backtrack_len() - 1, b.idx + 1)
+            }
+        }
+        match s.kind {
+            0 => rearrange(mut b, mut x, e.flags)
+            1 => contextual(font, d, mut b, s, mut x, e)
+            2 => aat_ligature(d, mut b, s, mut x, e)
+            _ => aat_insert(d, mut b, s, mut x, e)
+        }
+        state = e.state
+        if b.idx >= b.len || !b.successful {
+            break
+        }
+        if advance {
+            b.next_glyph()
+        } else {
+            if b.max_ops <= 0 {
+                b.next_glyph()
+            }
+            b.max_ops -= 1
+        }
+    }
+    if !in_place {
+        let _ = b.sync()
+    }
+}
+
+const REARRANGE: [u8; 16] = [0x00, 0x10, 0x01, 0x11, 0x20, 0x30, 0x02, 0x03, 0x12, 0x13, 0x21, 0x31, 0x22, 0x32, 0x23, 0x33]
+
+fn rearrange(mut b: Buf, mut x: Drive, flags: u32) {
+    if flags & 0x8000 != 0 {
+        x.start = b.idx
+    }
+    if flags & 0x2000 != 0 {
+        x.end = std.num.min(b.idx + 1, b.len)
+    }
+    if flags & 15 == 0 || x.start >= x.end {
+        return
+    }
+    let m = REARRANGE[(flags & 15).to_u64()].to_u64()
+    let l = std.num.min(m >> 4, 2)
+    let r = std.num.min(m & 15, 2)
+    let n = x.end - x.start
+    if n < l + r || n > MAX_CONTEXT {
+        return
+    }
+    b.merge_clusters(x.start, std.num.min(b.idx + 1, b.len))
+    b.merge_clusters(x.start, x.end)
+    let t: [Info; 4] = [Info {}; 4]
+    for i in 0..l {
+        t[i] = b.info[x.start + i]
+    }
+    for i in 0..r {
+        t[i + 2] = b.info[x.end - r + i]
+    }
+    let mid = n - l - r
+    if l > r {
+        for i in 0..mid {
+            b.info[x.start + r + i] = b.info[x.start + l + i]
+        }
+    } else if l < r {
+        let i = mid
+        while i > 0 {
+            i -= 1
+            b.info[x.start + r + i] = b.info[x.start + l + i]
+        }
+    }
+    for i in 0..r {
+        b.info[x.start + i] = t[2 + i]
+    }
+    for i in 0..l {
+        b.info[x.end - l + i] = t[i]
+    }
+    if m >> 4 == 3 {
+        let a = b.info[x.end - 1]
+        b.info[x.end - 1] = b.info[x.end - 2]
+        b.info[x.end - 2] = a
+    }
+    if m & 15 == 3 {
+        let a = b.info[x.start]
+        b.info[x.start] = b.info[x.start + 1]
+        b.info[x.start + 1] = a
+    }
+}
+
+/// Offset of a contextual substitution lookup, or zero.
+fn contextual_lookup(font: Font, d: [u8], s: MorxSub, i: u32) -> u64 {
+    let p = s.data + i.to_u64() * 4
+    if !fits(s.end, p, 4) {
+        return 0
+    }
+    let o = s.data + be32(d, p).to_u64()
+    if alookup_ok(d, o, s.end, font.aat.glyphs) { o } else { 0 }
+}
+
+fn contextual(font: Font, d: [u8], mut b: Buf, s: MorxSub, mut x: Drive, e: Entry) {
+    if b.idx == b.len && !x.mark_set {
+        return
+    }
+    if e.a != 0xFFFF {
+        let o = contextual_lookup(font, d, s, e.a)
+        if o == 0 {
+            return
+        }
+        let v = alookup(d, o, s.end, font.aat.glyphs, b.info[x.mark].glyph & 0xFFFF)
+        if v >= 0 {
+            b.unsafe_to_break(x.mark, std.num.min(b.idx + 1, b.len))
+            b.info[x.mark].glyph = v.to_u32()
+            if font.gdef.classes != 0 {
+                b.info[x.mark].gprops = font.glyph_props(d, v.to_u32()).to_u16()
+            }
+        }
+    }
+    let i = std.num.min(b.idx, b.len - 1)
+    if e.b != 0xFFFF {
+        let o = contextual_lookup(font, d, s, e.b)
+        if o == 0 {
+            return
+        }
+        let v = alookup(d, o, s.end, font.aat.glyphs, b.info[i].glyph & 0xFFFF)
+        if v >= 0 {
+            b.info[i].glyph = v.to_u32()
+            if font.gdef.classes != 0 {
+                // Upstream updates the marked glyph here too.
+                b.info[x.mark].gprops = font.glyph_props(d, v.to_u32()).to_u16()
+            }
+        }
+    }
+    if e.flags & 0x8000 != 0 {
+        x.mark_set = true
+        x.mark = b.idx
+    }
+}
+
+/// Outputs `count` glyphs of the insertion list; false when the list ends early.
+fn output_inserted(d: [u8], mut b: Buf, s: MorxSub, start: u32, count: u32) -> bool {
+    for i in 0..count {
+        let p = s.data + (start + i).to_u64() * 2
+        if !fits(s.end, p, 2) {
+            return false
+        }
+        b.output_glyph(be16(d, p))
+    }
+    true
+}
+
+fn aat_insert(d: [u8], mut b: Buf, s: MorxSub, mut x: Drive, e: Entry) {
+    let mark_loc = b.out_len
+    if e.b != 0xFFFF {
+        let count = e.flags & 0x001F
+        b.max_ops -= count.to_i64()
+        if b.max_ops <= 0 {
+            return
+        }
+        let before = e.flags & 0x0400 != 0
+        let end = b.out_len
+        b.move_to(x.mark)
+        if b.idx < b.len && !before {
+            b.copy_glyph()
+        }
+        if !output_inserted(d, mut b, s, e.b, count) {
+            return
+        }
+        if b.idx < b.len && !before {
+            b.skip_glyph()
+        }
+        b.move_to(end + count.to_u64())
+        b.unsafe_to_break_from_outbuffer(x.mark, std.num.min(b.idx + 1, b.len))
+    }
+    if e.flags & 0x8000 != 0 {
+        x.mark = mark_loc
+    }
+    if e.a != 0xFFFF {
+        let count = (e.flags & 0x03E0) >> 5
+        b.max_ops -= count.to_i64()
+        if b.max_ops < 0 {
+            return
+        }
+        let before = e.flags & 0x0800 != 0
+        let end = b.out_len
+        if b.idx < b.len && !before {
+            b.copy_glyph()
+        }
+        if !output_inserted(d, mut b, s, e.a, count) {
+            return
+        }
+        if b.idx < b.len && !before {
+            b.skip_glyph()
+        }
+        let _ = b.move_to(if e.flags & 0x4000 != 0 { end } else { end + count.to_u64() })
+    }
+}
+
+fn aat_ligature(d: [u8], mut b: Buf, s: MorxSub, mut x: Drive, e: Entry) {
+    if e.flags & 0x8000 != 0 {
+        if x.matches != 0 && b.mp[(x.matches - 1) % LIG_MATCHES] == b.out_len.to_i64() {
+            x.matches -= 1
+        }
+        b.mp[x.matches % LIG_MATCHES] = b.out_len.to_i64()
+        x.matches += 1
+    }
+    if e.flags & 0x2000 == 0 || x.matches == 0 || b.idx >= b.len {
+        return
+    }
+    let end = b.out_len
+    let cursor = x.matches
+    let action = e.a
+    let lig: u32 = 0
+    loop {
+        if cursor == 0 {
+            x.matches = 0
+            break
+        }
+        cursor -= 1
+        b.move_to(b.mp[cursor % LIG_MATCHES].to_u64())
+        let p = s.data + action.to_u64() * 4
+        if !fits(s.end, p, 4) {
+            break
+        }
+        let a = be32(d, p)
+        let off = a & 0x3FFFFFFF
+        if off & 0x20000000 != 0 {
+            off |= 0xC0000000
+        }
+        let c = s.components + b.info[b.idx].glyph.wrapping_add(off).to_u64() * 2
+        if !fits(s.end, c, 2) {
+            break
+        }
+        lig = (lig + be16(d, c)) & 0xFFFF
+        if a & 0xC0000000 != 0 {
+            let q = s.ligatures + lig.to_u64() * 2
+            if !fits(s.end, q, 2) {
+                break
+            }
+            b.replace_glyph(be16(d, q))
+            let lig_end = b.mp[(x.matches - 1) % LIG_MATCHES].to_u64() + 1
+            while x.matches - 1 > cursor {
+                x.matches -= 1
+                b.move_to(b.mp[x.matches % LIG_MATCHES].to_u64())
+                b.info[b.idx].uprops = (b.info[b.idx].uprops.to_u32() | UP_IGNORABLE).to_u16()
+                b.replace_glyph(DELETED)
+            }
+            b.move_to(lig_end)
+            b.merge_out_clusters(b.mp[cursor % LIG_MATCHES].to_u64(), b.out_len)
+        }
+        action += 1
+        if a & 0x80000000 != 0 {
+            break
+        }
+    }
+    let _ = b.move_to(end)
+}

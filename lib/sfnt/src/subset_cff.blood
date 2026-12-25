@@ -1,0 +1,479 @@
+namespace sfnt
+
+// CFF subsetting: every font becomes a CID font with inlined subroutines.
+// Ports subsetter 0.2.6 src/cff/{mod,cid_font,sid_font,charset,index,remapper,subroutines,charstring}.rs
+// and src/cff/dict/{top_dict,font_dict,private_dict}.rs. Offsets are relative to the CFF table `d`.
+
+struct SubTopDict {
+    char_strings: Option<u64> = .None
+    private: Option<Span> = .None
+    fd_array: Option<u64> = .None
+    fd_select: Option<u64> = .None
+    notice: Option<u32> = .None
+    copyright: Option<u32> = .None
+    font_name: Option<u32> = .None
+    has_ros: bool = false
+    matrix: Vec<Num> = Vec.new<Num>()
+    bbox: Vec<Num> = Vec.new<Num>()
+}
+
+struct SubFontDict {
+    subrs: CffIndex = CffIndex {}
+    private: Span = Span {}
+    font_name: Option<u32> = .None
+    matrix: Vec<Num> = Vec.new<Num>()
+}
+
+fn parse_sub_top_dict(d: [u8]) -> SubTopDict fails { Bad } {
+    let t = SubTopDict {}
+    let r = DictScan {}
+    while true {
+        let op = r.next(d)
+        match op {
+            0xffff => break,
+            1 => { t.notice = .Some(r.sid(d)?) },
+            1200 => { t.copyright = .Some(r.sid(d)?) },
+            1238 => { t.font_name = .Some(r.sid(d)?) },
+            15 => { let _ = r.offset(d)? },
+            17 => { t.char_strings = .Some(r.offset(d)?) },
+            18 => { t.private = .Some(r.range(d)?) },
+            1230 => { t.has_ros = true },
+            1236 => { t.fd_array = .Some(r.offset(d)?) },
+            1237 => { t.fd_select = .Some(r.offset(d)?) },
+            1207 => { t.matrix = r.exact(d, 6)? },
+            5 => { t.bbox = r.exact(d, 4)? },
+            _ => {},
+        }
+    }
+    t
+}
+
+/// The local subroutines a private dictionary refers to.
+fn private_subrs(d: [u8], private: Span) -> CffIndex fails { Bad } {
+    let p = cut(d, private.off, private.off + private.len)?
+    let r = DictScan {}
+    while true {
+        let op = r.next(p)
+        if op == DICT_END { break }
+        if op == 19 {
+            let at = r.offset(p) catch { _ => break }
+            let start = private.off + at
+            return read_index(d, mut start, 2)?
+        }
+    }
+    CffIndex {}
+}
+
+fn parse_sub_font_dict(d: [u8], s: Span) -> SubFontDict fails { Bad } {
+    let f = SubFontDict {}
+    let b = s.of(d)
+    let r = DictScan {}
+    while true {
+        let op = r.next(b)
+        match op {
+            0xffff => break,
+            18 => {
+                f.private = r.range(b)?
+                f.subrs = private_subrs(d, f.private)?
+            },
+            1238 => { f.font_name = .Some(r.sid(b)?) },
+            1207 => { f.matrix = r.exact(b, 6)? },
+            _ => {},
+        }
+    }
+    f
+}
+
+/// Font dictionary index of a glyph; formats 0 and 3 at `at`.
+fn sub_fd_index(d: [u8], at: u64, glyph: u16) -> u8 fails { Bad } {
+    if d[at] == 0 { return u8_at(d, at + 1 + glyph.to_u64())? }
+    let n = off16_at(d, at + 1)?
+    if n == 0 { fail Bad {} }
+    let p = at + 3
+    let first = u16_at(d, p)?
+    for _ in 0..n {
+        let next = u16_at(d, p + 3)?
+        if glyph >= first && glyph < next { return u8_at(d, p + 2)? }
+        first = next
+        p += 3
+    }
+    fail Bad {}
+}
+
+/// Inlines the subroutines of one charstring after the other into `out`.
+struct Flattener {
+    gsubrs: CffIndex
+    lsubrs: CffIndex = CffIndex {}
+    out: std.bytes.Bytes
+    /// Operand values (`FRACTION` for fractional ones) and where their bytes start in `out`.
+    values: Vec<i64>
+    starts: Vec<u64>
+    hints: u64 = 0
+    mask_bytes: u64 = 0
+}
+
+const FRACTION: i64 = 0x7fffffffffff
+
+fn subr_bias(count: u32) -> i64 { if count < 1240 { 107 } else if count < 33900 { 1131 } else { 32768 } }
+
+@inline
+fn Flattener.clear(mut f: Flattener) {
+    f.values.clear()
+    f.starts.clear()
+}
+
+fn Flattener.count_hints(mut f: Flattener) {
+    f.hints += f.values.len() / 2
+    f.clear()
+}
+
+/// The subroutine named by the top operand, which is removed from the output.
+fn Flattener.subr(mut f: Flattener, d: [u8], x: CffIndex) -> Span fails { Bad } {
+    let n = f.values.len()
+    if n == 0 || f.values[n - 1] == FRACTION { fail Bad {} }
+    let i = f.values[n - 1] + subr_bias(x.count)
+    f.out.truncate(f.starts[n - 1])
+    f.values.truncate(n - 1)
+    f.starts.truncate(n - 1)
+    if i < 0 || i >= x.count.to_i64() { fail Bad {} }
+    x.at(d, i.to_u32())?
+}
+
+/// Returns whether `endchar` was reached.
+fn Flattener.run(mut f: Flattener, d: [u8], code: Span, depth: u32) -> bool fails { Bad } {
+    if depth > 64 { fail Bad {} }
+    let end = code.off + code.len
+    let c = d[0..end]
+    let p = code.off
+    while p < end {
+        let op = c[p]
+        if op >= 32 || op == 28 {
+            if f.values.len() == 48 { fail Bad {} }
+            let n = read_num(c, mut p, true)?
+            f.starts.push(f.out.len())
+            f.values.push(if n.whole() is .Some(v) { v.to_i64() } else { FRACTION })
+            n.write(mut f.out)?
+            continue
+        }
+        p += 1
+        match op {
+            4 | 5 | 6 | 7 | 8 | 21 | 22 | 24 | 25 | 26 | 27 | 30 | 31 => {
+                f.clear()
+                f.out.push_byte(op)
+            },
+            1 | 3 | 18 | 23 => {
+                f.count_hints()
+                f.out.push_byte(op)
+            },
+            12 => {
+                let second = rd_u8(c, mut p)?
+                if second < 34 || second > 37 { fail Bad {} }
+                f.clear()
+                f.out.push_byte(12u8)
+                f.out.push_byte(second)
+            },
+            11 => return false,
+            10 | 29 => {
+                let s = f.subr(d, if op == 10 { f.lsubrs } else { f.gsubrs })?
+                if f.run(d, s, depth + 1)? { return true }
+            },
+            19 | 20 => {
+                f.out.push_byte(op)
+                if f.mask_bytes == 0 {
+                    f.count_hints()
+                    f.mask_bytes = (f.hints + 7) / 8
+                }
+                f.out.push_bytes(cut(c, p, p + f.mask_bytes)?)
+                p += f.mask_bytes
+            },
+            14 => {
+                // Accented characters built with `seac` are not supported.
+                if f.values.len() >= 4 { fail Bad {} }
+                f.out.push_byte(14u8)
+                return true
+            },
+            _ => fail Bad {},
+        }
+    }
+    false
+}
+
+/// New string ids: the strings after the 391 standard ones.
+struct SubStrings {
+    text: std.bytes.Bytes
+    ends: Vec<u64>
+    old: Vec<u32>
+    new: Vec<u32>
+}
+
+fn SubStrings.add(mut s: SubStrings, t: [u8]) -> u32 {
+    let a: u64 = 0
+    for i in 0..s.ends.len() {
+        if same_bytes(s.text.view_range(a, s.ends[i]), t) { return 391 + i.to_u32() }
+        a = s.ends[i]
+    }
+    s.text.push_bytes(t)
+    s.ends.push(s.text.len())
+    390 + s.ends.len().to_u32()
+}
+
+fn SubStrings.map(s: SubStrings, sid: Option<u32>) -> Option<u32> {
+    let .Some(v) = sid else { return .None }
+    for i in 0..s.old.len() {
+        if s.old[i] == v { return .Some(s.new[i]) }
+    }
+    .None
+}
+
+fn SubStrings.keep(mut s: SubStrings, d: [u8], strings: CffIndex, sid: Option<u32>) fails { Bad } {
+    let .Some(v) = sid else { return }
+    if v < 391 { return }
+    let t = strings.get(d, v - 391)?
+    if s.map(sid) is .Some(_) { return }
+    let n = s.add(t)
+    s.old.push(v)
+    s.new.push(n)
+}
+
+/// Writes an INDEX of items stored back to back in `items`; returns the size of its header.
+fn write_index(items: [u8], ends: [u64], mut w: std.bytes.Bytes) -> u64 fails { Bad } {
+    let start = w.len()
+    if ends.len() > 0xffff { fail Bad {} }
+    w.push_u16_be(ends.len().to_u16())
+    if ends.len() == 0 { return 2 }
+    let last = items.len() + 1
+    let size: u64 = if last <= 0xff { 1 } else if last <= 0xffff { 2 } else if last <= 0xffffff { 3 } else { 4 }
+    w.push_byte(size.to_u8())
+    for i in 0..=ends.len() {
+        let v = (if i == 0 { 1u64 } else { ends[i - 1] + 1 }).to_u32()
+        match size {
+            1 => w.push_byte(v.to_u8()),
+            2 => w.push_u16_be(v.to_u16()),
+            3 => w.push_u24_be(v),
+            _ => w.push_u32_be(v),
+        }
+    }
+    let header = w.len() - start
+    w.push_bytes(items)
+    header
+}
+
+fn write_nums(v: Vec<Num>, mut w: std.bytes.Bytes) fails { Bad } {
+    for i in 0..v.len() { v[i].write(mut w)? }
+}
+
+/// Copies a private dictionary without its subroutine offset; returns its new range.
+fn write_private(p: [u8], mut w: std.bytes.Bytes) -> Span fails { Bad } {
+    let start = w.len()
+    let r = DictScan {}
+    while true {
+        let op = r.next(p)
+        if op == DICT_END { break }
+        if op == 19 { continue }
+        write_nums(r.nums(p)?, mut w)?
+        write_op(op, mut w)
+    }
+    Span { off: start, len: w.len() - start }
+}
+
+/// Positions of the offsets in the top dictionary that are filled in at the end.
+@derive(Copy)
+struct SubOffsets {
+    charset: u64
+    char_strings: u64
+    fd_array: u64
+    fd_select: u64
+}
+
+fn write_sub_top_dict(t: SubTopDict, s: SubStrings, mut w: std.bytes.Bytes) -> SubOffsets fails { Bad } {
+    let b = std.bytes.Bytes.new()
+    Num.int(391).write(mut b)?
+    Num.int(392).write(mut b)?
+    Num.int(0).write(mut b)?
+    write_op(1230, mut b)
+    if s.map(t.copyright) is .Some(v) {
+        Num.int(v.to_i32()).write(mut b)?
+        write_op(1200, mut b)
+    }
+    if s.map(t.notice) is .Some(v) {
+        Num.int(v.to_i32()).write(mut b)?
+        write_op(1, mut b)
+    }
+    if s.map(t.font_name) is .Some(v) {
+        Num.int(v.to_i32()).write(mut b)?
+        write_op(1238, mut b)
+    }
+    if t.matrix.len() == 6 { write_nums(t.matrix, mut b)? } else {
+        for i in 0..6 { (if i == 0 || i == 3 { Num.real(0.001f32) } else { Num.int(0) }).write(mut b)? }
+    }
+    write_op(1207, mut b)
+    if t.bbox.len() == 4 { write_nums(t.bbox, mut b)? } else {
+        for _ in 0..4 { Num.int(0).write(mut b)? }
+    }
+    write_op(5, mut b)
+
+    let o = SubOffsets { charset: b.len(), char_strings: 0, fd_array: 0, fd_select: 0 }
+    write_int5(0, mut b)
+    write_op(15, mut b)
+    o.char_strings = b.len()
+    write_int5(0, mut b)
+    write_op(17, mut b)
+    Num.int(65535).write(mut b)?
+    write_op(1234, mut b)
+    o.fd_array = b.len()
+    write_int5(0, mut b)
+    write_op(1236, mut b)
+    o.fd_select = b.len()
+    write_int5(0, mut b)
+    write_op(1237, mut b)
+
+    let ends = [b.len()]
+    let base = w.len()
+    base += write_index(b.view_of(), ends[..], mut w)?
+    SubOffsets { charset: o.charset + base, char_strings: o.char_strings + base, fd_array: o.fd_array + base, fd_select: o.fd_select + base }
+}
+
+fn patch_int5(at: u64, v: u64, mut w: std.bytes.Bytes) fails { Bad } {
+    if v > 0x7fffffff { fail Bad {} }
+    w.set(at, 29u8)
+    for k in 0u64..4u64 { w.set(at + 1 + k, ((v >> (24 - k * 8)) & 255).to_u8()) }
+}
+
+fn write_font_dict(matrix: Vec<Num>, private: Span, name: Option<u32>, mut w: std.bytes.Bytes) fails { Bad } {
+    if matrix.len() == 6 { write_nums(matrix, mut w)? } else {
+        for i in 0..6 { Num.int(if i == 0 || i == 3 { 1i32 } else { 0i32 }).write(mut w)? }
+    }
+    write_op(1207, mut w)
+    if private.off > 0x7fffffff { fail Bad {} }
+    write_int5(private.len.to_i32(), mut w)
+    write_int5(private.off.to_i32(), mut w)
+    write_op(18, mut w)
+    if name is .Some(v) {
+        Num.int(v.to_i32()).write(mut w)?
+        write_op(1238, mut w)
+    }
+}
+
+fn subset_cff(data: [u8], mut c: SubsetCtx) fails { Bad } {
+    let d = c.face.expect(data, tag("CFF "))?
+    if u8_at(d, 0)? != 1 { fail Bad {} }
+    let p = u8_at(d, 2)?.to_u64()
+    let names_start = p
+    let _ = read_index(d, mut p, 2)?
+    let names = Span { off: names_start, len: p - names_start }
+    let tops = read_index(d, mut p, 2)?
+    let top = parse_sub_top_dict(tops.get(d, 0u32)?)?
+    let strings = read_index(d, mut p, 2)?
+    let gsubrs = read_index(d, mut p, 2)?
+    let .Some(cs) = top.char_strings else { fail Bad {} }
+    let char_strings = read_index(d, mut cs, 2)?
+    if char_strings.count == 0 { fail Bad {} }
+
+    let fonts: Vec<SubFontDict> = Vec.new<SubFontDict>()
+    let select: u64 = 0
+    if top.has_ros {
+        let .Some(array) = top.fd_array else { fail Bad {} }
+        let .Some(sel) = top.fd_select else { fail Bad {} }
+        select = sel
+        let x = read_index(d, mut array, 2)?
+        let format = u8_at(d, select)?
+        if format == 0 { need(d, select + 1, char_strings.count.to_u64())? } else if format != 3 { fail Bad {} }
+        for i in 0u32..x.count { fonts.push(parse_sub_font_dict(d, x.at(d, i)?)?) }
+    } else {
+        let f = SubFontDict {}
+        if top.private is .Some(s) {
+            f = SubFontDict { private: s, subrs: CffIndex {} }
+            let ok = true
+            let subrs = private_subrs(d, s) catch { _ => { ok = false; CffIndex {} } }
+            f = if ok { SubFontDict { private: s, subrs: subrs } } else { SubFontDict {} }
+        }
+        fonts.push(f)
+    }
+
+    // Charstrings, and which font dictionaries they use.
+    let n = c.map.backward.len()
+    let fl = Flattener { gsubrs: gsubrs, out: std.bytes.Bytes.new(), values: Vec.new<i64>(), starts: Vec.new<u64>() }
+    let ends: Vec<u64> = Vec.with_capacity<u64>(n)
+    let new_fd: Vec<u32> = Vec.new<u32>()
+    for _ in 0..256 { new_fd.push(0xffffu32) }
+    let glyph_fd: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        let g = c.map.backward[i]
+        let fd: u8 = if top.has_ros { sub_fd_index(d, select, g)? } else { 0u8 }
+        if fd.to_u64() >= fonts.len() { fail Bad {} }
+        new_fd[fd.to_u64()] = 0u32
+        glyph_fd.push(fd)
+        fl.lsubrs = fonts[fd.to_u64()].subrs
+        fl.clear()
+        fl.hints = 0
+        fl.mask_bytes = 0
+        let _ = fl.run(d, char_strings.at(d, g.to_u32())?, 1u32)?
+        ends.push(fl.out.len())
+    }
+    let used: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..256u64 {
+        if new_fd[i] == 0 {
+            new_fd[i] = used.len().to_u32()
+            used.push(i)
+        }
+    }
+
+    let ss = SubStrings { text: std.bytes.Bytes.new(), ends: Vec.new<u64>(), old: Vec.new<u32>(), new: Vec.new<u32>() }
+    ss.add(b"Adobe")
+    ss.add(b"Identity")
+    ss.keep(d, strings, top.copyright)?
+    ss.keep(d, strings, top.font_name)?
+    ss.keep(d, strings, top.notice)?
+    if top.has_ros {
+        for i in 0..used.len() { ss.keep(d, strings, fonts[used[i]].font_name)? }
+    }
+
+    let w = std.bytes.Bytes.with_capacity(fl.out.len() + ends.len() * 5 + 4096)
+    w.push_u32_be(0x01000404u32)
+    w.push_bytes(names.of(d))
+    let at = write_sub_top_dict(top, ss, mut w)?
+    write_index(ss.text.view_of(), ss.ends.view_of(), mut w)?
+    w.push_u16_be(0u16)
+
+    patch_int5(at.charset, w.len(), mut w)?
+    if n == 1 { w.push_byte(0u8) } else {
+        w.push_byte(2u8)
+        w.push_u16_be(1u16)
+        w.push_u16_be((n - 2).to_u16())
+    }
+
+    let privates: Vec<Span> = Vec.new<Span>()
+    for i in 0..used.len() { privates.push(write_private(fonts[used[i]].private.of(d), mut w)?) }
+
+    patch_int5(at.fd_select, w.len(), mut w)?
+    if top.has_ros {
+        w.push_byte(0u8)
+        for i in 0..n { w.push_byte(new_fd[glyph_fd[i].to_u64()].to_u8()) }
+    } else {
+        w.push_byte(3u8)
+        w.push_u16_be(1u16)
+        w.push_u16_be(0u16)
+        w.push_byte(0u8)
+        w.push_u16_be(n.to_u16())
+    }
+
+    patch_int5(at.fd_array, w.len(), mut w)?
+    let dicts = std.bytes.Bytes.new()
+    let dict_ends: Vec<u64> = Vec.new<u64>()
+    for i in 0..used.len() {
+        let f = fonts[used[i]]
+        if !top.has_ros {
+            write_font_dict(Vec.new<Num>(), privates[i], .None, mut dicts)?
+        } else if f.matrix.len() == 6 && top.matrix.len() != 6 {
+            write_font_dict(combine_matrix(f.matrix, [1000.0, 0.0, 0.0, 1000.0, 0.0, 0.0]), privates[i], ss.map(f.font_name), mut dicts)?
+        } else {
+            write_font_dict(f.matrix, privates[i], ss.map(f.font_name), mut dicts)?
+        }
+        dict_ends.push(dicts.len())
+    }
+    write_index(dicts.view_of(), dict_ends.view_of(), mut w)?
+
+    patch_int5(at.char_strings, w.len(), mut w)?
+    write_index(fl.out.view_of(), ends.view_of(), mut w)?
+    c.push(tag("CFF "), move w)
+}

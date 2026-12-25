@@ -1,0 +1,452 @@
+/// Byte-level decoding: LEB128, types, limits and instruction immediates, with wasmparser's
+/// error texts and offsets. Ports wasmparser 0.228 `binary_reader.rs` and the `FromReader` impls
+/// of `readers/core/{types,tables,memories,globals}.rs`.
+namespace wasm
+
+/// A decode, validation, instantiation or trap error. `msg` is the exact wasmi text once an error leaves
+/// this package; while parsing, `off` still holds the byte offset that ends up in the message.
+pub struct WasmError { msg: str, off: u64 = NO_OFFSET }
+pub const NO_OFFSET: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub const I32: u8 = 0x7F
+pub const I64: u8 = 0x7E
+pub const F32: u8 = 0x7D
+pub const F64: u8 = 0x7C
+pub const V128: u8 = 0x7B
+pub const FUNCREF: u8 = 0x70
+pub const EXTERNREF: u8 = 0x6F
+/// A non-null reference to a concrete function type, as `ref.func` pushes it.
+pub const FUNCREF_NN: u8 = 0x64
+/// The element type wasmparser gives to segments that list function indices.
+pub const FUNC_NN: u8 = 0x63
+/// The unknown reference `ref.is_null` leaves in unreachable code never escapes, so one bottom is enough.
+pub const BOTTOM: u8 = 0
+
+pub fn hex(v: u64) -> str {
+    let out: str = "0x"
+    let started = false
+    for i in 0..16 {
+        let d: u64 = (v >> (60 - i * 4)) & 15
+        if d != 0 || started || i == 15 {
+            started = true
+            out.push(HEX_DIGITS[d..d + 1])
+        }
+    }
+    out
+}
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+@cold
+pub fn err_at(move msg: str, off: u64) -> WasmError { WasmError { msg, off } }
+
+@cold
+pub fn eof_at(off: u64) -> WasmError { err_at("unexpected end-of-file", off) }
+
+@inline
+pub fn rd_u8(d: [u8], mut p: u64, end: u64) -> u8 fails { WasmError } {
+    if p >= end { fail eof_at(p) }
+    let b: u8 = d[p]
+    p += 1
+    b
+}
+
+@inline
+pub fn rd_u32(d: [u8], mut p: u64, end: u64) -> u32 fails { WasmError } {
+    if p >= end { fail eof_at(p) }
+    let b: u32 = d[p].to_u32()
+    p += 1
+    if b < 0x80 { return b }
+    rd_u32_big(d, mut p, end, b)?
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn rd_u32_big(d: [u8], mut p: u64, end: u64, first: u32) -> u32 fails { WasmError } {
+    let result: u32 = first & 0x7F
+    let shift: u32 = 7
+    while true {
+        let b: u32 = rd_u8(d, mut p, end)?.to_u32()
+        result = result | ((b & 0x7F) << shift)
+        if shift >= 25 && (b >> (32 - shift)) != 0 {
+            fail err_at(if b & 0x80 != 0 { "invalid var_u32: integer representation too long" } else { "invalid var_u32: integer too large" }, p - 1)
+        }
+        shift += 7
+        if b & 0x80 == 0 { break }
+    }
+    result
+}
+
+@overflow(wrap)
+pub fn rd_u64(d: [u8], mut p: u64, end: u64) -> u64 fails { WasmError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let b: u64 = rd_u8(d, mut p, end)?.to_u64()
+        result = result | ((b & 0x7F) << shift)
+        if shift >= 57 && (b >> (64 - shift)) != 0 {
+            fail err_at(if b & 0x80 != 0 { "invalid var_u64: integer representation too long" } else { "invalid var_u64: integer too large" }, p - 1)
+        }
+        shift += 7
+        if b & 0x80 == 0 { break }
+    }
+    result
+}
+
+/// Shared core of the signed readers: `bits` is 32, 33 or 64; the last group starts at `last`.
+@overflow(wrap)
+priv fn rd_signed(d: [u8], mut p: u64, end: u64, bits: u64, last: u64) -> i64 fails { WasmError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let b: u64 = rd_u8(d, mut p, end)?.to_u64()
+        result = result | ((b & 0x7F) << shift)
+        if shift >= last {
+            let cont: bool = b & 0x80 != 0
+            let s: i64 = (b << 57).to_i64() >> (56 + bits - shift).to_i64()
+            if cont || (s != 0 && s != -1) {
+                if bits == 33 { fail err_at("invalid var_s33: integer representation too long", p - 1) }
+                fail err_at("invalid var_i$bits: integer ${if cont { "representation too long" } else { "too large" }}", p - 1)
+            }
+            let k: u64 = 64 - bits
+            return (result << k).to_i64() >> k.to_i64()
+        }
+        shift += 7
+        if b & 0x80 == 0 { break }
+    }
+    let k: u64 = 64 - shift
+    (result << k).to_i64() >> k.to_i64()
+}
+
+@inline
+@overflow(wrap)
+pub fn rd_i32(d: [u8], mut p: u64, end: u64) -> i32 fails { WasmError } {
+    if p < end && d[p] < 0x80 {
+        let b: i32 = d[p].to_i32()
+        p += 1
+        return (b << 25) >> 25
+    }
+    rd_signed(d, mut p, end, 32, 25)?.to_i32()
+}
+
+pub fn rd_s33(d: [u8], mut p: u64, end: u64) -> i64 fails { WasmError } { rd_signed(d, mut p, end, 33, 25)? }
+pub fn rd_i64(d: [u8], mut p: u64, end: u64) -> i64 fails { WasmError } { rd_signed(d, mut p, end, 64, 57)? }
+
+@inline
+pub fn skip_bytes(mut p: u64, end: u64, n: u64) fails { WasmError } {
+    if n > end - p { fail eof_at(p) }
+    p += n
+}
+
+pub fn rd_str(d: [u8], mut p: u64, end: u64) -> str fails { WasmError } {
+    let len: u64 = rd_u32(d, mut p, end)?.to_u64()
+    if len > 100000 { fail err_at("string size out of bounds", p - 1) }
+    let at: u64 = p
+    skip_bytes(mut p, end, len)?
+    std.text.from_utf8_slice(d[at..p]) catch { std.Malformed { .. } => { fail err_at("malformed UTF-8 encoding", p - 1) } }
+}
+
+// Reference types beyond funcref and externref decode to a code that `check_type` rejects.
+pub const T_NONNULL: u32 = 0x100
+pub const T_SHARED: u32 = 0x200
+pub const T_CONCRETE: u32 = 0x400
+
+/// A heap type as a type code. `level` picks the message for an unknown byte: 0 heap, 1 ref, 2 value.
+pub fn rd_heap_type(d: [u8], mut p: u64, end: u64, level: u32) -> u32 fails { WasmError } {
+    let q: u64 = p
+    let idx: i64 = rd_s33(d, mut q, end)?
+    if idx >= 0 {
+        p = q
+        if idx > 0xFFFFF { fail err_at("type index greater than implementation limits", p) }
+        return T_CONCRETE
+    }
+    let shared: u32 = 0
+    if d[p] == 0x65 {
+        p += 1
+        shared = T_SHARED
+    }
+    let b: u8 = rd_u8(d, mut p, end)?
+    let known: bool = match b { 0x68 | 0x69 | 0x6A | 0x6B | 0x6C | 0x6D | 0x6E | 0x6F | 0x70 | 0x71 | 0x72 | 0x73 | 0x74 | 0x75 => true, _ => false }
+    if !known {
+        fail err_at(if level == 2 { "invalid value type" } else if level == 1 { "malformed reference type" } else if shared != 0 { "invalid abstract heap type" } else { "invalid heap type" }, p - 1)
+    }
+    b.to_u32() | shared
+}
+
+pub fn rd_ref_type(d: [u8], mut p: u64, end: u64, level: u32) -> u32 fails { WasmError } {
+    if p >= end { fail eof_at(p) }
+    let b: u8 = d[p]
+    if b == 0x63 || b == 0x64 {
+        p += 1
+        let h: u32 = rd_heap_type(d, mut p, end, if level == 2 { 2 } else { 0 })?
+        return if b == 0x64 { h | T_NONNULL } else { h }
+    }
+    rd_heap_type(d, mut p, end, level)?
+}
+
+@inline
+pub fn rd_val_type(d: [u8], mut p: u64, end: u64) -> u32 fails { WasmError } {
+    if p >= end { fail eof_at(p) }
+    let b: u8 = d[p]
+    if b >= 0x7B && b <= 0x7F {
+        p += 1
+        return b.to_u32()
+    }
+    rd_ref_type(d, mut p, end, 2)?
+}
+
+/// wasmparser's `check_value_type` for wasmi's feature set.
+@inline
+pub fn check_type(t: u32, off: u64) -> u8 fails { WasmError } {
+    if (t >= 0x7B && t <= 0x7F) || t == 0x70 || t == 0x6F { return t.to_u8() }
+    fail bad_type(t, off)
+}
+
+@cold
+priv fn bad_type(t: u32, off: u64) -> WasmError {
+    let b: u32 = t & 0xFF
+    err_at(
+        if t & T_CONCRETE != 0 { "function references required for index reference types" }
+        else if t & T_SHARED != 0 { "shared reference types require the shared-everything-threads proposal" }
+        else if b == 0x70 || b == 0x6F { "function references required for non-nullable types" }
+        else if b == 0x69 || b == 0x74 { "exception refs not supported without the exception handling feature" }
+        else if b == 0x68 || b == 0x75 { "continuation refs not supported without the stack switching feature" }
+        else { "heap types not supported without the gc feature" },
+        off,
+    )
+}
+
+pub fn type_name(t: u8) -> str {
+    match t {
+        0x7F => "i32",
+        0x7E => "i64",
+        0x7D => "f32",
+        0x7C => "f64",
+        0x7B => "v128",
+        0x70 => "funcref",
+        0x6F => "externref",
+        0x64 => "(ref $$type)",
+        0x63 => "(ref func)",
+        _ => "bot",
+    }
+}
+
+/// The size limits of a memory or table.
+@derive(Copy)
+pub struct Limits { is64: bool, shared: bool, page_log2: u32, min: u64, max: u64, has_max: bool }
+
+/// Reads the flag byte and the bounds. Memories allow the custom-page-size bit.
+pub fn rd_limits(d: [u8], mut p: u64, end: u64, memory: bool) -> Limits fails { WasmError } {
+    let pos: u64 = p
+    let flags: u8 = rd_u8(d, mut p, end)?
+    if flags > (if memory { 15u8 } else { 7u8 }) { fail err_at(if memory { "invalid memory limits flags" } else { "invalid table resizable limits flags" }, pos) }
+    let is64: bool = flags & 4 != 0
+    let has_max: bool = flags & 1 != 0
+    let min: u64 = if is64 { rd_u64(d, mut p, end)? } else { rd_u32(d, mut p, end)?.to_u64() }
+    let max: u64 = if !has_max { 0 } else if is64 { rd_u64(d, mut p, end)? } else { rd_u32(d, mut p, end)?.to_u64() }
+    let page_log2: u32 = if flags & 8 != 0 { rd_u32(d, mut p, end)? } else { 0xFFFF }
+    Limits { is64, shared: flags & 2 != 0, page_log2, min, max, has_max }
+}
+
+/// A block type: kind 0 empty, 1 a value type in `v`, 2 a function type index in `v`.
+@derive(Copy)
+pub struct BlockType { kind: u32, v: u32 }
+
+@inline
+pub fn rd_block_type(d: [u8], mut p: u64, end: u64) -> BlockType fails { WasmError } {
+    if p >= end { fail eof_at(p) }
+    let b: u8 = d[p]
+    if b & 0xC0 == 0x40 {
+        if b == 0x40 {
+            p += 1
+            return BlockType { kind: 0, v: 0 }
+        }
+        return BlockType { kind: 1, v: rd_val_type(d, mut p, end)? }
+    }
+    let idx: i64 = rd_s33(d, mut p, end)?
+    if idx < 0 { fail err_at("invalid function type", p) }
+    BlockType { kind: 2, v: idx.to_u32() }
+}
+
+@derive(Copy)
+pub struct MemArg { align: u32, memory: u32, offset: u64 }
+
+@inline
+pub fn rd_memarg(d: [u8], mut p: u64, end: u64) -> MemArg fails { WasmError } {
+    if p + 1 < end && d[p] < 0x40 && d[p + 1] < 0x80 {
+        let m = MemArg { align: d[p].to_u32(), memory: 0, offset: d[p + 1].to_u64() }
+        p += 2
+        return m
+    }
+    rd_memarg_slow(d, mut p, end)?
+}
+
+priv fn rd_memarg_slow(d: [u8], mut p: u64, end: u64) -> MemArg fails { WasmError } {
+    let pos: u64 = p
+    let flags: u32 = rd_u32(d, mut p, end)?
+    let memory: u32 = 0
+    if flags & 0x40 != 0 {
+        flags = flags ^ 0x40
+        memory = rd_u32(d, mut p, end)?
+    }
+    if flags >= 0x40 { fail err_at("malformed memop alignment: alignment too large", pos) }
+    MemArg { align: flags, memory, offset: rd_u64(d, mut p, end)? }
+}
+
+pub fn rd_lane(d: [u8], mut p: u64, end: u64, max: u8) -> u8 fails { WasmError } {
+    let i: u8 = rd_u8(d, mut p, end)?
+    if i >= max { fail err_at("invalid lane index", p - 1) }
+    i
+}
+
+/// Lane count for the SIMD instructions that carry a lane immediate, else 0.
+pub fn lane_max(c: u32) -> u8 {
+    match c {
+        0x15 | 0x16 | 0x17 | 0x54 | 0x58 => 16,
+        0x18 | 0x19 | 0x1A | 0x55 | 0x59 => 8,
+        0x1B | 0x1C | 0x1F | 0x20 | 0x56 | 0x5A => 4,
+        0x1D | 0x1E | 0x21 | 0x22 | 0x57 | 0x5B => 2,
+        _ => 0,
+    }
+}
+
+@inline
+pub fn simd_is_mem(c: u32) -> bool { c <= 0x0B || (c >= 0x54 && c <= 0x5D) }
+
+pub fn simd_known(c: u32) -> bool {
+    c <= 0xFF && match c { 0x9A | 0xA2 | 0xA5 | 0xA6 | 0xAF | 0xB0 | 0xB2 | 0xB3 | 0xB4 | 0xBB | 0xC2 | 0xC5 | 0xC6 | 0xCF | 0xD0 | 0xD2 | 0xD3 | 0xD4 | 0xE2 | 0xEE => false, _ => true }
+}
+
+/// Reads one instruction's opcode and immediates. The result is `prefix << 16 | code`.
+pub fn skip_op(d: [u8], mut p: u64, end: u64) -> u32 fails { WasmError } {
+    let pos: u64 = p
+    let op: u32 = rd_u8(d, mut p, end)?.to_u32()
+    match op {
+        0x02 | 0x03 | 0x04 | 0x06 => { rd_block_type(d, mut p, end)?; () }
+        0x07 | 0x08 | 0x09 | 0x0C | 0x0D | 0x10 | 0x12 | 0x14 | 0x15 | 0x18 | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x3F | 0x40 | 0xD2 | 0xD5 | 0xD6 => { rd_u32(d, mut p, end)?; () }
+        0x0E => skip_br_table(d, mut p, end)?,
+        0x11 | 0x13 => {
+            rd_u32(d, mut p, end)?
+            rd_u32(d, mut p, end)?
+            ()
+        }
+        0x1C => {
+            if rd_u32(d, mut p, end)? != 1 { fail err_at("invalid result arity", p) }
+            rd_val_type(d, mut p, end)?
+            ()
+        }
+        0x41 => { rd_i32(d, mut p, end)?; () }
+        0x42 => { rd_i64(d, mut p, end)?; () }
+        0x43 => skip_bytes(mut p, end, 4)?,
+        0x44 => skip_bytes(mut p, end, 8)?,
+        0xD0 => { rd_heap_type(d, mut p, end, 0)?; () }
+        0x1F => skip_clauses(d, mut p, end, true)?,
+        0xE0 | 0xE2 => { rd_u32(d, mut p, end)?; () }
+        0xE1 | 0xE5 => {
+            rd_u32(d, mut p, end)?
+            rd_u32(d, mut p, end)?
+            ()
+        }
+        0xE3 | 0xE4 => {
+            rd_u32(d, mut p, end)?
+            if op == 0xE4 { rd_u32(d, mut p, end)? }
+            skip_clauses(d, mut p, end, false)?
+        }
+        0xFB | 0xFC | 0xFD | 0xFE => { return (op << 16) | skip_prefixed(d, mut p, end, op, pos)? }
+        _ => {
+            if op >= 0x28 && op <= 0x3E { rd_memarg(d, mut p, end)? } else if !op_known(op) { fail err_at("illegal opcode: ${hex(op.to_u64())}", pos) }
+        }
+    }
+    op
+}
+
+pub fn op_known(op: u32) -> bool {
+    op <= 0x15 || (op >= 0x18 && op <= 0x1C) || op == 0x1F || (op >= 0x20 && op <= 0x26) || (op >= 0x28 && op <= 0xC4) || (op >= 0xD0 && op <= 0xD6) || (op >= 0xE0 && op <= 0xE5)
+}
+
+/// The catch clauses of `try_table`, or the handlers of `resume`.
+priv fn skip_clauses(d: [u8], mut p: u64, end: u64, catches: bool) fails { WasmError } {
+    if catches { rd_block_type(d, mut p, end)? }
+    let pos: u64 = p
+    let n: u32 = rd_u32(d, mut p, end)?
+    if n > 10000 { fail err_at("${if catches { "catches" } else { "resume table" }} size is out of bounds", pos) }
+    for i in 0..n {
+        let k: u8 = rd_u8(d, mut p, end)?
+        if k > (if catches { 3u8 } else { 1u8 }) {
+            fail err_at("invalid leading byte (${hex(k.to_u64())}) for ${if catches { "catch" } else { "on clause" }}", p - 1)
+        }
+        rd_u32(d, mut p, end)?
+        if (catches && k < 2) || (!catches && k == 0) { rd_u32(d, mut p, end)? }
+    }
+}
+
+pub fn skip_br_table(d: [u8], mut p: u64, end: u64) fails { WasmError } {
+    let pos: u64 = p
+    let n: u32 = rd_u32(d, mut p, end)?
+    if n > 131072 { fail err_at("br_table size is out of bounds", pos) }
+    for i in 0..n { rd_u32(d, mut p, end)? }
+    let _ = rd_u32(d, mut p, end)?
+}
+
+/// Reads the sub-opcode and immediates after a prefix byte `op` that sat at `pos`.
+pub fn skip_prefixed(d: [u8], mut p: u64, end: u64, op: u32, pos: u64) -> u32 fails { WasmError } {
+    let c: u32 = rd_u32(d, mut p, end)?
+    let n: u32 = 0
+    if op == 0xFC {
+        if c > 0x16 { fail err_at("unknown 0xfc subopcode: ${hex(c.to_u64())}", pos) }
+        n = match c { 0x08 | 0x0A | 0x0C | 0x0E => 2, 0x09 | 0x0B | 0x0D | 0x0F | 0x10 | 0x11 | 0x12 => 1, _ => 0 }
+    } else if op == 0xFD {
+        if c > 0x113 || (c <= 0xFF && !simd_known(c)) { fail err_at("unknown 0xfd subopcode: ${hex(c.to_u64())}", pos) }
+        if simd_is_mem(c) { rd_memarg(d, mut p, end)? }
+        if c == 0x0C { skip_bytes(mut p, end, 16)? }
+        if c == 0x0D { for i in 0..16 { rd_lane(d, mut p, end, 32)? } }
+        let lanes: u8 = lane_max(c)
+        if lanes != 0 { rd_lane(d, mut p, end, lanes)? }
+    } else if op == 0xFB {
+        if c > 0x1E { fail err_at("unknown 0xfb subopcode: ${hex(c.to_u64())}", pos) }
+        match c {
+            0x14 | 0x15 | 0x16 | 0x17 => { rd_heap_type(d, mut p, end, 0)?; () }
+            0x18 | 0x19 => {
+                let at: u64 = p
+                let flags: u8 = rd_u8(d, mut p, end)?
+                rd_u32(d, mut p, end)?
+                if flags > 3 { fail err_at("invalid cast flags: ${binary8(flags)}", at) }
+                rd_heap_type(d, mut p, end, 0)?
+                rd_heap_type(d, mut p, end, 0)?
+                ()
+            }
+            0x02 | 0x03 | 0x04 | 0x05 | 0x08 | 0x09 | 0x0A | 0x11 | 0x12 | 0x13 => { n = 2 }
+            0x0F | 0x1A | 0x1B | 0x1C | 0x1D | 0x1E => {}
+            _ => { n = 1 }
+        }
+    } else {
+        if c > 0x72 || (c >= 0x04 && c <= 0x0F) { fail err_at("unknown 0xfe subopcode: ${hex(c.to_u64())}", pos) }
+        if c == 0x03 {
+            if rd_u8(d, mut p, end)? != 0 { fail err_at("nonzero byte after `atomic.fence`", p - 1) }
+        } else if c <= 0x4E { rd_memarg(d, mut p, end)? } else if c < 0x72 {
+            let o: u32 = rd_u32(d, mut p, end)?
+            if o > 1 { fail err_at("invalid atomic consistency ordering $o", p - 1) }
+            n = if c >= 0x5C && c <= 0x66 { 2 } else { 1 }
+        }
+    }
+    for i in 0..n { rd_u32(d, mut p, end)? }
+    c
+}
+
+priv fn binary8(v: u8) -> str {
+    let s: str = ""
+    for i in 0..8 { s.push(if (v >> (7 - i).to_u8()) & 1 == 1 { "1" } else { "0" }) }
+    s
+}
+
+/// The visitor name wasmparser prints for a `skip_op` code.
+pub fn op_name(code: u32) -> str {
+    let h: str = hex((code >> 16).to_u64())
+    let c: str = hex((code & 0xFFFF).to_u64())
+    let key: str = ";${h[2..h.len()]}:${c[2..c.len()]}="
+    let all: str = ";"
+    all.push(OP_NAMES)
+    let at: u64 = all.find(key) ?? return "unknown"
+    let from: u64 = at + key.len()
+    let to: u64 = all.find_from(";", from) ?? all.len()
+    all[from..to].clone()
+}

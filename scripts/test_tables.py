@@ -12,6 +12,8 @@ try:
 except ImportError:
     fitz = None
 
+from oracle import alone, assert_same_pdf
+
 BIN = Path(os.environ.get("TYPRST_BIN", "./typrst")).resolve()
 TYPST = shutil.which(os.environ.get("TYPRST_TYPST", "typst"))
 PAGE = "#set page(width:200pt, height:160pt, margin:8pt)\n"
@@ -76,7 +78,8 @@ class TableTests(unittest.TestCase):
         args = [TYPST, "compile"] if engine == "reference" else [BIN, "compile", "--engine", engine]
         if preview:
             args.extend(["--svg", preview])
-        p = subprocess.run([*args, self.src, "-"], capture_output=True, timeout=10, env=self.env)
+        env = alone(self.env) if engine == "auto" else self.env
+        p = subprocess.run([*args, self.src, "-"], capture_output=True, timeout=10, env=env)
         self.assertEqual(p.returncode, status, p.stderr)
         self.assertNotIn(b"blood trap:", p.stderr)
         if status:
@@ -1682,8 +1685,9 @@ int main() {
             with self.subTest(code=code):
                 self.src.write_text(f"{PAGE}```cpp\n{code}\n```", encoding="utf-8")
                 self.compile("native", status=1)
+                got = self.compile("auto")
                 if TYPST:
-                    self.assertEqual(self.compile("auto"), self.compile("reference"))
+                    assert_same_pdf(self, got, self.compile("reference"))
 
     def test_figure_image_and_caption(self):
         from test_images import png
@@ -1925,7 +1929,7 @@ int main() {
                             for x, y in zip(p, q, strict=True):
                                 self.assertAlmostEqual(x, y, delta=0.01)
 
-    def test_delegation(self):
+    def test_native_refuses_and_complete_engine_matches_typst(self):
         for src in (
             PAGE + "#stack(dir:ltr,spacing:-2pt,[A],[B])",
             PAGE + "#set page(columns:2)\n#stack(dir:ltr,[A],[B])",
@@ -1987,8 +1991,9 @@ int main() {
             with self.subTest(src=src):
                 self.src.write_text(src, encoding="utf-8")
                 self.compile("native", 1)
+                got = self.compile("auto")
                 if TYPST:
-                    self.assertEqual(self.compile("auto"), self.compile("reference"))
+                    assert_same_pdf(self, got, self.compile("reference"))
 
 
 if __name__ == "__main__":

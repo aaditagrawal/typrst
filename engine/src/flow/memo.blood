@@ -1,0 +1,161 @@
+namespace ty
+
+// Constrained memoization in the manner of comemo. While something memoized runs, every look at the introspector is
+// written to a log. A result can be used again as long as all looks in its part of the log give the same: always within
+// the iteration (`w.x.intro.cur`) that made it, and after a check in later ones. Using it repeats the looks, so that the
+// convergence check sees them.
+//
+// Diagnostics stay in World until the iteration ends and are deduplicated, so results that produced some are only valid
+// in their own iteration. Failed runs are never kept.
+
+// What a result depends on: log[lo .. hi], seen in iteration `iter`. noisy: it came with warnings or delayed errors.
+// located: elements in it were given locations, which is the only thing its locator is for (World.next_location).
+// far: properties of pages or headings were read (World.prop).
+// loaded: it needed files, so that later compilations have to ask for them again (only noted if there are any).
+@derive(Copy) pub struct MemoDep { lo: u32 = 0, hi: u32 = 0, iter: u32 = 0, noisy: bool = false, located: bool = false, far: bool = false, loaded: bool = false }
+@derive(Copy) pub struct MemoMark { lo: u32, noise: u64, located: u64, far: u64, loads: u64 }
+// An introspection with its outcome in the document of iteration `iter`, or everything another result depends on.
+@derive(Copy) pub enum MemoItem { Look { rec: IntroRec, iter: u32 }, Used(MemoDep) }
+
+// A finished function call. used: 1 = depends on the context's location, 2 = on its styles.
+@derive(Copy) pub struct CallMemo { dep: MemoDep, val: Value, used: u8, loc: Loc, styles: u64, next: u32 }
+
+pub struct MemoState {
+    log: Vec<MemoItem>, noise: u64 = 0, located: u64 = 0, far: u64 = 0,
+    loads: u64 = 0, blind: u64 = 0, // files asked for; uses of results that asked for files
+    checked: Map<u64, bool>,        // (dependency, iteration) -> still valid
+    repeated: Set<u64>,             // (dependency, iteration) whose looks were recorded
+    outs: Map<u64, IntroOut>,       // (introspection, iteration) -> outcome
+    calls: Vec<CallMemo>, heads: Map<u64, u32>,
+    hot: Vec<bool>,                 // per entry of EvalState.caps: whether calls of the function are worth a look
+    steps: u64 = 0, used: u8 = 0,
+    sums: Map<u64, u32>,            // see core/grow
+}
+pub fn MemoState.new() -> MemoState {
+    MemoState { log: [], checked: Map.new(), repeated: Set.new(), outs: Map.new(), calls: [], heads: Map.new(), hot: [], sums: Map.new() }
+}
+
+pub fn World.memo_begin(w: World) -> MemoMark { MemoMark { lo: w.x.memo.log.len().to_u32(), noise: w.x.memo.noise, located: w.x.memo.located, far: w.x.memo.far, loads: w.x.memo.loads } }
+pub fn World.memo_end(w: World, m: MemoMark) -> MemoDep {
+    MemoDep {
+        lo: m.lo, hi: w.x.memo.log.len().to_u32(), iter: w.x.intro.cur,
+        noisy: w.x.memo.noise != m.noise, located: w.x.memo.located != m.located, far: w.x.memo.far != m.far, loaded: w.x.memo.loads != m.loads,
+    }
+}
+pub fn World.memo_look(mut w: World, r: IntroRec) { w.x.memo.log.push(.Look { rec: r, iter: w.x.intro.cur }) }
+fn memo_dep_key(d: MemoDep, iter: u32) -> u64 { mix(mix(91, d.lo.to_u64() << 32 | d.hi.to_u64()), iter.to_u64()) }
+
+// The outcome of an introspection in the current document.
+fn World.memo_out(mut w: World, r: IntroRec) -> IntroOut needs { Io } {
+    let cur = w.x.intro.cur
+    let h = mix(intro_rec_hash(r), cur.to_u64())
+    if w.x.memo.outs.lookup(h) is .Some(o) { return o }
+    let o = w.intro_rerun(r, cur.to_u64())
+    w.x.memo.outs.insert(h, o)
+    o
+}
+pub fn World.memo_valid(mut w: World, d: MemoDep) -> bool needs { Io } {
+    let cur = w.x.intro.cur
+    if d.iter == cur { return true }
+    if d.noisy || (d.loaded && d.iter < w.x.intro.first) { return false }
+    if d.lo == d.hi { return true }
+    let h = memo_dep_key(d, cur)
+    if w.x.memo.checked.lookup(h) is .Some(ok) { return ok }
+    let ok = true
+    for i in d.lo.to_u64()..d.hi.to_u64() {
+        let it = w.x.memo.log[i]
+        match it {
+            .Look { rec, iter } => if iter != cur { let o = w.memo_out(rec); ok = w.intro_same_out(rec.out, iter.to_u64(), o, cur.to_u64()) },
+            .Used(e) => { ok = w.memo_valid(e) },
+        }
+        if !ok { break }
+    }
+    w.x.memo.checked.insert(h, ok)
+    ok
+}
+fn World.memo_repeat(mut w: World, d: MemoDep) needs { Io } {
+    let cur = w.x.intro.cur
+    if d.iter == cur || d.lo == d.hi || !w.x.memo.repeated.insert(memo_dep_key(d, cur)) { return }
+    for i in d.lo.to_u64()..d.hi.to_u64() {
+        let it = w.x.memo.log[i]
+        match it {
+            .Look { rec, iter } => if iter != cur { let r = rec; r.out = w.memo_out(rec); w.intro_record(r) },
+            .Used(e) => w.memo_repeat(e),
+        }
+    }
+}
+// Called when a valid result is used again.
+pub fn World.memo_use(mut w: World, d: MemoDep) needs { Io } {
+    if d.noisy { w.x.memo.noise += 1 }
+    if d.located { w.x.memo.located += 1 }
+    if d.far { w.x.memo.far += 1 }
+    if d.loaded { w.x.memo.loads += 1; w.x.memo.blind += 1 }
+    if d.lo == d.hi { return }
+    if w.x.intro.mute { w.x.intro.touched = true; return }
+    w.memo_repeat(d)
+    w.x.memo.log.push(.Used(d))
+}
+
+// ------------------------------------------------------------------ function calls (eval_closure)
+
+// Looking for known results costs hashing the arguments, so only functions that were once seen doing this much work
+// (counted in calls and iterations) are memoized.
+const HOT_STEPS: u64 = 24
+
+fn World.memo_is_hot(w: World, cap: u32) -> bool { cap.to_u64() < w.x.memo.hot.len() && w.x.memo.hot[cap.to_u64()] }
+fn World.memo_heat(mut w: World, cap: u32) {
+    while w.x.memo.hot.len() <= cap.to_u64() { w.x.memo.hot.push(false) }
+    w.x.memo.hot[cap.to_u64()] = true
+}
+fn World.memo_call_key(mut w: World, f: Func, cx: Ctx, a: Args) -> u64 {
+    let o = w.args[a.i.to_u64()]
+    let h = mix(mix(w.value_key(.Func(f)), f.span.v), o.span.v)
+    h = mix(h, (if cx.known { 1u64 } else { 0 }) | (if cx.loc.is_none() { 0u64 } else { 2 }))
+    for i in o.lo.to_u64()..(o.lo + o.n).to_u64() {
+        let it = w.arg_items[i]
+        if it.taken { continue }
+        h = mix(mix(mix(mix(h, it.name.i.to_u64()), it.span.v), it.vspan.v), w.value_key(it.val))
+    }
+    h
+}
+pub fn World.memo_call(mut w: World, f: Func, cx: Ctx, a: Args) -> Value needs { Io } fails { Err } {
+    let cap = w.closures[f.id.to_u64()].cap
+    let before = w.x.memo.steps
+    w.x.memo.steps += 1
+    if !w.memo_is_hot(cap) {
+        let v = w.call_closure(f, cx, a)?
+        if w.x.memo.steps - before >= HOT_STEPS { w.memo_heat(cap) }
+        return v
+    }
+    let key = w.memo_call_key(f, cx, a)
+    let k = w.x.memo.heads.lookup(key) ?? 0
+    let near: u64 = 0             // hashes of the style chain without and with far properties
+    let full: u64 = 0
+    while k != 0 {
+        let m = w.x.memo.calls[(k - 1).to_u64()]
+        k = m.next
+        if m.used & 1 != 0 && m.loc != cx.loc { continue }
+        if m.used & 2 != 0 {
+            if m.dep.far { if full == 0 { full = w.flow_chain_hash(cx.styles) } } else if near == 0 { near = w.near_chain_hash(cx.styles) }
+            if m.styles != (if m.dep.far { full } else { near }) { continue }
+        }
+        if !w.memo_valid(m.dep) { continue }
+        w.x.memo.used = w.x.memo.used | m.used
+        w.memo_use(m.dep)
+        return m.val
+    }
+    let outer = w.x.memo.used
+    w.x.memo.used = 0
+    let mark = w.memo_begin()
+    let v = try { w.call_closure(f, cx, a)? } catch { Err { .. } => { w.x.memo.used = w.x.memo.used | outer; fail Err { } } }
+    let used = w.x.memo.used
+    w.x.memo.used = used | outer
+    // While introspections are not recorded, nothing is kept.
+    if w.x.intro.mute { return v }
+    w.ev_release(v)
+    let dep = w.memo_end(mark)
+    let styles: u64 = if used & 2 == 0 { 0 } else if dep.far { w.flow_chain_hash(cx.styles) } else { w.near_chain_hash(cx.styles) }
+    w.x.memo.calls.push(CallMemo { dep, val: v, used, loc: cx.loc, styles, next: w.x.memo.heads.lookup(key) ?? 0 })
+    w.x.memo.heads.insert(key, w.x.memo.calls.len().to_u32())
+    v
+}

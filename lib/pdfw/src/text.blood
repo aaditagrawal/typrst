@@ -1,0 +1,423 @@
+// Drawing of glyph runs. Ports krilla/src/text/group.rs, the text part of content.rs and
+// Surface::draw_glyphs. Character codes are written as hex strings.
+namespace pdfw
+
+/// Buffers reused between runs.
+struct RunScratch { slots: Vec<Slot>, outline: Vec<sfnt.Seg>, paint: sfnt.ColorPaint }
+
+fn RunScratch.new() -> RunScratch { RunScratch { slots: [], outline: [], paint: sfnt.ColorPaint {} } }
+
+fn pack_rgb(r: u8, g: u8, b: u8) -> u32 { (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32() }
+
+fn Sc.rgb_of(sc: Sc, c: Color) -> Option<u32> {
+    match c {
+        .Luma(l) => .Some(pack_rgb(l, l, l))
+        .Rgb(r, g, b) => .Some(pack_rgb(r, g, b))
+        .Cmyk(_, _, _, _) => .None
+        .Spot(id, _) => sc.rgb_of(sc.spots[id.to_u64()].fallback)
+    }
+}
+
+fn Sc.paint_rgb(sc: Sc, p: Paint) -> Option<u32> {
+    match p {
+        .Solid(c) => sc.rgb_of(c)
+        _ => .None
+    }
+}
+
+fn Sc.context_color(sc: Sc, fill: Option<Fill>, stroke: Option<Stroke>) -> u32 {
+    if fill is .Some(f) {
+        if sc.paint_rgb(f.paint) is .Some(c) { return c }
+    }
+    if stroke is .Some(s) {
+        if sc.paint_rgb(s.paint) is .Some(c) { return c }
+    }
+    0
+}
+
+/// Draws a glyph run with its origin at (x, y). `data` holds the font file, `text` the source text the
+/// glyph ranges index. Without fill and stroke the text is black. `outlined` draws paths instead of text.
+pub fn Doc.draw_glyphs(
+    mut d: Doc, font: u32, data: [u8], x: f32, y: f32, size: f32, glyphs: [Glyph], text: str,
+    fill: Option<Fill>, stroke: Option<Stroke>, outlined: bool,
+) fails { PdfError } {
+    let color = d.sc.context_color(fill, stroke)
+    if outlined {
+        d.outline_glyphs(font, data, x, y, size, glyphs, fill, stroke, color)?
+        return
+    }
+    let i = font.to_u64()
+    let f = fill
+    if f.is_none() && stroke.is_none() { f = .Some(Fill {}) }
+    if f.is_some() && stroke.is_some() && d.sc.complex_pair(f, stroke) {
+        d.top.text_run(mut d.sc, mut d.fonts[i], font, mut d.run.slots, data, x, y, size, glyphs, text, f, .None, color)
+        d.outline_glyphs(font, data, x, y, size, glyphs, fill, stroke, color)?
+        return
+    }
+    d.top.text_run(mut d.sc, mut d.fonts[i], font, mut d.run.slots, data, x, y, size, glyphs, text, f, stroke, color)
+}
+
+fn Doc.outline_glyphs(
+    mut d: Doc, font: u32, data: [u8], x: f32, y: f32, size: f32, glyphs: [Glyph],
+    fill: Option<Fill>, stroke: Option<Stroke>, color: u32,
+) fails { PdfError } {
+    let upem = d.fonts[font.to_u64()].upem
+    let cx = x
+    for g in glyphs {
+        let t = Transform.translate(cx + g.x_offset * size, y - g.y_offset * size)
+            .concat(Transform.scale(size / upem, -size / upem))
+        if !d.draw_color_glyph(font.to_u64(), data, g.id, color, t)? {
+            if d.glyph_path(font.to_u64(), data, g.id, t) { d.draw_built(fill, stroke) }
+        }
+        cx += g.x_advance * size
+    }
+}
+
+/// Puts the outline of a glyph into `d.run.outline`, in font units, with skrifa's arithmetic.
+fn Doc.draw_outline(mut d: Doc, font: u64, data: [u8], glyph: u16) -> sfnt.Drawn {
+    d.run.outline.clear()
+    if d.fonts[font].scaler.len() == 0 {
+        let s = sfnt.Scaler.new(data, d.fonts[font].index, d.fonts[font].coords) catch { _ => return .Missing }
+        d.fonts[font].scaler.push(move s)
+    }
+    d.fonts[font].scaler[0].draw(data, glyph, mut d.run.outline)
+}
+
+/// Puts the outline of a glyph into `d.segs`; false when there is nothing to draw.
+fn Doc.glyph_path(mut d: Doc, font: u64, data: [u8], glyph: u16, t: Transform) -> bool {
+    let _ = d.draw_outline(font, data, glyph)
+    let v: Vec<Seg> = Vec.with_capacity(d.run.outline.len())
+    sfnt_segs(d.run.outline, t, mut v)
+    path_build(v, mut d.segs)
+}
+
+fn sfnt_segs(segs: [sfnt.Seg], t: Transform, mut out: Vec<Seg>) {
+    let id = t.is_identity()
+    for s in segs {
+        let e: Seg = match s {
+            .Move { x, y } => Seg.Move(x, y)
+            .Line { x, y } => Seg.Line(x, y)
+            .Quad { x1, y1, x, y } => Seg.Quad(x1, y1, x, y)
+            .Curve { x1, y1, x2, y2, x, y } => Seg.Cubic(x1, y1, x2, y2, x, y)
+            .Close => Seg.Close
+        }
+        out.push(if id { e } else { e.transform(t) })
+    }
+}
+
+fn FontRec.run_bbox(f: FontRec, x: f32, y: f32, size: f32, glyphs: [Glyph]) -> Rect {
+    let b = f.bbox.transform(Transform.scale(size / f.upem, -size / f.upem)).transform(Transform.translate(x, y))
+    let cx = x
+    let cy = y
+    for g in glyphs {
+        let xo = g.x_offset * size
+        let yo = g.y_offset * size
+        cx += g.x_advance * size
+        cy -= g.y_advance * size
+        b.l = std.f32.min(b.l, cx + xo)
+        b.r = std.f32.max(b.r, cx + xo)
+        b.t = std.f32.min(b.t, cy - yo)
+        b.b = std.f32.max(b.b, cy - yo)
+    }
+    b
+}
+
+@inline
+fn same_range(a: Glyph, b: Glyph) -> bool { a.start == b.start && a.end == b.end }
+
+fn Cb.text_run(
+    mut b: Cb, mut sc: Sc, mut f: FontRec, font: u32, mut slots: Vec<Slot>, data: [u8], x: f32, y: f32, size: f32,
+    glyphs: [Glyph], text: [u8], fill: Option<Fill>, stroke: Option<Stroke>, color: u32,
+) {
+    let n = glyphs.len()
+    if n == 0 { return }
+    slots.clear()
+    slots.reserve(n)
+    for g in glyphs { slots.push(f.slot(data, g.id, color)) }
+
+    b.begin()
+    let mode: i64 = 0
+    if fill is .Some(p) { b.fill_opacity(p) }
+    if stroke is .Some(p) {
+        mode = if fill.is_some() { 2 } else { 1 }
+        b.stroke_opacity(p)
+        // Bitmap and color glyphs are always filled.
+        if !is_pattern(p.paint) && p.opacity != 1.0 { b.cur.g.nsa = p.opacity }
+    }
+    b.emit_state(mut sc)
+    let unit = Rect.ltrb(0.0, 0.0, 1.0, 1.0)
+    let have = false
+    let bb = unit
+    if fill is .Some(p) {
+        let q = unit
+        if b.bbox_important || !is_solid(p.paint) {
+            bb = f.run_bbox(x, y, size, glyphs)
+            have = true
+            b.expand(bb)
+            q = bb
+        }
+        b.paint(mut sc, q, p.paint, p.opacity, false)
+    }
+    if stroke is .Some(p) {
+        let q = unit
+        if b.bbox_important || !is_solid(p.paint) {
+            if !have { bb = f.run_bbox(x, y, size, glyphs) }
+            b.expand(bb)
+            q = bb
+        }
+        b.stroke_props(mut sc, q, p)
+    }
+    b.c.op("BT")
+
+    let reversed = n > 1
+    if reversed {
+        for i in 1..n {
+            if glyphs[i - 1].start < glyphs[i].end {
+                reversed = false
+                break
+            }
+        }
+    }
+    let r = Run { x: x, y: y, size: size, mode: mode, font: font, reversed: reversed }
+    if reversed || f.needs_spans(slots, glyphs, text) {
+        let strict = sc.validators().requires_codepoint_mappings()
+        let i: u64 = 0
+        while i < n {
+            let (count, spanned) = f.next_span(slots, glyphs, text, i, reversed, strict)
+            b.text_span(mut sc, mut f, mut r, slots, glyphs, text, i, i + count, spanned)
+            i += count
+        }
+    } else {
+        b.text_span(mut sc, mut f, mut r, slots, glyphs, text, 0, n, false)
+    }
+    b.c.op("ET")
+    b.end()
+}
+
+/// Whether a run needs ActualText. Records the text of new codes up to the first conflict.
+fn FontRec.needs_spans(mut f: FontRec, slots: [Slot], glyphs: [Glyph], text: [u8]) -> bool {
+    let n = glyphs.len()
+    for i in 0..n {
+        if i + 1 < n && same_range(glyphs[i], glyphs[i + 1]) { return true }
+        let g = glyphs[i]
+        let t = f.text_of(slots[i])
+        if t.set {
+            if !f.same_text(t, text, g) { return true }
+        } else {
+            f.set_text(slots[i], text[g.start.to_u64()..g.end.to_u64()], g.loc)
+        }
+    }
+    false
+}
+
+/// Whether the text recorded for a glyph's code conflicts; records it when there is none.
+fn FontRec.check(mut f: FontRec, s: Slot, g: Glyph, text: [u8], same_as_prev: bool, strict: bool) -> bool {
+    let t = f.text_of(s)
+    if t.set { return !f.same_text(t, text, g) }
+    if !same_as_prev || strict { f.set_text(s, text[g.start.to_u64()..g.end.to_u64()], g.loc) }
+    false
+}
+
+/// Length of the next fragment and whether it needs ActualText.
+fn FontRec.next_span(
+    mut f: FontRec, slots: [Slot], glyphs: [Glyph], text: [u8], at: u64, reversed: bool, strict: bool,
+) -> (u64, bool) {
+    // 0 undecided, 1 no, 2 yes.
+    let use: u64 = 0
+    let count: u64 = 1
+    let first = f.check(slots[at], glyphs[at], text, false, strict)
+    let i = at + 1
+    while i < glyphs.len() {
+        let same = same_range(glyphs[i - 1], glyphs[i])
+        let bad = f.check(slots[i], glyphs[i], text, same, strict)
+        if use == 0 {
+            if same {
+                use = 2
+            } else {
+                use = if first { 2 } else { 1 }
+                if first || bad { break }
+            }
+        } else if use == 2 {
+            if !same { break }
+        } else {
+            if same {
+                count -= 1
+                break
+            }
+            if bad { break }
+        }
+        count += 1
+        if reversed {
+            let g = glyphs[i]
+            if g.end == g.start + 1 && text[g.start.to_u64()] == 32 { break }
+        }
+        i += 1
+    }
+    if count == 1 { use = if first { 2 } else { 1 } }
+    (count, use == 2)
+}
+
+struct Run { x: f32, y: f32, size: f32, mode: i64, font: u32, reversed: bool }
+
+fn Cb.text_span(
+    mut b: Cb, mut sc: Sc, mut f: FontRec, mut r: Run, slots: [Slot], glyphs: [Glyph], text: [u8], from: u64, to: u64,
+    spanned: bool,
+) {
+    if spanned {
+        let g = glyphs[from]
+        b.c.name("Span")
+        b.c.dict()
+        b.c.key("/ActualText", true)
+        push_text_str(mut b.c.b, mut b.c.lim, std.text.from_utf8_lossy(text[g.start.to_u64()..g.end.to_u64()]))
+        b.c.end_dict()
+        b.c.op("BDC")
+    }
+    if r.reversed {
+        b.c.name("ReversedChars")
+        b.c.op("BMC")
+    }
+    let i = from
+    while i < to {
+        let j = i + 1
+        while j < to && slots[j].font == slots[i].font && glyphs[j].y_offset == glyphs[i].y_offset
+            && glyphs[i].y_advance == 0.0 && glyphs[j].y_advance == 0.0 {
+            j += 1
+        }
+        b.text_group(mut sc, mut f, mut r, slots, glyphs, text, i, j)
+        r.y -= glyphs[i].y_advance * r.size
+        i = j
+    }
+    if r.reversed { b.c.op("EMC") }
+    if spanned { b.c.op("EMC") }
+}
+
+fn Cb.text_group(
+    mut b: Cb, mut sc: Sc, mut f: FontRec, mut r: Run, slots: [Slot], glyphs: [Glyph], text: [u8], from: u64, to: u64,
+) {
+    let slot = slots[from].font
+    b.c.int(if slot > 0 { 0 } else { r.mode })
+    b.c.op("Tr")
+    let res: u32 = 0
+    let k: f32 = 1000.0
+    if slot == 0 {
+        if f.r == 0 { f.r = sc.w.new_ref() }
+        res = f.r
+    } else {
+        let t = slot.to_u64() - 1
+        if f.type3[t].r == 0 { f.type3[t].r = sc.w.new_ref() }
+        res = f.type3[t].r
+        k = f.upem
+    }
+    let fi = b.res.font.reg(res)
+    b.c.rname(102, fi)
+    b.c.num(r.size)
+    b.c.op("Tf")
+    let y = r.y - glyphs[from].y_offset * r.size
+    b.c.matrix(Transform.row(1.0, 0.0, 0.0, -1.0, r.x, y), "Tm")
+    for i in from..to {
+        let g = glyphs[i]
+        if g.id == 0 || f.last_resort {
+            sc.report(ValidationError {
+                kind: .ContainsNotDefGlyph, loc: g.loc, font: r.font, glyph: g.id.to_u32(),
+                text: std.text.from_utf8_lossy(text[g.start.to_u64()..g.end.to_u64()]),
+            })
+        }
+    }
+    b.c.pre(true)
+    let wide = slot == 0
+    if to == from + 1 && near_zero(glyphs[from].x_offset) {
+        push_codes(mut b.c.b, mut b.c.lim, slots[from..to], wide)
+        b.c.op("Tj")
+        r.x += glyphs[from].x_advance * r.size
+        return
+    }
+    b.c.b.push_byte(91)
+    // The first code that is not written yet.
+    let seg = from
+    let items: u64 = 0
+    let adj: f32 = 0.0
+    for i in from..to {
+        let g = glyphs[i]
+        let code = slots[i].code
+        let xa = g.x_advance * k
+        let xo = g.x_offset * k
+        let fa: f32 = 0.0
+        if wide { fa = f.advances[code.to_u64()] } else { fa = f.type3[slot.to_u64() - 1].widths[code.to_u64()] / f.upem * k }
+        adj += xo
+        if !near_zero(adj) {
+            if i > seg {
+                if b.c.pretty && items > 0 { b.c.b.push_byte(32) }
+                items += 1
+                push_codes(mut b.c.b, mut b.c.lim, slots[seg..i], wide)
+                seg = i
+            }
+            let v = -(adj / k * 1000.0)
+            lim_real(mut b.c.lim, v)
+            if b.c.pretty && items > 0 { b.c.b.push_byte(32) }
+            items += 1
+            push_real(mut b.c.b, v)
+            adj = 0.0
+        }
+        if fa == fa { adj += xa - fa }
+        adj -= xo
+        r.x += g.x_advance * r.size
+    }
+    if to > seg {
+        if b.c.pretty && items > 0 { b.c.b.push_byte(32) }
+        push_codes(mut b.c.b, mut b.c.lim, slots[seg..to], wide)
+    }
+    b.c.b.push_byte(93)
+    b.c.op("TJ")
+}
+
+@inline
+fn near_zero(v: f32) -> bool { v <= 0.001 && v >= -0.001 }
+
+/// `push_pdf_str` of character codes with two bytes, or one.
+fn push_codes(mut b: std.bytes.Bytes, mut l: Limits, slots: [Slot], wide: bool) {
+    let all: u32 = 0
+    let parens = !wide
+    for s in slots {
+        let hi = s.code >> 8
+        let lo = s.code & 255
+        all = all | hi | lo
+        parens = parens || hi == 40 || hi == 41 || lo == 40 || lo == 41
+    }
+    let n = slots.len()
+    let at = b.len()
+    if all >= 128 && wide {
+        if 2 * n > l.strs { l.strs = 2 * n }
+        b.resize(at + 4 * n + 2, 60)
+        let out = b.slice_mut(at, at + 4 * n + 2)
+        for i in 0..n {
+            let c = slots[i].code
+            out[4 * i + 1] = HEXD[((c >> 12) & 15).to_u64()]
+            out[4 * i + 2] = HEXD[((c >> 8) & 15).to_u64()]
+            out[4 * i + 3] = HEXD[((c >> 4) & 15).to_u64()]
+            out[4 * i + 4] = HEXD[(c & 15).to_u64()]
+        }
+        out[4 * n + 1] = 62
+        return
+    }
+    if parens {
+        let one = std.bytes.Bytes.with_capacity(2 * n)
+        for s in slots { if wide { one.push_u16_be(s.code.to_u16()) } else { one.push_byte(s.code.to_u8()) } }
+        push_pdf_str(mut b, mut l, one.view_of())
+        return
+    }
+    if 2 * n > l.strs { l.strs = 2 * n }
+    // Four bytes are written for every byte of a code, whatever its length.
+    b.resize(at + 8 * n + 2, 40)
+    let out = b.slice_mut(at, at + 8 * n + 2)
+    let p: u64 = 1
+    for s in slots {
+        let hi = ESCAPED[((s.code >> 8) & 127).to_u64()]
+        std.bytes.store_u32_le_slice(mut out, p, (hi & 0xffffffff).to_u32())
+        p += hi >> 32
+        let lo = ESCAPED[(s.code & 127).to_u64()]
+        std.bytes.store_u32_le_slice(mut out, p, (lo & 0xffffffff).to_u32())
+        p += lo >> 32
+    }
+    out[p] = 41
+    b.truncate(at + p + 1)
+}

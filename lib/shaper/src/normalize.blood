@@ -1,0 +1,311 @@
+namespace shaper
+
+// Port of rustybuzz `hb/ot_shape_normalize.rs`. `Info.gprops` holds the nominal glyph meanwhile.
+
+const MAX_COMBINING_MARKS: u64 = 32
+
+fn shaper_decompose(shaper: u32, ab: u32) -> (u32, u32) {
+    if shaper == SH_INDIC {
+        if ab == 0x0931 || ab == 0x09DC || ab == 0x09DD || ab == 0x0B94 {
+            return (0, 0)
+        }
+    } else if shaper == SH_KHMER {
+        if ab == 0x17BE || ab == 0x17BF || ab == 0x17C0 || ab == 0x17C4 || ab == 0x17C5 {
+            return (0x17C1, ab)
+        }
+    }
+    decompose(ab)
+}
+
+fn shaper_compose(p: Plan, a: u32, b: u32) -> u32 {
+    match p.shaper {
+        6 | 7 | 10 => {
+            if gc_is_mark(general_category(a)) {
+                return 0
+            }
+            if p.shaper == SH_INDIC && a == 0x09AF && b == 0x09BC {
+                return 0x09DF
+            }
+            compose(a, b)
+        }
+        4 => {
+            let c = compose(a, b)
+            if c == 0 && !p.has_gpos_mark { compose_hebrew(a, b) } else { c }
+        }
+        _ => compose(a, b)
+    }
+}
+
+fn Buf.set_nominal(mut b: Buf, font: Font, d: [u8]) {
+    let g = font.nominal(d, b.info[b.idx].glyph)
+    if g != NO_GLYPH {
+        b.info[b.idx].gprops = g.to_u16()
+    }
+}
+
+fn output_char(mut b: Buf, c: u32, g: u32) {
+    b.info[b.idx].gprops = g.to_u16()
+    b.output_glyph(c)
+    if b.out_len == 0 {
+        return
+    }
+    let x = b.out_at(b.out_len - 1)
+    x.uprops = init_props(x.glyph, mut b.scratch)
+    b.set_out(b.out_len - 1, x)
+}
+
+fn next_char(mut b: Buf, g: u32) {
+    b.info[b.idx].gprops = g.to_u16()
+    b.next_glyph()
+}
+
+fn decompose_char(font: Font, d: [u8], mut buf: Buf, shaper: u32, shortest: bool, ab: u32) -> u32 {
+    let (a, b) = shaper_decompose(shaper, ab)
+    if a == 0 {
+        return 0
+    }
+    let ga = font.nominal(d, a)
+    let gb: u32 = 0
+    if b != 0 {
+        gb = font.nominal(d, b)
+        if gb == NO_GLYPH {
+            return 0
+        }
+    }
+    if !shortest || ga == NO_GLYPH {
+        let r = decompose_char(font, d, mut buf, shaper, shortest, a)
+        if r != 0 {
+            if b != 0 {
+                output_char(mut buf, b, gb)
+                return r + 1
+            }
+            return r
+        }
+    }
+    if ga != NO_GLYPH {
+        output_char(mut buf, a, ga)
+        if b != 0 {
+            output_char(mut buf, b, gb)
+            return 2
+        }
+        return 1
+    }
+    0
+}
+
+fn decompose_current(font: Font, d: [u8], mut b: Buf, shaper: u32, shortest: bool) {
+    let u = b.info[b.idx].glyph
+    let g = font.nominal(d, u)
+    if !shortest || g == NO_GLYPH {
+        if decompose_char(font, d, mut b, shaper, shortest, u) > 0 {
+            b.skip_glyph()
+            return
+        }
+    }
+    if g != NO_GLYPH {
+        next_char(mut b, g)
+        return
+    }
+    if b.info[b.idx].gc() == GC_SPACE_SEPARATOR {
+        let t = space_fallback_type(u)
+        let sp = font.nominal(d, 0x20)
+        if t != NOT_SPACE && sp != NO_GLYPH {
+            b.info[b.idx].uprops = ((t << 8) | (b.info[b.idx].uprops.to_u32() & 255)).to_u16()
+            next_char(mut b, sp)
+            b.scratch |= SF_SPACE_FALLBACK
+            return
+        }
+    }
+    if u == 0x2011 {
+        let h = font.nominal(d, 0x2010)
+        if h != NO_GLYPH {
+            next_char(mut b, h)
+            return
+        }
+    }
+    next_char(mut b, 0)
+}
+
+fn variation_cluster(font: Font, d: [u8], mut b: Buf, end: u64) {
+    while b.idx < end - 1 && b.successful {
+        if is_variation_selector(b.info[b.idx + 1].glyph) {
+            let u = b.info[b.idx].glyph
+            let g = font.cmap.variation(d, u, b.info[b.idx + 1].glyph)
+            if g != NO_GLYPH {
+                b.info[b.idx].gprops = g.to_u16()
+                b.replace_glyphs(2, [u])
+            } else {
+                b.set_nominal(font, d)
+                b.next_glyph()
+                b.scratch |= SF_VS_FALLBACK
+                b.info[b.idx].uprops = ((b.info[b.idx].uprops.to_u32() & (0xFF & ~UP_GC)) | GC_FORMAT | UP_VS).to_u16()
+                b.set_nominal(font, d)
+                b.next_glyph()
+            }
+            while b.idx < end && is_variation_selector(b.info[b.idx].glyph) {
+                b.set_nominal(font, d)
+                b.next_glyph()
+            }
+        } else {
+            b.set_nominal(font, d)
+            b.next_glyph()
+        }
+    }
+    if b.idx < end {
+        b.set_nominal(font, d)
+        b.next_glyph()
+    }
+}
+
+fn decompose_cluster(font: Font, d: [u8], mut b: Buf, shaper: u32, end: u64, short: bool) {
+    for i in b.idx..end {
+        if is_variation_selector(b.info[i].glyph) {
+            variation_cluster(font, d, mut b, end)
+            return
+        }
+    }
+    while b.idx < end && b.successful {
+        decompose_current(font, d, mut b, shaper, short)
+    }
+}
+
+fn normalize(p: Plan, font: Font, d: [u8], mut b: Buf) {
+    if b.len == 0 {
+        return
+    }
+    if b.scratch & SF_NON_ASCII == 0 {
+        // Nothing below U+0080 decomposes or combines.
+        for i in 0..b.len {
+            let g = font.nominal(d, b.info[i].glyph)
+            b.info[i].gprops = (if g == NO_GLYPH { 0 } else { g }).to_u16()
+        }
+        return
+    }
+    let never = p.shaper == SH_HANGUL || p.shaper == SH_ZAWGYI
+    let full = p.shaper == SH_INDIC || p.shaper == SH_KHMER || p.shaper == SH_MYANMAR || p.shaper == SH_USE
+    let might_short = !full
+    let simple = true
+    let count = b.len
+    b.clear_output()
+    loop {
+        let end = b.idx + 1
+        while end < count && !b.info[end].is_unicode_mark() {
+            end += 1
+        }
+        if end < count {
+            end -= 1
+        }
+        if might_short {
+            let k = b.idx
+            while k < end {
+                let g = font.nominal(d, b.info[k].glyph)
+                if g == NO_GLYPH {
+                    break
+                }
+                b.info[k].gprops = g.to_u16()
+                k += 1
+            }
+            b.next_glyphs(k - b.idx)
+        }
+        while b.idx < end && b.successful {
+            decompose_current(font, d, mut b, p.shaper, might_short)
+        }
+        if b.idx == count || !b.successful {
+            break
+        }
+        simple = false
+        end = b.idx + 1
+        while end < count && b.info[end].is_unicode_mark() {
+            end += 1
+        }
+        decompose_cluster(font, d, mut b, p.shaper, end, never)
+        if b.idx >= count || !b.successful {
+            break
+        }
+    }
+    let _ = b.sync()
+    if !simple {
+        reorder_combining(p, mut b)
+    }
+    if b.scratch & SF_CGJ != 0 && b.len > 2 {
+        for i in 1..b.len - 1 {
+            if b.info[i].glyph == 0x034F {
+                let last = b.info[i - 1].modified_ccc()
+                let next = b.info[i + 1].modified_ccc()
+                if next == 0 || last <= next {
+                    b.info[i].uprops &= ~(UP_HIDDEN.to_u16())
+                }
+            }
+        }
+    }
+    if !simple && b.successful && !never {
+        recompose(p, font, d, mut b)
+    }
+}
+
+fn reorder_combining(p: Plan, mut b: Buf) {
+    let i: u64 = 0
+    while i < b.len {
+        if b.info[i].modified_ccc() == 0 {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < b.len && b.info[end].modified_ccc() != 0 {
+            end += 1
+        }
+        if end - i <= MAX_COMBINING_MARKS {
+            for k in i + 1..end {
+                let c = b.info[k].modified_ccc()
+                let j = k
+                while j > i && b.info[j - 1].modified_ccc() > c {
+                    j -= 1
+                }
+                if j != k {
+                    b.sort_move(j, k)
+                }
+            }
+            if p.shaper == SH_ARABIC {
+                reorder_marks_arabic(mut b, i, end)
+            } else if p.shaper == SH_HEBREW {
+                reorder_marks_hebrew(mut b, i, end)
+            }
+        }
+        i = end + 1
+    }
+}
+
+fn recompose(p: Plan, font: Font, d: [u8], mut b: Buf) {
+    let count = b.len
+    let starter: u64 = 0
+    b.clear_output()
+    b.next_glyph()
+    while b.idx < count && b.successful {
+        let cur = b.info[b.idx]
+        if cur.is_unicode_mark() && (starter == b.out_len - 1 || b.prev().modified_ccc() < cur.modified_ccc()) {
+            let c = shaper_compose(p, b.out_at(starter).glyph, cur.glyph)
+            if c != 0 {
+                let g = font.nominal(d, c)
+                if g != NO_GLYPH {
+                    b.next_glyph()
+                    if !b.successful {
+                        return
+                    }
+                    b.merge_out_clusters(starter, b.out_len)
+                    b.out_len -= 1
+                    let x = b.out_at(starter)
+                    x.glyph = c
+                    x.gprops = g.to_u16()
+                    x.uprops = init_props(c, mut b.scratch)
+                    b.set_out(starter, x)
+                    continue
+                }
+            }
+        }
+        b.next_glyph()
+        if b.prev().modified_ccc() == 0 {
+            starter = b.out_len - 1
+        }
+    }
+    let _ = b.sync()
+}

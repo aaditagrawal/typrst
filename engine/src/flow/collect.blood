@@ -1,0 +1,354 @@
+namespace ty
+
+// typst-layout/src/flow/collect.rs: prepares the elements of a flow. The children are much
+// simpler to handle than the raw elements.
+
+@derive(Copy) pub struct FixedAxes { x: Fixed, y: Fixed }
+
+// A prepared child in flow layout.
+@derive(Copy) enum Child {
+    Tag(Tag),
+    // Relative spacing with a specific weakness level.
+    Rel { amount: Rel, weak: u8 },
+    // Fractional spacing with a specific weakness level.
+    Fr { fr: f64, weak: u8 },
+    // An already layouted line of a paragraph.
+    Line { frame: FrameId, align: FixedAxes, need: f64 },
+    // An unbreakable block: index into FlowCfg.blocks.
+    Single(u32),
+    // A breakable block: index into FlowCfg.blocks.
+    Multi(u32),
+    // An absolutely or floatingly placed element: index into FlowCfg.places.
+    Placed(u32),
+    // A place flush.
+    Flush,
+    // An explicit column break.
+    Break { weak: bool },
+}
+// SingleChild and MultiChild
+@derive(Copy) struct BlockChild {
+    align: FixedAxes, sticky: bool, alone: bool, has_fr: bool, fr: f64,
+    elem: Content, st: Chain, loc: Locator, cell: u32,
+}
+@derive(Copy) struct PlacedChild {
+    align_x: Fixed, align_y: Fixed, auto_y: bool, has_y: bool, parent: bool, float: bool,
+    clearance: f64, dx: Rel, dy: Rel, elem: Content, st: Chain, loc: Locator, align: Alignment, id: Loc, cell: u32,
+}
+// The spilled remains of a `MultiChild` that broke across two regions.
+struct MultiSpill { exist_non_empty_frame: bool, multi: u32, first: f64, full: f64, backlog: Vec<f64>, min_backlog_len: u64 }
+
+struct Collector { expand: bool, base: Point, loc: SplitLocator, situation: ParSituation }
+
+fn flow_collect(mut w: World, mut fl: FlowCfg, pairs: [Pair], loc: Locator, base: Point, expand: bool) needs { Io } fails { Err } {
+    let co = Collector { expand, base, loc: loc.split(), situation: .First }
+    if fl.mode == .Inline { collect_inline(mut w, mut fl, mut co, pairs)? } else { collect_block(mut w, mut fl, mut co, pairs)? }
+}
+
+// Perform collection for block-level children.
+fn collect_block(mut w: World, mut fl: FlowCfg, mut co: Collector, pairs: [Pair]) needs { Io } fails { Err } {
+    let alone = pairs.len() == 1
+    for p in pairs {
+        let e = w.node(p.c).elem
+        if e == E_TAG { fl.children.push(Child.Tag(w.tag_of(p.c))) }
+        else if e == E_V {
+            // Collect vertical spacing into a relative or fractional child.
+            let weak: u8 = if w.bool_field(p.c, V_WEAK, p.st) { 1 } else { 0 }
+            let amount = w.get(p.c, V_AMOUNT)
+            fl.children.push(if amount is .Fraction(fr) { Child.Fr { fr, weak } } else { Child.Rel { amount: w.resolve_rel(amount, p.st), weak } })
+        }
+        else if e == E_PAR { collect_par(mut w, mut fl, mut co, p)? }
+        else if e == E_BLOCK { collect_single(mut w, mut fl, mut co, p, alone) }
+        else if e == E_PLACE { collect_place(mut w, mut fl, mut co, p)? }
+        else if e == E_FLUSH { fl.children.push(Child.Flush) }
+        else if e == E_COLBREAK {
+            fl.children.push(Child.Break { weak: w.bool_field(p.c, COLBREAK_WEAK, p.st) })
+            co.situation = .First
+        }
+        else if e == E_PAGEBREAK {
+            return w.hinted(w.span_of(p.c), "pagebreaks are not allowed inside of containers", "try using a `#colbreak()` instead")?
+        }
+        else {
+            let name = w.elem_name(e).to_owned()
+            w.warn(w.span_of(p.c), "${name} was ignored during paged export")
+        }
+    }
+}
+fn World.elem_name(w: World, e: u16) -> view str { w.name(Sym { i: ELEMS[e.to_u64()].name }) }
+
+// Perform collection for inline-level children.
+fn collect_inline(mut w: World, mut fl: FlowCfg, mut co: Collector, pairs: [Pair]) needs { Io } fails { Err } {
+    // Extract leading and trailing tags.
+    let n = pairs.len()
+    let start: u64 = 0
+    while start < n && w.is(pairs[start].c, E_TAG) { start += 1 }
+    let end = n
+    while end > start && w.is(pairs[end - 1].c, E_TAG) { end -= 1 }
+
+    // Compute the shared styles.
+    let st = Chain { }
+    if end > start {
+        st = pairs[start].st
+        for i in start + 1..end { st = w.trunk(st, pairs[i].st) }
+    }
+
+    // Layout the lines.
+    let lines = layout_inline(mut w, pairs[start..end], mut co.loc, st, co.base, co.expand)?
+
+    for i in 0..start { fl.children.push(Child.Tag(w.tag_of(pairs[i].c))) }
+    let leading = w.prop(st, PAR_LEADING)
+    let lead = w.res_len(leading, st)
+    collect_lines(mut w, mut fl, lines, lead, st)
+    for i in end..n { fl.children.push(Child.Tag(w.tag_of(pairs[i].c))) }
+}
+
+// Collect a paragraph into lines. This already performs line
+// layout since it is not dependent on the concrete regions.
+fn collect_par(mut w: World, mut fl: FlowCfg, mut co: Collector, p: Pair) needs { Io } fails { Err } {
+    let loc = co.loc.next(w.span_of(p.c).v)
+    let sit: u64 = match co.situation { .First => 1, .Consecutive => 2, .Other => 3 }
+    let key = w.flow_hash_elem(sit | (if co.expand { 4 } else { 0u64 }), p.c, p.st)
+    key = flow_hash_f64(flow_hash_f64(key, co.base.x), co.base.y)
+    let lines: Vec<FrameId> = []
+    if w.flow_recall(key, loc, true) is .Some(got) { lines = got } else {
+        let mark = w.memo_begin()
+        w.route.layouts += 1
+        let laid = try layout_par(mut w, p.c, loc, p.st, co.base, co.expand, co.situation)
+        w.route.layouts -= 1
+        lines = laid?
+        w.flow_store(key, loc, mark, lines, true)
+    }
+
+    let sp = w.field(p.c, PAR_SPACING, p.st)
+    let spacing = Rel { rel: 0.0, abs: w.res_len(sp, p.st), em: 0.0 }
+    let ld = w.field(p.c, PAR_LEADING, p.st)
+    let leading = w.res_len(ld, p.st)
+
+    fl.children.push(Child.Rel { amount: spacing, weak: 4 })
+    collect_lines(mut w, mut fl, lines, leading, p.st)
+    fl.children.push(Child.Rel { amount: spacing, weak: 4 })
+    co.situation = .Consecutive
+}
+
+// Collect laid-out lines.
+fn collect_lines(mut w: World, mut fl: FlowCfg, lines: [FrameId], leading: f64, st: Chain) {
+    let a = w.prop(st, ALIGN_ALIGNMENT)
+    let align = w.resolve_align(a, st)
+    let costs = w.prop(st, TEXT_COSTS)
+
+    // Determine whether to prevent widow and orphans.
+    let len = lines.len()
+    let prevent_orphans = len >= 2 && flow_cost(w, costs, K_ORPHAN) > 0.0 && !w.fempty(lines[1])
+    let prevent_widows = len >= 2 && flow_cost(w, costs, K_WIDOW) > 0.0 && !w.fempty(lines[len - 2])
+    let prevent_all = len == 3 && prevent_orphans && prevent_widows
+
+    // The heights of lines at the edges.
+    let front_1 = if len > 0 { w.fsize(lines[0]).y } else { 0.0 }
+    let front_2 = if len > 1 { w.fsize(lines[1]).y } else { 0.0 }
+    let back_2 = if len > 1 { w.fsize(lines[len - 2]).y } else { front_1 }
+    let back_1 = if len > 0 { w.fsize(lines[len - 1]).y } else { 0.0 }
+
+    for i in 0..len {
+        if i > 0 { fl.children.push(Child.Rel { amount: Rel { rel: 0.0, abs: leading, em: 0.0 }, weak: 5 }) }
+        // To prevent widows and orphans, we require enough space for
+        // - all lines if it's just three
+        // - the first two lines if we're at the first line
+        // - the last two lines if we're at the second to last line
+        let need = if prevent_all && i == 0 { abs_add(abs_add(abs_add(abs_add(front_1, leading), front_2), leading), back_1) }
+            else if prevent_orphans && i == 0 { abs_add(abs_add(front_1, leading), front_2) }
+            else if prevent_widows && i >= 2 && i + 2 == len { abs_add(abs_add(back_2, leading), back_1) }
+            else { w.fsize(lines[i]).y }
+        fl.children.push(Child.Line { frame: lines[i], align, need })
+    }
+}
+fn flow_cost(w: World, costs: Value, key: Sym) -> f64 {
+    if costs is .Dict(d) && w.dget(d, key) is .Some(.Ratio(r)) { r } else { 1.0 }
+}
+
+// Collect a block into a single or multi child depending on
+// whether it is breakable.
+fn collect_single(mut w: World, mut fl: FlowCfg, mut co: Collector, p: Pair, alone: bool) {
+    let loc = co.loc.next(w.span_of(p.c).v)
+    let a = w.prop(p.st, ALIGN_ALIGNMENT)
+    let align = w.resolve_align(a, p.st)
+    let sticky = w.bool_field(p.c, BLOCK_STICKY, p.st)
+    let breakable = w.bool_field(p.c, BLOCK_BREAKABLE, p.st)
+    let height = w.field(p.c, BLOCK_HEIGHT, p.st)
+    let has_fr = height is .Fraction(_)
+    let fr = if height is .Fraction(f) { f } else { 0.0 }
+
+    collect_spacing(mut w, mut fl, w.field(p.c, BLOCK_ABOVE, p.st), p.st)
+    let k = fl.blocks.len().to_u32()
+    fl.blocks.push(BlockChild { align, sticky, alone, has_fr, fr, elem: p.c, st: p.st, loc, cell: w.flow_cell() })
+    fl.children.push(if !breakable || has_fr { Child.Single(k) } else { Child.Multi(k) })
+    collect_spacing(mut w, mut fl, w.field(p.c, BLOCK_BELOW, p.st), p.st)
+    co.situation = .Other
+}
+fn collect_spacing(mut w: World, mut fl: FlowCfg, amount: Value, st: Chain) {
+    match amount {
+        .Auto => { let sp = w.prop(st, PAR_SPACING); fl.children.push(Child.Rel { amount: Rel { rel: 0.0, abs: w.res_len(sp, st), em: 0.0 }, weak: 4 }) },
+        .Fraction(fr) => fl.children.push(Child.Fr { fr, weak: 2 }),
+        _ => fl.children.push(Child.Rel { amount: w.resolve_rel(amount, st), weak: 3 }),
+    }
+}
+
+// Collects a placed element.
+fn collect_place(mut w: World, mut fl: FlowCfg, mut co: Collector, p: Pair) fails { Err } {
+    let span = w.span_of(p.c)
+    let alignment = w.field(p.c, PLACE_ALIGNMENT, p.st)
+    let auto_y = !(alignment is .Alignment(_))
+    let align = if alignment is .Alignment(a) { a } else { Alignment { x: .Center, has_x: true } }
+    // `x().unwrap_or_default()`
+    let fixed = w.resolve_align(.Alignment(align), p.st)
+    let scope = w.field(p.c, PLACE_SCOPE, p.st)
+    let parent = w.kw(scope) == K_PARENT
+    let float = w.bool_field(p.c, PLACE_FLOAT, p.st)
+
+    if float && !auto_y && (!align.has_y || align.y == .Horizon) {
+        return w.bail(span, "vertical floating placement must be `auto`, `top`, or `bottom`")?
+    }
+    if !float && auto_y {
+        return w.hinted(span, "automatic positioning is only available for floating placement", "you can enable floating placement with `place(float: true, ..)`")?
+    }
+    if !float && parent {
+        return w.hinted(span, "parent-scoped positioning is currently only available for floating placement", "you can enable floating placement with `place(float: true, ..)`")?
+    }
+
+    let loc = co.loc.next(span.v)
+    let cl = w.field(p.c, PLACE_CLEARANCE, p.st)
+    let clearance = w.res_len(cl, p.st)
+    let dx = w.field(p.c, PLACE_DX, p.st)
+    let dy = w.field(p.c, PLACE_DY, p.st)
+    let k = fl.places.len().to_u32()
+    fl.places.push(PlacedChild {
+        align_x: fixed.x, align_y: fixed.y, auto_y, has_y: align.has_y, parent, float, clearance,
+        dx: w.resolve_rel(dx, p.st), dy: w.resolve_rel(dy, p.st), elem: p.c, st: p.st, loc, align, id: w.node(p.c).loc, cell: w.flow_cell(),
+    })
+    fl.children.push(Child.Placed(k))
+}
+
+// Whether the block hands its layout to a callback. Blocks with content are covered by the memo of `layout_fragment`.
+fn World.has_layouter(w: World, c: Content) -> bool { w.own(c, BLOCK_BODY) is .Some(.Opaque(_)) }
+
+// SingleChild::layout: build the child's frame given the region's base size.
+fn single_layout(mut w: World, b: BlockChild, reg: Region) -> FrameId needs { Io } fails { Err } {
+    let key = w.flow_hash_regions(11, Regions.one(reg))
+    if w.flow_cell_get(b.cell, key) is .Some(s) { return w.flow_frame(s, 0) }
+    // Vertical expansion is only kept if this block is the only child.
+    let r = reg
+    r.expand.y = r.expand.y && b.alone
+    let memo: u64 = 0
+    if w.has_layouter(b.elem) {
+        memo = w.flow_hash_regions(w.flow_hash_elem(19, b.elem, b.st), Regions.one(r))
+        if w.flow_recall(memo, b.loc, true) is .Some(got) { w.flow_cell_set(b.cell, key, got); return got[0] }
+    }
+    let mark = w.memo_begin()
+    let m = w.frame_modifiers(b.st)
+    let st = w.unlinked(b.st, m)
+    w.route.layouts += 1
+    let laid = try layout_single_block(mut w, b.elem, b.loc, st, r)
+    w.route.layouts -= 1
+    let frame = laid?
+    w.modify_frame(frame, m)
+    if memo != 0 { w.flow_store(memo, b.loc, mark, [frame], true) }
+    w.flow_cell_set(b.cell, key, [frame])
+    frame
+}
+
+// MultiChild::layout_full
+fn multi_full(mut w: World, b: BlockChild, regions: Regions) -> FlowSpanOf needs { Io } fails { Err } {
+    let key = w.flow_hash_regions(13, regions)
+    if w.flow_cell_get(b.cell, key) is .Some(s) { return s }
+    // Vertical expansion is only kept if this block is the only child.
+    let r = regions
+    r.expand.y = r.expand.y && b.alone
+    let memo: u64 = 0
+    if w.has_layouter(b.elem) {
+        memo = w.flow_hash_regions(w.flow_hash_elem(23, b.elem, b.st), r)
+        if w.flow_recall(memo, b.loc, true) is .Some(got) { return w.flow_cell_set(b.cell, key, got) }
+    }
+    let mark = w.memo_begin()
+    let m = w.frame_modifiers(b.st)
+    let st = w.unlinked(b.st, m)
+    w.route.layouts += 1
+    let laid = try layout_multi_block(mut w, b.elem, b.loc, st, r)
+    w.route.layouts -= 1
+    let fragment = laid?
+    for f in fragment { w.modify_frame(f, m) }
+    if memo != 0 { w.flow_store(memo, b.loc, mark, fragment, true) }
+    w.flow_cell_set(b.cell, key, fragment)
+}
+
+struct MultiLaid { frame: FrameId, spill: Option<MultiSpill> }
+
+// MultiChild::layout: build the child's frames given regions.
+fn multi_layout(mut w: World, fl: FlowCfg, multi: u32, regions: Regions) -> MultiLaid needs { Io } fails { Err } {
+    let s = multi_full(mut w, fl.blocks[multi.to_u64()], regions)?
+    let frame = w.flow_frame(s, 0)
+    // If there's more, return a `spill`.
+    if s.n < 2 { return MultiLaid { frame, spill: .None } }
+    let exist = false
+    for i in 0..s.n { if !w.fempty(w.flow_frame(s, i)) { exist = true; break } }
+    MultiLaid { frame, spill: .Some(MultiSpill { exist_non_empty_frame: exist, multi, full: regions.full, first: regions.size.y, backlog: [], min_backlog_len: regions.backlog_n.to_u64() }) }
+}
+
+// MultiSpill::layout: build the spill's frames given regions.
+fn spill_layout(mut w: World, fl: FlowCfg, move sp: MultiSpill, regions: Regions) -> MultiLaid needs { Io } fails { Err } {
+    // The first region becomes unchangeable and committed to our backlog.
+    sp.backlog.push(regions.size.y)
+
+    // The remaining regions are ephemeral and may be replaced.
+    let lo = w.x.lengths.len()
+    for v in sp.backlog { w.x.lengths.push(v) }
+    for i in 0..regions.backlog_n { let v = w.x.lengths[(regions.backlog_lo + i).to_u64()]; w.x.lengths.push(v) }
+
+    // Remove unnecessary backlog items to prevent it from growing
+    // unnecessarily, changing the region's hash.
+    let len = sp.backlog.len() + regions.backlog_n.to_u64()
+    while len > sp.min_backlog_len && regions.has_last && w.x.lengths[lo + len - 1] == regions.last { len -= 1 }
+
+    // Build the pod with the merged regions.
+    let pod = regions
+    pod.size.y = sp.first
+    pod.full = sp.full
+    pod.backlog_lo = lo.to_u32()
+    pod.backlog_n = len.to_u32()
+
+    // Extract the not-yet-processed frames.
+    let s = multi_full(mut w, fl.blocks[sp.multi.to_u64()], pod)?
+    let skip = sp.backlog.len().to_u32()
+
+    // Ensure that the backlog never shrinks, so that unwrapping below is at
+    // least fairly safe. This region juggling is a compatibility layer between
+    // the old (all regions provided upfront) and new layout model.
+    if len > sp.min_backlog_len { sp.min_backlog_len = len }
+
+    // Save the first frame. If there's more, return a `spill`.
+    let frame = if skip < s.n { w.flow_frame(s, skip) } else { w.soft(Point { }) }
+    if s.n > skip + 1 { MultiLaid { frame, spill: .Some(move sp) } } else { MultiLaid { frame, spill: .None } }
+}
+
+// PlacedChild::layout: build the child's frame given the region's base size.
+fn placed_layout(mut w: World, p: PlacedChild, base: Point) -> FrameId needs { Io } fails { Err } {
+    let key = flow_hash_f64(flow_hash_f64(17, base.x), base.y) | 1
+    if w.flow_cell_get(p.cell, key) is .Some(s) { return w.flow_frame(s, 0) }
+    // `.alignment.unwrap_or_else(|| Alignment::CENTER)`
+    let aligned = w.chain1(p.st, ALIGN_ALIGNMENT, .Alignment(p.align))
+    let m = w.frame_modifiers(aligned)
+    let st = w.unlinked(aligned, m)
+    let frame = layout_frame(mut w, w.body(p.elem, PLACE_BODY), p.loc, st, Region { size: base, expand: Expand { x: false, y: false } })?
+    w.modify_frame(frame, m)
+    if p.float { w.fparent(frame, p.id, true) }
+    w.flow_cell_set(p.cell, key, [frame])
+    frame
+}
+
+// Alignment::resolve
+pub fn World.resolve_align(mut w: World, v: Value, st: Chain) -> FixedAxes {
+    let a = if v is .Alignment(x) { x } else { Alignment { } }
+    let x = if a.has_x { a.x } else { HAlign.Start }
+    let fx: Fixed = match x {
+        .Left => .Start, .Center => .Center, .Right => .End,
+        _ => x.fix(w.text_dir(st)),
+    }
+    FixedAxes { x: fx, y: if a.has_y { a.y.fix() } else { Fixed.Start } }
+}

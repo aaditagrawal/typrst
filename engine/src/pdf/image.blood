@@ -1,0 +1,172 @@
+namespace ty
+
+// Port of typst-pdf/src/image.rs.
+
+fn pdf_image(mut w: World, mut g: PdfCx, fc: PdfFrame, image: u32, size: Point, span: Span) fails { Err } {
+    let im = w.x.image.images[image.to_u64()]
+    g.d.push_transform(pdf_ts(fc.state().ts))
+    g.d.set_location(pdf_loc(span))
+    let _ = g.image_spans.insert(pdf_loc(span))
+    let tagged = pdf_tag_image(mut w, mut g, fc, image, size)
+    match im.kind {
+        .Raster => {
+            let (ts, box) = exif_transform(im, size)
+            g.d.push_transform(pdf_ts(ts))
+            let id = pdf_raster(mut w, mut g, image, span)?
+            let x = box.x.to_f32()
+            let y = box.y.to_f32()
+            if drawable(x, y) { g.d.draw_image(id, x, y) catch { e => return pdf_fail(mut w, g, e)? } }
+            g.d.pop()
+        },
+        .Svg => {
+            let x = size.x.to_f32()
+            let y = size.y.to_f32()
+            if drawable(x, y) {
+                let k = im.data.to_u64()
+                let ops = w.x.image.trees[k].emit(x, y, pdf_svg_ctm(g.d.ctm()), usvg.SvgSettings { })
+                pdf_svg_ops(w, mut g, w.x.image.trees[k], ops, k + 1) catch { e => return pdf_fail(mut w, g, e)? }
+            }
+        },
+        .Pdf => {
+            let x = size.x.to_f32()
+            let y = size.y.to_f32()
+            if drawable(x, y) {
+                let id = pdf_open(mut w, mut g, im.bytes, span)?
+                g.d.draw_pdf_page(id, w.bytes(im.bytes), im.page.to_u64(), x, y) catch { e => return pdf_fail(mut w, g, e)? }
+            }
+        },
+    }
+    if tagged { g.d.end_tagged() }
+    g.d.pop()
+    g.d.set_location(0)
+}
+// krilla's Size only exists for positive finite sides.
+priv fn drawable(x: f32, y: f32) -> bool { x.is_finite() && y.is_finite() && x > 0.0 && y > 0.0 }
+
+priv fn pdf_open(mut w: World, mut g: PdfCx, bytes: BytesId, span: Span) -> u32 fails { Err } {
+    if g.pdfs.lookup(bytes.i) is .Some(id) { return id }
+    let f = pdfw.PdfFile.open(w.bytes(bytes)) catch { e => return pdf_fail(mut w, g, e)? }
+    let target = g.d.version()
+    if !target.at_least(f.version) {
+        let v = f.version.as_str()
+        let mark = w.errs.len()
+        w.errs.push(Diag { severity: .Error, span, msg: "the version of the PDF is too high", hints: [], trace: [] })
+        w.hint(mark, "the current export target is ${target.as_str()}, while the PDF has version $v")
+        w.hint(mark, "raise the export target to $v or higher")
+        w.hint(mark, "or preprocess the PDF to convert it to a lower version")
+        fail Err { }
+    }
+    let id = g.d.add_pdf(move f)
+    let _ = g.pdfs.insert(bytes.i, id)
+    g.pdf_src.push(bytes)
+    id
+}
+
+// A hash of the contents, computed once per blob.
+priv fn PdfCx.blob_hash(mut g: PdfCx, w: World, b: BytesId) -> u64 {
+    if g.blob_hashes.lookup(b.i) is .Some(h) { return h }
+    let (h, _) = pdfw.sip128(w.bytes(b))
+    let _ = g.blob_hashes.insert(b.i, h)
+    h
+}
+
+priv fn pdf_raster(mut w: World, mut g: PdfCx, image: u32, span: Span) -> u32 fails { Err } {
+    let im = w.x.image.images[image.to_u64()]
+    let interpolate = im.scaling == .Smooth
+    let fmt: u64 = match im.format { .Png => 1, .Jpg => 2, .Gif => 3, .Webp => 4, .Rgb8 => 5, .Rgba8 => 6, .Luma8 => 7, .Lumaa8 => 8, .Svg => 9, .Pdf => 10 }
+    // krilla shares images with equal contents. It ignores the profile of a JPEG.
+    let key = g.blob_hash(w, im.bytes)
+    if im.format != .Jpg { key = mix(mix(key, fmt), if im.icc is .Some(b) { g.blob_hash(w, b) } else { 0 }) }
+    key = mix(mix(key, if interpolate { 1 } else { 0 }), im.width.to_u64() << 32 | im.height.to_u64())
+    if g.images.lookup(key) is .Some(id) { return id }
+    let icc: Vec<u8> = []
+    if im.icc is .Some(b) { icc = w.bytes(b).to_vec() }
+    let id: u32 = 0
+    if im.format == .Jpg {
+        // Embedded as is.
+        let info = pdfw.jpeg_info(w.bytes(im.bytes)) catch { e => return raster_fail(mut w, span, e)? }
+        id = g.d.jpeg(w.bytes(im.bytes).to_vec(), move icc, info.space == .Cmyk, interpolate) catch { e => return raster_fail(mut w, span, e)? }
+    } else {
+        let mark = w.errs.len()
+        let p = w.take_image_pixels(image) catch { _ => return w.at(mark, span)? }
+        let (pw, ph, rgb, sixteen) = (p.w, p.h, p.channels > 2, p.sixteen)
+        let color: Vec<u8> = []
+        let alpha: Vec<u8> = []
+        split_pixels(move p, mut color, mut alpha)
+        // 16 bit samples are reduced to 8 bits, for which the profile may not be valid.
+        if sixteen { icc.clear() }
+        id = g.d.raster(pw, ph, if rgb { .Rgb } else { .Luma }, false,
+            move color, move alpha, move icc, interpolate)
+    }
+    let _ = g.images.insert(key, id)
+    id
+}
+priv fn raster_fail(mut w: World, span: Span, e: pdfw.PdfError) -> u32 fails { Err } {
+    let m = match e { .Image { message, .. } => message.clone(), _ => e.message() }
+    w.bail(span, "failed to process image ($m)")?
+}
+
+// The color and alpha planes in 8 bits.
+fn split_pixels(move p: Pixels, mut color: Vec<u8>, mut alpha: Vec<u8>) {
+    let ch = p.channels.to_u64()
+    let keep: u64 = if ch > 2 { 3 } else { 1 }
+    let n = p.w.to_u64() * p.h.to_u64()
+    if !p.sixteen && ch == keep { color = std.mem.take(mut p.data); return }
+    if ch > keep { alpha = Vec.filled(n, 0u8) }
+    if p.sixteen {
+        color = Vec.filled(n * keep, 0u8)
+        for i in 0..n {
+            let at = i * ch * 2
+            for c in 0..keep { color[i * keep + c] = narrow16(p.data[at + c * 2], p.data[at + c * 2 + 1]) }
+            if ch > keep { alpha[i] = narrow16(p.data[at + keep * 2], p.data[at + keep * 2 + 1]) }
+        }
+    } else {
+        color = std.mem.take(mut p.data)
+        split_alpha(mut color, mut alpha, keep)
+        color.truncate(n * keep)
+    }
+}
+// Moves the alpha channel out of the pixels and the colors to the front.
+fn split_alpha(mut d: [u8], mut alpha: [u8], keep: u64) {
+    let n = alpha.len()
+    if d.len() < n * (keep + 1) { return }
+    if keep == 3 {
+        // Four pixels at a time. A store of colors ends before the next four pixels start; the alpha values behind
+        // the four new ones are overwritten by the next store.
+        let colors = std.simd.u8x16.from_array([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255])
+        let alphas = std.simd.u8x16.from_array([3, 7, 11, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255])
+        let done: u64 = 0
+        while done + 16 <= n {
+            let v = std.simd.u8x16.load(d, done * 4)
+            std.simd.u8x16.store(std.simd.u8x16.swizzle(v, alphas), mut alpha, done)
+            std.simd.u8x16.store(std.simd.u8x16.swizzle(v, colors), mut d, done * 3)
+            done += 4
+        }
+        for i in done..n {
+            alpha[i] = d[i * 4 + 3]
+            d[i * 3] = d[i * 4]
+            d[i * 3 + 1] = d[i * 4 + 1]
+            d[i * 3 + 2] = d[i * 4 + 2]
+        }
+    } else {
+        for i in 0..n { alpha[i] = d[i * 2 + 1]; d[i] = d[i * 2] }
+    }
+}
+@inline(always)
+priv fn narrow16(hi: u8, lo: u8) -> u8 { (((hi.to_u32() << 8 | lo.to_u32()) + 128) / 257).to_u8() }
+
+// JPEGs are not recoded, so their EXIF orientation becomes a transform. The result includes the size to draw with.
+fn exif_transform(im: Image, size: Point) -> (Transform, Point) {
+    if im.format != .Jpg || im.rotation < 2 || im.rotation > 8 { return (Transform { }, size) }
+    let turned = im.rotation >= 5
+    let ts = Transform { }
+    let s = size
+    if turned {
+        ts = pdf_rotate(std.f64.PI / 2.0).pre_concat(Transform.scale(1.0, -1.0))
+        s = pt(size.y, size.x)
+    }
+    let r = im.rotation
+    if r == 2 || r == 3 || r == 7 || r == 8 { ts = ts.pre_concat(Transform.scale(-1.0, 1.0).pre_concat(Transform.translate(-s.x, 0.0))) }
+    if r == 3 || r == 4 || r == 6 || r == 7 { ts = ts.pre_concat(Transform.scale(1.0, -1.0).pre_concat(Transform.translate(0.0, -s.y))) }
+    (ts, s)
+}

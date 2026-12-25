@@ -1,0 +1,478 @@
+namespace ty
+
+// typst-layout/src/grid/rowspans.rs
+
+// All information needed to layout a single rowspan.
+struct GlRowspan {
+    x: u64, y: u64, disambiguator: u64, rowspan: u64,
+    is_effectively_unbreakable: bool,   // all rows are part of an unbreakable row group
+    dx: f64,                            // offset from the start of the text direction
+    dy: f64 = 0.0,                      // vertical offset in the first region
+    first_region: u64 = 18446744073709551615, region_full: f64 = 0.0,
+    heights: Vec<f64>,                  // vertical space available in each region
+    has_max_row: bool = false, max_resolved_row: u64 = 0,
+    is_being_repeated: bool,
+    done: bool = false,
+}
+
+// The rows of a simulated unbreakable row group (row index, predicted height).
+@derive(Copy) struct GlSimRow { y: u64, height: f64 }
+struct GlRowGroup { rows: Vec<GlSimRow>, height: f64 }
+fn GlRowGroup.new() -> GlRowGroup { GlRowGroup { rows: [], height: 0.0 } }
+
+struct GlPendingRowspan { y: u64, rowspan: u64, sizes: Vec<f64> }
+
+// Data used to measure a cell in an auto row.
+@derive(Copy) struct GlMeasure {
+    width: f64, height: f64, backlog_lo: u32 = 0, backlog_n: u32 = 0, full: f64, has_last: bool = false, last: f64 = 0.0,
+    height_in_this_region: f64 = 0.0, frames_in_previous_regions: u64 = 0,
+}
+// The backlog reduced by header and footer heights; computed once per row.
+@derive(Copy) struct GlSharedRegions { ready: bool = false, backlog_lo: u32 = 0, backlog_n: u32 = 0, has_last: bool = false, last: f64 = 0.0 }
+
+// Layout a rowspan over the already finished regions, plus the current region's frame if it wasn't finished yet (then
+// `header_height` is the height of its repeated header rows).
+fn GridLay.layout_rowspan(mut l: GridLay, mut w: World, r: GlRowspan, current: Option<FrameId>, header_height: f64) needs { Io } fails { Err } {
+    // Nothing to layout.
+    if r.heights.is_empty() { return }
+    let .Some(cell) = l.cell(w, r.x, r.y) else { return }
+    let width = l.cell_spanned_width(cell, r.x)
+    // In RTL cells expand to the left, thus the position must additionally be offset by the cell's width.
+    let dx = if l.is_rtl { l.width - (r.dx + width) } else { r.dx }
+
+    // Prepare regions.
+    let pod = Regions.one(Region { size: Point { x: width, y: r.heights[0] }, expand: Expand { x: true, y: true } })
+    if r.heights.len() > 1 { pod = w.set_backlog(pod, r.heights[1..r.heights.len()]) }
+    if !r.is_effectively_unbreakable {
+        // If the rowspan spans an auto row and is breakable, it will see '100%' as the full page height, at least at
+        // its first region, consistent with how it is measured.
+        for y in r.y..r.y + r.rowspan { if l.row(w, y) is .Auto { pod.full = r.region_full; break } }
+    }
+
+    // Push the frames directly into the finished frames.
+    let locator = l.cell_locator(w, r.x, r.y, r.disambiguator)
+    let fragment = layout_cell(mut w, cell, locator, l.st, pod, r.is_being_repeated)?
+    let n = l.finished.len()
+    for i in 0..fragment.len() {
+        let k = r.first_region + i
+        let target = if k < n { l.finished[k] } else if k == n && current is .Some(f) { f } else { break }
+        // The continuation of a rowspan starts after the repeated headers.
+        let dy = if i == 0 { r.dy }
+            else if k < l.finished_header_rows.len() { l.finished_header_rows[k].repeated_height }
+            else if k == n { header_height }
+            else { 0.0 }
+        w.push_frame(target, Point { x: dx, y: dy }, fragment[i])
+    }
+}
+
+// Adds the rowspan cells that begin in a row to the rowspans vector.
+fn GridLay.check_for_rowspans(mut l: GridLay, w: World, disambiguator: u64, y: u64) {
+    let dx = 0.0f64
+    for x in 0..l.ncols {
+        if l.cell(w, x, y) is .Some(cell) {
+            let rowspan = l.eff_span(cell.rowspan)
+            // Rowspan detected. We will lay it out later. The missing fields are updated in 'finish_region'.
+            if rowspan > 1 {
+                l.rowspans.push(GlRowspan { x, y, disambiguator, rowspan, is_effectively_unbreakable: !cell.breakable, dx, heights: [], is_being_repeated: l.row_state.is_being_repeated })
+            }
+        }
+        dx = abs_add(dx, l.rcols[x])
+    }
+}
+
+// Checks if the upcoming rows will be grouped together under an unbreakable row group, and, if so, advances regions
+// until there is enough space for them.
+fn GridLay.check_for_unbreakable_rows(mut l: GridLay, mut w: World, current_row: u64) needs { Io } fails { Err } {
+    if l.unbreakable_rows_left == 0 {
+        // By default, the amount depends on the upcoming unbreakable cells. A non-repeated footer is kept unbreakable.
+        let amount: u64 = 0
+        if l.footer is .Some(footer) { if !footer.repeated && current_row >= footer.start { amount = l.nrows - footer.start } }
+        let group = l.simulate_unbreakable_row_group(mut w, current_row, amount, l.regions.base().y, 0)?
+        // Skip to fitting region.
+        while !fits(l.regions.size.y, group.height) && l.may_progress_with_repeats() { l.finish_region(mut w, false)? }
+        l.unbreakable_rows_left = group.rows.len()
+    }
+    if l.unbreakable_rows_left > 1 {
+        // Mark rowspans as effectively unbreakable if all of their spanned rows would be in the same unbreakable row
+        // group. The rowspans of this row are the last ones.
+        let i = l.rowspans.len()
+        while i > 0 && l.rowspans[i - 1].y == current_row {
+            i -= 1
+            if l.unbreakable_rows_left >= l.rowspans[i].rowspan { l.rowspans[i].is_effectively_unbreakable = true }
+        }
+        while i > 0 {
+            i -= 1
+            if l.rowspans[i].y == current_row && l.unbreakable_rows_left >= l.rowspans[i].rowspan { l.rowspans[i].is_effectively_unbreakable = true }
+        }
+    }
+}
+
+// Simulates a group of unbreakable rows, starting with the first row in the group. If `amount` is 0, keeps adding rows
+// until none have unbreakable cells in common. Otherwise adds exactly that many rows. `base` is `regions.base().y`.
+fn GridLay.simulate_unbreakable_row_group(l: GridLay, mut w: World, first_row: u64, amount: u64, base: f64, disambiguator: u64) -> GlRowGroup needs { Io } fails { Err } {
+    let group = GlRowGroup.new()
+    let left = amount
+    for y in first_row..l.nrows {
+        if amount == 0 { left = std.num.max(left, l.check_for_unbreakable_cells(w, y)) }
+        // The first row does not have any unbreakable cells.
+        if left == 0 { break }
+        let track = l.row(w, y)
+        let height = match track {
+            .Auto => {
+                // Unbreakable auto rows are always measured with infinite height, ignore the backlog, and do not
+                // invoke the rowspan simulation.
+                let sizes: Vec<f64> = []
+                l.measure_auto_row(mut w, disambiguator, y, false, left, group, mut sizes)?
+                if sizes.is_empty() { 0.0 } else { sizes[0] }
+            },
+            // Fractional rows don't matter when calculating the space needed for unbreakable rows
+            .Fraction(_) => 0.0,
+            v => w.res_rel(v, l.st, base),
+        }
+        group.height = abs_add(group.height, height)
+        group.rows.push(GlSimRow { y, height })
+        left -= 1
+        // Tell distinct but consecutive unbreakable row groups apart.
+        if left == 0 { break }
+    }
+    group
+}
+
+// The largest rowspan among the unbreakable cells at the given row.
+fn GridLay.check_for_unbreakable_cells(l: GridLay, w: World, y: u64) -> u64 {
+    let max: u64 = 0
+    for x in 0..l.ncols {
+        if l.cell(w, x, y) is .Some(cell) { if !cell.breakable { max = std.num.max(max, l.eff_span(cell.rowspan)) } }
+    }
+    max
+}
+
+// Subtracts the expected header and footer height from each upcoming region size in the current backlog and last region.
+fn GridLay.reduced_regions(l: GridLay, mut w: World, breakable: bool, mut shared: GlSharedRegions) -> GlSharedRegions {
+    if shared.ready { return shared }
+    let r = l.regions
+    let out = GlSharedRegions { ready: true, backlog_lo: r.backlog_lo, backlog_n: r.backlog_n, has_last: r.has_last, last: r.last }
+    // Only breakable auto rows depend on the backlog.
+    if breakable && (!l.repeating_headers.is_empty() || l.pending_lo < l.pending_hi || l.repeated_footer().is_some()) {
+        out.backlog_lo = w.x.lengths.len().to_u32()
+        for i in 0..r.backlog_n {
+            let size = w.x.lengths[(r.backlog_lo + i).to_u64()]
+            w.x.lengths.push(abs_sub(abs_sub(size, l.repeating_header_height), l.footer_height))
+        }
+        if r.has_last { out.last = abs_sub(abs_sub(r.last, l.repeating_header_height), l.footer_height) }
+    }
+    shared = out
+    out
+}
+
+// Used by `measure_auto_row` to gather data needed to measure the cell.
+fn GridLay.prepare_auto_row_cell_measurement(l: GridLay, mut w: World, parent: GridPos, cell: GridCell, breakable: bool, group: GlRowGroup, mut shared: GlSharedRegions) -> GlMeasure {
+    let rowspan = l.eff_span(cell.rowspan)
+    let width = l.cell_spanned_width(cell, parent.x)
+    let full = if breakable { l.regions.full } else { INF }
+
+    if rowspan == 1 {
+        // Not a rowspan, so the cell only occupies this row. If the row is unbreakable, measure with infinite height
+        // to see how much content expands.
+        let r = l.reduced_regions(mut w, breakable, mut shared)
+        return GlMeasure { width, height: if breakable { l.regions.size.y } else { INF }, backlog_lo: r.backlog_lo, backlog_n: r.backlog_n, full, has_last: r.has_last, last: r.last }
+    }
+
+    // Height of the rowspan covered by spanned rows in the current region. Rows are sorted by index. Fractional rows
+    // can't really be guessed.
+    let laid_out_height = 0.0f64
+    let i = l.lrows.len()
+    while i > 0 && l.lrows[i - 1].y >= parent.y { i -= 1 }
+    while i < l.lrows.len() {
+        let r = l.lrows[i]
+        if !r.is_fr && r.y < parent.y + rowspan { laid_out_height = abs_add(laid_out_height, w.fsize(r.frame).y) }
+        i += 1
+    }
+
+    // If we're currently simulating an unbreakable row group, also consider the height of previously spanned rows
+    // which are in the row group but not yet laid out.
+    let unbreakable_height = 0.0f64
+    for r in group.rows { if parent.y <= r.y && r.y < parent.y + rowspan { unbreakable_height = abs_add(unbreakable_height, r.height) } }
+    let height_in_this_region = abs_add(laid_out_height, unbreakable_height)
+
+    // Gather the total height spanned by this rowspan in previous regions.
+    for data in l.rowspans {
+        if data.y != parent.y || data.x != parent.x { continue }
+        if data.heights.is_empty() { break }
+        // The rowspan started in a previous region. Therefore, its initial height will be the height in its first
+        // spanned region, and the backlog will be the remaining heights, plus the current region's size (from the top
+        // of the region), plus the current backlog.
+        let r = l.regions
+        let lo = w.x.lengths.len().to_u32()
+        for k in 1..data.heights.len() { w.x.lengths.push(data.heights[k]) }
+        w.x.lengths.push(if breakable { l.initial_after_repeats } else { INF })
+        if breakable {
+            // Assume only repeating headers will survive starting at the next region.
+            for k in 0..r.backlog_n {
+                let size = w.x.lengths[(r.backlog_lo + k).to_u64()]
+                w.x.lengths.push(abs_sub(abs_sub(size, l.repeating_header_height), l.footer_height))
+            }
+        }
+        return GlMeasure {
+            width, height: data.heights[0], backlog_lo: lo, backlog_n: w.x.lengths.len().to_u32() - lo, full: data.region_full,
+            has_last: r.has_last, last: if r.has_last { abs_sub(abs_sub(r.last, l.repeating_header_height), l.footer_height) } else { 0.0 },
+            height_in_this_region, frames_in_previous_regions: data.heights.len(),
+        }
+    }
+
+    // The rowspan started in the current region. Therefore, the initial height it has available will be the current
+    // available size, plus the size spanned in previous rows in this region (and/or unbreakable row group).
+    let r = l.reduced_regions(mut w, breakable, mut shared)
+    GlMeasure {
+        width, height: if breakable { abs_add(height_in_this_region, l.regions.size.y) } else { INF },
+        backlog_lo: r.backlog_lo, backlog_n: r.backlog_n, full, has_last: r.has_last, last: r.last, height_in_this_region,
+    }
+}
+
+// Sum of the relative rows in from .. to (without gutter rows if `skip_gutter`).
+fn GridLay.covered_height(l: GridLay, mut w: World, from: u64, to: u64, skip_gutter: bool) -> f64 {
+    let sum = 0.0f64
+    let base = l.regions.base().y
+    for y in from..std.num.min(to, l.nrows) {
+        if skip_gutter && l.is_gutter(y) { continue }
+        let track = l.row(w, y)
+        if track is .Auto | .Fraction(_) { continue }
+        sum = abs_add(sum, w.res_rel(track, l.st, base))
+    }
+    sum
+}
+
+// Used in `measure_auto_row` to prepare a rowspan's `sizes` vector. Returns `true` if we'll need to run a simulation to
+// more accurately expand the auto row based on the rowspan's demanded size.
+fn GridLay.prepare_rowspan_sizes(l: GridLay, mut w: World, auto_row_y: u64, mut sizes: Vec<f64>, cell: GridCell, parent_y: u64, rowspan: u64, unbreakable_rows_left: u64, data: GlMeasure) -> bool {
+    if sizes.is_empty() || sizes.len() == 1 && sizes[0] <= data.height_in_this_region {
+        // Ignore a rowspan fully covered by rows in previous regions and/or in the current region.
+        sizes.clear()
+        return false
+    }
+    // Subtract already covered height from the size requested by this rowspan to the auto row in the first region.
+    sizes[0] = fmax(abs_sub(sizes[0], data.height_in_this_region), 0.0)
+
+    let last_spanned_row = parent_y + rowspan - 1
+
+    // When the rowspan is unbreakable, or all of its upcoming spanned rows are in the same unbreakable row group, its
+    // spanned gutter will certainly be in the same region as all of its other spanned rows, thus gutters won't be
+    // removed. Otherwise gutters spanned by this rowspan might be removed if they appear around a pagebreak, so the
+    // auto row might have to expand a bit more to compensate for the missing gutter height.
+    let is_effectively_unbreakable = !cell.breakable || auto_row_y + unbreakable_rows_left > last_spanned_row
+    if auto_row_y != last_spanned_row && l.has_gutter && !is_effectively_unbreakable { return true }
+
+    // We can only predict the resolved size of upcoming fixed-size rows, but not fractional rows. This is the last
+    // spanned auto row. Remove or reduce the sizes where the rowspan will already be covered by further rows.
+    let covered = l.covered_height(mut w, auto_row_y + 1, last_spanned_row + 1, false)
+    gl_subtract_end_sizes(mut sizes, covered)
+    false
+}
+
+// Performs a simulation to predict by how much height the last spanned auto row will have to expand, given the current
+// sizes of the auto row in each region and the pending rowspans' data. `group_height`: height of the unbreakable row
+// group being simulated.
+fn GridLay.simulate_and_measure_rowspans_in_auto_row(l: GridLay, mut w: World, y: u64, mut resolved: Vec<f64>, pending: [GlPendingRowspan], unbreakable_rows_left: u64, group_height: f64, disambiguator_in: u64) needs { Io } fails { Err } {
+    // Unify the sizes demanded by each rowspan into one vector of sizes, as if they were all a single rowspan.
+    let disambiguator = disambiguator_in
+    let simulated: Vec<f64> = []
+    let count = resolved.len()
+    let has_last = count > 0
+    let last_resolved = if has_last { resolved[count - 1] } else { 0.0 }
+    let max_spanned_row = y
+    for p in pending {
+        for i in 0..p.sizes.len() {
+            // Update the already resolved sizes as required by this rowspan. The remaining sizes are exclusive to
+            // rowspans, since other cells in this row didn't require as many regions.
+            if i < count { resolved[i] = fmax(resolved[i], p.sizes[i]) }
+            else if i - count < simulated.len() { simulated[i - count] = fmax(simulated[i - count], p.sizes[i]) }
+            else { simulated.push(p.sizes[i]) }
+        }
+        max_spanned_row = std.num.max(max_spanned_row, p.y + p.rowspan - 1)
+    }
+    // The rowspans already fit in the already resolved sizes.
+    if simulated.is_empty() && (!has_last || resolved[count - 1] == last_resolved) { return }
+
+    // We will be updating the last resolved size (expanding the auto row) as needed, so it is part of the simulation.
+    if has_last {
+        let all = Vec.with_capacity<f64>(simulated.len() + 1)
+        all.push(resolved[count - 1])
+        for s in simulated { all.push(s) }
+        simulated = move all
+        resolved.truncate(count - 1)
+    }
+
+    // Prepare regions for simulation.
+    let regions = l.regions
+    regions.size.y = abs_sub(regions.size.y, group_height)
+    for _ in 0..resolved.len() {
+        // Ensure we start at the region where we will expand the auto row.
+        regions = w.next_region(regions)
+        disambiguator += 1
+        // Subtract the repeating header and footer height, as when measuring cells.
+        regions.size.y = abs_sub(regions.size.y, abs_add(l.repeating_header_height, l.footer_height))
+    }
+    // We're now at the (current) last region of this auto row. Consider resolved height as already taken space.
+    if has_last { regions.size.y = abs_sub(regions.size.y, last_resolved) }
+
+    // Check how much the auto row needs to grow to ensure that rowspans have the height they need.
+    let stabilized = l.run_rowspan_simulation(mut w, y, max_spanned_row, regions, mut simulated, has_last, last_resolved, unbreakable_rows_left, disambiguator)?
+    if !stabilized {
+        // Pretend all gutters were removed, as a best effort.
+        let covered = l.covered_height(mut w, y + 1, max_spanned_row + 1, true)
+        gl_subtract_end_sizes(mut simulated, covered)
+    }
+    for s in simulated { resolved.push(s) }
+}
+
+// Simulates laying out multiple rowspans (consolidated into a single vector of simulated sizes) ending in a certain auto
+// row in order to find out how much the auto row will need to expand to cover the rowspans' requested sizes, considering
+// how much size has been covered by other rows and by gutter between rows. Tries up to 5 times; returns whether the
+// simulation stabilized. See rowspans.rs for the full explanation.
+fn GridLay.run_rowspan_simulation(l: GridLay, mut w: World, y: u64, max_spanned_row: u64, regions_in: Regions, mut sizes: Vec<f64>, has_last: bool, last_resolved: f64, unbreakable_rows_left: u64, disambiguator_in: u64) -> bool needs { Io } fails { Err } {
+    let regions = regions_in
+    let disambiguator = disambiguator_in
+    // The total size requested by rowspans which was not yet resolved.
+    let sum = 0.0f64
+    for s in sizes { sum = abs_add(sum, s) }
+    let requested = abs_sub(sum, if has_last { last_resolved } else { 0.0 })
+
+    // The amount the row will effectively grow by, according to the latest simulation.
+    let amount_to_grow = 0.0f64
+    for _attempt in 0..5 {
+        let sim = GlRowspanSim {
+            finished: disambiguator, regions, header_height: l.repeating_header_height, footer_height: l.footer_height,
+            could_progress_at_top: l.could_progress_at_top, initial_after_repeats: l.initial_after_repeats,
+            total_spanned_height: 0.0, latest_spanned_gutter_height: 0.0,
+        }
+        let total = sim.simulate_rowspan_layout(l, mut w, y, max_spanned_row, amount_to_grow, requested, unbreakable_rows_left)?
+
+        // The auto row will grow enough in order to cover the requested rowspan height, so we stop the simulation.
+        if fits(total + amount_to_grow, requested) {
+            // Reduce sizes from the end by the amount to be covered by upcoming spanned rows.
+            gl_subtract_end_sizes(mut sizes, requested - amount_to_grow)
+            if has_last {
+                // The first size must not be reduced below the last resolved size.
+                if sizes.is_empty() { sizes.push(last_resolved) } else { sizes[0] = fmax(sizes[0], last_resolved) }
+            }
+            return true
+        }
+
+        // For the next simulation, test if the auto row can grow by precisely how much rowspan height is not covered.
+        let old = amount_to_grow
+        amount_to_grow = requested - total
+
+        // Consider already grown space as final.
+        let extra = amount_to_grow - old
+        while extra > 0.0 && regions.size.y < extra {
+            extra = abs_sub(extra, fmax(regions.size.y, 0.0))
+            regions = w.next_region(regions)
+            regions.size.y = abs_sub(regions.size.y, abs_add(l.repeating_header_height, l.footer_height))
+            disambiguator += 1
+        }
+        regions.size.y = abs_sub(regions.size.y, extra)
+    }
+    false
+}
+
+// State during rowspan simulation.
+@derive(Copy) struct GlRowspanSim {
+    finished: u64, regions: Regions, header_height: f64, footer_height: f64, could_progress_at_top: bool, initial_after_repeats: f64,
+    total_spanned_height: f64, latest_spanned_gutter_height: f64,
+}
+
+// Calculates the total spanned height of the rowspan. Stops calculating as soon as the requested height is covered.
+fn GlRowspanSim.simulate_rowspan_layout(mut s: GlRowspanSim, l: GridLay, mut w: World, y: u64, max_spanned_row: u64, amount_to_grow: f64, requested: f64, unbreakable_rows_left: u64) -> f64 needs { Io } fails { Err } {
+    let left = unbreakable_rows_left
+    for spanned_y in y + 1..max_spanned_row + 1 {
+        if fits(s.total_spanned_height + amount_to_grow, requested) { return s.total_spanned_height }
+        let is_gutter = l.is_gutter(spanned_y)
+        if left == 0 {
+            // Simulate unbreakable row groups, and skip regions until they fit.
+            let group = l.simulate_unbreakable_row_group(mut w, spanned_y, 0, s.regions.base().y, 0)?
+            while !fits(s.regions.size.y, group.height) && s.may_progress_with_repeats() { s.finish_region(l, mut w)? }
+            left = group.rows.len()
+        }
+        match l.row(w, spanned_y) {
+            // For now, we ignore fractional rows on simulation. There are no further auto rows.
+            .Fraction(_) | .Auto => { if is_gutter { s.latest_spanned_gutter_height = 0.0 } },
+            v => {
+                // Fixed-size spanned rows contribute a fixed amount of height to our rowspan.
+                let height = w.res_rel(v, l.st, s.regions.base().y)
+                s.total_spanned_height = abs_add(s.total_spanned_height, height)
+                if is_gutter { s.latest_spanned_gutter_height = height }
+                let skipped_region = false
+                while left == 0 && !fits(s.regions.size.y, height) && s.may_progress_with_repeats() {
+                    s.finish_region(l, mut w)?
+                    skipped_region = true
+                }
+                // No gutter at the top of a new region.
+                if !skipped_region || !is_gutter { s.regions.size.y = abs_sub(s.regions.size.y, height) }
+            },
+        }
+        if left > 0 { left -= 1 }
+    }
+    s.total_spanned_height
+}
+
+fn GlRowspanSim.header_height_now(s: GlRowspanSim, l: GridLay, mut w: World, disambiguator: u64) -> f64 needs { Io } fails { Err } {
+    // Only repeating headers have survived after the first region break.
+    let height = 0.0f64
+    let base = s.regions.base().y
+    for h in l.repeating_headers { height = abs_add(height, l.simulate_header(mut w, h, base, disambiguator)?) }
+    for i in l.pending_lo..l.pending_hi { let h = l.headers[i]; if h.repeated { height = abs_add(height, l.simulate_header(mut w, h, base, disambiguator)?) } }
+    height
+}
+
+// Header and footer height might vary depending on region size if they contain rows with relative lengths. Therefore, we
+// re-simulate headers and footers on each new region.
+fn GlRowspanSim.simulate_header_footer_layout(mut s: GlRowspanSim, l: GridLay, mut w: World) needs { Io } fails { Err } {
+    let disambiguator = s.finished
+    let has_headers = !l.repeating_headers.is_empty() || l.pending_lo < l.pending_hi
+    let header_height = if has_headers { s.header_height_now(l, mut w, disambiguator)? } else { 0.0 }
+    let footer = l.repeated_footer()
+    let footer_height = if footer is .Some(f) { l.simulate_footer(mut w, f, s.regions.base().y, disambiguator)? } else { 0.0 }
+
+    // Skip until we reach a fitting region for both header and footer.
+    let skipped_region = false
+    while !fits(s.regions.size.y, header_height + footer_height) && s.regions.may_progress() {
+        s.regions = w.next_region(s.regions)
+        s.finished += 1
+        skipped_region = true
+    }
+
+    // Simulate again at the new region, as the full region height may change.
+    if has_headers { s.header_height = if skipped_region { s.header_height_now(l, mut w, disambiguator)? } else { header_height } }
+    if footer is .Some(f) { s.footer_height = if skipped_region { l.simulate_footer(mut w, f, s.regions.base().y, disambiguator)? } else { footer_height } }
+
+    // Consume the header's and footer's heights from the new region, but don't consider them spanned.
+    s.regions.size.y = abs_sub(s.regions.size.y, abs_add(s.header_height, s.footer_height))
+    s.initial_after_repeats = s.regions.size.y
+}
+
+fn GlRowspanSim.finish_region(mut s: GlRowspanSim, l: GridLay, mut w: World) needs { Io } fails { Err } {
+    // If a row was pushed to the next region, the immediately preceding gutter row is removed.
+    s.total_spanned_height = abs_sub(s.total_spanned_height, s.latest_spanned_gutter_height)
+    s.latest_spanned_gutter_height = 0.0
+    s.regions = w.next_region(s.regions)
+    s.finished += 1
+    s.could_progress_at_top = s.regions.may_progress()
+    s.simulate_header_footer_layout(l, mut w)?
+}
+
+fn GlRowspanSim.may_progress_with_repeats(s: GlRowspanSim) -> bool {
+    s.could_progress_at_top || s.regions.has_last && s.regions.size.y != s.initial_after_repeats
+}
+
+// Subtracts some size from the end of a vector of sizes, e.g. subtracting 5pt from [2pt, 1pt, 3pt] gives [1pt].
+fn gl_subtract_end_sizes(mut sizes: Vec<f64>, amount: f64) {
+    let subtract = amount
+    while subtract > 0.0 && !sizes.is_empty() {
+        let k = sizes.len() - 1
+        let last = sizes[k]
+        if last > subtract { break }
+        subtract = abs_sub(subtract, last)
+        sizes.truncate(k)
+    }
+    if subtract > 0.0 && !sizes.is_empty() { let k = sizes.len() - 1; sizes[k] = abs_sub(sizes[k], subtract) }
+}

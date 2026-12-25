@@ -1,0 +1,320 @@
+namespace shaper
+
+// Port of rustybuzz `hb/kerning.rs` and `hb/aat_layout_kerx_table.rs`.
+
+fn start_cross_stream(mut b: Buf) {
+    let chain: i32 = if b.dir.backward() { 1 } else { -1 }
+    for i in 0..b.pos.len() {
+        b.pos[i].kind = ATTACH_CURSIVE
+        b.pos[i].chain = chain
+    }
+}
+
+/// Applies the `kern` table.
+pub fn apply_kern(font: Font, d: [u8], mut b: Buf, mask: u32, requested: bool) {
+    let seen = false
+    for k in 0..font.aat.kern.len() {
+        let s = font.aat.kern[k]
+        if s.variable || b.dir.horizontal() != s.horizontal {
+            continue
+        }
+        let reverse = b.dir.backward()
+        if !seen && s.cross_stream {
+            seen = true
+            start_cross_stream(mut b)
+        }
+        if reverse {
+            b.reverse()
+        }
+        if s.machine {
+            state_kern(d, mut b, s, mask)
+        } else {
+            // Upstream leaves the buffer reversed here.
+            if !requested {
+                continue
+            }
+            pair_kern(font, d, mut b, s, mask, LF_IGNORE_MARKS)
+        }
+        if reverse {
+            b.reverse()
+        }
+    }
+}
+
+/// Applies the `kerx` table.
+pub fn apply_kerx(font: Font, d: [u8], mut b: Buf, mask: u32, requested: bool) {
+    b.unsafe_to_concat(0, NO_END)
+    let seen = false
+    for k in 0..font.aat.kerx.len() {
+        let s = font.aat.kerx[k]
+        if s.variable || b.dir.horizontal() != s.horizontal {
+            continue
+        }
+        let reverse = b.dir.backward()
+        if !seen && s.cross_stream {
+            seen = true
+            start_cross_stream(mut b)
+        }
+        if reverse {
+            b.reverse()
+        }
+        if s.machine {
+            state_kerx(font, d, mut b, s, mask)
+        } else {
+            if !requested {
+                continue
+            }
+            pair_kern(font, d, mut b, s, mask, LF_IGNORE_FLAGS)
+        }
+        if reverse {
+            b.reverse()
+        }
+    }
+}
+
+fn pair_kern(font: Font, d: [u8], mut b: Buf, s: KernSub, mask: u32, props: u32) {
+    let c = Ctx { gpos: true, mask, props }
+    let hor = b.dir.horizontal()
+    let i: u64 = 0
+    while i < b.len {
+        if b.info[i].mask & mask == 0 {
+            i += 1
+            continue
+        }
+        let it = Skip.new(b, c, i, false)
+        if !it.next(font, d, b) {
+            i += 1
+            continue
+        }
+        let j = it.idx
+        let v = s.pair(d, b.info[i].glyph & 0xFFFF, b.info[j].glyph & 0xFFFF)
+        if v != 0 {
+            let v1 = v >> 1
+            let v2 = v - v1
+            if s.cross_stream {
+                if hor {
+                    b.pos[j].yo = v
+                } else {
+                    b.pos[j].xo = v
+                }
+                b.scratch |= SF_GPOS_ATTACHMENT
+            } else if hor {
+                b.pos[i].xa += v1
+                b.pos[j].xa += v2
+                b.pos[j].xo += v2
+            } else {
+                b.pos[i].ya += v1
+                b.pos[j].ya += v2
+                b.pos[j].yo += v2
+            }
+            b.unsafe_to_break(i, j + 1)
+        }
+        i = j
+    }
+}
+
+/// Applies one value of a kerning state machine to glyph `i`.
+fn machine_value(mut b: Buf, i: u64, v: i32, cross: bool, mask: u32) {
+    let on = b.info[i].mask & mask != 0
+    let hor = b.dir.horizontal()
+    let p = b.pos[i]
+    if cross {
+        if v == -0x8000 {
+            p.kind = 0
+            p.chain = 0
+            if hor {
+                p.yo = 0
+            } else {
+                p.xo = 0
+            }
+        } else if p.kind != 0 {
+            if hor {
+                p.yo += v
+            } else {
+                p.xo += v
+            }
+            b.scratch |= SF_GPOS_ATTACHMENT
+        }
+    } else if on {
+        if hor {
+            p.xa += v
+            p.xo += v
+        } else if p.yo == 0 {
+            p.ya += v
+            p.yo += v
+        }
+    }
+    b.pos[i] = p
+}
+
+/// Entry of an old style state table: new state offset and flags.
+fn kern_entry(d: [u8], s: KernSub, classes: u32, state: u32, class0: u32) -> Option<Entry> {
+    let class = if class0 >= classes { 1 } else { class0 }
+    let p = s.off + be16(d, s.off + 4).to_u64() + state.to_u64() * classes.to_u64() + class.to_u64()
+    if !fits(s.end, p, 1) {
+        return .None
+    }
+    let e = s.off + be16(d, s.off + 6).to_u64() + be8(d, p).to_u64() * 4
+    if !fits(s.end, e, 4) {
+        return .None
+    }
+    .Some(Entry { state: be16(d, e), flags: be16(d, e + 2) })
+}
+
+fn state_kern(d: [u8], mut b: Buf, s: KernSub, mask: u32) {
+    let classes = be16(d, s.off)
+    let states = be16(d, s.off + 4).to_i32()
+    let ct = s.off + be16(d, s.off + 2).to_u64()
+    let first = be16(d, ct)
+    let count = be16(d, ct + 2)
+    if classes == 0 {
+        return
+    }
+    let stack: [u64; 8] = [0; 8]
+    let depth: u64 = 0
+    let state: u32 = 0
+    b.idx = 0
+    loop {
+        let class: u32 = 0
+        if b.idx < b.len {
+            let g = b.info[b.idx].glyph & 0xFFFF
+            class = if g == 0xFFFF { 2 } else if g < first || g - first >= count { 1 } else { be8(d, ct + 4 + (g - first).to_u64()) }
+        }
+        let e = kern_entry(d, s, classes, state, class) ?? break
+        let advance = e.flags & 0x4000 == 0
+        if state != 0 && b.backtrack_len() != 0 && b.idx < b.len && (e.flags & 0x3FFF != 0 || e.state != 0 || advance) {
+            b.unsafe_to_break_from_outbuffer(b.backtrack_len() - 1, b.idx + 1)
+        }
+        if b.idx + 2 <= b.len {
+            let last = kern_entry(d, s, classes, state, 0) ?? break
+            if last.flags & 0x3FFF != 0 {
+                b.unsafe_to_break(b.idx, b.idx + 2)
+            }
+        }
+        if e.flags & 0x8000 != 0 {
+            if depth < 8 {
+                stack[depth] = b.idx
+                depth += 1
+            } else {
+                depth = 0
+            }
+        }
+        if e.flags & 0x3FFF != 0 && depth != 0 {
+            let p = s.off + (e.flags & 0x3FFF).to_u64()
+            if !fits(s.end, p, 2) {
+                depth = 0
+            }
+            let v = bei16(d, p)
+            let last = false
+            while !last && depth != 0 {
+                depth -= 1
+                let i = stack[depth]
+                let x = v
+                p += 2
+                v = if fits(s.end, p, 2) { bei16(d, p) } else { 0 }
+                if i >= b.len {
+                    continue
+                }
+                last = x & 1 != 0
+                machine_value(mut b, i, x & ~1, s.cross_stream, mask)
+            }
+        }
+        let n = (e.state.to_i32() - states) / classes.to_i32()
+        state = if n < 0 { 0 } else { n.to_u32() }
+        if b.idx >= b.len {
+            break
+        }
+        b.max_ops -= 1
+        if advance || b.max_ops <= 0 {
+            b.next_glyph()
+        }
+    }
+}
+
+fn state_kerx(font: Font, d: [u8], mut b: Buf, s: KernSub, mask: u32) {
+    let stack: [u64; 8] = [0; 8]
+    let depth: u64 = 0
+    let mark: i64 = -1
+    let state: u32 = 0
+    let tuples = std.num.max(s.tuples, 1)
+    b.idx = 0
+    loop {
+        let class: u32 = if b.idx < b.len { s.st.class(d, b.info[b.idx].glyph & 0xFFFF) } else { 0 }
+        let e = s.st.entry(d, state, class, 1) ?? break
+        let advance = e.flags & 0x4000 == 0
+        if state != 0 && b.backtrack_len() != 0 && b.idx < b.len && (e.a != 0xFFFF || e.state != 0 || advance) {
+            b.unsafe_to_break_from_outbuffer(b.backtrack_len() - 1, b.idx + 1)
+        }
+        if b.idx + 2 <= b.len {
+            let last = s.st.entry(d, state, 0, 1) ?? break
+            if last.a != 0xFFFF {
+                b.unsafe_to_break(b.idx, b.idx + 2)
+            }
+        }
+        if s.format == 1 {
+            if e.flags & 0x2000 != 0 {
+                depth = 0
+            }
+            if e.flags & 0x8000 != 0 {
+                if depth < 8 {
+                    stack[depth] = b.idx
+                    depth += 1
+                } else {
+                    depth = 0
+                }
+            }
+            if e.a != 0xFFFF && depth != 0 && tuples <= 0xFFFF {
+                let action = e.a
+                let last = false
+                while !last && depth != 0 {
+                    depth -= 1
+                    let i = stack[depth]
+                    let p = s.data + action.to_u64() * 2
+                    if !fits(s.end, p, 2) || action + tuples > 0xFFFF {
+                        break
+                    }
+                    let v = bei16(d, p)
+                    action += tuples
+                    if i >= b.len {
+                        continue
+                    }
+                    last = v & 1 != 0
+                    machine_value(mut b, i, v & ~1, s.cross_stream, mask)
+                }
+            }
+        } else {
+            kerx_anchor(font, d, mut b, s, e, mut mark)
+        }
+        state = e.state
+        if b.idx >= b.len {
+            break
+        }
+        if advance || b.max_ops <= 0 {
+            b.next_glyph()
+        }
+        b.max_ops -= 1
+    }
+}
+
+/// Transition of a control point attachment subtable (format 4).
+fn kerx_anchor(font: Font, d: [u8], mut b: Buf, s: KernSub, e: Entry, mut mark: i64) {
+    if mark >= 0 && e.a != 0xFFFF && b.idx < b.len {
+        let i = b.idx
+        if font.aat.ankr_end != 0 {
+            let p = s.data + e.a.to_u64() * 4
+            if !fits(s.end, p, 4) {
+                return
+            }
+            let m = font.aat.anchor(d, b.info[mark.to_u64()].glyph & 0xFFFF, be16(d, p))
+            let c = font.aat.anchor(d, b.info[i].glyph & 0xFFFF, be16(d, p + 2))
+            b.pos[i].xo = m.0 - c.0
+            b.pos[i].yo = m.1 - c.1
+        }
+        b.pos[i].kind = ATTACH_MARK
+        b.pos[i].chain = (mark - i.to_i64()).to_i32()
+        b.scratch |= SF_GPOS_ATTACHMENT
+    }
+    if e.flags & 0x8000 != 0 {
+        mark = b.idx.to_i64()
+    }
+}

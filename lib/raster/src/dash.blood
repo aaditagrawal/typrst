@@ -1,0 +1,296 @@
+// Ports tiny-skia-path 0.12: dash.rs.
+namespace raster
+
+pub struct StrokeDash { array: Vec<f32>, offset: f32, interval_len: f32, first_len: f32, first_index: u64 }
+
+/// `.None` unless the array has an even, non-zero length, no negative entries and a positive sum.
+pub fn StrokeDash.new(move array: Vec<f32>, dash_offset: f32) -> Option<StrokeDash> {
+    if !dash_offset.is_finite() { return .None }
+    let n = array.len()
+    if n < 2 || n % 2 != 0 { return .None }
+    // Rust's float sum starts at -0.0, which does not change a positive total.
+    let interval: f32 = 0.0
+    for v in array {
+        if v < 0.0 { return .None }
+        interval = interval + v
+    }
+    if !(interval > 0.0 && interval.is_finite()) { return .None }
+    let offset = adjust_dash_offset(dash_offset, interval)
+    let first_len = array[0]
+    let first_index: u64 = 0
+    let rest = offset
+    for i in 0..n {
+        let gap = array[i]
+        if rest > gap || (rest == gap && gap != 0.0) {
+            rest = rest - gap
+        } else {
+            first_len = gap - rest
+            first_index = i
+            break
+        }
+    }
+    .Some(StrokeDash { array: move array, offset, interval_len: interval, first_len, first_index })
+}
+
+fn adjust_dash_offset(o: f32, len: f32) -> f32 {
+    if o < 0.0 {
+        let offset = -o
+        if offset > len { offset = offset % len }
+        offset = len - offset
+        return if offset == len { 0.0 } else { offset }
+    }
+    if o >= len { o % len } else { o }
+}
+
+const MAX_T_VALUE: u32 = 0x3FFF_FFFF
+const CONTOUR_MAX_DASHES: f32 = 1000000.0
+
+@derive(Copy, Eq)
+enum CurveKind { Line, Quad, Cubic }
+@derive(Copy)
+struct CurveSpan { distance: f32, point_index: u64, t_value: u32, kind: CurveKind }
+fn CurveSpan.scalar_t(s: CurveSpan) -> f32 { s.t_value.to_f32() * (1.0 / MAX_T_VALUE.to_f32()) }
+
+struct ContourMeasure { segments: Vec<CurveSpan>, points: Vec<Point>, length: f32, is_closed: bool }
+
+/// Splits the path into its "on" dashes. `.None` when nothing remains or there are over a million dashes.
+pub fn Path.dash(src: Path, dash: StrokeDash, res_scale: f32) -> Option<Path> {
+    let pb = PathBuilder.new()
+    let dash_count: f32 = 0.0
+    let tolerance = 0.5 * (1.0 / res_scale)
+    let it = SegmentIter.new(false)
+    let n = dash.array.len()
+    while true {
+        let .Some(contour) = next_contour(src, mut it, tolerance) else { break }
+        let skip_first = contour.is_closed
+        let added = false
+        let length = contour.length
+        let index = dash.first_index
+        dash_count = dash_count + length * (n >> 1).to_f32() / dash.interval_len
+        if dash_count > CONTOUR_MAX_DASHES { return .None }
+        let distance: f32 = 0.0
+        let d_len = dash.first_len
+        while distance < length {
+            added = false
+            if index % 2 == 0 && !skip_first {
+                added = true
+                contour.push_segment(distance, distance + d_len, true, mut pb)
+            }
+            distance = distance + d_len
+            skip_first = false
+            index += 1
+            if index == n { index = 0 }
+            d_len = dash.array[index]
+        }
+        if contour.is_closed && dash.first_index % 2 == 0 && dash.first_len >= 0.0 {
+            contour.push_segment(0.0, dash.first_len, !added, mut pb)
+        }
+    }
+    PathBuilder.finish(move pb)
+}
+
+fn next_contour(path: Path, mut it: SegmentIter, tol: f32) -> Option<ContourMeasure> {
+    let c = ContourMeasure { segments: Vec.new(), points: Vec.new(), length: 0.0, is_closed: false }
+    let at: u64 = 0
+    let distance: f32 = 0.0
+    let have_close = false
+    let prev = Point.zero()
+    while true {
+        let .Some(seg) = it.next(path) else { break }
+        let before = distance
+        match seg {
+            .MoveTo(p) => { c.points.push(p); prev = p }
+            .LineTo(p) => {
+                distance = c.add_line(prev, p, distance, at)
+                if distance > before { c.points.push(p); at += 1 }
+                prev = p
+            }
+            .QuadTo(p0, p1) => {
+                distance = c.add_quad([prev, p0, p1], distance, 0, MAX_T_VALUE, at, tol)
+                if distance > before { c.points.push(p0); c.points.push(p1); at += 2 }
+                prev = p1
+            }
+            .CubicTo(p0, p1, p2) => {
+                distance = c.add_cubic([prev, p0, p1, p2], distance, 0, MAX_T_VALUE, at, tol)
+                if distance > before { c.points.push(p0); c.points.push(p1); c.points.push(p2); at += 3 }
+                prev = p2
+            }
+            .Close => { have_close = true }
+        }
+        if it.verb_index < path.verbs.len() && path.verbs[it.verb_index] == .Move { break }
+    }
+    if !distance.is_finite() || c.points.is_empty() { return .None }
+    if have_close {
+        let before = distance
+        let first = c.points[0]
+        let last = c.points[at]
+        distance = c.add_line(last, first, distance, at)
+        if distance > before { c.points.push(first) }
+    }
+    c.length = distance
+    c.is_closed = have_close
+    .Some(move c)
+}
+
+fn ContourMeasure.span(mut c: ContourMeasure, d: f32, distance: f32, at: u64, t_value: u32, kind: CurveKind) -> f32 {
+    let next = distance + d
+    if next > distance { c.segments.push(CurveSpan { distance: next, point_index: at, t_value, kind }) }
+    next
+}
+fn ContourMeasure.add_line(mut c: ContourMeasure, p0: Point, p1: Point, distance: f32, at: u64) -> f32 {
+    c.span(p0.distance(p1), distance, at, MAX_T_VALUE, .Line)
+}
+fn ContourMeasure.add_quad(mut c: ContourMeasure, p: [Point; 3], distance: f32, min_t: u32, max_t: u32, at: u64, tol: f32) -> f32 {
+    if (max_t - min_t) >> 10 != 0 && quad_too_curvy(p, tol) {
+        let t = chop_quad_at(p, 0.5)
+        let half = (min_t + max_t) >> 1
+        let d = c.add_quad([t[0], t[1], t[2]], distance, min_t, half, at, tol)
+        return c.add_quad([t[2], t[3], t[4]], d, half, max_t, at, tol)
+    }
+    c.span(p[0].distance(p[2]), distance, at, max_t, .Quad)
+}
+fn ContourMeasure.add_cubic(mut c: ContourMeasure, p: [Point; 4], distance: f32, min_t: u32, max_t: u32, at: u64, tol: f32) -> f32 {
+    if (max_t - min_t) >> 10 != 0 && cubic_too_curvy(p, tol) {
+        let t = chop_cubic_at2(p, 0.5)
+        let half = (min_t + max_t) >> 1
+        let d = c.add_cubic([t[0], t[1], t[2], t[3]], distance, min_t, half, at, tol)
+        return c.add_cubic([t[3], t[4], t[5], t[6]], d, half, max_t, at, tol)
+    }
+    c.span(p[0].distance(p[3]), distance, at, max_t, .Cubic)
+}
+
+fn quad_too_curvy(p: [Point; 3], tol: f32) -> bool {
+    let dx = p[1].x * 0.5 - (p[0].x + p[2].x) * 0.5 * 0.5
+    let dy = p[1].y * 0.5 - (p[0].y + p[2].y) * 0.5 * 0.5
+    std.f32.max(dx.abs(), dy.abs()) > tol
+}
+fn cheap_dist_exceeds(p: Point, x: f32, y: f32, tol: f32) -> bool {
+    std.f32.max((x - p.x).abs(), (y - p.y).abs()) > tol
+}
+@inline(always)
+fn lerp1(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+fn cubic_too_curvy(p: [Point; 4], tol: f32) -> bool {
+    let t1: f32 = 1.0 / 3.0
+    let t2: f32 = 2.0 / 3.0
+    cheap_dist_exceeds(p[1], lerp1(p[0].x, p[3].x, t1), lerp1(p[0].y, p[3].y, t1), tol) || cheap_dist_exceeds(p[2], lerp1(p[0].x, p[3].x, t2), lerp1(p[0].y, p[3].y, t2), tol)
+}
+
+fn ContourMeasure.distance_to_segment(c: ContourMeasure, distance: f32) -> Option<(u64, f32)> {
+    let lo: u64 = 0
+    let hi = c.segments.len() - 1
+    while lo < hi {
+        let mid = (hi + lo) >> 1
+        if c.segments[mid].distance < distance { lo = mid + 1 } else { hi = mid }
+    }
+    if c.segments[hi].distance < distance { hi += 1 }
+    let seg = c.segments[hi]
+    let start_t: f32 = 0.0
+    let start_d: f32 = 0.0
+    if hi > 0 {
+        let p = c.segments[hi - 1]
+        start_d = p.distance
+        if p.point_index == seg.point_index { start_t = p.scalar_t() }
+    }
+    let t = start_t + (seg.scalar_t() - start_t) * (distance - start_d) / (seg.distance - start_d)
+    if t >= 0.0 && t <= 1.0 { .Some((hi, t)) } else { .None }
+}
+
+fn ContourMeasure.push_segment(c: ContourMeasure, start_in: f32, stop_in: f32, starts_with_move: bool, mut pb: PathBuilder) {
+    let start_d = if start_in < 0.0 { 0.0 } else { start_in }
+    let stop_d = if stop_in > c.length { c.length } else { stop_in }
+    if !(start_d <= stop_d) || c.segments.is_empty() { return }
+    let .Some(a) = c.distance_to_segment(start_d) else { return }
+    let seg_index = a.0
+    let start_t = a.1
+    let seg = c.segments[seg_index]
+    let .Some(z) = c.distance_to_segment(stop_d) else { return }
+    let stop_seg = c.segments[z.0]
+    let stop_t = z.1
+    if starts_with_move {
+        let p = c.pos_at(seg, start_t)
+        pb.move_to(p.x, p.y)
+    }
+    if seg.point_index == stop_seg.point_index {
+        c.segment_to(seg, start_t, stop_t, mut pb)
+        return
+    }
+    while true {
+        c.segment_to(seg, start_t, 1.0, mut pb)
+        let old = seg.point_index
+        while true {
+            seg_index += 1
+            if c.segments[seg_index].point_index != old { break }
+        }
+        seg = c.segments[seg_index]
+        start_t = 0.0
+        if seg.point_index >= stop_seg.point_index { break }
+    }
+    c.segment_to(seg, 0.0, stop_t, mut pb)
+}
+
+fn ContourMeasure.quad_at(c: ContourMeasure, i: u64) -> [Point; 3] { [c.points[i], c.points[i + 1], c.points[i + 2]] }
+fn ContourMeasure.cubic_at(c: ContourMeasure, i: u64) -> [Point; 4] {
+    [c.points[i], c.points[i + 1], c.points[i + 2], c.points[i + 3]]
+}
+
+fn ContourMeasure.pos_at(c: ContourMeasure, seg: CurveSpan, t: f32) -> Point {
+    let i = seg.point_index
+    match seg.kind {
+        .Line => lerp_pt(c.points[i], c.points[i + 1], t),
+        .Quad => eval_quad_at(c.quad_at(i), t),
+        .Cubic => eval_cubic_pos_at(c.cubic_at(i), t),
+    }
+}
+
+fn ContourMeasure.segment_to(c: ContourMeasure, seg: CurveSpan, start_t: f32, stop_t: f32, mut pb: PathBuilder) {
+    if start_t == stop_t {
+        if pb.last_point() is .Some(p) { pb.line_pt(p) }
+        return
+    }
+    let i = seg.point_index
+    match seg.kind {
+        .Line => {
+            pb.line_pt(if stop_t == 1.0 { c.points[i + 1] } else { lerp_pt(c.points[i], c.points[i + 1], stop_t) })
+        }
+        .Quad => {
+            let p = c.quad_at(i)
+            if start_t == 0.0 {
+                if stop_t == 1.0 {
+                    pb.quad_pt(p[1], p[2])
+                } else {
+                    let t = chop_quad_at(p, new_bounded_t(stop_t))
+                    pb.quad_pt(t[1], t[2])
+                }
+                return
+            }
+            let t = chop_quad_at(p, new_bounded_t(start_t))
+            if stop_t == 1.0 {
+                pb.quad_pt(t[3], t[4])
+            } else {
+                let nt = new_bounded_t((stop_t - start_t) / (1.0 - start_t))
+                let u = chop_quad_at([t[2], t[3], t[4]], nt)
+                pb.quad_pt(u[1], u[2])
+            }
+        }
+        .Cubic => {
+            let p = c.cubic_at(i)
+            if start_t == 0.0 {
+                if stop_t == 1.0 {
+                    pb.cubic_pt(p[1], p[2], p[3])
+                } else {
+                    let t = chop_cubic_at2(p, new_bounded_t(stop_t))
+                    pb.cubic_pt(t[1], t[2], t[3])
+                }
+                return
+            }
+            let t = chop_cubic_at2(p, new_bounded_t(start_t))
+            if stop_t == 1.0 {
+                pb.cubic_pt(t[4], t[5], t[6])
+            } else {
+                let nt = new_bounded_t((stop_t - start_t) / (1.0 - start_t))
+                let u = chop_cubic_at2([t[3], t[4], t[5], t[6]], nt)
+                pb.cubic_pt(u[1], u[2], u[3])
+            }
+        }
+    }
+}

@@ -1,0 +1,548 @@
+namespace ty
+
+// Port of typst-svg/src/{lib,shape,text}.rs. Definitions are deduplicated by hash (see hash.blood) and written at
+// the end of the file.
+
+@derive(Copy) pub struct SvgOptions { render_bleed: bool = false, pretty: bool = false }
+
+// Hashes in insertion order, and the index of each.
+struct SvgDedup { map: Map<Hash128, u32>, ids: Vec<Hash128> }
+fn SvgDedup.new() -> SvgDedup { SvgDedup { map: Map.new(), ids: [] } }
+// The index, and whether it is new (then the caller stores the definition).
+fn SvgDedup.insert(mut d: SvgDedup, h: Hash128) -> (u64, bool) {
+    if d.map.lookup(h) is .Some(i) { return (i.to_u64(), false) }
+    let i = d.ids.len()
+    d.map.insert(h, i.to_u32())
+    d.ids.push(h)
+    (i, true)
+}
+
+@derive(Copy, Eq) enum SvgGlyphKind { Nothing, Path, Frame }
+// Path: range of SvgRenderer.paths.
+@derive(Copy) struct SvgGlyph { kind: SvgGlyphKind, font: u32, id: u16, lo: u64 = 0, hi: u64 = 0 }
+@derive(Copy) struct SvgRange { lo: u64, hi: u64 }
+@derive(Copy) struct SvgGradientDef { gradient: u32, aspect_ratio: f64 }
+@derive(Copy) struct SvgRefDef { id: Hash128, kind: GradientKind = .Linear, transform: Transform }
+@derive(Copy) struct SvgSubGradient { center: Point, t0: f64, t1: f64, c0: Color, c1: Color }
+@derive(Copy) struct SvgRun { font: u32, size: f64 }
+
+struct SvgRenderer {
+    xml: SvgXml,
+    links: bool = false, base: str = "",   // LateLinkResolver: resolve locations; path of this document in a bundle
+    paths: std.bytes.Bytes,
+    // write_glyph_defs takes the glyphs out of the renderer, which leaves a deduplicator with the default prefix, U+0000.
+    // So references in the tilings, written later, are wrong in Typst 0.15.1.
+    glyph_kind: u8 = 'g',
+    glyphs: SvgDedup, glyph_defs: Vec<SvgGlyph>,
+    clip_paths: SvgDedup, clip_defs: Vec<SvgRange>,
+    gradients: SvgDedup, gradient_defs: Vec<SvgGradientDef>,
+    gradient_refs: SvgDedup, gradient_ref_defs: Vec<SvgRefDef>,
+    subgradients: SvgDedup, subgradient_defs: Vec<SvgSubGradient>,
+    tilings: SvgDedup, tiling_defs: Vec<u32>,
+    tiling_refs: SvgDedup, tiling_ref_defs: Vec<SvgRefDef>,
+    // Shortcuts to entries of `glyphs`: a run is a font at a size.
+    runs: Vec<SvgRun>, run: u64 = 0, run_glyphs: Map<u64, u32>,
+    outline: sfnt.Outliner,
+    color: Option<Color> = .None, color_text: std.bytes.Bytes,   // the last solid paint and how it is written
+}
+priv fn SvgRenderer.new(indent: i64) -> SvgRenderer {
+    SvgRenderer {
+        xml: SvgXml.new(indent), paths: std.bytes.Bytes.new(), color_text: std.bytes.Bytes.new(),
+        glyphs: SvgDedup.new(), glyph_defs: [], clip_paths: SvgDedup.new(), clip_defs: [],
+        gradients: SvgDedup.new(), gradient_defs: [], gradient_refs: SvgDedup.new(), gradient_ref_defs: [],
+        subgradients: SvgDedup.new(), subgradient_defs: [], tilings: SvgDedup.new(), tiling_defs: [],
+        tiling_refs: SvgDedup.new(), tiling_ref_defs: [], runs: [], run_glyphs: Map.new(), outline: sfnt.Outliner { },
+    }
+}
+
+// State: the transform of the current item and the size of the first hard frame in the hierarchy, in raw units.
+@derive(Copy) struct SvgAt { transform: Transform = Transform { }, size: Point }
+fn SvgAt.pre_translate(s: SvgAt, p: Point) -> SvgAt { s.pre_concat(Transform.translate(p.x, p.y)) }
+fn SvgAt.pre_concat(s: SvgAt, t: Transform) -> SvgAt { SvgAt { transform: s.transform.pre_concat_raw(t), size: s.size } }
+
+// ---------------------------------------------------------------- entry points
+// One page as an SVG file.
+pub fn export_svg(mut w: World, page: u64, opts: SvgOptions) -> str fails { Err } {
+    svg_page(mut w, page, opts, false, "", [])?
+}
+// One page as part of a bundle. `path` is the document's path in the bundle, `anchors` are linkable points. Paths of
+// other documents are looked up in w.x.svg.link_paths.
+pub fn export_svg_in_bundle(mut w: World, page: u64, opts: SvgOptions, path: str, anchors: [(Point, Str)]) -> str fails { Err } {
+    svg_page(mut w, page, opts, true, path, anchors)?
+}
+priv fn svg_page(mut w: World, page: u64, opts: SvgOptions, links: bool, base: str, anchors: [(Point, Str)]) -> str fails { Err } {
+    let p = w.doc.pages[page]
+    let (size, ts) = w.svg_bleed(p, opts)
+    let r = SvgRenderer.new(if opts.pretty { 2 } else { -1 })
+    r.links = links
+    r.base = base.clone()
+    svg_header(mut r.xml, size)
+    r.page(mut w, SvgAt { size: size.raw() }, ts, p)?
+    for (pos, id) in anchors { r.anchor(w, pos, id) }
+    r.finalize(mut w)?
+    svg_text(move r)
+}
+// A frame for embedding into HTML. `id` may be empty. In a bundle, `path` is the path of the HTML document.
+pub fn svg_in_html(mut w: World, frame: FrameId, text_size: f64, pretty: bool, id: str, styles: str, anchors: [(Point, Str)], path: str) -> str fails { Err } {
+    let r = SvgRenderer.new(if pretty { 2 } else { -1 })
+    r.links = true
+    r.base = path.clone()
+    let size = w.fsize(frame)
+    r.xml.start("svg")
+    if !id.is_empty() { r.xml.attr_text("id", id) }
+    r.xml.name("style")
+    r.xml.buf.push_str("overflow: visible; width: ")
+    svg_num(mut r.xml.buf, size.x / text_size)
+    r.xml.buf.push_str("em; height: ")
+    svg_num(mut r.xml.buf, size.y / text_size)
+    r.xml.buf.push_str("em;")
+    if !styles.is_empty() { r.xml.buf.push_byte(32); r.xml.escaped(styles) }
+    r.xml.quote()
+    svg_header_attrs(mut r.xml, size)
+    r.frame(mut w, SvgAt { size: size.raw() }, frame)?
+    for (pos, a) in anchors { r.anchor(w, pos, a) }
+    r.finalize(mut w)?
+    svg_text(move r)
+}
+// All pages below each other in one file.
+pub fn export_svg_merged(mut w: World, opts: SvgOptions, gap: f64) -> str fails { Err } {
+    let n = w.doc.pages.len()
+    let size = pt(0.0, (if n > 0 { n - 1 } else { 0 }).to_f64() * gap)
+    for i in 0..n {
+        let p = w.doc.pages[i]
+        let (s, _) = w.svg_bleed(p, opts)
+        size.x = fmax(size.x, s.x)
+        size.y += s.y
+    }
+    let r = SvgRenderer.new(if opts.pretty { 2 } else { -1 })
+    svg_header(mut r.xml, size)
+    let y: f64 = 0.0
+    for i in 0..n {
+        let p = w.doc.pages[i]
+        let (s, ts) = w.svg_bleed(p, opts)
+        r.page(mut w, SvgAt { size: s.raw() }, Transform.translate(0.0, y * RAW).pre_concat_raw(ts), p)?
+        y += s.y + gap
+    }
+    r.finalize(mut w)?
+    svg_text(move r)
+}
+
+priv fn World.svg_bleed(w: World, p: Page, opts: SvgOptions) -> (Point, Transform) {
+    let b = if opts.render_bleed { p.bleed } else { Sides { } }
+    let s = w.fsize(p.frame)
+    (s.add(b.sum()), Transform.translate(b.left * RAW, b.top * RAW))
+}
+priv fn svg_text(move r: SvgRenderer) -> str {
+    r.xml.finish()
+    let b = std.mem.replace(mut r.xml.buf, std.bytes.Bytes.new())
+    b.into_str_lossy()
+}
+priv fn svg_header(mut x: SvgXml, size: Point) { x.start("svg"); svg_header_attrs(mut x, size) }
+priv fn svg_header_attrs(mut x: SvgXml, size_in: Point) {
+    let size = pt(fmax(size_in.x, 1.0), fmax(size_in.y, 1.0))
+    x.name("viewBox")
+    svg_nums(mut x.buf, [0.0, 0.0, size.x, size.y])
+    x.quote()
+    x.name("width")
+    svg_num(mut x.buf, size.x)
+    x.buf.push_str("pt\"")
+    x.name("height")
+    svg_num(mut x.buf, size.y)
+    x.buf.push_str("pt\"")
+    x.attr("xmlns", "http://www.w3.org/2000/svg")
+    x.attr("xmlns:xlink", "http://www.w3.org/1999/xlink")
+    x.attr("xmlns:h5", "http://www.w3.org/1999/xhtml")
+}
+
+// Page::fill_or_white
+pub fn World.page_fill(w: World, p: Page) -> Option<Paint> {
+    match p.fill {
+        .Color(c) => .Some(.Solid(c)),
+        .Gradient(g) => .Some(.Gradient(g)),
+        .Tiling(t) => .Some(.Tiling(t)),
+        .None => .None,
+        _ => .Some(.Solid(luma_color(1.0))),
+    }
+}
+
+// ---------------------------------------------------------------- frames
+priv fn SvgRenderer.page(mut r: SvgRenderer, mut w: World, st: SvgAt, ts: Transform, p: Page) fails { Err } {
+    let made = !ts.is_identity()
+    if made { r.xml.start("g"); r.xml.attr_transform("transform", ts) }
+    if w.page_fill(p) is .Some(fill) {
+        let s = w.fsize(p.frame)
+        let b = p.bleed
+        let rect = Shape { geometry: .Rect(s.add(b.sum())), fill: .Some(fill) }
+        r.shape(mut w, st.pre_translate(pt(-b.left, -b.top).raw()), rect)?
+    }
+    r.frame(mut w, st, p.frame)?
+    if made { r.xml.end() }
+}
+fn SvgRenderer.frame(mut r: SvgRenderer, mut w: World, st: SvgAt, f: FrameId) fails { Err } {
+    for i in 0..w.fitems(f) {
+        let p = w.fitem(f, i)
+        if p.item is .Tag(_) { continue }
+        let at = st.pre_translate(p.pos.raw())
+        match p.item {
+            .Group(g) => r.group(mut w, at, g)?,
+            .Text(t) => r.text(mut w, at, t)?,
+            .Shape { shape, .. } => r.shape(mut w, at, shape)?,
+            .Image { image, size, .. } => r.image(mut w, at, image, size)?,
+            .Link { dest, size } => r.link(w, at, dest, size),
+            .Tag(_) => (),
+        }
+    }
+}
+priv fn SvgRenderer.group(mut r: SvgRenderer, mut w: World, st: SvgAt, g: Group) fails { Err } {
+    // The element is only created if it has attributes, or for hard frames.
+    let made = false
+    let inner = st
+    let g_transform = g.transform.raw()
+    if w.fr(g.frame).hard {
+        r.xml.start("g")
+        made = true
+        let t = st.transform.pre_concat_raw(g_transform)
+        if !t.is_identity() { r.xml.attr_transform("transform", t) }
+        inner = SvgAt { size: w.fsize(g.frame).raw() }
+    } else { inner = st.pre_concat(g_transform) }
+    if !g.label.is_none() {
+        if !made { r.xml.start("g"); made = true }
+        r.xml.attr_text("data-typst-label", w.name(g.label))
+    }
+    if g.clip is .Some(c) {
+        let offset = pt(inner.transform.tx, inner.transform.ty)
+        let h = Sip { }
+        if w.x.svg.raw_curves.lookup(c) is .Some(k) { h.curve_raw(w.x.svg.raw[k.to_u64()]) } else { h.curve(w.x.curves[c.to_u64()]) }
+        h.point(offset)
+        let (i, new) = r.clip_paths.insert(h.finish())
+        if new {
+            let lo = r.paths.len()
+            svg_curve(mut r.paths, offset, w.x.curves[c.to_u64()])
+            r.clip_defs.push(SvgRange { lo, hi: r.paths.len() })
+        }
+        if !made { r.xml.start("g"); made = true }
+        r.xml.attr_url("clip-path", 'c', r.clip_paths.ids[i])
+    }
+    r.frame(mut w, inner, g.frame)?
+    if made { r.xml.end() }
+}
+priv fn SvgRenderer.link(mut r: SvgRenderer, w: World, st: SvgAt, dest: Dest, size: Point) {
+    r.xml.start("a")
+    if !st.transform.is_identity() { r.xml.attr_transform("transform", st.transform) }
+    match dest {
+        .Url(u) => { r.xml.attr_text("href", w.s(u)); r.xml.attr_text("xlink:href", w.s(u)) },
+        .Pos { .. } => (),
+        .Loc(l) => if r.links && w.anchor_of(l) is .Some(a) {
+            let to = if w.x.svg.link_paths.lookup(l.v) is .Some(p) && !r.base.is_empty() { w.owned(p) } else { r.base.clone() }
+            let uri = relative_uri(r.base, to, w.s(a))
+            r.xml.attr_text("href", uri)
+            r.xml.attr_text("xlink:href", uri)
+        },
+    }
+    r.xml.start("rect")
+    r.xml.attr_num("width", size.x)
+    r.xml.attr_num("height", size.y)
+    r.xml.attr("fill", "transparent")
+    r.xml.attr("stroke", "none")
+    r.xml.end()
+    r.xml.end()
+}
+priv fn SvgRenderer.anchor(mut r: SvgRenderer, w: World, pos: Point, id: Str) {
+    r.xml.start("g")
+    r.xml.attr_text("id", w.s(id))
+    r.xml.attr_transform("transform", Transform.translate(pos.x * RAW, pos.y * RAW))
+    r.xml.end()
+}
+priv fn SvgRenderer.finalize(mut r: SvgRenderer, mut w: World) fails { Err } {
+    if r.write_glyph_defs(mut w)? { r.glyph_kind = 0 }
+    if !r.clip_paths.ids.is_empty() {
+        r.xml.start("defs")
+        for i in 0..r.clip_paths.ids.len() {
+            r.xml.start("clipPath")
+            r.xml.attr_id("id", 'c', r.clip_paths.ids[i])
+            let d = r.clip_defs[i]
+            r.path_elem(d.lo, d.hi)
+            r.xml.end()
+        }
+        r.xml.end()
+    }
+    r.write_gradients(w)
+    r.write_gradient_refs()
+    r.write_subgradients(w)
+    r.write_tilings(mut w)?
+    r.write_tiling_refs()
+}
+priv fn SvgRenderer.path_elem(mut r: SvgRenderer, lo: u64, hi: u64) {
+    r.xml.start("path")
+    r.xml.name("d")
+    r.xml.buf.push_bytes(r.paths.view_of()[lo..hi])
+    r.xml.quote()
+    r.xml.end()
+}
+
+// ---------------------------------------------------------------- shapes
+fn SvgRenderer.shape(mut r: SvgRenderer, mut w: World, st: SvgAt, s: Shape) fails { Err } {
+    r.xml.start("path")
+    if s.fill is .Some(fill) {
+        let ts = w.svg_shape_transform(st, fill, s, false)
+        let ratio = w.svg_shape_ratio(st, fill, s)
+        r.write_fill(mut w, fill, s.rule, ratio, ts)?
+    } else { r.xml.attr("fill", "none") }
+    if s.stroke is .Some(k) {
+        let paint = w.x.strokes[k.to_u64()].paint
+        let ts = w.svg_shape_transform(st, paint, s, true)
+        let ratio = w.svg_shape_ratio(st, paint, s)
+        r.write_stroke(mut w, k, ratio, ts)?
+    }
+    if !st.transform.is_identity() { r.xml.attr_transform("transform", st.transform) }
+    r.xml.name("d")
+    match s.geometry {
+        .Line(p) => { let b = svg_path_at(mut r.xml.buf, Point { }); b.line_to(mut r.xml.buf, p.raw()) },
+        .Rect(size) => svg_rect(mut r.xml.buf, size),
+        .Curve(c) => svg_curve(mut r.xml.buf, Point { }, w.x.curves[c.to_u64()]),
+    }
+    r.xml.quote()
+    r.xml.end()
+}
+// shape_paint_transform
+priv fn World.svg_shape_transform(w: World, st: SvgAt, paint: Paint, s: Shape, stroke: bool) -> Transform {
+    match paint {
+        .Solid(_) => Transform { },
+        .Tiling(_) => if w.unwrap_relative(paint, false) == .Parent { invert_transform(st.transform) } else { Transform { } },
+        .Gradient(_) => {
+            if w.unwrap_relative(paint, false) == .Parent {
+                return Transform.scale(st.size.x / RAW, st.size.y / RAW).post_concat_raw(invert_transform(st.transform))
+            }
+            let (offset, max) = w.shape_bbox_raw(s, stroke)
+            let size = shape_sub(max, offset)
+            // Mirrored rectangles.
+            if s.geometry is .Rect(q) {
+                if q.x.signum() < 1.0 { offset.x += size.x; size.x = size.x * -1.0 }
+                if q.y.signum() < 1.0 { offset.y += size.y; size.y = size.y * -1.0 }
+            }
+            if size.x == 0.0 { size.x = RAW }
+            if size.y == 0.0 { size.y = RAW }
+            Transform.scale(size.x / RAW, size.y / RAW).post_concat_raw(Transform.translate(offset.x, offset.y))
+        },
+    }
+}
+// The aspect ratio of shape_fill_size; only used for gradients.
+priv fn World.svg_shape_ratio(w: World, st: SvgAt, paint: Paint, s: Shape) -> f64 {
+    let .Gradient(_) = paint else { return 1.0 }
+    if w.unwrap_relative(paint, false) == .Parent { return st.size.x / st.size.y }
+    let (min, max) = w.shape_bbox_raw(s, true)
+    let size = shape_sub(max, min)
+    (if size.x == 0.0 { RAW } else { size.x }) / (if size.y == 0.0 { RAW } else { size.y })
+}
+priv fn SvgRenderer.write_stroke(mut r: SvgRenderer, mut w: World, stroke: u32, ratio: f64, ts: Transform) fails { Err } {
+    let k = stroke.to_u64()
+    r.write_paint(mut w, "stroke", w.x.strokes[k].paint, ratio, ts)?
+    r.xml.attr_num("stroke-width", w.x.strokes[k].thickness)
+    r.xml.attr("stroke-linecap", match w.x.strokes[k].cap { .Butt => "butt", .Round => "round", .Square => "square" })
+    r.xml.attr("stroke-linejoin", match w.x.strokes[k].join { .Miter => "miter", .Round => "round", .Bevel => "bevel" })
+    r.xml.attr_num("stroke-miterlimit", w.x.strokes[k].miter_limit)
+    if w.x.strokes[k].has_dash {
+        r.xml.attr_num("stroke-dashoffset", w.x.strokes[k].dash_phase)
+        r.xml.name("stroke-dasharray")
+        svg_nums(mut r.xml.buf, w.x.strokes[k].dash)
+        r.xml.quote()
+    }
+}
+
+// Transform::invert of a transform in raw units; the identity where Rust would panic.
+fn Transform.post_concat_raw(t: Transform, next: Transform) -> Transform { next.pre_concat_raw(t) }
+priv fn invert_transform(t: Transform) -> Transform {
+    if t.is_identity() { return t }
+    if t.kx == 0.0 && t.ky == 0.0 {
+        if t.sx == 0.0 || t.sy == 0.0 { return Transform.translate(-t.tx, -t.ty) }
+        let x = 1.0 / t.sx
+        let y = 1.0 / t.sy
+        return Transform { sx: x, sy: y, tx: -t.tx * x, ty: -t.ty * y }
+    }
+    let det = t.sx * t.sy - t.kx * t.ky
+    if det.abs() < 1.0e-12 { return Transform { } }
+    let inv = 1.0 / det
+    let (x, y) = (t.tx / RAW, t.ty / RAW)
+    Transform {
+        sx: t.sy * inv, ky: -t.ky * inv, kx: -t.kx * inv, sy: t.sx * inv,
+        tx: (t.kx * y - t.sy * x) * inv * RAW, ty: (t.ky * x - t.sx * y) * inv * RAW,
+    }
+}
+
+// ---------------------------------------------------------------- bounding boxes (visualize/shape.rs, curve.rs)
+priv fn svg_kurbo_cap(c: Cap) -> raster.kurbo.Cap { match c { .Butt => .Butt, .Round => .Round, .Square => .Square } }
+// Curves for kurbo are in raw units: the tolerance is absolute.
+priv fn svg_kurbo_pt(p: Point) -> raster.kurbo.Point { raster.kurbo.Point { x: p.x * RAW, y: p.y * RAW } }
+pub fn svg_kurbo_curve(c: [CurveItem]) -> raster.kurbo.BezPath {
+    let p = raster.kurbo.BezPath.new()
+    for item in c {
+        match item {
+            .Move(a) => p.move_to(svg_kurbo_pt(a)),
+            .Line(a) => p.line_to(svg_kurbo_pt(a)),
+            .Cubic { a, b, c } => p.curve_to(svg_kurbo_pt(a), svg_kurbo_pt(b), svg_kurbo_pt(c)),
+            .Close => p.close_path(),
+        }
+    }
+    p
+}
+// Shape::bbox as (min, max).
+pub fn World.shape_bbox(w: World, s: Shape, include_stroke: bool) -> (Point, Point) {
+    let (a, b) = w.shape_bbox_raw(s, include_stroke)
+    (pt(a.x / RAW, a.y / RAW), pt(b.x / RAW, b.y / RAW))
+}
+priv fn World.shape_bbox_raw(w: World, s: Shape, include_stroke: bool) -> (Point, Point) {
+    let stroke: Option<u32> = if include_stroke { s.stroke } else { .None }
+    match s.geometry {
+        .Rect(points) => {
+            let size = points.raw()
+            let width = if stroke is .Some(k) { w.x.strokes[k.to_u64()].thickness * RAW } else { 0.0 }
+            let min = pt(fmin(size.x, 0.0) - 0.5 * width, fmin(size.y, 0.0) - 0.5 * width)
+            (min, pt(min.x + (size.x.abs() + width), min.y + (size.y.abs() + width)))
+        },
+        .Line(points) => {
+            let end = points.raw()
+            let .Some(k) = stroke else { return (pt(fmin(end.x, 0.0), fmin(end.y, 0.0)), pt(fmax(end.x, 0.0), fmax(end.y, 0.0))) }
+            let i = k.to_u64()
+            let style = raster.kurbo.Stroke.new(w.x.strokes[i].thickness * RAW)
+            style.start_cap = svg_kurbo_cap(w.x.strokes[i].cap)
+            style.end_cap = style.start_cap
+            let p = raster.kurbo.BezPath.new()
+            p.line_to(svg_kurbo_pt(points))
+            svg_kurbo_box(p.stroke(style, 0.01))
+        },
+        .Curve(c) => {
+            let p = svg_kurbo_curve(w.x.curves[c.to_u64()])
+            let .Some(k) = stroke else { return svg_kurbo_box(p) }
+            let i = k.to_u64()
+            let style = raster.kurbo.Stroke.new(w.x.strokes[i].thickness * RAW)
+            style.start_cap = svg_kurbo_cap(w.x.strokes[i].cap)
+            style.end_cap = style.start_cap
+            style.join = match w.x.strokes[i].join { .Miter => .Miter, .Round => .Round, .Bevel => .Bevel }
+            style.miter_limit = w.x.strokes[i].miter_limit
+            if w.x.strokes[i].has_dash { style.dash_offset = w.x.strokes[i].dash_phase * RAW; for d in w.x.strokes[i].dash { style.dashes.push(d * RAW) } }
+            svg_kurbo_box(p.stroke(style, 0.01))
+        },
+    }
+}
+priv fn svg_kurbo_box(p: raster.kurbo.BezPath) -> (Point, Point) { let b = p.bounding_box(); (pt(b.x0, b.y0), pt(b.x1, b.y1)) }
+
+// ---------------------------------------------------------------- text
+priv fn SvgRenderer.text(mut r: SvgRenderer, mut w: World, st_in: SvgAt, t: u32) fails { Err } {
+    r.xml.start("g")
+    // Fonts are y-up.
+    let st = st_in.pre_concat(Transform.scale(1.0, -1.0))
+    r.xml.attr_transform("transform", st.transform)
+    let k = t.to_u64()
+    let font = w.texts[k].font
+    let size = w.texts[k].size
+    r.select_run(font, size)
+    let raw = size * RAW
+    // to_pt() of the size
+    let scale = raw / RAW / w.x.text.fonts[font.to_u64()].metrics.units_per_em
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    for i in 0..w.texts[k].gn {
+        let g = w.glyphs[w.texts[k].g0 + i]
+        let gx = x + g.x_offset * raw
+        let gy = y + g.y_offset * raw
+        let e = r.glyph(mut w, font, g.id, scale)
+        match r.glyph_defs[e].kind {
+            .Nothing => (),
+            .Path => r.path_glyph(mut w, st, k, g.id, gx, gy, e)?,
+            .Frame => {
+                r.xml.start("use")
+                r.xml.attr_ref("xlink:href", r.glyph_kind, r.glyphs.ids[e])
+                r.xml.attr_transform("transform", Transform.translate(gx, gy).pre_concat_raw(Transform.scale(scale, -scale)))
+                r.xml.end()
+            },
+        }
+        x += g.x_advance * raw
+        y += g.y_advance * raw
+    }
+    r.xml.end()
+}
+priv fn SvgRenderer.select_run(mut r: SvgRenderer, font: u32, size: f64) {
+    if r.run < r.runs.len() && r.runs[r.run].font == font && r.runs[r.run].size == size { return }
+    for i in 0..r.runs.len() { if r.runs[i].font == font && r.runs[i].size == size { r.run = i; return } }
+    r.run = r.runs.len()
+    r.runs.push(SvgRun { font, size })
+}
+// The entry of a glyph in `glyphs` for the selected run.
+priv fn SvgRenderer.glyph(mut r: SvgRenderer, mut w: World, font: u32, id: u16, scale: f64) -> u64 {
+    let key = r.run << 16 | id.to_u64()
+    if r.run_glyphs.lookup(key) is .Some(e) { return e.to_u64() }
+    let outlined = w.glyph_outlined(font, id)
+    let h = Sip { }
+    w.sip_font(mut h, font)
+    h.u16(id)
+    if outlined { h.f64(scale) }
+    let (e, new) = r.glyphs.insert(h.finish())
+    r.run_glyphs.insert(key, e.to_u32())
+    if !new { return e }
+    let def = SvgGlyph { kind: .Nothing, font, id }
+    if outlined {
+        let lo = r.paths.len()
+        let made = w.x.text.fonts[font.to_u64()].hb.face.outline(w.font_data(font), id, mut r.outline)
+        if made is .Some(_) {
+            r.paths.push_str("M 0 0")
+            let p = SvgPath { scale }
+            for s in r.outline.segs {
+                match s {
+                    .Move { x, y } => p.move_to(mut r.paths, pt(x.to_f64(), y.to_f64()).raw()),
+                    .Line { x, y } => p.line_to(mut r.paths, pt(x.to_f64(), y.to_f64()).raw()),
+                    .Quad { x1, y1, x, y } => p.quad_to(mut r.paths, pt(x1.to_f64(), y1.to_f64()).raw(), pt(x.to_f64(), y.to_f64()).raw()),
+                    .Curve { x1, y1, x2, y2, x, y } => p.cubic_to(mut r.paths, pt(x1.to_f64(), y1.to_f64()).raw(), pt(x2.to_f64(), y2.to_f64()).raw(), pt(x.to_f64(), y.to_f64()).raw()),
+                    .Close => p.finish(mut r.paths),
+                }
+            }
+            def = SvgGlyph { kind: .Path, font, id, lo, hi: r.paths.len() }
+        }
+    } else if w.glyph_frame(font, id) is .Some(_) { def.kind = .Frame }
+    r.glyph_defs.push(def)
+    e
+}
+priv fn SvgRenderer.path_glyph(mut r: SvgRenderer, mut w: World, st_in: SvgAt, text: u64, id: u16, x: f64, y: f64, e: u64) fails { Err } {
+    let st = st_in.pre_concat(Transform.translate(x, y))
+    r.xml.start("use")
+    r.xml.attr_ref("xlink:href", r.glyph_kind, r.glyphs.ids[e])
+    r.xml.attr_num("x", x / RAW)
+    r.xml.attr_num("y", y / RAW)
+    let fill = w.texts[text].fill
+    let stroke = w.texts[text].stroke
+    let ratio: f64 = 1.0
+    let has_gradient = fill is .Gradient(_)
+    if stroke is .Some(k) && w.x.strokes[k.to_u64()].paint is .Gradient(_) { has_gradient = true }
+    if has_gradient && w.font_bbox(w.texts[text].font, id) is .Some(b) {
+        ratio = (b.x_max.to_i32() - b.x_min.to_i32()).to_f64() / (b.y_max.to_i32() - b.y_min.to_i32()).to_f64()
+    }
+    r.write_fill(mut w, fill, .NonZero, ratio, w.svg_text_transform(st, fill))?
+    if stroke is .Some(k) {
+        let paint = w.x.strokes[k.to_u64()].paint
+        r.write_stroke(mut w, k, ratio, w.svg_text_transform(st, paint))?
+    }
+    r.xml.end()
+}
+priv fn World.svg_text_transform(w: World, st: SvgAt, paint: Paint) -> Transform {
+    if paint is .Solid(_) { return Transform { } }
+    if w.unwrap_relative(paint, true) == .Self_ { return Transform { } }
+    let inv = invert_transform(st.transform)
+    if paint is .Gradient(_) { Transform.scale(st.size.x / RAW, st.size.y / RAW).post_concat_raw(inv) } else { inv }
+}
+priv fn SvgRenderer.write_glyph_defs(mut r: SvgRenderer, mut w: World) -> bool fails { Err } {
+    let any = false
+    for g in r.glyph_defs { if g.kind != .Nothing { any = true } }
+    if !any { return false }
+    r.xml.start("defs")
+    for i in 0..r.glyph_defs.len() {
+        let g = r.glyph_defs[i]
+        if g.kind == .Nothing { continue }
+        r.xml.start("symbol")
+        r.xml.attr_id("id", 'g', r.glyphs.ids[i])
+        r.xml.attr("overflow", "visible")
+        if g.kind == .Path { r.path_elem(g.lo, g.hi) }
+        else if w.glyph_frame_frame(g.font, g.id) is .Some(f) { r.frame(mut w, SvgAt { size: w.fsize(f).raw() }, f)? }
+        r.xml.end()
+    }
+    r.xml.end()
+    true
+}

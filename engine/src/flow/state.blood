@@ -1,0 +1,138 @@
+namespace ty
+
+// Compilation state owned by engine/src/flow (World.x.flow): caches that stand in for comemo
+// (layout_fragment, layout_par, layout_single_impl, layout_multi_impl) and for CachedCell.
+//
+// Entries hold frames[lo .. lo + n]. See memo.blood for what makes them valid.
+
+@derive(Copy) pub struct FlowSpanOf { lo: u32 = 0, n: u32 = 0, dep: MemoDep = MemoDep { } }
+// CachedCell: the latest output and the hash of its input (0 = empty).
+@derive(Copy) pub struct FlowCell { key: u64 = 0, lo: u32 = 0, n: u32 = 0 }
+pub struct FlowState {
+    cells: Vec<FlowCell>, frames: Vec<FrameId>, memo: Map<u64, FlowSpanOf>,
+    chain_hashes: Vec<u64>, near_hashes: Vec<u64>,   // per World.links index, 0 = not computed
+    iter: u32, hits: u64, misses: u64,
+}
+pub fn FlowState.new() -> FlowState {
+    FlowState { cells: [], frames: [], memo: Map.new<u64, FlowSpanOf>(), chain_hashes: [], near_hashes: [], iter: 0, hits: 0, misses: 0 }
+}
+
+// Start of a flow at the top level: forget the cells of the previous iteration.
+fn World.flow_sync(mut w: World) {
+    if w.x.flow.iter == w.x.intro.cur { return }
+    w.x.flow.iter = w.x.intro.cur
+    w.x.flow.cells.clear()
+}
+
+// A structural hash of a style chain. Rules are found by their position on the chain, so structure is all
+// that matters for them too.
+pub fn World.flow_chain_hash(mut w: World, c: Chain) -> u64 { w.chain_hash(c, true) }
+// The same without far properties, for results that did not read any.
+fn World.near_chain_hash(mut w: World, c: Chain) -> u64 { w.chain_hash(c, false) }
+@inline fn World.known_chain_hash(w: World, k: u32, far: bool) -> u64 { if far { w.x.flow.chain_hashes[k.to_u64()] } else { w.x.flow.near_hashes[k.to_u64()] } }
+@overflow(wrap)
+fn World.chain_hash(mut w: World, c: Chain, far: bool) -> u64 {
+    if far { while w.x.flow.chain_hashes.len() < w.links.len() { w.x.flow.chain_hashes.push(0) } }
+    else { while w.x.flow.near_hashes.len() < w.links.len() { w.x.flow.near_hashes.push(0) } }
+    if c.i == 0 { return 7046029254386353131 }
+    let known = w.known_chain_hash(c.i, far)
+    if known != 0 { return known }
+    // Walk up to the first link with a known hash, then hash downwards.
+    let ids: Vec<u32> = []
+    let k = c.i
+    let h: u64 = 7046029254386353131
+    while k != 0 {
+        let have = w.known_chain_hash(k, far)
+        if have != 0 { h = have; break }
+        ids.push(k)
+        k = w.links[k.to_u64()].tail
+    }
+    ids.reverse()
+    for id in ids {
+        let l = w.links[id.to_u64()]
+        w.fill_styles(Styles { lo: l.lo, n: l.n })
+        let n: u64 = 0
+        for i in l.lo..l.lo + l.n {
+            let s = w.styles[i.to_u64()]
+            if !far && s.kind == .Prop && far_prop(s.elem) { continue }
+            n += 1
+            h = if s.kind == .Prop { mix(mix(h, s.elem.to_u64() << 40 | s.id.to_u64() << 32), w.typed_hash(s.val)) } else { mix(h, w.hash_style(s)) }
+        }
+        if n != 0 { h = mix(h, n) }
+        if h == 0 { h = 1 }
+        if far { w.x.flow.chain_hashes[id.to_u64()] = h } else { w.x.flow.near_hashes[id.to_u64()] = h }
+    }
+    h
+}
+pub fn flow_hash_f64(h: u64, v: f64) -> u64 { mix(h, (if v == 0.0 { 0.0 } else { v }).to_bits()) }
+pub fn flow_hash_locator(h: u64, l: Locator) -> u64 { mix(mix(mix(h, l.local), l.measure.v), l.span.v) }
+pub fn World.flow_hash_regions(w: World, seed: u64, r: Regions) -> u64 {
+    let h = flow_hash_f64(flow_hash_f64(flow_hash_f64(seed, r.size.x), r.size.y), r.full)
+    h = mix(h, (if r.expand.x { 1 } else { 0u64 }) | (if r.expand.y { 2 } else { 0u64 }) | (if r.has_last { 4 } else { 0u64 }) | r.backlog_n.to_u64() << 3)
+    if r.has_last { h = flow_hash_f64(h, r.last) }
+    for i in r.backlog_lo..r.backlog_lo + r.backlog_n { h = flow_hash_f64(h, w.x.lengths[i.to_u64()]) }
+    if h == 0 { 1 } else { h }
+}
+// What identifies a piece of content for a layouter, apart from the locator.
+pub fn World.flow_hash_elem(mut w: World, tag: u64, c: Content, st: Chain) -> u64 {
+    let n = w.node(c)
+    let h = mix(mix(mix(tag, w.content_key(c)), n.loc.v), n.span.v)
+    let chain = w.flow_chain_hash(st)
+    mix(h, chain)
+}
+
+pub fn World.flow_cell(mut w: World) -> u32 { w.x.flow.cells.push(FlowCell { }); (w.x.flow.cells.len() - 1).to_u32() }
+fn World.flow_keep(mut w: World, frames: [FrameId]) -> FlowSpanOf {
+    let lo = w.x.flow.frames.len().to_u32()
+    for f in frames { w.x.flow.frames.push(f) }
+    FlowSpanOf { lo, n: frames.len().to_u32() }
+}
+pub fn World.flow_cell_get(w: World, cell: u32, key: u64) -> Option<FlowSpanOf> {
+    let c = w.x.flow.cells[cell.to_u64()]
+    if c.key == key && key != 0 { .Some(FlowSpanOf { lo: c.lo, n: c.n }) } else { .None }
+}
+pub fn World.flow_cell_set(mut w: World, cell: u32, key: u64, frames: [FrameId]) -> FlowSpanOf {
+    let s = w.flow_keep(frames)
+    w.x.flow.cells[cell.to_u64()] = FlowCell { key, lo: s.lo, n: s.n }
+    s
+}
+pub fn World.flow_frame(w: World, s: FlowSpanOf, i: u32) -> FrameId { w.x.flow.frames[(s.lo + i).to_u64()] }
+
+// Memoized frames. `shared` results are only pushed into other frames by their users and may be handed out as they
+// are. Otherwise the user of a layouter may mutate what it gets, so copies are stored and returned
+// (shallow: nested groups are never mutated once they are pushed).
+//
+// Frames in which nothing has a location do not depend on the locator and are found by the key alone.
+//
+// The first iteration of a compilation sees an empty document and the later ones a full one. If the World is kept, the
+// results of both are, so that each finds its own the next time.
+@inline fn first_key(key: u64) -> u64 { mix(key, 83) }
+@inline fn World.iter_key(w: World, key: u64) -> u64 { if w.x.keep.on && w.x.intro.cur == w.x.intro.first { first_key(key) } else { key } }
+fn World.flow_find(mut w: World, key: u64) -> Option<FlowSpanOf> needs { Io } {
+    if w.x.flow.memo.lookup(key) is .Some(s) { if w.memo_valid(s.dep) { return .Some(s) } }
+    .None
+}
+pub fn World.flow_recall(mut w: World, key: u64, loc: Locator, shared: bool) -> Option<Vec<FrameId>> needs { Io } {
+    let full = flow_hash_locator(key, loc)
+    let hit = w.flow_find(w.iter_key(key))
+    if hit is .None { hit = w.flow_find(w.iter_key(full)) }
+    // Later iterations can also use what the first one made.
+    if hit is .None && w.x.keep.on && w.x.intro.cur != w.x.intro.first {
+        hit = w.flow_find(first_key(key))
+        if hit is .None { hit = w.flow_find(first_key(full)) }
+    }
+    let .Some(s) = hit else { w.x.flow.misses += 1; w.x.memo.steps += 4; return .None }
+    w.x.flow.hits += 1
+    w.memo_use(s.dep)
+    let out = Vec.with_capacity<FrameId>(s.n.to_u64())
+    for i in 0..s.n { let f = w.flow_frame(s, i); out.push(if shared { f } else { w.frame_clone(f) }) }
+    .Some(out)
+}
+pub fn World.flow_store(mut w: World, key: u64, loc: Locator, mark: MemoMark, frames: [FrameId], shared: bool) {
+    if w.x.intro.mute { return }
+    let copies = Vec.with_capacity<FrameId>(frames.len())
+    for f in frames { copies.push(if shared { f } else { w.frame_clone(f) }) }
+    let s = w.flow_keep(copies)
+    s.dep = w.memo_end(mark)
+    w.x.flow.memo.insert(w.iter_key(if s.dep.located { flow_hash_locator(key, loc) } else { key }), s)
+}

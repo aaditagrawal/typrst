@@ -1087,15 +1087,18 @@ class ModernTests(unittest.TestCase):
         self.assertEqual(result.returncode, status, result.stderr.decode(errors="replace"))
         self.assertNotIn(b"blood trap", result.stderr)
 
-    def test_absent_family_delegates(self):
+    def test_absent_family_needs_the_complete_engine(self):
         self.build("Missing locally.", 1)
+        from oracle import alone, assert_same_pdf
+
+        result = subprocess.run([BINARY, "build", self.src, "--engine", "auto", "--timing", "-o", self.pdf],
+                                env=alone(self.env), capture_output=True, timeout=20, check=True)
+        self.assertIn(b"engine=blood", result.stderr)
+        self.assertIn(b"NewCM10-Regular", self.pdf.read_bytes())
         typst = shutil.which(os.environ.get("TYPRST_TYPST", "typst"))
         if typst:
-            env = dict(self.env, TYPRST_TYPST=str(Path(typst).resolve()))
-            result = subprocess.run([BINARY, "build", self.src, "--engine", "auto", "--timing", "-o", self.pdf],
-                                    env=env, capture_output=True, timeout=20, check=True)
-            self.assertIn(b"engine=typst", result.stderr)
-            self.assertIn(b"NewCM10-Regular", self.pdf.read_bytes())
+            reference = subprocess.run([typst, "compile", self.src, "-"], env=self.env, capture_output=True, timeout=20, check=True)
+            assert_same_pdf(self, self.pdf.read_bytes(), reference.stdout)
 
     @unittest.skipUnless(REGULAR.is_file() and os.environ.get("TYPRST_TEST_NEWCM_DIR"),
                          "requires DejaVu Sans and TYPRST_TEST_NEWCM_DIR")

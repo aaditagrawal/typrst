@@ -1,0 +1,227 @@
+namespace ty
+
+// Works: rendering citations and bibliographies (second half of typst-library/src/model/bibliography.rs, model/cite.rs).
+
+// ---------------------------------------------------------------- preparation
+
+@derive(Copy) struct PrepBib { elem: Content, lib: u32, style: u32, archived: Option<u64> = Option.None }
+// citations: BibPrep.cites[lo .. lo + n]
+@derive(Copy) struct Subgroup { bib: u32, elem: Content, lo: u32, n: u32, style: u32 }
+@derive(Copy) enum GroupPart { Content(Content), Subgroup(u32) }
+// parts: BibPrep.parts[lo .. lo + n]
+struct PrepGroup { loc: Loc, lo: u32, n: u32, errors: Vec<Diag> }
+struct BibPrep {
+    bibs: Vec<PrepBib>, by_bib: Vec<Vec<u32>>, subgroups: Vec<Subgroup>, cites: Vec<Content>,
+    parts: Vec<GroupPart>, groups: Vec<PrepGroup>,
+}
+// A subgroup's index within its bibliography is its position in by_bib.
+
+fn bib_diag(span: Span, msg: str) -> Diag { Diag { severity: .Error, span, msg: msg.clone(), hints: [], trace: [] } }
+fn World.take_errors(mut w: World, mark: u64) -> Vec<Diag> {
+    let out: Vec<Diag> = []
+    while w.errs.len() > mark { if w.errs.try_pop() is .Some(d) { out.push(move d) } }
+    out.reverse()
+    out
+}
+fn World.fail_with<T>(mut w: World, errors: [Diag]) -> T fails { Err } {
+    for d in errors { w.errs.push(d.clone()) }
+    fail Err { }
+}
+const NO_CHAIN: Chain = Chain { i: 0 }
+
+fn World.prepare_bibs(mut w: World, items: [Content]) -> BibPrep {
+    let p = BibPrep { bibs: [], by_bib: [], subgroups: [], cites: [], parts: [], groups: [] }
+    // Maps from citations to bibliography indices for citations that were explicitly selected via a bibliography
+    // with a `target`.
+    let selected: Map<u64, u32> = Map.new()
+    // First, we process bibliographies.
+    for c in items {
+        if !w.is(c, E_BIBLIOGRAPHY) { continue }
+        let idx = p.bibs.len().to_u32()
+        let v = w.field(c, BIBLIOGRAPHY_STYLE, NO_CHAIN)
+        let (style, archived): (u32, Option<u64>) = try { w.csl_of(v)? } catch { Err { .. } => (0, .None) }
+        p.bibs.push(PrepBib { elem: c, lib: (w.bib_of(c) ?? 0).to_u32(), style, archived })
+        p.by_bib.push([])
+        if w.field(c, BIBLIOGRAPHY_TARGET, NO_CHAIN) is .Selector(sel) {
+            let span = w.span_of(c)
+            for x in w.introspect_query(sel, span) {
+                let loc = w.node(x).loc
+                if !selected.contains(loc.v) { selected.insert(loc.v, idx) }
+            }
+        }
+    }
+    // Then, we process citation groups.
+    let cursor: u64 = 0
+    for c in items {
+        if w.is(c, E_BIBLIOGRAPHY) { cursor += 1; continue }
+        w.prepare_cite_group(mut p, cursor, c, selected)
+    }
+    p
+}
+
+fn World.prepare_cite_group(mut w: World, mut p: BibPrep, cursor: u64, group: Content, selected: Map<u64, u32>) {
+    let lo = p.parts.len().to_u32()
+    let errors: Vec<Diag> = []
+    // Citations that make up the current subgroup.
+    let first = p.cites.len()
+    let current: Option<u32> = .None
+    // The children [tail .. i] are interior spaces.
+    let tail: u64 = 0
+    if w.get(group, CITE_GROUP_CHILDREN) is .Array(kids) {
+        for i in 0..w.alen(kids) {
+            let .Content(cite) = w.aget(kids, i) else { continue }
+            if !w.is(cite, E_CITE) { continue }
+            let spaces = tail
+            tail = i + 1
+            let key = if w.get(cite, CITE_KEY) is .Label(l) { l } else { NO_SYM }
+            let loc = w.node(cite).loc
+            // Determine the pre-selected bibliography or assign an auto bibliography.
+            let bib: u32 = 0
+            if selected.lookup(loc.v) is .Some(k) {
+                // Ensure that the bibliography contains the key.
+                if !w.x.bib.libs[p.bibs[k.to_u64()].lib.to_u64()].index.contains(key.i) {
+                    errors.push(w.key_does_not_exist(cite, key, p.bibs[k.to_u64()].elem))
+                    continue
+                }
+                bib = k
+            } else if w.select_auto_bib(key, p.bibs, cursor) is .Some(k) { bib = k } else {
+                errors.push(w.uncovered_citation(cite, key, p.bibs))
+                continue
+            }
+            // If the assigned bibliography changes, flush the previous subgroup and the spaces between it and the
+            // current child.
+            if current is .Some(prev) {
+                if prev != bib {
+                    w.save_subgroup(mut p, prev, group, first)
+                    first = p.cites.len()
+                    for j in spaces..i { if w.aget(kids, j) is .Content(s) { p.parts.push(.Content(s)) } }
+                }
+            }
+            current = .Some(bib)
+            p.cites.push(cite)
+        }
+    }
+    if current is .Some(bib) { w.save_subgroup(mut p, bib, group, first) }
+    p.groups.push(PrepGroup { loc: w.node(group).loc, lo, n: p.parts.len().to_u32() - lo, errors: move errors })
+}
+
+fn World.save_subgroup(mut w: World, mut p: BibPrep, bib: u32, elem: Content, first: u64) {
+    let style = p.bibs[bib.to_u64()].style
+    let own = w.field(p.cites[first], CITE_STYLE, NO_CHAIN)
+    if !(own is .Auto) { style = try { w.csl_of(own)?.0 } catch { Err { .. } => style } }
+    let id = p.subgroups.len().to_u32()
+    p.subgroups.push(Subgroup { bib, elem, lo: first.to_u32(), n: (p.cites.len() - first).to_u32(), style })
+    p.by_bib[bib.to_u64()].push(id)
+    p.parts.push(.Subgroup(id))
+}
+
+fn World.select_auto_bib(mut w: World, key: Sym, bibs: [PrepBib], cursor: u64) -> Option<u32> {
+    for k in cursor..bibs.len() { if w.is_auto_bib(bibs[k], key) { return .Some(k.to_u32()) } }
+    let k = cursor
+    while k > 0 { k -= 1; if w.is_auto_bib(bibs[k], key) { return .Some(k.to_u32()) } }
+    .None
+}
+fn World.is_auto_bib(mut w: World, b: PrepBib, key: Sym) -> bool {
+    w.x.bib.libs[b.lib.to_u64()].index.contains(key.i) && w.field(b.elem, BIBLIOGRAPHY_TARGET, NO_CHAIN) is .Auto
+}
+fn World.uncovered_citation(mut w: World, cite: Content, key: Sym, bibs: [PrepBib]) -> Diag {
+    let span = w.span_of(cite)
+    if bibs.is_empty() { return bib_diag(span, "the document does not contain a bibliography") }
+    let name = w.name(key).to_owned()
+    for b in bibs {
+        if w.x.bib.libs[b.lib.to_u64()].index.contains(key.i) {
+            let d = bib_diag(span, "citation is not covered by any bibliography")
+            d.hints.push(Hint { msg: "a bibliography containing the key `${name}` exists, but its `target` excludes this citation", span: w.span_of(b.elem) })
+            return d
+        }
+    }
+    let which = if bibs.len() == 1 { "the" } else { "any" }
+    bib_diag(span, "citation key `${name}` is not present in ${which} bibliography")
+}
+fn World.key_does_not_exist(w: World, cite: Content, key: Sym, bib: Content) -> Diag {
+    let d = bib_diag(w.span_of(cite), "key `${w.name(key)}` does not exist in the bibliography")
+    d.hints.push(Hint { msg: "the citation was assigned to this bibliography", span: w.span_of(bib) })
+    d
+}
+
+// ---------------------------------------------------------------- generation
+
+// Works::generate: makes w.x.bib.works describe the current introspector.
+fn World.generate_works(mut w: World, span: Span) needs { Io } fails { Err } {
+    if w.x.bib.selector == 0 {
+        let a = w.select_elem(E_BIBLIOGRAPHY)
+        let b = w.select_elem(E_CITE_GROUP)
+        w.x.bib.selector = w.select_or([a, b]) + 1
+    }
+    let sel = w.x.bib.selector - 1
+    let items = w.introspect_cites(sel, span)
+    let spec = w.x.intro.cur
+    if w.x.bib.works.made && w.x.bib.works.spec == spec { return }
+    // The result only depends on these elements, unless a bibliography queries for its citations.
+    let key: u64 = 11
+    let targets = false
+    for c in items {
+        key = mix(mix(key, w.content_key(c)), w.node(c).loc.v)
+        if w.is(c, E_BIBLIOGRAPHY) { if !(w.field(c, BIBLIOGRAPHY_TARGET, NO_CHAIN) is .Auto) { targets = true } }
+    }
+    if targets { key = mix(key, spec.to_u64() + 1) }
+    if w.x.bib.works.made && w.x.bib.works.key == key { w.x.bib.works.spec = spec; return }
+
+    let p = w.prepare_bibs(items)
+    let out = Works { made: true, spec, key, bibs: Map.new(), bib_results: [], groups: Map.new(), group_results: [] }
+    // Render the bibliographies and citations with hayagriva.
+    let offsets: Vec<GroupOffset> = []
+    let rendered: Vec<BibRendered> = []
+    for k in 0..p.bibs.len() { rendered.push(w.render_bib(p, k, mut offsets)) }
+    for k in 0..p.bibs.len() {
+        out.bibs.insert(w.node(p.bibs[k].elem).loc.v, out.bib_results.len().to_u32())
+        out.bib_results.push(w.show_bibliography_entries(p, k, rendered[k]))
+    }
+    // links_to_entries
+    let links: Vec<Map<u32, Loc>> = []
+    for k in 0..p.bibs.len() {
+        let m: Map<u32, Loc> = Map.new()
+        let loc = w.node(p.bibs[k].elem).loc
+        for i in 0..rendered[k].items.len() { let s = w.sym(rendered[k].items[i].key); m.insert(s.i, loc.variant(i + 1)) }
+        links.push(move m)
+    }
+    // Position of every subgroup within its bibliography.
+    let place: Vec<u32> = []
+    for _ in 0..p.subgroups.len() { place.push(0) }
+    for l in p.by_bib { for i in 0..l.len() { place[l[i].to_u64()] = i.to_u32() } }
+    for i in 0..p.groups.len() {
+        out.groups.insert(p.groups[i].loc.v, out.group_results.len().to_u32())
+        out.group_results.push(w.show_cite_group_parts(p, i, place, rendered, links))
+    }
+    w.x.bib.works = move out
+}
+
+fn World.not_located<T>(mut w: World, span: Span, msg: str, what: str) -> T fails { Err } {
+    let d = bib_diag(span, msg)
+    d.hints.push(Hint { msg: "this ${what} is not stably present in the document" })
+    d.hints.push(Hint { msg: "this can be caused by measurement or introspection" })
+    w.errs.push(move d)
+    fail Err { }
+}
+// Packed<CiteGroup>::realize
+pub fn World.realize_cite_group(mut w: World, c: Content) -> Content needs { Io } fails { Err } {
+    let n = w.node(c)
+    w.generate_works(n.span)?
+    let .Some(k) = w.x.bib.works.groups.lookup(n.loc.v) else { return w.not_located(n.span, "citation could not be located", "citation")? }
+    if !w.x.bib.works.group_results[k.to_u64()].errors.is_empty() {
+        let errors = w.x.bib.works.group_results[k.to_u64()].errors.clone()
+        return w.fail_with(errors)?
+    }
+    w.x.bib.works.group_results[k.to_u64()].body
+}
+// Works::bibliography: index into BibState.works.bib_results.
+pub fn World.realize_bibliography(mut w: World, c: Content) -> u64 needs { Io } fails { Err } {
+    let n = w.node(c)
+    w.generate_works(n.span)?
+    let .Some(k) = w.x.bib.works.bibs.lookup(n.loc.v) else { return w.not_located(n.span, "bibliography could not be located", "bibliography")? }
+    if !w.x.bib.works.bib_results[k.to_u64()].errors.is_empty() {
+        let errors = w.x.bib.works.bib_results[k.to_u64()].errors.clone()
+        return w.fail_with(errors)?
+    }
+    k.to_u64()
+}

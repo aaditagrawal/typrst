@@ -1,0 +1,262 @@
+namespace ty
+
+// typst-layout/src/inline/deco.rs
+
+// Add line decorations to a single run of shaped text (`w.texts[text]`).
+fn inl_decorate(mut w: World, frame: FrameId, deco: Decoration, text: u32, width: f64, shift: f64, pos: Point) {
+    let ti = text.to_u64()
+    let font = w.texts[ti].font
+    let size = w.texts[ti].size
+    if deco.kind == .Highlight {
+        // Return the top/bottom edge of the text given the metric of the font.
+        let top = 0.0
+        let bottom = 0.0
+        for i in 0..w.texts[ti].gn {
+            let e = w.font_edges(font, deco.top_edge, deco.bottom_edge, size, .Glyph(w.glyphs[w.texts[ti].g0 + i].id))
+            top = fmax(top, e.0)
+            bottom = fmax(bottom, e.1)
+        }
+        let area = Point { x: width + 2.0 * deco.extent, y: top + bottom }
+        let radius = w.resolve_corners(deco.radius, deco.st)
+        let sides = w.fixed_sides(deco.stroke, deco.st)
+        let origin = Point { x: pos.x - deco.extent, y: pos.y - top - shift }
+        let at: u64 = 0
+        for shape in w.styled_rect(area, radius, deco.fill, sides) {
+            w.finsert(frame, at, origin, .Shape { shape, span: NO_SPAN })
+            at += 1
+        }
+        return
+    }
+
+    let fm = w.font_metrics(font)
+    let metrics = match deco.kind { .Strikethrough => fm.strikethrough, .Overline => fm.overline, _ => fm.underline }
+    let offset = (if deco.has_offset { deco.offset } else { -em_at(metrics.position, size) })
+    offset = abs_sub(offset, shift)
+    let stroke = w.inline_deco_stroke(deco, w.texts[ti].fill, em_at(metrics.thickness, size))
+    let gap_padding = abs_mul(size, 0.08)
+    let min_width = abs_mul(size, 0.162)
+    let start = abs_sub(pos.x, deco.extent)
+    let end = abs_add(abs_add(pos.x, width), deco.extent)
+    if !deco.evade { inl_push_segment(mut w, frame, deco, stroke, abs_add(pos.y, offset), start, end, min_width); return }
+
+    // The intersections are computed in Rust's scale of lengths: the solver decides by the last bits whether a curve touches the line.
+    let raw_size = size * RAW
+    let raw_offset = (if deco.has_offset { deco.offset * RAW } else { -em_at_raw(metrics.position, raw_size) }) - shift * RAW
+    let raw_left = pos.x * RAW
+    let ems = 0.0
+    for i in 0..w.texts[ti].gn { ems += w.glyphs[w.texts[ti].g0 + i].x_advance }
+    let raw_width = raw_left + em_at_raw(ems, raw_size) - raw_left
+    let x = raw_left
+    let hits: Vec<f64> = []
+    let segs: Vec<sfnt.Seg> = []
+    let upem = fm.units_per_em
+    for i in 0..w.texts[ti].gn {
+        let g = w.glyphs[w.texts[ti].g0 + i]
+        let dx = em_at_raw(g.x_offset, raw_size) + x
+        x += em_at_raw(g.x_advance, raw_size)
+        // Only do the costly segments intersection test if the line intersects the bounding box.
+        let .Some(b) = w.font_bbox(font, g.id) else { continue }
+        let y_min = -em_at_raw(b.y_max.to_f64() / upem, raw_size)
+        let y_max = -em_at_raw(b.y_min.to_f64() / upem, raw_size)
+        if !(raw_offset >= y_min && raw_offset <= y_max) { continue }
+        // Find all intersections of segments with the line.
+        segs.clear()
+        w.font(font).hb.face.outline_glyph(w.font_data(font), g.id, mut segs)
+        inl_intersections(segs, upem, raw_size, dx, raw_left, raw_width, raw_offset, mut hits)
+    }
+    for i in 0..hits.len() { hits[i] /= RAW }
+    // Add start and end points, taking padding into account.
+    hits.push(abs_sub(start, gap_padding))
+    hits.push(abs_add(end, gap_padding))
+    // When emitting the decorative line segments, we move from left to right. The intersections are not necessarily
+    // in this order, yet.
+    for i in 1..hits.len() {
+        let v = hits[i]
+        let k = i
+        while k > 0 && hits[k - 1] > v { hits[k] = hits[k - 1]; k -= 1 }
+        hits[k] = v
+    }
+    for i in 1..hits.len() {
+        let l = hits[i - 1]
+        let r = hits[i]
+        // If we are too close, don't draw the segment
+        if r - l < gap_padding { continue }
+        inl_push_segment(mut w, frame, deco, stroke, pos.y + offset, l + gap_padding, r - gap_padding, min_width)
+    }
+}
+priv fn inl_push_segment(mut w: World, frame: FrameId, deco: Decoration, stroke: u32, y: f64, from: f64, to: f64, min_width: f64) {
+    let target = Point { x: to - from, y: 0.0 }
+    if !(target.x >= min_width || !deco.evade) { return }
+    let item: FrameItem = .Shape { shape: Shape { geometry: .Line(target), stroke: .Some(stroke) }, span: NO_SPAN }
+    let origin = Point { x: from, y }
+    if deco.background { w.fprepend(frame, origin, item) } else { w.fpush(frame, origin, item) }
+}
+
+// The stroke with unset fields from the text's fill and the font's metrics.
+fn World.inline_deco_stroke(mut w: World, deco: Decoration, fill: Paint, thickness: f64) -> u32 {
+    let s = if deco.stroke is .Stroke(i) { w.x.strokes_partial[i.to_u64()] } else { Stroke { } }
+    if s.paint is .Auto {
+        // Paint::as_decoration
+        s.paint = match fill {
+            .Solid(c) => Value.Color(c),
+            .Gradient(g) => {
+                if w.x.gradients[g.to_u64()].relative == .Parent { Value.Gradient(g) } else {
+                    let copy = w.x.gradients[g.to_u64()].clone()
+                    copy.relative = .Parent
+                    w.x.gradients.push(move copy)
+                    Value.Gradient((w.x.gradients.len() - 1).to_u32())
+                }
+            },
+            .Tiling(t) => {
+                if w.x.tilings[t.to_u64()].relative == .Parent { Value.Tiling(t) } else {
+                    let copy = w.x.tilings[t.to_u64()].clone()
+                    copy.relative = .Parent
+                    w.x.tilings.push(move copy)
+                    Value.Tiling((w.x.tilings.len() - 1).to_u32())
+                }
+            },
+        }
+    }
+    if s.thickness is .Auto { s.thickness = .Length(Length { abs: thickness }) }
+    w.fixed_stroke_of(s, deco.st)
+}
+
+// kurbo: PathSeg::intersect_line for a horizontal line from (left, y) to (left + dx, y).
+fn inl_intersections(segs: [sfnt.Seg], upem: f64, size: f64, x_offset: f64, left: f64, dx: f64, y: f64, mut out: Vec<f64>) {
+    let start = Point { }
+    let last = Point { }
+    for s in segs {
+        match s {
+            .Move { x: a, y: b } => { start = inl_outline_pt(a, b, upem, size, x_offset); last = start },
+            .Line { x: a, y: b } => { let q = inl_outline_pt(a, b, upem, size, x_offset); inl_line_hit(last, q, left, dx, y, mut out); last = q },
+            .Quad { x1, y1, x: a, y: b } => {
+                let p1 = inl_outline_pt(x1, y1, upem, size, x_offset)
+                let q = inl_outline_pt(a, b, upem, size, x_offset)
+                let px1 = 2.0 * p1.x - 2.0 * last.x
+                let px2 = q.x - 2.0 * p1.x + last.x
+                let py1 = 2.0 * p1.y - 2.0 * last.y
+                let py2 = q.y - 2.0 * p1.y + last.y
+                let r = solve_quadratic(-(dx * (last.y - y)), -(dx * py1), -(dx * py2))
+                for i in 0..r.n { inl_curve_hit(r.at(i), last.x, px1, px2, 0.0, left, dx, mut out) }
+                last = q
+            },
+            .Curve { x1, y1, x2, y2, x: a, y: b } => {
+                let p1 = inl_outline_pt(x1, y1, upem, size, x_offset)
+                let p2 = inl_outline_pt(x2, y2, upem, size, x_offset)
+                let q = inl_outline_pt(a, b, upem, size, x_offset)
+                let px1 = 3.0 * p1.x - 3.0 * last.x
+                let px2 = 3.0 * p2.x - 6.0 * p1.x + 3.0 * last.x
+                let px3 = q.x - 3.0 * p2.x + 3.0 * p1.x - last.x
+                let py1 = 3.0 * p1.y - 3.0 * last.y
+                let py2 = 3.0 * p2.y - 6.0 * p1.y + 3.0 * last.y
+                let py3 = q.y - 3.0 * p2.y + 3.0 * p1.y - last.y
+                let r = solve_cubic(-(dx * (last.y - y)), -(dx * py1), -(dx * py2), -(dx * py3))
+                for i in 0..r.n { inl_curve_hit(r.at(i), last.x, px1, px2, px3, left, dx, mut out) }
+                last = q
+            },
+            .Close => if last != start { inl_line_hit(last, start, left, dx, y, mut out); last = start },
+        }
+    }
+}
+priv fn inl_outline_pt(x: f32, y: f32, upem: f64, size: f64, x_offset: f64) -> Point {
+    Point { x: em_at_raw(x.to_f64() / upem, size) + x_offset, y: -em_at_raw(y.to_f64() / upem, size) }
+}
+priv const KURBO_EPS: f64 = 1.0e-9
+priv fn inl_line_hit(a: Point, b: Point, left: f64, dx: f64, y: f64, mut out: Vec<f64>) {
+    let det = dx * (b.y - a.y)
+    // Lines are coincident (or nearly so).
+    if fabs(det) < KURBO_EPS { return }
+    let t = dx * (y - a.y) / det
+    if !(t >= -KURBO_EPS && t <= 1.0 + KURBO_EPS) { return }
+    let u = ((a.x - left) * (b.y - a.y) - (a.y - y) * (b.x - a.x)) / det
+    if u >= 0.0 && u <= 1.0 { out.push(left + dx * u) }
+}
+priv fn inl_curve_hit(t: f64, p0: f64, p1: f64, p2: f64, p3: f64, left: f64, dx: f64, mut out: Vec<f64>) {
+    if !(t >= -KURBO_EPS && t <= 1.0 + KURBO_EPS) { return }
+    let x = p0 + t * p1 + t * t * p2 + t * t * t * p3
+    let u = (x - left) * dx * (1.0 / (dx * dx))
+    if u >= 0.0 && u <= 1.0 { out.push(left + dx * u) }
+}
+
+// kurbo/src/common.rs
+@derive(Copy) pub struct Roots { n: u32 = 0, a: f64 = 0.0, b: f64 = 0.0, c: f64 = 0.0 }
+pub fn Roots.at(r: Roots, i: u32) -> f64 { if i == 0 { r.a } else if i == 1 { r.b } else { r.c } }
+
+// Find real roots of c0 + c1 x + c2 x^2 = 0.
+pub fn solve_quadratic(c0: f64, c1: f64, c2: f64) -> Roots {
+    let recip = 1.0 / c2
+    let sc0 = c0 * recip
+    let sc1 = c1 * recip
+    if !is_finite(sc0) || !is_finite(sc1) {
+        // c2 is zero or very small, treat as linear eqn
+        let root = -c0 / c1
+        if is_finite(root) { return Roots { n: 1, a: root } }
+        return if c0 == 0.0 && c1 == 0.0 { Roots { n: 1, a: 0.0 } } else { Roots { } }
+    }
+    let arg = sc1 * sc1 - 4.0 * sc0
+    let root1 = -sc1
+    if is_finite(arg) {
+        if arg < 0.0 { return Roots { } }
+        if arg == 0.0 { return Roots { n: 1, a: -0.5 * sc1 } }
+        root1 = -0.5 * (sc1 + std.f64.copysign(arg.sqrt(), sc1))
+    }
+    let root2 = sc0 / root1
+    if !is_finite(root2) { return Roots { n: 1, a: root1 } }
+    if root2 > root1 { Roots { n: 2, a: root1, b: root2 } } else { Roots { n: 2, a: root2, b: root1 } }
+}
+priv fn inl_fma(a: f64, b: f64, c: f64) -> f64 { std.f64.fma(a, b, c) }
+// Find real roots of c0 + c1 x + c2 x^2 + c3 x^3 = 0.
+pub fn solve_cubic(k0: f64, k1: f64, k2: f64, k3: f64) -> Roots {
+    let third: f64 = 1.0 / 3.0
+    let recip = 1.0 / k3
+    let c2 = k2 * (third * recip)
+    let c1 = k1 * (third * recip)
+    let c0 = k0 * recip
+    // cubic coefficient is zero or nearly so.
+    if !(is_finite(c0) && is_finite(c1) && is_finite(c2)) { return solve_quadratic(k0, k1, k2) }
+    // (d0, d1, d2) is called "Delta" in article
+    let d0 = inl_fma(-c2, c2, c1)
+    let d1 = inl_fma(-c1, c2, c0)
+    let d2 = c2 * c0 - c1 * c1
+    // d is called "Discriminant"
+    let d = 4.0 * d0 * d2 - d1 * d1
+    // de is called "Depressed.x", Depressed.y = d0
+    let de = inl_fma(-2.0 * c2, d0, d1)
+    if d < 0.0 {
+        let sq = (-0.25 * d).sqrt()
+        let r = -0.5 * de
+        return Roots { n: 1, a: (r + sq).cbrt() + (r - sq).cbrt() - c2 }
+    }
+    if d == 0.0 {
+        let t1 = std.f64.copysign((-d0).sqrt(), de)
+        return Roots { n: 2, a: t1 - c2, b: -2.0 * t1 - c2 }
+    }
+    let th = d.sqrt().atan2(-de) * third
+    // (th_cos, th_sin) is called "CubicRoot"
+    let r0 = th.cos()
+    let ss3 = th.sin() * std.f64.sqrt(3.0)
+    let r1 = 0.5 * (-r0 + ss3)
+    let r2 = 0.5 * (-r0 - ss3)
+    let t = 2.0 * (-d0).sqrt()
+    Roots { n: 3, a: inl_fma(t, r0, -c2), b: inl_fma(t, r1, -c2), c: inl_fma(t, r2, -c2) }
+}
+
+test "inline roots" {
+    let r = solve_quadratic(6.0, -5.0, 1.0)
+    assert r.n == 2 && r.a == 2.0 && r.b == 3.0
+    assert solve_quadratic(1.0, 0.0, 1.0).n == 0
+    assert solve_quadratic(-4.0, 2.0, 0.0).a == 2.0
+    // (x - 1)(x - 2)(x - 3)
+    let c = solve_cubic(-6.0, 11.0, -6.0, 1.0)
+    assert c.n == 3
+    let sum = c.a + c.b + c.c
+    assert fabs(sum - 6.0) < 1.0e-12 && fabs(c.a - 3.0) < 1.0e-12
+    assert fabs(solve_cubic(-8.0, 0.0, 0.0, 1.0).a - 2.0) < 1.0e-12
+}
+test "inline evade" {
+    // A square from (0, 0) to (500, 500) units at 10pt, crossed by a line 2.5pt above the baseline.
+    let segs: [sfnt.Seg] = [.Move { x: 0.0, y: 0.0 }, .Line { x: 500.0, y: 0.0 }, .Line { x: 500.0, y: 500.0 }, .Line { x: 0.0, y: 500.0 }, .Close]
+    let hits: Vec<f64> = []
+    inl_intersections(segs, 1000.0, 10.0, 0.0, 0.0, 10.0, -2.5, mut hits)
+    assert hits.len() == 2 && fabs(hits[0] - 5.0) < 1.0e-9 && fabs(hits[1]) < 1.0e-9
+}

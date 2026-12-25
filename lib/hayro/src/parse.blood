@@ -1,0 +1,429 @@
+namespace hayro
+
+// A reader for PDF files embedded as images: object syntax, streams and filters. A port of what
+// hayro-syntax 0.6 does for the parts Typst uses. The document structure is in image_pdf.blood.
+
+@derive(Copy) pub enum PdfObj {
+    Null, Bool(bool), Int(i64), Real(f64),
+    Str { lo: u32, n: u32 }, Name { lo: u32, n: u32 },            // PdfArena.pool, decoded
+    Arr { lo: u32, n: u32 },                                      // PdfArena.items
+    Dict { lo: u32, n: u32 },                                     // PdfArena.ents
+    Stream { lo: u32, n: u32, at: u64, end: u64 },                // dictionary and raw data in PdfFile.data
+    Ref { num: u32, gen: u32 },
+}
+@derive(Copy) pub struct PdfEnt { lo: u32, n: u32, val: PdfObj }  // key in PdfArena.pool
+pub struct PdfArena { pool: Vec<u8>, items: Vec<PdfObj>, ents: Vec<PdfEnt> }
+pub fn PdfArena.new() -> PdfArena { PdfArena { pool: [], items: [], ents: [] } }
+
+pub fn pdf_space(b: u8) -> bool { b == 32 || b == 10 || b == 13 || b == 9 || b == 0 || b == 12 }
+pub fn pdf_delim(b: u8) -> bool { b == 40 || b == 41 || b == 60 || b == 62 || b == 91 || b == 93 || b == 123 || b == 125 || b == 47 || b == 37 }
+pub fn pdf_regular(b: u8) -> bool { !pdf_space(b) && !pdf_delim(b) }
+pub fn pdf_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+pub fn pdf_skip_space(d: [u8], mut at: u64) { while at < d.len() && pdf_space(d[at]) { at += 1 } }
+// White space and comments.
+pub fn pdf_skip(d: [u8], mut at: u64) {
+    loop {
+        while at < d.len() && pdf_space(d[at]) { at += 1 }
+        if at >= d.len() || d[at] != 37 { return }
+        while at < d.len() && d[at] != 10 && d[at] != 13 { at += 1 }
+    }
+}
+pub fn pdf_tag(d: [u8], mut at: u64, tag: [u8]) -> bool {
+    if !starts_at(d, at, tag) { return false }
+    at += tag.len()
+    true
+}
+pub fn pdf_uint(d: [u8], mut at: u64) -> Option<u32> {
+    let v: u64 = 0
+    let i = at
+    while i < d.len() && pdf_digit(d[i]) {
+        v = v * 10 + (d[i] - 48).to_u64()
+        if v > 4294967295 { return .None }
+        i += 1
+    }
+    if i == at { return .None }
+    at = i
+    .Some(v.to_u32())
+}
+// "12 0 obj"
+pub fn pdf_obj_id(d: [u8], mut at: u64) -> Option<(u32, u32)> {
+    let i = at
+    let .Some(num) = pdf_uint(d, mut i) else { return .None }
+    pdf_skip(d, mut i)
+    let .Some(gen) = pdf_uint(d, mut i) else { return .None }
+    pdf_skip(d, mut i)
+    if !pdf_tag(d, mut i, b"obj") { return .None }
+    at = i
+    .Some((num, gen))
+}
+
+@overflow(wrap)
+pub fn pdf_number(d: [u8], mut at: u64) -> Option<PdfObj> {
+    let i = at
+    let negative = false
+    if i < d.len() && (d[i] == 45 || d[i] == 43) { negative = d[i] == 45; i += 1 }
+    let mantissa: u64 = 0
+    let dot = false
+    let shift: u64 = 0
+    let digits = false
+    while i < d.len() {
+        let b = d[i]
+        if pdf_digit(b) {
+            mantissa = mantissa * 10 + (b - 48).to_u64()
+            digits = true
+            if dot { shift += 1 }
+            i += 1
+        } else if b == 46 && !dot { dot = true; i += 1 } else if b == 45 && digits {
+            while i < d.len() && (pdf_digit(d[i]) || d[i] == 45) { i += 1 }
+            break
+        } else { break }
+    }
+    if !digits {
+        if !negative && !dot { return .None }
+        at = i
+        return .Some(.Int(0))
+    }
+    if i < d.len() && pdf_regular(d[i]) { return .None }
+    at = i
+    if !dot {
+        if mantissa > 9223372036854775807 { mantissa = 9223372036854775807 }
+        let v = mantissa.to_i64()
+        return .Some(.Int(if negative { -v } else { v }))
+    }
+    let v = mantissa.to_f64()
+    let p: f64 = 1.0
+    for _ in 0..shift { p *= 10.0 }
+    v /= p
+    .Some(.Real(if negative { -v } else { v }))
+}
+pub fn pdf_hex(b: u8) -> i32 {
+    if b >= 48 && b <= 57 { b.to_i32() - 48 } else if b >= 65 && b <= 70 { b.to_i32() - 55 } else if b >= 97 && b <= 102 { b.to_i32() - 87 } else { -1 }
+}
+pub fn pdf_name(d: [u8], mut at: u64, mut a: PdfArena) -> Option<(u32, u32)> {
+    if at >= d.len() || d[at] != 47 { return .None }
+    at += 1
+    let lo = a.pool.len()
+    while at < d.len() && pdf_regular(d[at]) {
+        if d[at] == 35 && at + 2 < d.len() && pdf_hex(d[at + 1]) >= 0 && pdf_hex(d[at + 2]) >= 0 {
+            a.pool.push((pdf_hex(d[at + 1]) * 16 + pdf_hex(d[at + 2])).to_u8())
+            at += 3
+        } else { a.pool.push(d[at]); at += 1 }
+    }
+    .Some((lo.to_u32(), (a.pool.len() - lo).to_u32()))
+}
+pub fn pdf_string(d: [u8], mut at: u64, mut a: PdfArena) -> Option<PdfObj> {
+    let lo = a.pool.len()
+    let i = at + 1
+    if d[at] == 60 {
+        let high: i32 = -1
+        loop {
+            if i >= d.len() { return .None }
+            let b = d[i]
+            i += 1
+            if b == 62 { break }
+            if pdf_space(b) { continue }
+            let v = pdf_hex(b)
+            if v < 0 { return .None }
+            if high < 0 { high = v } else { a.pool.push((high * 16 + v).to_u8()); high = -1 }
+        }
+        if high >= 0 { a.pool.push((high * 16).to_u8()) }
+    } else {
+        let depth: u32 = 1
+        loop {
+            if i >= d.len() { return .None }
+            let b = d[i]
+            i += 1
+            if b == 92 {
+                if i >= d.len() { return .None }
+                let e = d[i]
+                i += 1
+                match e {
+                    110 => a.pool.push(10), 114 => a.pool.push(13), 116 => a.pool.push(9), 98 => a.pool.push(8), 102 => a.pool.push(12),
+                    10 => {},
+                    13 => { if i < d.len() && d[i] == 10 { i += 1 } },
+                    _ => {
+                        if e >= 48 && e <= 55 {
+                            let v = (e - 48).to_u32()
+                            for _ in 0..2 { if i < d.len() && d[i] >= 48 && d[i] <= 55 { v = v * 8 + (d[i] - 48).to_u32(); i += 1 } else { break } }
+                            a.pool.push((v & 255).to_u8())
+                        } else { a.pool.push(e) }
+                    },
+                }
+                continue
+            }
+            if b == 40 { depth += 1 } else if b == 41 { depth -= 1; if depth == 0 { break } } else if b == 13 {
+                // An unescaped end of line is a line feed.
+                if i < d.len() && d[i] == 10 { i += 1 }
+                a.pool.push(10)
+                continue
+            }
+            a.pool.push(b)
+        }
+    }
+    at = i
+    .Some(.Str { lo: lo.to_u32(), n: (a.pool.len() - lo).to_u32() })
+}
+// Any object except streams.
+pub fn pdf_value(d: [u8], mut at: u64, mut a: PdfArena, depth: u32) -> Option<PdfObj> {
+    if at >= d.len() || depth > 64 { return .None }
+    let b = d[at]
+    if b == 47 { return match pdf_name(d, mut at, mut a) { .Some((lo, n)) => .Some(.Name { lo, n }), .None => .None } }
+    if b == 40 { return pdf_string(d, mut at, mut a) }
+    if b == 60 {
+        if at + 1 < d.len() && d[at + 1] == 60 { return pdf_dict(d, mut at, mut a, depth) }
+        return pdf_string(d, mut at, mut a)
+    }
+    if b == 91 {
+        at += 1
+        let items: Vec<PdfObj> = []
+        loop {
+            pdf_skip(d, mut at)
+            if at >= d.len() { return .None }
+            if d[at] == 93 { at += 1; break }
+            let .Some(v) = pdf_value(d, mut at, mut a, depth + 1) else { return .None }
+            items.push(v)
+        }
+        let lo = a.items.len()
+        for x in items { a.items.push(x) }
+        return .Some(.Arr { lo: lo.to_u32(), n: items.len().to_u32() })
+    }
+    if b == 116 { return if pdf_tag(d, mut at, b"true") { .Some(.Bool(true)) } else { .None } }
+    if b == 102 { return if pdf_tag(d, mut at, b"false") { .Some(.Bool(false)) } else { .None } }
+    if b == 110 { return if pdf_tag(d, mut at, b"null") { .Some(.Null) } else { .None } }
+    if pdf_digit(b) {
+        // "12 0 R"
+        let i = at
+        if pdf_uint(d, mut i) is .Some(num) {
+            let after = i
+            pdf_skip(d, mut i)
+            if i > after {
+                if pdf_uint(d, mut i) is .Some(gen) {
+                    pdf_skip(d, mut i)
+                    if i < d.len() && d[i] == 82 && (i + 1 >= d.len() || !pdf_regular(d[i + 1])) { at = i + 1; return .Some(.Ref { num, gen }) }
+                }
+            }
+        }
+    }
+    pdf_number(d, mut at)
+}
+pub fn pdf_dict(d: [u8], mut at: u64, mut a: PdfArena, depth: u32) -> Option<PdfObj> {
+    if !pdf_tag(d, mut at, b"<<") { return .None }
+    let ents: Vec<PdfEnt> = []
+    loop {
+        pdf_skip(d, mut at)
+        if at >= d.len() { return .None }
+        if pdf_tag(d, mut at, b">>") { break }
+        let .Some((lo, n)) = pdf_name(d, mut at, mut a) else { return .None }
+        pdf_skip(d, mut at)
+        // A key without a value at the end.
+        if starts_at(d, at, b">>") { continue }
+        let .Some(val) = pdf_value(d, mut at, mut a, depth + 1) else { return .None }
+        let known = false
+        for i in 0..ents.len() {
+            if ents[i].n == n && pdf_same(a.pool, ents[i].lo, lo, n) { ents[i].val = val; known = true }
+        }
+        if !known { ents.push(PdfEnt { lo, n, val }) }
+    }
+    let lo = a.ents.len()
+    for e in ents { a.ents.push(e) }
+    .Some(.Dict { lo: lo.to_u32(), n: ents.len().to_u32() })
+}
+pub fn pdf_same(p: [u8], x: u32, y: u32, n: u32) -> bool {
+    for k in 0..n { if p[(x + k).to_u64()] != p[(y + k).to_u64()] { return false } }
+    true
+}
+
+// -------------------------------------------------------------- filters
+@derive(Copy) pub struct PdfParams { predictor: i64 = 1, colors: i64 = 1, bits: i64 = 8, columns: i64 = 1, early: bool = true }
+
+// flate2, then hayro's lenient decoder, which keeps what it could decode.
+pub fn pdf_flate(d: [u8]) -> Vec<u8> {
+    let all = std.compress.deflate.Options { max_out: 1073741824, max_blocks: std.u64.MAX }
+    if (try std.compress.deflate.inflate_zlib(d, all)).ok() is .Some(v) { return v }
+    let body = if d.len() >= 2 && d[0] & 15 == 8 && (d[0].to_u32() << 8 | d[1].to_u32()) % 31 == 0 && d[1] & 32 == 0 { d[2..d.len()] } else { d }
+    if (try std.compress.deflate.inflate(body, all)).ok() is .Some(v) { return v }
+    // The longest prefix that decodes.
+    let good: u64 = 0
+    let bad: u64 = 1
+    let best: Vec<u8> = []
+    while bad < 1073741824 {
+        let .Some(v) = pdf_inflate_prefix(body, bad) else { break }
+        good = v.len()
+        best = move v
+        if good < bad { return best }
+        bad *= 2
+    }
+    while good + 1 < bad {
+        let mid = (good + bad) / 2
+        if pdf_inflate_prefix(body, mid) is .Some(v) { good = mid; best = move v } else { bad = mid }
+    }
+    best
+}
+pub fn pdf_inflate_prefix(d: [u8], n: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let r = try std.compress.deflate.inflate_prefix_into(d, std.compress.deflate.Options { max_out: n, max_blocks: std.u64.MAX }, 32768, mut out)
+    if r.is_ok() { .Some(out) } else { .None }
+}
+pub fn pdf_lzw(d: [u8], early: bool) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    // Entry i >= 258 is the string of `from[i]` plus one byte, stored as a range of the output.
+    let start: Vec<u64> = []
+    let len: Vec<u64> = []
+    let prev: Option<(u64, u64)> = .None
+    let acc: u32 = 0
+    let have: u32 = 0
+    let i: u64 = 0
+    loop {
+        let size = 258 + start.len()
+        let adjusted = size + (if early { 1 } else { 0 })
+        let bits: u32 = if adjusted >= 2048 { 12 } else if adjusted >= 1024 { 11 } else if adjusted >= 512 { 10 } else { 9 }
+        while have < bits {
+            if i >= d.len() { return .Some(out) }
+            acc = (acc << 8 | d[i].to_u32()) & 16777215
+            have += 8
+            i += 1
+        }
+        have -= bits
+        let code = (acc >> have & ((1u32 << bits) - 1)).to_u64()
+        if code == 256 { start.clear(); len.clear(); prev = .None; continue }
+        if code == 257 { return .Some(out) }
+        let at = out.len()
+        if code < 256 { out.push(code.to_u8()) } else if code < size {
+            let s = start[code - 258]
+            for k in 0..len[code - 258] { let b = out[s + k]; out.push(b) }
+        } else {
+            let .Some((s, n)) = prev else { return .None }
+            if code > size || size >= 4096 { return .None }
+            for k in 0..n { let b = out[s + k]; out.push(b) }
+            let b = out[s]
+            out.push(b)
+        }
+        // The previous string plus the first byte of this one: contiguous in the output.
+        if prev is .Some((s, n)) { if size < 4096 { start.push(s); len.push(n + 1) } }
+        prev = .Some((at, out.len() - at))
+    }
+}
+@overflow(wrap)
+pub fn pdf_predict(data: Vec<u8>, p: PdfParams) -> Option<Vec<u8>> {
+    if p.predictor == 1 { return .Some(data.clone()) }
+    let png = p.predictor >= 10
+    if !png && p.predictor != 2 { return .None }
+    if p.colors < 1 || p.colors > 255 || p.columns < 1 || p.columns > 100000000 { return .None }
+    if p.bits != 1 && p.bits != 2 && p.bits != 4 && p.bits != 8 && p.bits != 16 { return .None }
+    let pixel_bits = (p.colors * p.bits).to_u64()
+    let row = (p.columns.to_u64() * pixel_bits + 7) / 8
+    let bpp = (pixel_bits + 7) / 8
+    let step = row + (if png { 1 } else { 0 })
+    let rows = data.len() / step
+    let out: Vec<u8> = Vec.filled(rows * row, 0u8)
+    for y in 0..rows {
+        let kind: u8 = if png { data[y * step] } else { 1 }
+        let src = y * step + step - row
+        let dst = y * row
+        if !png && p.bits != 8 {
+            // Samples of other sizes: add the sample of the previous pixel.
+            let n = p.columns.to_u64() * p.colors.to_u64()
+            let bits = p.bits.to_u64()
+            let mask: u32 = if bits == 16 { 65535 } else { (1u32 << bits.to_u32()) - 1 }
+            for x in 0..n {
+                let left: u32 = if x >= p.colors.to_u64() { pdf_sample(out, dst, x - p.colors.to_u64(), bits) } else { 0 }
+                let v = (pdf_sample(data, src, x, bits) + left) & mask
+                if bits == 16 { out[dst + x * 2] = (v >> 8).to_u8(); out[dst + x * 2 + 1] = (v & 255).to_u8() } else {
+                    let at = x * bits
+                    let shift = (8 - bits - at % 8).to_u32()
+                    out[dst + at / 8] = (out[dst + at / 8].to_u32() | v << shift).to_u8()
+                }
+            }
+            continue
+        }
+        for x in 0..row {
+            let v = data[src + x]
+            let a: u8 = if x >= bpp { out[dst + x - bpp] } else { 0 }
+            let b: u8 = if y > 0 { out[dst - row + x] } else { 0 }
+            out[dst + x] = match kind {
+                1 => v + a,
+                2 => v + b,
+                3 => v + ((a.to_u32() + b.to_u32()) / 2).to_u8(),
+                4 => {
+                    let c: u8 = if y > 0 && x >= bpp { out[dst - row + x - bpp] } else { 0 }
+                    let e = a.to_i32() + b.to_i32() - c.to_i32()
+                    let pa = (e - a.to_i32()).abs()
+                    let pb = (e - b.to_i32()).abs()
+                    let pc = (e - c.to_i32()).abs()
+                    v + (if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c })
+                },
+                _ => v,
+            }
+        }
+    }
+    .Some(out)
+}
+pub fn pdf_sample(d: [u8], base: u64, x: u64, bits: u64) -> u32 {
+    if bits == 16 { return d[base + x * 2].to_u32() << 8 | d[base + x * 2 + 1].to_u32() }
+    let at = x * bits
+    d[base + at / 8].to_u32() >> (8 - bits - at % 8).to_u32() & ((1u32 << bits.to_u32()) - 1)
+}
+pub fn pdf_ascii85(d: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let group: [u32; 5] = [0, 0, 0, 0, 0]
+    let n: u64 = 0
+    let i: u64 = 0
+    let done = false
+    while !done {
+        let b: u8 = 126
+        if i < d.len() { b = d[i]; i += 1 }
+        if pdf_space(b) { continue }
+        done = b == 126
+        if b >= 33 && b <= 117 { group[n] = (b - 33).to_u32(); n += 1; if n < 5 { continue } } else if b != 122 && !done { return .None }
+        if n == 1 { return .None }
+        if n > 0 {
+            for k in n..5 { group[k] = 84 }
+            let v: u64 = 0
+            for k in 0..5 { v = v * 85 + group[k].to_u64() }
+            if v > 4294967295 { return .None }
+            for k in 0..n - 1 { out.push((v >> (24 - k * 8).to_u32() & 255).to_u8()) }
+            n = 0
+        }
+        if b == 122 { for _ in 0..4 { out.push(0) } }
+    }
+    .Some(out)
+}
+pub fn pdf_ascii_hex(d: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let high: i32 = -1
+    for b in d {
+        if b == 62 { break }
+        if pdf_space(b) { continue }
+        let v = pdf_hex(b)
+        if v < 0 { return .None }
+        if high < 0 { high = v } else { out.push((high * 16 + v).to_u8()); high = -1 }
+    }
+    if high >= 0 { out.push((high * 16).to_u8()) }
+    .Some(out)
+}
+pub fn pdf_run_length(d: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    loop {
+        if i >= d.len() { return .None }
+        let n = d[i].to_u64()
+        i += 1
+        if n == 128 { break }
+        if n < 128 {
+            if i + n + 1 > d.len() { break }
+            for k in 0..n + 1 { out.push(d[i + k]) }
+            i += n + 1
+        } else {
+            if i >= d.len() { return .None }
+            for _ in 0..257 - n { out.push(d[i]) }
+            i += 1
+        }
+    }
+    .Some(out)
+}
+
+// Of the engine.
+fn starts_at(d: [u8], at: u64, tag: [u8]) -> bool { at + tag.len() <= d.len() && d[at..at + tag.len()] == tag }
+fn fmin(a: f64, b: f64) -> f64 { if b < a || a != a { b } else { a } }
+fn fmax(a: f64, b: f64) -> f64 { if b > a || a != a { b } else { a } }
+fn no_zero(v: f64) -> f64 { if v != v { 0.0 } else { v } }

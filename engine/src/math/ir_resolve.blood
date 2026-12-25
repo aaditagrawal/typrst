@@ -1,0 +1,918 @@
+namespace ty
+
+// Resolution of an equation's body into the math IR (typst-library/src/math/ir/{resolve,mod,item}.rs).
+
+// MathResolver: the working buffer of raw items, the locator, and the attachments that are being merged
+// (6 per nesting level: t, b, tl, tr, bl, br).
+pub struct MathCx { loc: SplitLocator, items: Vec<MId>, atts: Vec<Option<Content>> }
+
+// Resolves an equation's body into a MathItem.
+pub fn World.resolve_equation(mut w: World, elem: Content, loc: Locator, st: Chain) -> MId needs { Io } fails { Err } {
+    let cx = MathCx { loc: loc.split(), items: [], atts: [] }
+    let body = w.body(elem, EQUATION_BODY)
+    into_item(mut w, mut cx, body, st)?
+}
+
+// ---------------------------------------------------------------- items
+// A component with MathProperties::default(styles, span).
+pub fn World.math_component(mut w: World, kind: MathKind, st: Chain, span: Span) -> MId {
+    let size = w.math_size(st)
+    let cramped = w.math_cramped(st)
+    w.new_mitem(MathItem { kind, st, span, size, cramped })
+}
+// A component that inherits its class from the base.
+priv fn component_of(mut w: World, kind: MathKind, base: MId, st: Chain, span: Span) -> MId {
+    let class = w.mitem(base).raw_class()
+    let id = w.math_component(kind, st, span)
+    w.x.math.items[id.i.to_u64()].class = class
+    id
+}
+priv fn push_kind(mut w: World, mut cx: MathCx, kind: MathKind) { let i = w.new_mitem(MathItem { kind }); cx.items.push(i) }
+
+// ---------------------------------------------------------------- styles
+// Style lists that are chained again and again: 0..3 a math size, 4..7 a size and cramped, then these.
+const MST_CRAMPED: u64 = 8
+const MST_DOTLESS: u64 = 9
+const MST_TEXT: u64 = 10
+priv fn math_styles(mut w: World, k: u64) -> Styles {
+    if w.x.math.styles.is_empty() { for _ in 0..11 { w.x.math.styles.push(Styles { }) } }
+    if w.x.math.styles[k].n != 0 { return w.x.math.styles[k] }
+    let cramped = eq_style(EQUATION_CRAMPED, .Bool(true))
+    let s = if k < 4 { w.styles_of([eq_style(EQUATION_SIZE, .Int(k.to_i64()))]) }
+        else if k < 8 { w.styles_of([eq_style(EQUATION_SIZE, .Int(k.to_i64() - 4)), cramped]) }
+        else if k == MST_CRAMPED { w.styles_of([cramped]) }
+        else if k == MST_DOTLESS {
+            let d = w.dict_new()
+            let dtls = w.sym("dtls")
+            w.dict_put(d, dtls, .Int(1))
+            w.styles_of([cramped, eq_style(TEXT_FEATURES, .Dict(d))])
+        } else {
+            let bounds: Value = .Str(w.sym_str(K_BOUNDS))
+            w.styles_of([eq_style(TEXT_TOP_EDGE, bounds), eq_style(TEXT_BOTTOM_EDGE, bounds), eq_style(TEXT_OVERHANG, .Bool(false))])
+        }
+    w.x.math.styles[k] = s
+    s
+}
+// Chains such a list; the same chain and list give the same result, so that caches by chain work well.
+@overflow(wrap)
+priv fn math_chain(mut w: World, st: Chain, k: u64) -> Chain {
+    if w.x.math.chains.is_empty() { for _ in 0..256 { w.x.math.chains.push((0, 0)) } }
+    let key = st.i.to_u64() * 16 + k + 1
+    let slot = (key * 0x9E3779B97F4A7C15) >> 56
+    let hit = w.x.math.chains[slot]
+    if hit.0 == key { return Chain { i: hit.1 } }
+    let s = math_styles(mut w, k)
+    let r = w.chain(st, s)
+    w.x.math.chains[slot] = (key, r.i)
+    r
+}
+priv fn script_size(s: MathSize) -> u64 { match s { .Display | .Text => 1, _ => 0 } }
+priv fn numerator_size(s: MathSize) -> u64 { match s { .Display => 2, .Text => 1, _ => 0 } }
+pub fn World.math_superscript(mut w: World, st: Chain) -> Chain { let k = script_size(w.math_size(st)); math_chain(mut w, st, k) }
+pub fn World.math_subscript(mut w: World, st: Chain) -> Chain { let k = script_size(w.math_size(st)); math_chain(mut w, st, k + 4) }
+pub fn World.math_numerator(mut w: World, st: Chain) -> Chain { let k = numerator_size(w.math_size(st)); math_chain(mut w, st, k) }
+pub fn World.math_denominator(mut w: World, st: Chain) -> Chain { let k = numerator_size(w.math_size(st)); math_chain(mut w, st, k + 4) }
+
+// Rel<Length>::resolve
+priv fn rel_at(mut w: World, v: Value, st: Chain) -> Rel {
+    let r = to_rel(v)
+    if r.em == 0.0 { return Rel.of(r.rel, r.abs) }
+    let size = w.font_size(st)
+    Rel.of(r.rel, Length { abs: r.abs, em: r.em }.at(size))
+}
+
+// ---------------------------------------------------------------- resolver
+priv fn into_item(mut w: World, mut cx: MathCx, c: Content, st: Chain) -> MId needs { Io } fails { Err } {
+    let start = cx.items.len()
+    into_self(mut w, mut cx, c, st)?
+    // Don't emit standalone linebreaks or alignment points.
+    if cx.items.len() == start + 1 {
+        let one = cx.items[start]
+        if !is_marker(w, one) { cx.items.truncate(start); return one }
+    }
+    let r = w.process_group(cx.items.view_of()[start..cx.items.len()], st, false, true, false)
+    cx.items.truncate(start)
+    if r.multiline {
+        let rows = w.new_mrows(r.rows)
+        w.math_component(.Multiline { rows, centered: false }, st, NO_SPAN)
+    } else { w.math_wrap(r.items, st) }
+}
+priv fn is_marker(w: World, m: MId) -> bool { match w.mitem(m).kind { .Linebreak | .Align => true, _ => false } }
+
+priv fn into_self(mut w: World, mut cx: MathCx, c: Content, st: Chain) needs { Io } fails { Err } {
+    let n = w.node(c)
+    // Without show rules, a symbol realizes to itself.
+    if n.elem == E_SYMBOL && n.label.i == 0 && n.loc.v == 0 && w.link(st).mask & RECIPE_BIT == 0 {
+        resolve_symbol(mut w, mut cx, c, st)
+        return
+    }
+    let pairs = w.realize(.Math, mut cx.loc, c, st)?.pairs
+    for p in pairs { resolve_realized(mut w, mut cx, p.c, p.st)? }
+}
+priv fn symbol_item(mut w: World, mut cx: MathCx, c: u32, span: Span, st: Chain) -> MId needs { Io } fails { Err } {
+    let s = w.math_symbol(c, span)
+    into_item(mut w, mut cx, s, st)?
+}
+
+// Resolves a leaf element resulting from realization.
+priv fn resolve_realized(mut w: World, mut cx: MathCx, c: Content, st: Chain) needs { Io } fails { Err } {
+    let e = w.node(c).elem
+    match e {
+        E_SYMBOL => resolve_symbol(mut w, mut cx, c, st),
+        E_SPACE => push_kind(mut w, mut cx, .Space),
+        E_TEXT => resolve_text(mut w, mut cx, c, st),
+        E_MATH_ATTACH => {
+            let base = cx.atts.len()
+            let item = resolve_inner_attach(mut w, mut cx, c, base, false, st)?
+            cx.atts.truncate(base)
+            cx.items.push(item)
+        },
+        E_LR => resolve_lr(mut w, mut cx, c, st)?,
+        E_OP => {
+            let item = into_item(mut w, mut cx, w.body(c, OP_TEXT), st)?
+            set_class(mut w, item, .Large)
+            let limits: Limits = if w.bool_field(c, OP_LIMITS, st) { .Display } else { .Never }
+            w.set_mlimits(item, limits)
+            cx.items.push(item)
+        },
+        E_H => {
+            let v = w.field(c, H_AMOUNT, st)
+            if v is .Relative(_) || v is .Length(_) {
+                let r = to_rel(v)
+                if r.rel == 0.0 {
+                    let size = w.font_size(st)
+                    let weak = w.bool_field(c, H_WEAK, st)
+                    push_kind(mut w, mut cx, .Spacing { len: Length { abs: r.abs, em: r.em }, size, weak })
+                }
+            }
+        },
+        E_MATH_OVERLINE => {
+            let inner = math_chain(mut w, st, MST_CRAMPED)
+            let base = into_item(mut w, mut cx, w.body(c, MATH_OVERLINE_BODY), inner)?
+            cx.items.push(component_of(mut w, .Line { base, position: .Above }, base, st, w.span_of(c)))
+        },
+        E_MATH_UNDERLINE => {
+            let base = into_item(mut w, mut cx, w.body(c, MATH_UNDERLINE_BODY), st)?
+            cx.items.push(component_of(mut w, .Line { base, position: .Below }, base, st, w.span_of(c)))
+        },
+        E_ALIGN_POINT => push_kind(mut w, mut cx, .Align),
+        E_PRIMES => {
+            let count = if w.get(c, PRIMES_COUNT) is .Int(n) { n.to_u64() } else { 0u64 }
+            let one: u32 = match count { 1 => 0x2032, 2 => 0x2033, 3 => 0x2034, 4 => 0x2057, _ => 0 }
+            let item = if one != 0 { symbol_item(mut w, mut cx, one, w.span_of(c), st)? } else { w.math_component(.Primes(count), st, NO_SPAN) }
+            cx.items.push(item)
+        },
+        E_TAG => { let t = w.tag_of(c); push_kind(mut w, mut cx, .Tag(t)) },
+        E_CLASS => {
+            let item = into_item(mut w, mut cx, w.body(c, CLASS_BODY), st)?
+            let class = w.math_class_of(w.get(c, CLASS_CLASS))
+            set_explicit_class(mut w, item, class)
+            w.set_mlimits(item, Limits.for_class(class))
+            cx.items.push(item)
+        },
+        E_LINEBREAK => push_kind(mut w, mut cx, .Linebreak),
+        E_FRAC => resolve_frac(mut w, mut cx, c, st)?,
+        E_ACCENT => resolve_accent(mut w, mut cx, c, st)?,
+        E_LIMITS => {
+            let item = into_item(mut w, mut cx, w.body(c, LIMITS_BODY), st)?
+            let limits: Limits = if w.bool_field(c, LIMITS_INLINE, st) { .Always } else { .Display }
+            w.set_mlimits(item, limits)
+            cx.items.push(item)
+        },
+        E_STRETCH => {
+            let item = into_item(mut w, mut cx, w.body(c, STRETCH_BODY), st)?
+            let size = to_rel(w.field(c, STRETCH_SIZE, st))
+            let font_size = w.font_size(st)
+            w.update_stretch(item, StretchInfo.from_size(size, 0.0, font_size))
+            cx.items.push(item)
+        },
+        E_ROOT => resolve_root(mut w, mut cx, c, st)?,
+        E_BOX => {
+            let span = w.span_of(c)
+            let loc = cx.loc.next(span.v)
+            let id = w.math_component(.Box { elem: c, loc }, st, span)
+            w.x.math.items[id.i.to_u64()].spaced = true
+            cx.items.push(id)
+        },
+        E_MAT => resolve_mat(mut w, mut cx, c, st)?,
+        E_MID => {
+            let start = cx.items.len()
+            into_self(mut w, mut cx, w.body(c, MID_BODY), st)?
+            for i in start..cx.items.len() {
+                let id = cx.items[i]
+                w.set_mid_stretched(id, false)
+                set_class(mut w, id, .Relation)
+            }
+        },
+        E_CASES => {
+            let gap = rel_at(mut w, w.field(c, CASES_GAP, st), st)
+            let rows = column_rows(mut w, c, CASES_CHILDREN)
+            let cells = resolve_cells(mut w, mut cx, rows, rows.len(), 1, st, w.span_of(c), .Start, .None, Rel { }, gap, Option.None, "branches")?
+            let d = w.field(c, CASES_DELIM, st)
+            let (open, close) = delim_chars(w, d)
+            if w.bool_field(c, CASES_REVERSE, st) { resolve_delimiters(mut w, mut cx, st, cells, 0, close, w.span_of(c))? }
+            else { resolve_delimiters(mut w, mut cx, st, cells, open, 0, w.span_of(c))? }
+        },
+        E_VEC => {
+            let gap = rel_at(mut w, w.field(c, VEC_GAP, st), st)
+            let align = cell_align(mut w, w.field(c, VEC_ALIGN, st), st)
+            let rows = column_rows(mut w, c, VEC_CHILDREN)
+            let cells = resolve_cells(mut w, mut cx, rows, rows.len(), 1, st, w.span_of(c), align, .Right, Rel { }, gap, Option.None, "elements")?
+            let d = w.field(c, VEC_DELIM, st)
+            let (open, close) = delim_chars(w, d)
+            resolve_delimiters(mut w, mut cx, st, cells, open, close, w.span_of(c))?
+        },
+        E_SCRIPTS => {
+            let item = into_item(mut w, mut cx, w.body(c, SCRIPTS_BODY), st)?
+            w.set_mlimits(item, .Never)
+            cx.items.push(item)
+        },
+        E_CANCEL => resolve_cancel(mut w, mut cx, c, st)?,
+        E_BINOM => {
+            let lower: Vec<Content> = []
+            if w.get(c, BINOM_LOWER) is .Array(a) { for v in w.items(a) { if v is .Content(x) { lower.push(x) } } }
+            resolve_vertical_frac_like(mut w, mut cx, st, w.body(c, BINOM_UPPER), lower, true, w.span_of(c))?
+        },
+        E_UNDERBRACE => resolve_spreader(mut w, mut cx, c, UNDERBRACE_BODY, UNDERBRACE_ANNOTATION, 0x23DF, .Below, st)?,
+        E_OVERBRACE => resolve_spreader(mut w, mut cx, c, OVERBRACE_BODY, OVERBRACE_ANNOTATION, 0x23DE, .Above, st)?,
+        E_UNDERBRACKET => resolve_spreader(mut w, mut cx, c, UNDERBRACKET_BODY, UNDERBRACKET_ANNOTATION, 0x23B5, .Below, st)?,
+        E_OVERBRACKET => resolve_spreader(mut w, mut cx, c, OVERBRACKET_BODY, OVERBRACKET_ANNOTATION, 0x23B4, .Above, st)?,
+        E_UNDERPAREN => resolve_spreader(mut w, mut cx, c, UNDERPAREN_BODY, UNDERPAREN_ANNOTATION, 0x23DD, .Below, st)?,
+        E_OVERPAREN => resolve_spreader(mut w, mut cx, c, OVERPAREN_BODY, OVERPAREN_ANNOTATION, 0x23DC, .Above, st)?,
+        E_UNDERSHELL => resolve_spreader(mut w, mut cx, c, UNDERSHELL_BODY, UNDERSHELL_ANNOTATION, 0x23E1, .Below, st)?,
+        E_OVERSHELL => resolve_spreader(mut w, mut cx, c, OVERSHELL_BODY, OVERSHELL_ANNOTATION, 0x23E0, .Above, st)?,
+        _ => {
+            if e == E_HTML {
+                if html_mathml_body(mut w, c, st) is .Some(body) {
+                    let inner = MId { }
+                    if w.target_of(st) == .Html { if body is .Some(b) { inner = into_item(mut w, mut cx, b, st)? } }
+                    cx.items.push(w.math_component(.Mathml { elem: c, body: inner }, st, w.span_of(c)))
+                    return
+                }
+            }
+            let span = w.span_of(c)
+            let loc = cx.loc.next(span.v)
+            let id = w.math_component(.External { content: c, loc }, st, span)
+            w.x.math.items[id.i.to_u64()].spaced = true
+            w.x.math.items[id.i.to_u64()].ignorant = e == E_PLACE
+            cx.items.push(id)
+        },
+    }
+}
+// MathItem::set_class: only components have a class.
+priv fn set_class(mut w: World, m: MId, class: MathClass) { if w.mitem(m).is_component() { w.set_mclass(m, class) } }
+// Sets the class and applies it to glyph layout.
+priv fn set_explicit_class(mut w: World, m: MId, class: MathClass) {
+    set_class(mut w, m, class)
+    let it = w.mitem(m)
+    let .Glyph(g) = it.kind else { return }
+    w.x.math.glyphs[g.to_u64()].class = class
+    // The class is not recursive, so add the stretch that resolve_symbol gives to large operators.
+    if class == .Large && it.size == .Display && !w.mglyph(g).stretch.is_explicit(true) {
+        let s = w.mglyph(g).stretch.with_y(StretchInfo.default())
+        w.x.math.glyphs[g.to_u64()].stretch = s
+    }
+}
+
+// ---------------------------------------------------------------- text and symbols
+priv fn math_variant(mut w: World, st: Chain) -> Option<symbols.MathVariant> {
+    match w.prop(st, EQUATION_VARIANT) {
+        .Int(0) => Option.Some(.Plain), .Int(1) => Option.Some(.Fraktur), .Int(2) => Option.Some(.SansSerif), .Int(3) => Option.Some(.Monospace),
+        .Int(4) => Option.Some(.DoubleStruck), .Int(5) => Option.Some(.Chancery), .Int(6) => Option.Some(.Roundhand), _ => Option.None,
+    }
+}
+priv fn math_italic(mut w: World, st: Chain) -> Option<bool> { if w.prop(st, EQUATION_ITALIC) is .Bool(b) { Option.Some(b) } else { Option.None } }
+
+priv fn push_styled(mut out: Vec<u8>, c: u32, variant: Option<symbols.MathVariant>, bold: bool, italic: Option<bool>) {
+    let (a, b) = symbols.to_style(c, symbols.select_style(c, variant, bold, italic))
+    uni.push_char(mut out, a)
+    if b != 0 { uni.push_char(mut out, b) }
+}
+
+// Resolves text content.
+priv fn resolve_text(mut w: World, mut cx: MathCx, c: Content, st: Chain) {
+    let .Str(text) = w.get(c, TEXT_TEXT) else { return }
+    let span = w.span_of(c)
+    let variant = math_variant(mut w, st)
+    let bold = w.bool_prop(st, EQUATION_BOLD)
+    // Disable auto-italic.
+    let italic = math_italic(mut w, st)
+    if italic.is_none() { italic = Option.Some(false) }
+
+    // split_newlines, without a single trailing newline.
+    let lines: Vec<Str> = []
+    {
+        let b: [u8] = w.s(text)
+        let start: u64 = 0
+        let i: u64 = 0
+        while i < b.len() {
+            let d = uni.decode(b, i)
+            let next = d.at
+            let k = d.c
+            if (k >= 10 && k <= 13) || k == 0x85 || k == 0x2028 || k == 0x2029 {
+                lines.push(Str { off: text.off + start.to_u32(), len: (i - start).to_u32() })
+                if k == 13 && next < b.len() { if b[next] == 10 { next += 1 } }
+                start = next
+            }
+            i = next
+        }
+        // Without any text there are no lines, which gives an empty frame with a baseline at the axis.
+        if start < b.len() { lines.push(Str { off: text.off + start.to_u32(), len: (b.len() - start).to_u32() }) }
+    }
+    if lines.len() == 1 {
+        let one = text_line(mut w, mut cx, lines[0], variant, bold, italic, st, span)
+        cx.items.push(one)
+        return
+    }
+    let rows: Vec<MList> = []
+    for l in lines {
+        let one = text_line(mut w, mut cx, l, variant, bold, italic, st, span)
+        let r = w.new_mlist([one])
+        rows.push(r)
+    }
+    let all = w.new_mrows(rows)
+    cx.items.push(w.math_component(.Multiline { rows: all, centered: true }, st, NO_SPAN))
+}
+priv fn text_line(mut w: World, mut cx: MathCx, text: Str, variant: Option<symbols.MathVariant>, bold: bool, italic: Option<bool>, st: Chain, span: Span) -> MId {
+    let dots: u64 = 0
+    let num = true
+    let out: Vec<u8> = Vec.with_capacity(text.len.to_u64() * 4)
+    let same = true
+    {
+        let b: [u8] = w.s(text)
+        let i: u64 = 0
+        while i < b.len() {
+            let d = uni.decode(b, i)
+            if d.c == 0x2E { dots += 1 } else if d.c < 0x30 || d.c > 0x39 { num = false }
+            push_styled(mut out, d.c, variant, bold, italic)
+            i = d.at
+        }
+        // At least one digit and at most one dot.
+        num = num && dots != b.len() && dots <= 1
+        same = b == out.view_of()
+    }
+    let styled = if same { text } else { let t = std.text.from_utf8_slice(out) ?? ""; w.str(t) }
+    if num { return w.math_component(.Number(styled), st, span) }
+    let local = math_chain(mut w, st, MST_TEXT)
+    let loc = cx.loc.next(span.v)
+    let id = w.math_component(.Text { text: styled, loc }, local, span)
+    w.x.math.items[id.i.to_u64()].class = Option.Some(.Alphabetic)
+    w.x.math.items[id.i.to_u64()].spaced = true
+    id
+}
+
+// Resolves a symbol element: each grapheme cluster becomes a separate glyph item.
+priv fn resolve_symbol(mut w: World, mut cx: MathCx, c: Content, st: Chain) {
+    let .Str(text) = w.get(c, SYMBOL_TEXT) else { return }
+    let span = w.span_of(c)
+    let variant = math_variant(mut w, st)
+    let bold = w.bool_prop(st, EQUATION_BOLD)
+    let italic = math_italic(mut w, st)
+    let n = text.len.to_u64()
+    let at: u64 = 0
+    let out: Vec<u8> = []
+    while at < n {
+        out.clear()
+        let ignorable = true
+        {
+            let b: [u8] = w.s(text)
+            let end = if uni.decode(b, at).at == n { n } else { uni.seg.next_grapheme(b, at) }
+            while at < end {
+                let d = uni.decode(b, at)
+                if !uni.is_default_ignorable(d.c) { ignorable = false }
+                push_styled(mut out, d.c, variant, bold, italic)
+                at = d.at
+            }
+        }
+        if ignorable { continue }
+        let item = glyph_item(mut w, out, st, span)
+        cx.items.push(item)
+    }
+}
+// GlyphItem::create, stretched if it is a large operator in display style.
+priv fn glyph_item(mut w: World, text: [u8], st: Chain, span: Span) -> MId {
+    let t = std.text.from_utf8_slice(text) ?? ""
+    let s = w.sym(t)
+    let c = uni.decode(text, 0).c
+    let class = default_math_class(c)
+    let g = GlyphItem { text: w.sym_str(s), class: class ?? .Normal }
+    let size = w.math_size(st)
+    if g.class == .Large && size == .Display { g.stretch = Stretch { y: Option.Some(StretchInfo.default()) } }
+    w.x.math.glyphs.push(g)
+    let id = w.math_component(.Glyph((w.x.math.glyphs.len() - 1).to_u32()), st, span)
+    w.x.math.items[id.i.to_u64()].class = class
+    w.x.math.items[id.i.to_u64()].limits = Limits.for_char_with_class(c, class)
+    id
+}
+
+// ---------------------------------------------------------------- accents
+// The base is resolved in cramped style if the accent is above.
+priv fn resolve_accent(mut w: World, mut cx: MathCx, c: Content, st: Chain) needs { Io } fails { Err } {
+    let mark: u32 = 0
+    if w.get(c, ACCENT_ACCENT) is .Str(s) { mark = math_single_char(w.s(s)) ?? 0 }
+    let below = accent_is_bottom(mark)
+    let dotless = w.bool_field(c, ACCENT_DOTLESS, st)
+    let base_st = if below { st } else { math_chain(mut w, st, if dotless { MST_DOTLESS } else { MST_CRAMPED }) }
+    let base = into_item(mut w, mut cx, w.body(c, ACCENT_BASE), base_st)?
+    let accent = symbol_item(mut w, mut cx, mark, w.span_of(c), st)?
+    set_class(mut w, accent, .Diacritic)
+    let width = rel_at(mut w, w.field(c, ACCENT_SIZE, st), st)
+    w.set_stretch(accent, Stretch { x: Option.Some(StretchInfo.new(width, ACCENT_SHORT_FALL)) })
+    let position: MathPosition = if below { .Below } else { .Above }
+    cx.items.push(component_of(mut w, .Accent { base, accent, position, dotless, exact_frame_width: false }, base, st, NO_SPAN))
+}
+
+// Over- and underbrace-like objects: an accent, nested inside a scripts item if there is an annotation.
+priv fn resolve_spreader(mut w: World, mut cx: MathCx, c: Content, body: Fld, note: Fld, mark: u32, position: MathPosition, st: Chain) needs { Io } fails { Err } {
+    let inner = into_item(mut w, mut cx, w.body(c, body), st)?
+    let accent = symbol_item(mut w, mut cx, mark, w.span_of(c), st)?
+    set_class(mut w, accent, .Diacritic)
+    w.set_stretch(accent, Stretch { x: Option.Some(StretchInfo.new(REL_ONE, 0.0)) })
+    let base = component_of(mut w, .Accent { base: inner, accent, position, dotless: false, exact_frame_width: true }, inner, st, NO_SPAN)
+    let .Content(annotation) = w.field(c, note, st) else { cx.items.push(base); return }
+    let none = MId { }
+    let kind: MathKind = if position == .Below {
+        let sub = w.math_subscript(st)
+        let b = into_item(mut w, mut cx, annotation, sub)?
+        .Scripts { base, t: none, b, tl: none, bl: none, tr: none, br: none }
+    } else {
+        let sup = w.math_superscript(st)
+        let t = into_item(mut w, mut cx, annotation, sup)?
+        .Scripts { base, t, b: none, tl: none, bl: none, tr: none, br: none }
+    }
+    cx.items.push(component_of(mut w, kind, base, st, NO_SPAN))
+}
+
+// ---------------------------------------------------------------- attachments
+// A nested attachment takes over the attachments of the elements around it that it does not have itself, so that
+// `attach(attach(attach(a, t: 1), b: 2), t: 3, b: 4)` becomes `attach(attach(a, t: 1, b: 2), t: 3, b: 4)`.
+// cx.atts[from..] holds the attachments of the enclosing levels. Moving one inwards pulls all outer ones along.
+priv fn merge_inward(mut cx: MathCx, from: u64, slot: u64) -> Option<Content> {
+    // `slot`: the innermost level's cell of this kind. Every level receives the value of the level outside of it.
+    let taken = cx.atts[slot]
+    let i = slot
+    while i >= from + 6 { let outer = cx.atts[i - 6]; cx.atts[i] = outer; i -= 6 }
+    cx.atts[i] = Option.None
+    taken
+}
+// Undo a merge: put the content back at the level of `slot`, pushing the others outwards.
+priv fn unmerge(mut cx: MathCx, from: u64, slot: u64, content: Content) {
+    let data = Option.Some(content)
+    let i = slot
+    while data.is_some() {
+        let old = cx.atts[i]
+        cx.atts[i] = data
+        data = old
+        if i < from + 6 { break }
+        i -= 6
+    }
+}
+priv fn attachment(mut w: World, mut cx: MathCx, from: u64, k: u64, own: Value) -> Option<Content> {
+    if own is .Content(c) { return Option.Some(c) }
+    let n = cx.atts.len()
+    if n == from { return Option.None }
+    merge_inward(mut cx, from, n - 6 + k)
+}
+
+priv fn resolve_inner_attach(mut w: World, mut cx: MathCx, c: Content, from: u64, outer_t_inside_tr: bool, st: Chain) -> MId needs { Io } fails { Err } {
+    let sup = w.math_superscript(st)
+    let sub = w.math_subscript(st)
+    let own_t = w.field(c, MATH_ATTACH_T, sup)
+    let own_tl = w.field(c, MATH_ATTACH_TL, sup)
+    let own_tr = w.field(c, MATH_ATTACH_TR, sup)
+    let own_b = w.field(c, MATH_ATTACH_B, sub)
+    let own_bl = w.field(c, MATH_ATTACH_BL, sub)
+    let own_br = w.field(c, MATH_ATTACH_BR, sub)
+    // We remember the status of t and tr for correct prime handling below.
+    let no_inner_tr = !(own_tr is .Content(_))
+    let t_inside_tr = no_inner_tr && (own_t is .Content(_) || outer_t_inside_tr)
+    let level = cx.atts.len()
+    let merged = [
+        attachment(mut w, mut cx, from, 0, own_t), attachment(mut w, mut cx, from, 1, own_b), attachment(mut w, mut cx, from, 2, own_tl),
+        attachment(mut w, mut cx, from, 3, own_tr), attachment(mut w, mut cx, from, 4, own_bl), attachment(mut w, mut cx, from, 5, own_br),
+    ]
+    for a in merged { cx.atts.push(a) }
+
+    // Extract from a nested EquationElem.
+    let inner = w.body(c, MATH_ATTACH_BASE)
+    while w.is(inner, E_EQUATION) { inner = w.body(inner, EQUATION_BODY) }
+
+    // Resolve the base and recursively merge outer attachments inwards.
+    let base = if w.is(inner, E_MATH_ATTACH) { resolve_inner_attach(mut w, mut cx, inner, from, t_inside_tr, st)? } else { into_item(mut w, mut cx, inner, st)? }
+
+    // We can now take our inner attachments back out of the list.
+    let t = cx.atts[level]; let b = cx.atts[level + 1]; let tl = cx.atts[level + 2]
+    let tr = cx.atts[level + 3]; let bl = cx.atts[level + 4]; let br = cx.atts[level + 5]
+    cx.atts.truncate(level)
+
+    // If we're not actually attaching anything, just return the base.
+    if t.is_none() && b.is_none() && tl.is_none() && tr.is_none() && bl.is_none() && br.is_none() { return base }
+
+    // Apply limits, potentially joining top-right primes with the top attachment.
+    let limits = w.limits_active(if w.mitem(base).is_component() { w.mitem(base).limits } else { Limits.Never }, st)
+    if !limits {
+        if t is .Some(x) {
+            if tr is .Some(y) {
+                if w.is(y, E_PRIMES) {
+                    if no_inner_tr && t_inside_tr {
+                        // If we brought a primed tr inward, yield it back to the outer attachment to avoid
+                        // inverting the order with `tr + t`. And note that `t + tr` would just look bad.
+                        if level > from { unmerge(mut cx, from, level - 6 + 3, y) }
+                        tr = Option.Some(x)
+                    } else {
+                        // This makes `x'^2` look better than `x^'^2`.
+                        tr = Option.Some(w.add_content(y, x))
+                    }
+                    t = Option.None
+                }
+            } else { tr = Option.Some(x); t = Option.None }
+        }
+        if br.is_none() { br = b; b = Option.None }
+    }
+
+    // Finally, resolve the attachments themselves from content to items.
+    let top = attached(mut w, mut cx, t, sup)?
+    let bottom = attached(mut w, mut cx, b, sub)?
+    let top_left = attached(mut w, mut cx, tl, sup)?
+    let bottom_left = attached(mut w, mut cx, bl, sub)?
+    let top_right = attached(mut w, mut cx, tr, sup)?
+    let bottom_right = attached(mut w, mut cx, br, sub)?
+    component_of(mut w, .Scripts { base, t: top, b: bottom, tl: top_left, bl: bottom_left, tr: top_right, br: bottom_right }, base, st, NO_SPAN)
+}
+priv fn attached(mut w: World, mut cx: MathCx, c: Option<Content>, st: Chain) -> MId needs { Io } fails { Err } {
+    if c is .Some(x) { into_item(mut w, mut cx, x, st)? } else { MId { } }
+}
+
+// ---------------------------------------------------------------- cancel
+// Paint::as_decoration
+priv fn as_decoration(mut w: World, p: Paint) -> Paint {
+    match p {
+        .Solid(_) => p,
+        .Gradient(g) => {
+            if w.x.gradients[g.to_u64()].relative == .Parent { return p }
+            let copy = w.x.gradients[g.to_u64()].clone()
+            copy.relative = .Parent
+            w.x.gradients.push(move copy)
+            .Gradient((w.x.gradients.len() - 1).to_u32())
+        },
+        .Tiling(t) => {
+            if w.x.tilings[t.to_u64()].relative == .Parent { return p }
+            let copy = w.x.tilings[t.to_u64()].clone()
+            copy.relative = .Parent
+            w.x.tilings.push(move copy)
+            .Tiling((w.x.tilings.len() - 1).to_u32())
+        },
+    }
+}
+priv fn resolve_cancel(mut w: World, mut cx: MathCx, c: Content, st: Chain) needs { Io } fails { Err } {
+    let base = into_item(mut w, mut cx, w.body(c, CANCEL_BODY), st)?
+    let length = rel_at(mut w, w.field(c, CANCEL_LENGTH, st), st)
+    let fill = to_paint(w.prop(st, TEXT_FILL)) ?? Paint.Solid(Color { })
+    let paint = as_decoration(mut w, fill)
+    let size = w.font_size(st)
+    let stroke = w.math_fix_stroke(w.field(c, CANCEL_STROKE, st), st, FixedStroke { paint, thickness: 0.05 * size, dash: [] })
+    w.x.strokes.push(move stroke)
+    let k = (w.x.strokes.len() - 1).to_u32()
+    let invert = w.bool_field(c, CANCEL_INVERTED, st)
+    let cross = w.bool_field(c, CANCEL_CROSS, st)
+    let angle = w.field(c, CANCEL_ANGLE, st)
+    w.x.math.cancels.push(CancelItem { base, length, stroke: k, cross, invert_first_line: !cross && invert, angle })
+    cx.items.push(component_of(mut w, .Cancel((w.x.math.cancels.len() - 1).to_u32()), base, st, w.span_of(c)))
+}
+// Stroke::resolve(styles).unwrap_or(default) for a `.Stroke` (or .Auto, or a bare length or paint).
+pub fn World.math_fix_stroke(mut w: World, v: Value, st: Chain, move default: FixedStroke) -> FixedStroke {
+    let out = move default
+    let s = match v {
+        .Stroke(i) => w.x.strokes_partial[i.to_u64()],
+        .Length(_) => Stroke { thickness: v },
+        .Color(_) | .Gradient(_) | .Tiling(_) => Stroke { paint: v },
+        _ => return out,
+    }
+    if to_paint(s.paint) is .Some(p) { out.paint = p }
+    if s.thickness is .Length(_) { out.thickness = w.res_len(s.thickness, st) }
+    if s.cap is .Str(k) { match w.s(k) { "butt" => out.cap = .Butt, "round" => out.cap = .Round, "square" => out.cap = .Square, _ => () } }
+    if s.join is .Str(k) { match w.s(k) { "miter" => out.join = .Miter, "round" => out.join = .Round, "bevel" => out.join = .Bevel, _ => () } }
+    match s.miter { .Float(x) => out.miter_limit = x, .Int(x) => out.miter_limit = x.to_f64(), .Ratio(x) => out.miter_limit = x, _ => () }
+    let array = s.dash
+    let phase: Value = .None
+    match s.dash {
+        .Auto => return out,
+        .Dict(d) => { array = w.dget(d, K_ARRAY) ?? Value.None; phase = w.dget(d, K_PHASE) ?? Value.None },
+        .Opaque(q) => { let o = w.quad_at(q); array = o.a; phase = o.b },
+        _ => (),
+    }
+    out.dash.clear()
+    out.has_dash = false
+    out.dash_phase = 0.0
+    if array is .Array(a) {
+        out.has_dash = true
+        for i in 0..w.alen(a) {
+            let x = w.aget(a, i)
+            let l = if x is .Length(_) { w.res_len(x, st) } else { out.thickness }
+            out.dash.push(l)
+        }
+        out.dash_phase = w.res_len(phase, st)
+    }
+    out
+}
+
+// ---------------------------------------------------------------- fractions
+priv fn y_stretch(info: StretchInfo) -> Stretch { Stretch { y: Option.Some(info) } }
+
+priv fn resolve_frac(mut w: World, mut cx: MathCx, c: Content, st: Chain) needs { Io } fails { Err } {
+    let num = w.body(c, FRAC_NUM)
+    let denom = w.body(c, FRAC_DENOM)
+    let span = w.span_of(c)
+    let skewed = false
+    let horizontal = false
+    if w.field(c, FRAC_STYLE, st) is .Str(s) { let k = w.s(s); skewed = k == "skewed"; horizontal = k == "horizontal" }
+    if skewed {
+        let num_st = w.math_numerator(st)
+        let denom_st = w.math_denominator(st)
+        let n = into_item(mut w, mut cx, num, num_st)?
+        let d = into_item(mut w, mut cx, denom, denom_st)?
+        let slash = symbol_item(mut w, mut cx, 0x2044, span, st)?
+        w.set_stretch(slash, y_stretch(StretchInfo.new(REL_ONE, DELIM_SHORT_FALL)))
+        cx.items.push(w.math_component(.SkewedFraction { num: n, denom: d, slash }, st, span))
+        return
+    }
+    if !horizontal {
+        resolve_vertical_frac_like(mut w, mut cx, st, num, [denom], false, span)?
+        return
+    }
+    if w.bool_field(c, FRAC_NUM_DEPARENTHESIZED, st) { num = parenthesized(mut w, num) }
+    let n = into_item(mut w, mut cx, num, st)?
+    cx.items.push(n)
+    let slash = symbol_item(mut w, mut cx, 0x2F, span, st)?
+    set_class(mut w, slash, .Binary)
+    w.set_lspace(slash, 0.0)
+    w.set_rspace(slash, 0.0)
+    cx.items.push(slash)
+    if w.bool_field(c, FRAC_DENOM_DEPARENTHESIZED, st) { denom = parenthesized(mut w, denom) }
+    let d = into_item(mut w, mut cx, denom, st)?
+    cx.items.push(d)
+}
+priv fn parenthesized(mut w: World, c: Content) -> Content {
+    let open = w.math_symbol(0x28, NO_SPAN)
+    let close = w.math_symbol(0x29, NO_SPAN)
+    let body = w.sequence([.Content(open), .Content(c), .Content(close)])
+    w.elem(E_LR, NO_SPAN, [fv(LR_BODY, .Content(body))])
+}
+
+// Resolves a vertical fraction or binomial.
+priv fn resolve_vertical_frac_like(mut w: World, mut cx: MathCx, st: Chain, num: Content, denom: [Content], binom: bool, span: Span) needs { Io } fails { Err } {
+    let num_st = w.math_numerator(st)
+    let denom_st = w.math_denominator(st)
+    let numerator = into_item(mut w, mut cx, num, num_st)?
+    let below = if denom.len() == 1 { denom[0] } else {
+        // Add a comma between each element.
+        let parts: Vec<Value> = []
+        for i in 0..denom.len() {
+            if i > 0 { let comma = w.math_symbol(0x2C, span); parts.push(.Content(comma)) }
+            parts.push(.Content(denom[i]))
+        }
+        w.sequence(parts)
+    }
+    let denominator = into_item(mut w, mut cx, below, denom_st)?
+    let frac = w.math_component(.Fraction { num: numerator, denom: denominator, line: !binom, padding: FRAC_PADDING }, st, span)
+    if !binom { cx.items.push(frac); return }
+    let s = y_stretch(StretchInfo.new(REL_ONE, DELIM_SHORT_FALL))
+    let open = symbol_item(mut w, mut cx, 0x28, span, st)?
+    w.set_stretch(open, s)
+    let close = symbol_item(mut w, mut cx, 0x29, span, st)?
+    w.set_stretch(close, s)
+    cx.items.push(w.math_component(.Fenced { open, close, body: frac, sizing: 0, balanced: false }, st, span))
+}
+
+// ---------------------------------------------------------------- delimiters
+priv fn scale_if_delimiter(mut w: World, m: MId, s: Stretch, class: MathClass) {
+    if is_marker(w, m) { return }
+    match w.mitem(m).math_class() {
+        .Opening | .Closing | .Fence => { w.set_stretch(m, s); set_class(mut w, m, class) },
+        _ => (),
+    }
+}
+priv fn resolve_lr(mut w: World, mut cx: MathCx, c: Content, st: Chain) needs { Io } fails { Err } {
+    // Extract from an EquationElem.
+    let body = w.body(c, LR_BODY)
+    if w.is(body, E_EQUATION) { body = w.body(body, EQUATION_BODY) }
+    // Extract implicit LrElem.
+    if w.is(body, E_LR) { if to_rel(w.field(body, LR_SIZE, st)).is_one() { body = w.body(body, LR_BODY) } }
+
+    let start = cx.items.len()
+    into_self(mut w, mut cx, body, st)?
+
+    // Ignore leading and trailing ignorant items.
+    let lo = start
+    let hi = cx.items.len()
+    while lo < hi && w.mitem(cx.items[lo]).is_ignorant() { lo += 1 }
+    while hi > lo && w.mitem(cx.items[hi - 1]).is_ignorant() { hi -= 1 }
+
+    let size = to_rel(w.field(c, LR_SIZE, st))
+    let font_size = w.font_size(st)
+    let s = y_stretch(StretchInfo.from_size(size, DELIM_SHORT_FALL, font_size))
+
+    // Scale up items at both ends.
+    if hi - lo == 1 {
+        let one = cx.items[lo]
+        if is_marker(w, one) { return }
+        if w.mitem(one).kind is .Fenced { open, close, body: inner, .. } {
+            if open.i != 0 { w.set_stretch(open, s) }
+            if close.i != 0 { w.set_stretch(close, s) }
+            let all = w.mslice(inner)
+            for i in 0..all.n.to_u64() {
+                let m = w.mlist_at(all, i)
+                if w.mid_stretched(m) is .Some(true) { w.set_stretch(m, s) }
+            }
+        } else {
+            let info = StretchInfo.new(Rel.of(0.0, Length { abs: size.abs, em: size.em }.at(font_size)), DELIM_SHORT_FALL)
+            if !size.is_one() { info.requested_target = Option.Some(size) }
+            w.set_y_stretch(one, info)
+        }
+        return
+    }
+    if hi - lo >= 2 {
+        scale_if_delimiter(mut w, cx.items[lo], s, .Opening)
+        scale_if_delimiter(mut w, cx.items[hi - 1], s, .Closing)
+    }
+    // Handle glyph items that should be scaled up.
+    for i in lo..hi {
+        let m = cx.items[i]
+        if w.mid_stretched(m) is .Some(false) { w.set_mid_stretched(m, true); w.set_stretch(m, s) }
+    }
+
+    let opening = false
+    let closing = false
+    if hi > lo {
+        let a = cx.items[lo]
+        let b = cx.items[hi - 1]
+        opening = !is_marker(w, a) && w.mitem(a).math_class() == .Opening
+        closing = !is_marker(w, b) && w.mitem(b).math_class() == .Closing
+    }
+    // Remove weak spacing immediately after the opening or immediately before the closing.
+    let inner: Vec<MId> = Vec.with_capacity(hi - lo)
+    for i in lo..hi {
+        let m = cx.items[i]
+        if (i == lo + 1 && opening) || (i + 2 == hi && closing) { if w.mitem(m).kind is .Spacing { weak: true, .. } { continue } }
+        inner.push(m)
+    }
+    let none = MId { }
+    let first: u64 = if opening { 1 } else { 0 }
+    let last = if closing { inner.len() - 1 } else { inner.len() }
+    let open = if opening { inner[0] } else { none }
+    let close = if closing { inner[last] } else { none }
+
+    let tail: Vec<MId> = []
+    for i in hi..cx.items.len() { tail.push(cx.items[i]) }
+    cx.items.truncate(lo)
+    let span = w.span_of(c)
+    let r = w.process_group(inner.view_of()[first..last], st, close.i != 0, false, true)
+    if r.multiline { w.expand_multiline_fence(r.rows, open, close, st, span, mut cx.items) }
+    else {
+        let group = w.math_group(r.items, st)
+        cx.items.push(w.math_component(.Fenced { open, close, body: group, sizing: 0, balanced: true }, st, span))
+    }
+    for m in tail { cx.items.push(m) }
+}
+
+// The characters of a DelimiterPair, 0 = none.
+priv fn delim_chars(w: World, v: Value) -> (u32, u32) {
+    let .Array(a) = v else { return (0, 0) }
+    if w.alen(a) != 2 { return (0, 0) }
+    let open: u32 = 0
+    let close: u32 = 0
+    if w.aget(a, 0) is .Str(s) { open = math_single_char(w.s(s)) ?? 0 }
+    if w.aget(a, 1) is .Str(s) { close = math_single_char(w.s(s)) ?? 0 }
+    (open, close)
+}
+// Resolves the outer frame of a matrix, vector, or cases.
+priv fn resolve_delimiters(mut w: World, mut cx: MathCx, st: Chain, cells: MId, left: u32, right: u32, span: Span) needs { Io } fails { Err } {
+    let s = y_stretch(StretchInfo.new(Rel.of(1.1, 0.0), DELIM_SHORT_FALL))
+    let open = MId { }
+    let close = MId { }
+    if left != 0 { open = symbol_item(mut w, mut cx, left, span, st)?; w.set_stretch(open, s) }
+    if right != 0 { close = symbol_item(mut w, mut cx, right, span, st)?; w.set_stretch(close, s) }
+    cx.items.push(w.math_component(.Fenced { open, close, body: cells, sizing: 0, balanced: false }, st, span))
+}
+
+// ---------------------------------------------------------------- vectors, matrices and cases
+priv fn cell_align(mut w: World, v: Value, st: Chain) -> Fixed {
+    let .Alignment(a) = v else { return .Center }
+    let rtl = match w.prop(st, TEXT_DIR) {
+        .Dir(d) => d == .Rtl,
+        _ => if w.prop(st, TEXT_LANG) is .Str(s) { symbols.is_rtl(w.s(s)) } else { false },
+    }
+    a.x.fix(if rtl { Dir.Rtl } else { Dir.Ltr })
+}
+// The children of a vector or cases, one cell per row.
+priv fn column_rows(mut w: World, c: Content, f: Fld) -> Vec<Content> {
+    let out: Vec<Content> = []
+    if w.get(c, f) is .Array(a) { for v in w.items(a) { if v is .Content(x) { out.push(x) } } }
+    out
+}
+// Resolves the cells (row by row) of a matrix, vector, or cases into a table item.
+priv fn resolve_cells(
+    mut w: World, mut cx: MathCx, contents: [Content], nrows: u64, ncols: u64, st: Chain, span: Span,
+    align: Fixed, alternator: LeftRightAlternator, gap_x: Rel, gap_y: Rel, augment: Option<Quad>, children: str,
+) -> MId needs { Io } fails { Err } {
+    let cell_st = w.math_denominator(st)
+    let cells: Vec<MList> = Vec.with_capacity(contents.len())
+    let widths: Vec<u64> = []
+    for _ in 0..ncols { widths.push(0) }
+    for k in 0..contents.len() {
+        let cell = contents[k]
+        let start = cx.items.len()
+        into_self(mut w, mut cx, cell, cell_st)?
+        // We strip linebreaks in the cells as we can't differentiate alignment points for the whole body from
+        // ones for a specific cell, and multiline cells don't quite make sense at the moment.
+        let (columns, had_linebreaks) = w.process_table_cell(cx.items.view_of()[start..cx.items.len()], cell_st)
+        cx.items.truncate(start)
+        if had_linebreaks { w.warn_hint(w.span_of(cell), "linebreaks are ignored in ${children}", "use commas instead to separate each line") }
+        if columns.n.to_u64() > widths[k % ncols] { widths[k % ncols] = columns.n.to_u64() }
+        cells.push(columns)
+    }
+    // Pad sub-columns so that every row has the same length.
+    for k in 0..cells.len() { let r = w.pad_row(cells[k], widths[k % ncols], cell_st); cells[k] = r }
+    let rows = w.new_mrows(cells)
+    let t = TableItem { cells: rows, nrows, ncols, gap_x, gap_y, hline: [], vline: [], align, alternator }
+    if augment is .Some(q) {
+        t.has_augment = true
+        t.hline = offsets(w, q.b)
+        t.vline = offsets(w, q.c)
+        t.stroke = q.d
+    }
+    w.x.math.tables.push(move t)
+    w.math_component(.Table((w.x.math.tables.len() - 1).to_u32()), st, span)
+}
+priv fn offsets(w: World, v: Value) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if v is .Array(a) { for x in w.items(a) { if x is .Int(i) { out.push(i) } } }
+    out
+}
+
+priv fn resolve_mat(mut w: World, mut cx: MathCx, c: Content, st: Chain) needs { Io } fails { Err } {
+    let span = w.span_of(c)
+    let cells: Vec<Content> = []
+    let nrows: u64 = 0
+    let ncols: u64 = 0
+    if w.get(c, MAT_ROWS) is .Array(rows) {
+        nrows = w.alen(rows)
+        for i in 0..nrows {
+            let .Array(row) = w.aget(rows, i) else { continue }
+            if i == 0 { ncols = w.alen(row) }
+            for j in 0..w.alen(row) { cells.push(if w.aget(row, j) is .Content(x) { x } else { EMPTY }) }
+        }
+    }
+    let augment: Option<Quad> = Option.None
+    if w.field(c, MAT_AUGMENT, st) is .Opaque(q) {
+        let a = w.quad_at(q)
+        augment = Option.Some(a)
+        let (n, m) = (nrows.to_i64(), ncols.to_i64())
+        for offset in offsets(w, a.b) {
+            if offset > n || offset < -n { return w.bail(span, "cannot draw a horizontal line at offset ${offset} in a matrix with ${nrows} rows")? }
+        }
+        for offset in offsets(w, a.c) {
+            if offset > m || offset < -m { return w.bail(span, "cannot draw a vertical line at offset ${offset} in a matrix with ${ncols} columns")? }
+        }
+    }
+    let align = cell_align(mut w, w.field(c, MAT_ALIGN, st), st)
+    let gap_x = rel_at(mut w, w.field(c, MAT_COLUMN_GAP, st), st)
+    let gap_y = rel_at(mut w, w.field(c, MAT_ROW_GAP, st), st)
+    let table = resolve_cells(mut w, mut cx, cells, nrows, ncols, st, span, align, .Right, gap_x, gap_y, augment, "cells")?
+    let d = w.field(c, MAT_DELIM, st)
+    let (open, close) = delim_chars(w, d)
+    resolve_delimiters(mut w, mut cx, st, table, open, close, span)?
+}
+
+// ---------------------------------------------------------------- roots
+priv fn resolve_root(mut w: World, mut cx: MathCx, c: Content, st: Chain) needs { Io } fails { Err } {
+    let cramped = math_chain(mut w, st, MST_CRAMPED)
+    let radicand = into_item(mut w, mut cx, w.body(c, ROOT_RADICAND), cramped)?
+    if w.mitem(radicand).kind is .Multiline { rows, .. } { w.x.math.items[radicand.i.to_u64()].kind = .Multiline { rows, centered: true } }
+    let index = MId { }
+    if w.field(c, ROOT_INDEX, st) is .Content(x) {
+        let sscript = math_chain(mut w, cramped, 0)
+        index = into_item(mut w, mut cx, x, sscript)?
+    }
+    let span = w.span_of(c)
+    let sqrt = symbol_item(mut w, mut cx, 0x221A, span, st)?
+    w.set_stretch(sqrt, y_stretch(StretchInfo.new(REL_ONE, 0.0)))
+    cx.items.push(w.math_component(.Radical { radicand, index, sqrt }, st, span))
+}
+
+// ---------------------------------------------------------------- MathML
+// The body of a MathML HtmlElem, if the content is one (html_mathml_body of typst-html/src/rules.rs).
+fn html_mathml_body(mut w: World, c: Content, st: Chain) -> Option<Option<Content>> {
+    let .Str(tag) = w.get(c, HTML_TAG) else { return Option.None }
+    if !is_mathml_tag(w.s(tag)) { return Option.None }
+    let body: Option<Content> = if w.field(c, HTML_BODY, st) is .Content(b) { Option.Some(b) } else { Option.None }
+    Option.Some(body)
+}
+pub fn is_mathml_tag(tag: str) -> bool {
+    match tag {
+        "annotation" | "annotation-xml" | "maction" | "math" | "merror" | "mfrac" | "mi" | "mmultiscripts" | "mn" | "mo" | "mover" | "mpadded"
+        | "mphantom" | "mprescripts" | "mroot" | "mrow" | "ms" | "mspace" | "msqrt" | "mstyle" | "msub" | "msubsup" | "msup" | "mtable" | "mtd"
+        | "mtext" | "mtr" | "munder" | "munderover" | "semantics" => true,
+        _ => false,
+    }
+}

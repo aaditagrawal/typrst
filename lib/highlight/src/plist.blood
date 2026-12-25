@@ -1,0 +1,580 @@
+// Property lists in the XML, binary and old ASCII form. Ports plist 1.x stream/{xml,ascii,binary}_reader.rs
+// with the XML tokenizer of quick-xml, as far as syntect uses them.
+namespace highlight
+
+/// Numbers and booleans are `Other`, since themes do not use them. Binary data is an error, as in syntect.
+enum Plist { Str(str), Dict(Vec<(str, Plist)>), List(Vec<Plist>), Other }
+
+const P_NONE: u8 = 0
+const P_LIST: u8 = 1
+const P_DICT: u8 = 2
+const P_END: u8 = 3
+const P_STR: u8 = 4
+const P_OTHER: u8 = 5
+const P_DATA: u8 = 6
+
+struct PlistEvent { kind: u8, text: str = "" }
+
+const X_EOF: u8 = 0
+const X_TEXT: u8 = 1
+const X_REF: u8 = 2
+const X_START: u8 = 3
+const X_END: u8 = 4
+const X_HEAD: u8 = 5
+const X_SKIP: u8 = 6
+
+@derive(Copy)
+struct Markup { kind: u8, from: u64 = 0, to: u64 = 0 }
+
+/// A list or dictionary of a binary file that is being read.
+struct Nest { object: u64, refs: Vec<u64> }
+
+struct PlistReader {
+    b: Vec<u8>,
+    at: u64,
+    binary: bool,
+    ascii: bool,
+    // XML: whether a declaration or an element was seen, the open elements, and whether the last one was empty.
+    started: bool,
+    open: Vec<Vec<u8>>,
+    empty: Option<Markup>,
+    // Binary: size of references, offsets of the objects, the end of the objects.
+    size: u64,
+    offsets: Vec<u64>,
+    busy: Vec<bool>,
+    limit: u64,
+    nest: Vec<Nest>,
+}
+
+fn bad_plist() -> LoadError { LoadError { message: "Invalid syntax theme settings" } }
+
+/// Reads the first value of a file.
+fn load_plist(bytes: [u8]) -> Plist fails { LoadError } {
+    let r = PlistReader {
+        b: bytes.to_vec(), at: 0, binary: false, ascii: false, started: false, open: Vec.new<Vec<u8>>(), empty: .None,
+        size: 0, offsets: Vec.new<u64>(), busy: Vec.new<bool>(), limit: 0, nest: Vec.new<Nest>(),
+    }
+    if r.b.len() < 8 { fail bad_plist() }
+    if r.starts("bplist00") { r.binary = true } else if r.starts("\u{feff}") { r.at = 3 }
+    let first = PlistEvent { kind: P_NONE }
+    try { first = r.next()? } catch { e => {
+        if r.binary || r.started { fail e }
+        r.ascii = true
+        r.at = 0
+        first = r.next()?
+    } }
+    let root = r.value(first, 0)?
+    // Nothing may follow the root value.
+    if r.next()?.kind != P_NONE { fail bad_plist() }
+    root
+}
+
+fn PlistReader.next(mut r: PlistReader) -> PlistEvent fails { LoadError } {
+    if r.binary { r.next_binary()? } else if r.ascii { r.next_ascii()? } else { r.next_xml()? }
+}
+
+fn PlistReader.value(mut r: PlistReader, e: PlistEvent, depth: u32) -> Plist fails { LoadError } {
+    if depth > 500 { fail bad_plist() }
+    if e.kind == P_STR { return .Str(e.text.clone()) }
+    if e.kind == P_OTHER { return .Other }
+    if e.kind == P_LIST {
+        let items = Vec.new<Plist>()
+        loop {
+            let n = r.next()?
+            if n.kind == P_END { break }
+            items.push(r.value(n, depth + 1)?)
+        }
+        return .List(items)
+    }
+    if e.kind != P_DICT { fail bad_plist() }
+    let entries = Vec.new<(str, Plist)>()
+    loop {
+        let key = r.next()?
+        if key.kind == P_END { break }
+        if key.kind != P_STR { fail bad_plist() }
+        let n = r.next()?
+        entries.push((key.text.clone(), r.value(n, depth + 1)?))
+    }
+    .Dict(entries)
+}
+
+fn PlistReader.starts(r: PlistReader, s: str) -> bool {
+    let n: [u8] = s
+    if r.at + n.len() > r.b.len() { return false }
+    for i in 0..n.len() { if r.b[r.at + i] != n[i] { return false } }
+    true
+}
+
+fn PlistReader.utf8(r: PlistReader, from: u64, to: u64) -> str fails { LoadError } {
+    std.text.from_utf8_slice(r.b[from..to]) catch { _ => fail bad_plist() }
+}
+
+fn is_xml_space(c: u8) -> bool { c == ' ' || c == '\r' || c == '\n' || c == '\t' }
+
+/// The next piece of an XML file.
+fn PlistReader.markup(mut r: PlistReader) -> Markup fails { LoadError } {
+    if r.empty is .Some(m) {
+        r.empty = .None
+        let _ = r.open.try_pop()
+        return m
+    }
+    let n = r.b.len()
+    if r.at >= n { return Markup { kind: X_EOF } }
+    let from = r.at
+    if r.b[from] == '&' {
+        let i = from + 1
+        while i < n && r.b[i] != ';' && r.b[i] != '&' && r.b[i] != '<' { i = i + 1 }
+        if i >= n || r.b[i] != ';' { fail bad_plist() }
+        r.at = i + 1
+        return Markup { kind: X_REF, from: from + 1, to: i }
+    }
+    if r.b[from] != '<' {
+        let i = from
+        while i < n && r.b[i] != '&' && r.b[i] != '<' { i = i + 1 }
+        r.at = i
+        return Markup { kind: X_TEXT, from, to: i }
+    }
+    let i = from + 1
+    if i >= n { fail bad_plist() }
+    if r.b[i] == '!' {
+        let kind: u8 = if i + 1 < n { r.b[i + 1] | 32 } else { 0 }
+        let depth: u64 = 0
+        i = i + 1
+        while i < n {
+            let c = r.b[i]
+            if kind == '-' {
+                if c == '>' && i >= from + 6 && r.b[i - 1] == '-' && r.b[i - 2] == '-' { break }
+            } else if kind == '{' {
+                if c == '>' && r.b[i - 1] == ']' && r.b[i - 2] == ']' { break }
+            } else if kind == 'd' {
+                if c == '<' { depth = depth + 1 } else if c == '>' {
+                    if depth == 0 { break }
+                    depth = depth - 1
+                }
+            } else { fail bad_plist() }
+            i = i + 1
+        }
+        if i >= n { fail bad_plist() }
+        r.at = from
+        if kind == '-' && !r.starts("<!--") { fail bad_plist() }
+        if kind == '{' && !r.starts("<![CDATA[") { fail bad_plist() }
+        r.at = i + 1
+        if kind != 'd' { return Markup { kind: X_SKIP } }
+        if i < from + 9 || !same_ignoring_case(std.text.from_utf8_lossy(r.b[from + 2..from + 9]), "doctype") { fail bad_plist() }
+        let named = false
+        for k in from + 9..i { if !is_xml_space(r.b[k]) { named = true } }
+        if !named { fail bad_plist() }
+        return Markup { kind: X_HEAD }
+    }
+    if r.b[i] == '?' {
+        while i < n && !(r.b[i] == '>' && r.b[i - 1] == '?') { i = i + 1 }
+        if i >= n || i < from + 4 { fail bad_plist() }
+        let head = r.starts("<?xml") && (i == from + 6 || is_xml_space(r.b[from + 5]))
+        r.at = i + 1
+        return Markup { kind: if head { X_HEAD } else { X_SKIP } }
+    }
+    let quote: u8 = 0
+    while i < n {
+        let c = r.b[i]
+        if quote != 0 { if c == quote { quote = 0 } } else if c == '"' || c == '\'' { quote = c } else if c == '>' { break }
+        i = i + 1
+    }
+    if i >= n { fail bad_plist() }
+    r.at = i + 1
+    if r.b[from + 1] == '/' {
+        let to = i
+        while to > from + 2 && is_xml_space(r.b[to - 1]) { to = to - 1 }
+        let .Some(name) = r.open.try_pop() else { fail bad_plist() }
+        if name.len() != to - from - 2 { fail bad_plist() }
+        for k in 0..name.len() { if name[k] != r.b[from + 2 + k] { fail bad_plist() } }
+        // The end tag of a namespaced element counts by its local name.
+        return Markup { kind: X_END, from: after_colon(r.b, from + 2, to), to }
+    }
+    let to = i
+    if r.b[to - 1] == '/' && to > from + 1 {
+        to = to - 1
+    }
+    let end = from + 1
+    while end < to && !is_xml_space(r.b[end]) { end = end + 1 }
+    r.open.push(r.b[from + 1..end].to_vec())
+    let name = after_colon(r.b, from + 1, end)
+    if to < i { r.empty = .Some(Markup { kind: X_END, from: name, to: end }) }
+    Markup { kind: X_START, from: name, to: end }
+}
+
+fn after_colon(b: [u8], from: u64, to: u64) -> u64 {
+    for i in from..to { if b[i] == ':' { return i + 1 } }
+    from
+}
+
+/// The character that a reference stands for; 0 if it is not known.
+fn PlistReader.reference(r: PlistReader, m: Markup) -> u32 fails { LoadError } {
+    let s = r.utf8(m.from, m.to)?
+    if s.starts_with("#") {
+        let hex = s.starts_with("#x")
+        let digits: [u8] = s
+        let from: u64 = if hex { 2 } else { 1 }
+        if from == digits.len() { fail bad_plist() }
+        let v: u32 = 0
+        for i in from..digits.len() {
+            let .Some(d) = hex_digit(digits[i]) else { fail bad_plist() }
+            if !hex && d > 9 { fail bad_plist() }
+            v = v * (if hex { 16u32 } else { 10u32 }) + d
+            if v > 0x10FFFF { fail bad_plist() }
+        }
+        if v == 0 || !is_scalar_value(v) { fail bad_plist() }
+        return v
+    }
+    if s == "lt" { '<' } else if s == "gt" { '>' } else if s == "amp" { '&' } else if s == "apos" { '\'' } else if s == "quot" { '"' } else { 0 }
+}
+
+/// The text up to the end of an element.
+fn PlistReader.content(mut r: PlistReader) -> str fails { LoadError } {
+    let out = ""
+    loop {
+        let m = r.markup()?
+        if m.kind == X_END { break }
+        if m.kind == X_EOF || m.kind == X_START { fail bad_plist() }
+        if m.kind == X_TEXT { out.push(r.utf8(m.from, m.to)?) }
+        if m.kind == X_REF {
+            let c = r.reference(m)?
+            if c != 0 { std.text.push_scalar(mut out, c) }
+        }
+    }
+    out
+}
+
+fn PlistReader.next_xml(mut r: PlistReader) -> PlistEvent fails { LoadError } {
+    loop {
+        let m = r.markup()?
+        if m.kind == X_EOF { return PlistEvent { kind: P_NONE } }
+        if m.kind == X_HEAD { r.started = true }
+        if m.kind == X_REF { if !is_white_space(r.reference(m)?) { fail bad_plist() } }
+        if m.kind == X_TEXT {
+            let s = r.utf8(m.from, m.to)?
+            let i: u64 = 0
+            while i < s.len() {
+                if !is_white_space(decode_at(s, i)) { fail bad_plist() }
+                i = i + utf8_len(s.byte(i))
+            }
+        }
+        if m.kind != X_START && m.kind != X_END { continue }
+        let name = std.text.from_utf8_lossy(r.b[m.from..m.to])
+        if m.kind == X_END {
+            if name == "array" || name == "dict" { return PlistEvent { kind: P_END } }
+            continue
+        }
+        if name == "plist" { continue }
+        let kind = P_OTHER
+        if name == "array" { kind = P_LIST } else if name == "dict" { kind = P_DICT } else if name == "key" || name == "string" || name == "date" {
+            let text = r.content()?
+            if name == "date" && !is_date(text) { fail bad_plist() }
+            r.started = true
+            return PlistEvent { kind: P_STR, text }
+        } else if name == "integer" {
+            if !is_integer(r.content()?) { fail bad_plist() }
+        } else if name == "real" {
+            if !is_real(r.content()?) { fail bad_plist() }
+        } else if name == "data" {
+            let _ = r.content()?
+            kind = P_DATA
+        } else if name != "true" && name != "false" { fail bad_plist() }
+        r.started = true
+        return PlistEvent { kind }
+    }
+}
+
+fn is_integer(s: str) -> bool {
+    let b: [u8] = s
+    let hex = s.starts_with("0x")
+    let from: u64 = if hex { 2 } else { 0 }
+    let negative = b.len() > from && b[from] == '-'
+    if b.len() > from && (b[from] == '-' || b[from] == '+') { from = from + 1 }
+    if from == b.len() || (hex && negative) { return false }
+    let limit: u64 = if negative { 0x8000_0000_0000_0000 } else { 0xffff_ffff_ffff_ffff }
+    let radix: u64 = if hex { 16 } else { 10 }
+    let v: u64 = 0
+    for i in from..b.len() {
+        let .Some(x) = hex_digit(b[i]) else { return false }
+        let d = x.to_u64()
+        if d >= radix || v > (limit - d) / radix { return false }
+        v = v * radix + d
+    }
+    true
+}
+
+/// The numbers that Rust parses.
+fn is_real(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = if b.len() > 0 && (b[0] == '-' || b[0] == '+') { 1 } else { 0 }
+    for w in ["inf", "infinity", "nan"] { if same_ignoring_case(s[i..s.len()], w) { return true } }
+    let digits: u64 = 0
+    let dot = false
+    while i < b.len() && ((b[i] >= '0' && b[i] <= '9') || (b[i] == '.' && !dot)) {
+        if b[i] == '.' { dot = true } else { digits = digits + 1 }
+        i = i + 1
+    }
+    if digits == 0 { return false }
+    if i == b.len() { return true }
+    if (b[i] | 32) != 'e' { return false }
+    i = i + 1
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { i = i + 1 }
+    if i == b.len() { return false }
+    while i < b.len() {
+        if b[i] < '0' || b[i] > '9' { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn digits_at(b: [u8], at: u64, n: u64) -> u32 {
+    if at + n > b.len() { return 99999 }
+    let v: u32 = 0
+    for i in at..at + n {
+        if b[i] < '0' || b[i] > '9' { return 99999 }
+        v = v * 10 + (b[i] - '0').to_u32()
+    }
+    v
+}
+
+/// Whether a text is a date and time in the form of RFC 3339.
+fn is_date(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 20 { return false }
+    let year = digits_at(b, 0, 4)
+    let month = digits_at(b, 5, 2)
+    let day = digits_at(b, 8, 2)
+    if year > 9999 || month < 1 || month > 12 || b[4] != '-' || b[7] != '-' || (b[10] | 32) != 't' || b[13] != ':' || b[16] != ':' { return false }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let last: u32 = if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+    if day < 1 || day > last || digits_at(b, 11, 2) > 23 || digits_at(b, 14, 2) > 59 || digits_at(b, 17, 2) > 59 { return false }
+    let i: u64 = 19
+    if b[i] == '.' {
+        i = i + 1
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' { i = i + 1 }
+        if i == 20 { return false }
+    }
+    if i + 1 == b.len() && (b[i] | 32) == 'z' { return true }
+    i + 6 == b.len() && (b[i] == '+' || b[i] == '-') && b[i + 3] == ':' && digits_at(b, i + 1, 2) <= 23 && digits_at(b, i + 4, 2) <= 59
+}
+
+fn PlistReader.next_ascii(mut r: PlistReader) -> PlistEvent fails { LoadError } {
+    while r.at < r.b.len() {
+        let c = r.b[r.at]
+        r.at = r.at + 1
+        if c == '(' { return PlistEvent { kind: P_LIST } }
+        if c == '{' { return PlistEvent { kind: P_DICT } }
+        if c == ')' || c == '}' { return PlistEvent { kind: P_END } }
+        if c == '\'' || c == '"' { return PlistEvent { kind: P_STR, text: r.quoted(c)? } }
+        if c == '/' {
+            if r.at == r.b.len() { fail bad_plist() }
+            let d = r.b[r.at]
+            // The original also starts the string with the character that it then reads again.
+            if d != '/' && d != '*' { return r.unquoted(d)? }
+            if d == '/' { while r.at < r.b.len() && r.b[r.at] != '\n' { r.at = r.at + 1 } } else {
+                // Like the original, this looks at every second character and may miss the end.
+                let last: u8 = ' '
+                loop {
+                    if last == '*' {
+                        if r.at == r.b.len() { break }
+                        r.at = r.at + 1
+                        if r.b[r.at - 1] == '/' { break }
+                    }
+                    if r.at == r.b.len() { fail bad_plist() }
+                    last = r.b[r.at]
+                    r.at = r.at + 1
+                }
+            }
+            continue
+        }
+        if c == ',' || c == ';' || c == '=' || is_xml_space(c) { continue }
+        return r.unquoted(c)?
+    }
+    PlistEvent { kind: P_NONE }
+}
+
+fn PlistReader.unquoted(mut r: PlistReader, first: u8) -> PlistEvent fails { LoadError } {
+    let out = Vec.new<u8>()
+    out.push(first)
+    while r.at < r.b.len() {
+        let c = r.b[r.at]
+        if c == ' ' || c == ')' || c == '\r' || c == '\t' || c == ';' || c == ',' { break }
+        out.push(c)
+        r.at = r.at + 1
+    }
+    let text = std.text.from_utf8_slice(out) catch { _ => fail bad_plist() }
+    if is_integer(text) { PlistEvent { kind: P_OTHER } } else { PlistEvent { kind: P_STR, text } }
+}
+
+fn PlistReader.byte(mut r: PlistReader) -> u8 fails { LoadError } {
+    if r.at >= r.b.len() { fail bad_plist() }
+    r.at = r.at + 1
+    r.b[r.at - 1]
+}
+
+fn PlistReader.code_unit(mut r: PlistReader) -> u32 fails { LoadError } {
+    let v: u32 = 0
+    for i in 0..4 {
+        let c = r.byte()?
+        if i == 0 && c == '+' { continue }
+        let .Some(d) = hex_digit(c) else { fail bad_plist() }
+        v = v * 16 + d
+    }
+    v
+}
+
+fn PlistReader.quoted(mut r: PlistReader, quote: u8) -> str fails { LoadError } {
+    let out = ""
+    loop {
+        let c = r.byte()?
+        if c == quote { break }
+        if c != '\\' {
+            std.text.push_scalar(mut out, c.to_u32())
+            continue
+        }
+        let e = r.byte()?
+        let v: u32 = 0
+        if e == '\\' || e == '"' { v = e.to_u32() } else if e == 'a' { v = 7 } else if e == 'b' { v = 8 } else if e == 'f' { v = 12 }
+        else if e == 'n' { v = 10 } else if e == 'r' { v = 13 } else if e == 't' { v = 9 } else if e == 'v' { v = 11 } else if e == 'U' {
+            v = r.code_unit()?
+            if v >= 0xD800 && v <= 0xDFFF {
+                if r.byte()? != '\\' { fail bad_plist() }
+                if (r.byte()? | 32) != 'u' { fail bad_plist() }
+                let low = r.code_unit()?
+                if v > 0xDBFF || low < 0xDC00 || low > 0xDFFF { fail bad_plist() }
+                v = 0x10000 + ((v - 0xD800) << 10) + (low - 0xDC00)
+            }
+        } else if e >= '0' && e <= '7' {
+            v = (e - '0').to_u32()
+            for _ in 0..2 {
+                let d = r.byte()?
+                if d < '0' || d > '7' { fail bad_plist() }
+                v = v * 8 + (d - '0').to_u32()
+            }
+            if v >= 128 && v < 256 {
+                v = NEXTSTEP[(v - 128).to_u64()]
+            }
+        } else { fail bad_plist() }
+        std.text.push_scalar(mut out, v)
+    }
+    out
+}
+
+const NEXTSTEP: [u32; 128] = [
+    0xA0, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC7, 0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCD, 0xCE, 0xCF, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6,
+    0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xB5, 0xD7, 0xF7, 0xA9, 0xA1, 0xA2, 0xA3, 0x2044, 0xA5, 0x192, 0xA7, 0xA4, 0x2019, 0x201C, 0xAB,
+    0x2039, 0x203A, 0xFB01, 0xFB02, 0xAE, 0x2013, 0x2020, 0x2021, 0xB7, 0xA6, 0xB6, 0x2022, 0x201A, 0x201E, 0x201D, 0xBB, 0x2026, 0x2030,
+    0xAC, 0xBF, 0xB9, 0x2CB, 0xB4, 0x2C6, 0x2DC, 0xAF, 0x2D8, 0x2D9, 0xA8, 0xB2, 0x2DA, 0xB8, 0xB3, 0x2DD, 0x2DB, 0x2C7, 0x2014, 0xB1,
+    0xBC, 0xBD, 0xBE, 0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xC6, 0xED, 0xAA, 0xEE, 0xEF, 0xF0, 0xF1,
+    0x141, 0xD8, 0x152, 0xBA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xE6, 0xF9, 0xFA, 0xFB, 0x131, 0xFC, 0xFD, 0x142, 0xF8, 0x153, 0xDF, 0xFE,
+    0xFF, 0xFFFD, 0xFFFD,
+]
+
+fn PlistReader.number(mut r: PlistReader, size: u64) -> u64 fails { LoadError } {
+    let v: u64 = 0
+    for _ in 0..size { v = (v << 8) | r.byte()?.to_u64() }
+    v
+}
+
+fn PlistReader.numbers(mut r: PlistReader, count: u64, size: u64) -> Vec<u64> fails { LoadError } {
+    r.room(count, size)?
+    let out = Vec.with_capacity<u64>(count)
+    for _ in 0..count { out.push(r.number(size)?) }
+    out
+}
+
+/// Checks that `count` items lie before the end of the objects.
+fn PlistReader.room(r: PlistReader, count: u64, size: u64) fails { LoadError } {
+    if r.at > r.limit || count > (r.limit - r.at) / size { fail bad_plist() }
+}
+
+fn PlistReader.next_binary(mut r: PlistReader) -> PlistEvent fails { LoadError } {
+    let object: u64 = 0
+    if r.size == 0 {
+        if r.b.len() < 40 { fail bad_plist() }
+        r.limit = r.b.len() - 32
+        r.at = r.limit + 6
+        let offset_size = r.number(1)?
+        r.size = r.number(1)?
+        if offset_size == 0 || (offset_size > 4 && offset_size != 8) || !(r.size == 1 || r.size == 2 || r.size == 4 || r.size == 8) { fail bad_plist() }
+        let count = r.number(8)?
+        object = r.number(8)?
+        r.at = r.number(8)?
+        r.offsets = r.numbers(count, offset_size)?
+        r.busy = Vec.filled<bool>(count, false)
+    } else {
+        if r.nest.is_empty() { return PlistEvent { kind: P_NONE } }
+        let k = r.nest.len() - 1
+        if r.nest[k].refs.try_pop() is .Some(x) { object = x } else {
+            let own = r.nest[k].object
+            r.busy[own] = false
+            let _ = r.nest.try_pop()
+            return PlistEvent { kind: P_END }
+        }
+    }
+    if object >= r.offsets.len() || r.offsets[object] >= r.limit { fail bad_plist() }
+    r.at = r.offsets[object]
+    let token = r.byte()?
+    let kind = token >> 4
+    let low = token & 15
+    if kind == 0 && (low == 8 || low == 9) { return PlistEvent { kind: P_OTHER } }
+    if kind == 1 && low <= 4 {
+        if low == 4 { if r.number(8)? != 0 { fail bad_plist() } }
+        r.number(if low == 4 { 8 } else { 1u64 << low.to_u32() })?
+        return PlistEvent { kind: P_OTHER }
+    }
+    if kind == 2 && (low == 2 || low == 3) {
+        r.number(1u64 << low.to_u32())?
+        return PlistEvent { kind: P_OTHER }
+    }
+    if kind == 3 && low == 3 {
+        // Seconds from 2^63 on do not fit the date type.
+        if ((r.number(8)? >> 52) & 0x7ff) >= 1086 { fail bad_plist() }
+        // The value does not matter: no part of a theme accepts a date.
+        return PlistEvent { kind: P_STR, text: "0001-01-01T00:00:00Z" }
+    }
+    if kind == 8 && low < 8 {
+        r.number(low.to_u64() + 1)?
+        return PlistEvent { kind: P_OTHER }
+    }
+    if kind != 4 && kind != 5 && kind != 6 && kind != 10 && kind != 13 { fail bad_plist() }
+    let len = low.to_u64()
+    if low == 15 { len = r.number(1u64 << (r.byte()? & 3).to_u32())? }
+    if kind == 4 { return PlistEvent { kind: P_DATA } }
+    if kind == 5 {
+        r.room(len, 1)?
+        r.at = r.at + len
+        return PlistEvent { kind: P_STR, text: r.utf8(r.at - len, r.at)? }
+    }
+    if kind == 6 {
+        r.room(len, 2)?
+        let text = ""
+        let i: u64 = 0
+        while i < len {
+            let v = r.number(2)?.to_u32()
+            i = i + 1
+            if v >= 0xD800 && v <= 0xDFFF {
+                if v > 0xDBFF || i == len { fail bad_plist() }
+                let next = r.number(2)?.to_u32()
+                i = i + 1
+                if next < 0xDC00 || next > 0xDFFF { fail bad_plist() }
+                v = 0x10000 + ((v - 0xD800) << 10) + (next - 0xDC00)
+            }
+            std.text.push_scalar(mut text, v)
+        }
+        return PlistEvent { kind: P_STR, text }
+    }
+    let refs = Vec.new<u64>()
+    let keys = r.numbers(len, r.size)?
+    if kind == 13 {
+        let values = r.numbers(len, r.size)?
+        for i in 0..len {
+            refs.push(values[len - 1 - i])
+            refs.push(keys[len - 1 - i])
+        }
+    } else { for i in 0..len { refs.push(keys[len - 1 - i]) } }
+    if r.busy[object] { fail bad_plist() }
+    r.busy[object] = true
+    r.nest.push(Nest { object, refs })
+    PlistEvent { kind: if kind == 13 { P_DICT } else { P_LIST } }
+}

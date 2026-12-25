@@ -1,0 +1,495 @@
+namespace ty
+
+// Resolving and positioning all cells of a grid or table (typst-library/src/layout/grid/resolve.rs).
+
+struct PendingLine { span: Span, line: GridLine, auto_y: bool }
+
+// CellGridResolver plus the state of `resolve`.
+struct GridResolver {
+    st: Chain, span: Span, table: bool, cell_elem: u16,
+    columns: u64, cols: Array, rows: Array, col_gutter: Array, row_gutter: Array,
+    fill: Value, align: Value, inset: Value, stroke: Value,
+    strokes: Vec<Quad>,                 // resolved `stroke`: one for a plain value, one per item for an array
+    no_inset: Value,                    // Sides::splat(None)
+    last_stroke: GridStrokes = GridStrokes { }, last_stroke_value: Value = Value.Unset,
+    default_cell: Content = Content { i: 0 },
+    cells: Vec<GridEntry>,              // ABSENT where no cell has been placed yet
+    hlines: Vec<PendingLine>, vlines: Vec<PendingLine>,
+    headers: Vec<GridHeader>, header_rows: Vec<bool>,
+    footer: Option<GridFooter> = Option.None, footer_span: Span = Span { },
+    auto_index: u64 = 0, at_least_one_cell: bool = false,
+}
+
+const ABSENT_PARENT: u64 = 18446744073709551615
+const ABSENT: GridEntry = GridEntry.Merged { parent: ABSENT_PARENT }
+const HUGE: u64 = 4611686018427387904
+fn is_absent(e: GridEntry) -> bool { if e is .Merged { parent } { parent == ABSENT_PARENT } else { false } }
+// Whether a cell (or merged position) occupies index i.
+fn taken(cells: [GridEntry], i: u64) -> bool { i < cells.len() && !is_absent(cells[i]) }
+fn next_multiple(n: u64, m: u64) -> u64 { let r = n % m; if r == 0 { n } else { n + (m - r) } }
+// y * columns + x, None if the position would be too large.
+fn checked_index(x: u64, y: u64, columns: u64) -> Option<u64> {
+    if y > HUGE / columns || x > HUGE { return .None }
+    .Some(y * columns + x)
+}
+
+// grid_to_cellgrid and table_to_cellgrid. Returns the index in w.x.grid.grids.
+pub fn World.grid_to_cellgrid(mut w: World, c: Content, st: Chain) -> u32 needs { Io } fails { Err } {
+    let mark = w.errs.len()
+    let table = w.is(c, E_TABLE)
+    let span = w.span_of(c)
+    try { resolve_cellgrid(mut w, c, table, st)? } catch { Err { .. } => { grid_trace(mut w, mark, span, table); fail Err { } } }
+}
+// Trace::trace with Tracepoint::Call.
+fn grid_trace(mut w: World, mark: u64, span: Span, table: bool) {
+    if span.is_detached() { return }
+    for i in mark..w.errs.len() {
+        let s = w.errs[i].span
+        // Skip traces that surround the error.
+        if !s.is_detached() && s.file() == span.file() && w.span_within(s, span) { continue }
+        w.errs[i].trace.push(Trace { msg: if table { "while calling `table`" } else { "while calling `grid`" }, span })
+    }
+}
+
+fn track_array(mut w: World, v: Value) -> Array { if v is .Array(a) { a } else { w.array([]) } }
+
+fn resolve_cellgrid(mut w: World, c: Content, table: bool, st: Chain) -> u32 needs { Io } fails { Err } {
+    let e = if table { E_TABLE } else { E_GRID }
+    let cols_v = w.field(c, Fld { e, i: GRID_COLUMNS.i }, st)
+    let rows_v = w.field(c, Fld { e, i: GRID_ROWS.i }, st)
+    let col_gutter_v = w.field(c, Fld { e, i: GRID_COLUMN_GUTTER.i }, st)
+    let row_gutter_v = w.field(c, Fld { e, i: GRID_ROW_GUTTER.i }, st)
+    let cols = track_array(mut w, cols_v)
+    let rows = track_array(mut w, rows_v)
+    let col_gutter = track_array(mut w, col_gutter_v)
+    let row_gutter = track_array(mut w, row_gutter_v)
+    let inset = w.field(c, Fld { e, i: GRID_INSET.i }, st)
+    let align = w.field(c, Fld { e, i: GRID_ALIGN.i }, st)
+    let fill = w.field(c, Fld { e, i: GRID_FILL.i }, st)
+    let stroke = w.field(c, Fld { e, i: GRID_STROKE.i }, st)
+    let strokes: Vec<Quad> = []
+    match stroke {
+        .Func(_) => (),
+        .Array(a) => for i in 0..w.alen(a) { let x = w.aget(a, i); let q = w.grid_resolve_sides(x, st); strokes.push(q) },
+        _ => { let q = w.grid_resolve_sides(stroke, st); strokes.push(q) },
+    }
+    let children = track_array(mut w, w.get(c, Fld { e, i: GRID_CHILDREN.i }))
+    let n = w.alen(children)
+    let no_inset = w.sides(.Unset, .Unset, .Unset, .Unset)
+    // Number of content columns: always at least one.
+    let columns = if w.alen(cols) == 0 { 1u64 } else { w.alen(cols) }
+    let r = GridResolver {
+        st, span: w.span_of(c), table, cell_elem: if table { E_TABLE_CELL } else { E_GRID_CELL },
+        columns, cols, rows, col_gutter, row_gutter, fill, align, inset, stroke, strokes: move strokes, no_inset,
+        cells: Vec.with_capacity<GridEntry>(next_multiple(n, columns)), hlines: [], vlines: [], headers: [], header_rows: [],
+    }
+    for i in 0..n { if w.aget(children, i) is .Content(child) { resolve_grid_child(mut w, mut r, child)? } }
+
+    fixup_cells(mut w, mut r)?
+    let row_amount = (r.cells.len() + columns - 1) / columns
+    let has_gutter = w.alen(col_gutter) > 0 || w.alen(row_gutter) > 0
+    let pending_h = std.mem.take(mut r.hlines)
+    let pending_v = std.mem.take(mut r.vlines)
+    let hlines = collect_hlines(mut w, pending_h, has_gutter, row_amount)?
+    let vlines = collect_vlines(mut w, pending_v, has_gutter, columns)?
+    let headers = std.mem.take(mut r.headers)
+    let footer = finalize_headers_and_footers(mut w, mut headers, r, has_gutter, row_amount)?
+    let entries = std.mem.take(mut r.cells)
+    let g = CellGrid.new_internal(w.items(cols), w.items(rows), w.items(col_gutter), w.items(row_gutter), move vlines, move hlines, move headers, footer, move entries)
+    w.push_grid(move g)
+}
+
+// TextElem::dir == RTL
+fn grid_is_rtl(mut w: World, st: Chain) -> bool {
+    match w.prop(st, TEXT_DIR) {
+        .Dir(d) => d == .Rtl,
+        _ => {
+            let .Str(s) = w.prop(st, TEXT_LANG) else { return false }
+            match w.s(s) { "ar" | "dv" | "fa" | "he" | "ks" | "pa" | "ps" | "sd" | "ug" | "ur" | "yi" => true, _ => false }
+        },
+    }
+}
+fn line_stroke(mut w: World, v: Value, st: Chain) -> Option<u32> { if v is .Stroke(s) { .Some(w.grid_resolve_stroke(s, st)) } else { .None } }
+
+@derive(Copy) struct RowGroup {
+    header: bool, repeat: bool, level: u32, span: Span,
+    has_range: bool = false, start: u64 = 0, end: u64 = 0,
+    top_hlines_start: u64, top_hlines_end: u64 = 0, top_closed: bool = false,
+}
+
+fn resolve_grid_child(mut w: World, mut r: GridResolver, child: Content) needs { Io } fails { Err } {
+    let columns = r.columns
+    let st = r.st
+    let e = w.node(child).elem
+    let is_header = e == E_GRID_HEADER || e == E_TABLE_HEADER
+    let is_footer = e == E_GRID_FOOTER || e == E_TABLE_FOOTER
+    if !is_header && !is_footer {
+        if e == r.cell_elem { r.at_least_one_cell = true }
+        let none: Option<RowGroup> = .None
+        let had_auto = false
+        let local = r.auto_index
+        resolve_grid_item(mut w, mut r, child, mut none, 0, mut local, mut had_auto, TABLE_KIND_DATA)?
+        r.auto_index = local
+        return
+    }
+
+    // Headers and footers occupy whole rows. Their cells use a separate auto index that starts at the first empty row; the
+    // outer one only moves below them if they have automatically positioned cells (or are empty).
+    let span = w.span_of(child)
+    let repeat = false
+    let level = 1u32
+    let kind = TABLE_KIND_FOOTER
+    let items: Array = Array { i: 0 }
+    if is_header {
+        repeat = w.bool_field(child, Fld { e, i: GRID_HEADER_REPEAT.i }, st)
+        level = grid_uint(w.field(child, Fld { e, i: GRID_HEADER_LEVEL.i }, st)).to_u32()
+        kind = table_kind_header(level.to_i64(), .Column)
+        items = track_array(mut w, w.get(child, Fld { e, i: GRID_HEADER_CHILDREN.i }))
+    } else {
+        repeat = w.bool_field(child, Fld { e, i: GRID_FOOTER_REPEAT.i }, st)
+        if r.footer is .Some(_) { return w.bail(span, "cannot have more than one footer")? }
+        items = track_array(mut w, w.get(child, Fld { e, i: GRID_FOOTER_CHILDREN.i }))
+    }
+    let group: Option<RowGroup> = .Some(RowGroup { header: is_header, repeat, level, span, top_hlines_start: r.hlines.len() })
+    let first_available_row = find_next_empty_row(r.cells, r.auto_index, columns)
+    let local = first_available_row * columns
+    let had_auto = false
+    for i in 0..w.alen(items) {
+        if w.aget(items, i) is .Content(item) { resolve_grid_item(mut w, mut r, item, mut group, first_available_row, mut local, mut had_auto, kind)? }
+    }
+
+    let .Some(g) = group else { return }
+    if !g.has_range {
+        // Empty header or footer: consider it automatically positioned at the next empty row.
+        had_auto = true
+        g.start = first_available_row
+        g.end = first_available_row + 1
+        if r.cells.len() <= columns * g.start { grow_cells(mut r.cells, columns * (g.start + 1)) }
+        // One default cell keeps the invariant that each header and footer has a cell in its first and last row.
+        let empty_kind = if g.header { table_kind_header(1, .Column) } else { TABLE_KIND_FOOTER }
+        let d = default_grid_cell(mut w, mut r)
+        let cell = resolve_grid_cell(mut w, mut r, d, 0, first_available_row, 1, empty_kind)?
+        r.cells[first_available_row * columns] = .Cell(cell)
+    }
+
+    // Move auto-positioned hlines before the first automatically positioned cell to the top of the group.
+    let top_end = if g.top_closed { g.top_hlines_end } else { r.hlines.len() }
+    for i in g.top_hlines_start..top_end { if r.hlines[i].auto_y { r.hlines[i].line.index = g.start } }
+    // Trigger a rowbreak.
+    if had_auto { r.auto_index = g.end * columns }
+
+    if g.header {
+        r.headers.push(GridHeader { start: g.start, end: g.end, level: g.level, repeated: g.repeat })
+        while r.header_rows.len() < g.end { r.header_rows.push(false) }
+        for row in g.start..g.end { r.header_rows[row] = true }
+    } else {
+        r.footer = .Some(GridFooter { start: g.start, end: g.end, level: 1, repeated: g.repeat })
+        r.footer_span = g.span
+    }
+}
+
+fn grow_cells(mut cells: Vec<GridEntry>, n: u64) { while cells.len() < n { cells.push(ABSENT) } }
+
+// One hline, vline or cell; `group` is the enclosing header or footer.
+fn resolve_grid_item(
+    mut w: World, mut r: GridResolver, item: Content, mut group: Option<RowGroup>, first_available_row: u64,
+    mut local_auto_index: u64, mut had_auto_cells: bool, kind: Value,
+) needs { Io } fails { Err } {
+    let columns = r.columns
+    let st = r.st
+    let span = w.span_of(item)
+    let e = w.node(item).elem
+    let hline = e == E_GRID_HLINE || e == E_TABLE_HLINE
+    if hline || e == E_GRID_VLINE || e == E_TABLE_VLINE {
+        // Both kinds of lines have the same field ids.
+        let at = w.field(item, Fld { e, i: GRID_HLINE_Y.i }, st)
+        let start = grid_uint(w.field(item, Fld { e, i: GRID_HLINE_START.i }, st))
+        let end = grid_uint(w.field(item, Fld { e, i: GRID_HLINE_END.i }, st))
+        let stroke_v = w.field(item, Fld { e, i: GRID_HLINE_STROKE.i }, st)
+        let stroke = line_stroke(mut w, stroke_v, st)
+        let pos = w.field(item, Fld { e, i: GRID_HLINE_POSITION.i }, st)
+        let after = false
+        if pos is .Alignment(a) {
+            if hline { after = a.y == .Bottom }
+            else {
+                after = match a.x {
+                    .Left => grid_is_rtl(mut w, st),
+                    .Right => !grid_is_rtl(mut w, st),
+                    .End => true,
+                    _ => false,
+                }
+            }
+        }
+        let index = grid_uint(at)
+        if at is .Auto {
+            if hline {
+                // Avoid placing the hline inside consecutive rowspans occupying all columns.
+                skip_auto_index_through_fully_merged_rows(r.cells, mut local_auto_index, columns)
+                // Below the latest automatically positioned cell.
+                index = if local_auto_index == 0 { 0 } else { (local_auto_index - 1) / columns + 1 }
+            } else {
+                // After the latest automatically positioned cell; at the start of a row group, to the left.
+                index = if local_auto_index == 0 || local_auto_index <= first_available_row * columns { 0 } else { (local_auto_index - 1) % columns + 1 }
+            }
+        }
+        if end != 0 && end < start { return w.bail(span, "line cannot end before it starts")? }
+        // The final placement happens once the number of rows is known.
+        let line = GridLine { index, start, end, stroke, position: if after { LinePosition.After } else { LinePosition.Before } }
+        if hline { r.hlines.push(PendingLine { span, line, auto_y: at is .Auto }) } else { r.vlines.push(PendingLine { span, line, auto_y: false }) }
+        return
+    }
+
+    let ce = r.cell_elem
+    let colspan = grid_uint(w.field(item, Fld { e: ce, i: GRID_CELL_COLSPAN.i }, st))
+    let rowspan = grid_uint(w.field(item, Fld { e: ce, i: GRID_CELL_ROWSPAN.i }, st))
+    let cell_x = w.field(item, Fld { e: ce, i: GRID_CELL_X.i }, st)
+    let cell_y = w.field(item, Fld { e: ce, i: GRID_CELL_Y.i }, st)
+    if cell_x is .Auto && cell_y is .Auto { had_auto_cells = true }
+    let resolved_index = resolve_cell_position(mut w, r, span, cell_x, cell_y, colspan, rowspan, mut local_auto_index, first_available_row, group is .Some(_))?
+    let x = resolved_index % columns
+    let y = resolved_index / columns
+
+    if colspan > columns - x {
+        return w.hinted(span, "cell's colspan would cause it to exceed the available column(s)", "try placing the cell in another position or reducing its colspan")?
+    }
+    if rowspan - 1 > HUGE / columns || resolved_index > HUGE {
+        return w.hinted(span, "cell would span an exceedingly large position", "try reducing the cell's rowspan or colspan")?
+    }
+    let largest_index = resolved_index + columns * (rowspan - 1) + (colspan - 1)
+
+    // The header or footer must expand to include the cell's positions, if possible.
+    if group is .Some(g) {
+        let k = g
+        expand_row_group(mut w, r.cells, mut k, span, first_available_row, y, rowspan, columns)?
+        if !k.top_closed && local_auto_index > first_available_row * columns {
+            // The auto index was moved, so upcoming auto-positioned hlines no longer appear at the top.
+            k.top_closed = true
+            k.top_hlines_end = r.hlines.len()
+        }
+        group = .Some(k)
+    }
+
+    let cell = resolve_grid_cell(mut w, mut r, item, x, y, rowspan, kind)?
+
+    // The number of cells is always a multiple of `columns`.
+    if largest_index >= r.cells.len() { grow_cells(mut r.cells, next_multiple(largest_index + 1, columns)) }
+    if taken(r.cells, resolved_index) {
+        return w.hinted(span, "attempted to place a second cell at column ${x}, row ${y}", "try specifying your cells in a different order")?
+    }
+    r.cells[resolved_index] = .Cell(cell)
+    if colspan == 1 && rowspan == 1 { return }
+    for dy in 0..rowspan {
+        let first = resolved_index + columns * dy
+        for dx in 0..colspan {
+            if dx == 0 && dy == 0 { continue }
+            if !is_absent(r.cells[first + dx]) {
+                return w.hinted(span, "cell would span a previously placed cell at column ${x + dx}, row ${y + dy}",
+                    "try specifying your cells in a different order or reducing the cell's rowspan or colspan")?
+            }
+            r.cells[first + dx] = .Merged { parent: resolved_index }
+        }
+    }
+}
+
+// Replaces absent entries by empty cells and adds enough of them to fill the given rows.
+fn fixup_cells(mut w: World, mut r: GridResolver) needs { Io } fails { Err } {
+    let columns = r.columns
+    let given = w.alen(r.rows)
+    if given > HUGE / columns { return w.bail(r.span, "too many rows were specified")? }
+    grow_cells(mut r.cells, columns * given)
+    for i in 0..r.cells.len() {
+        if !is_absent(r.cells[i]) { continue }
+        let d = default_grid_cell(mut w, mut r)
+        let cell = resolve_grid_cell(mut w, mut r, d, i % columns, i / columns, 1, .Auto)?
+        r.cells[i] = .Cell(cell)
+    }
+}
+
+fn place_line(mut lists: Vec<Vec<GridLine>>, line: GridLine) {
+    while lists.len() <= line.index { lists.push([]) }
+    lists[line.index].push(line)
+}
+fn collect_hlines(mut w: World, pending: [PendingLine], has_gutter: bool, row_amount: u64) -> Vec<Vec<GridLine>> fails { Err } {
+    let out: Vec<Vec<GridLine>> = []
+    for p in pending {
+        let line = p.line
+        let y = line.index
+        if y > row_amount { return w.bail(p.span, "cannot place horizontal line at invalid row ${y}")? }
+        if y == row_amount && line.position == .After {
+            return w.hinted(p.span, "cannot place horizontal line at the 'bottom' position of the bottom border (y = ${y})",
+                "set the line's position to 'top' or place it at a smaller 'y' index")?
+        }
+        // Without gutter (or below the last row), place the line on top of the next row.
+        if line.position == .After && (!has_gutter || y + 1 == row_amount) { line.index = y + 1; line.position = .Before }
+        place_line(mut out, line)
+    }
+    out
+}
+fn collect_vlines(mut w: World, pending: [PendingLine], has_gutter: bool, columns: u64) -> Vec<Vec<GridLine>> fails { Err } {
+    let out: Vec<Vec<GridLine>> = []
+    for p in pending {
+        let line = p.line
+        let x = line.index
+        if x > columns { return w.bail(p.span, "cannot place vertical line at invalid column ${x}")? }
+        if x == columns && line.position == .After {
+            return w.hinted(p.span, "cannot place vertical line at the 'end' position of the end border (x = ${columns})",
+                "set the line's position to 'start' or place it at a smaller 'x' index")?
+        }
+        if line.position == .After && (!has_gutter || x + 1 == columns) { line.index = x + 1; line.position = .Before }
+        place_line(mut out, line)
+    }
+    out
+}
+
+fn finalize_headers_and_footers(mut w: World, mut headers: Vec<GridHeader>, r: GridResolver, has_gutter: bool, row_amount: u64) -> Option<GridFooter> fails { Err } {
+    headers.sort_by(|a: GridHeader, b: GridHeader| -> Ordering { a.start.cmp(b.start) })
+
+    // Consecutive headers before a header of lower level, or right before the end of the table or the final footer, are
+    // short-lived: they would stop repeating immediately.
+    let consecutive_header_start = if r.footer is .Some(f) { f.start } else { row_amount }
+    let last_consec_level = 0u32
+    let i = headers.len()
+    while i > 0 {
+        i -= 1
+        let h = headers[i]
+        if h.end == consecutive_header_start && h.level >= last_consec_level { headers[i].short_lived = true } else { last_consec_level = h.level }
+        consecutive_header_start = h.start
+    }
+
+    // Repeat the gutter below a header, unless there are no rows under it.
+    if has_gutter {
+        let rows = if row_amount == 0 { 0u64 } else { 2 * row_amount - 1 }
+        for k in 0..headers.len() {
+            let h = headers[k]
+            headers[k].start = 2 * h.start
+            headers[k].end = if 2 * h.end < rows { 2 * h.end } else { rows }
+        }
+    }
+
+    let .Some(footer) = r.footer else { return .None }
+    if footer.end != row_amount { return w.bail(r.footer_span, "footer must end at the last row")? }
+    if has_gutter {
+        footer.start *= 2
+        // Include the gutter right before the footer, unless it is already included in the header.
+        let joined = headers.len() > 0 && headers[headers.len() - 1].end == footer.start
+        if !joined && footer.start > 0 { footer.start -= 1 }
+        // Do not include the gutter below it.
+        footer.end = if footer.end == 0 { 0 } else { 2 * footer.end - 1 }
+    }
+    // Don't repeat footers when the table only has headers and footers.
+    footer.repeated = footer.repeated && r.at_least_one_cell
+    .Some(footer)
+}
+
+// ---------------------------------------------------------------- positions
+
+fn row_has_cell(cells: [GridEntry], y: u64, columns: u64) -> bool {
+    for i in y * columns..(y + 1) * columns { if taken(cells, i) { return true } }
+    false
+}
+
+// Expands the header or footer to fit a new cell, or fails if it would conflict with existing cells or other row groups.
+fn expand_row_group(mut w: World, cells: [GridEntry], mut g: RowGroup, span: Span, first_available_row: u64, cell_y: u64, rowspan: u64, columns: u64) fails { Err } {
+    let start = if g.has_range && g.start < cell_y { g.start } else { cell_y }
+    let end = if g.has_range && g.end > cell_y + rowspan { g.end } else { cell_y + rowspan }
+    let name = if g.header { "header" } else { "footer" }
+    if start < first_available_row {
+        return w.hinted(span, "cell would cause ${name} to expand to non-empty row ${first_available_row - 1}", "try moving its cells to available rows")?
+    }
+    // The rows the group does not have yet. (Every header and footer has a cell in its first and last row, so checking for
+    // non-empty rows also detects conflicts between row groups.) Rows out of bounds are always free.
+    let y = start
+    while y < end && y * columns < cells.len() {
+        if g.has_range && y == g.start { y = g.end; continue }
+        if row_has_cell(cells, y, columns) {
+            return w.hinted(span, "cell would cause ${name} to expand to non-empty row ${y}", "try moving its cells to available rows")?
+        }
+        y += 1
+    }
+    g.has_range = true
+    g.start = start
+    g.end = end
+}
+
+fn in_header(r: GridResolver, row: u64) -> bool { row < r.header_rows.len() && r.header_rows[row] }
+
+// Whether a cell's fixed row would conflict with a header or footer.
+fn check_for_conflicting_cell_row(mut w: World, r: GridResolver, span: Span, cell_y: u64, rowspan: u64) fails { Err } {
+    let row = cell_y
+    while row < cell_y + rowspan && row < r.header_rows.len() {
+        if r.header_rows[row] { return w.hinted(span, "cell would conflict with header also spanning row ${row}", "try moving the cell or the header")? }
+        row += 1
+    }
+    if r.footer is .Some(f) {
+        if cell_y < f.end && cell_y + rowspan > f.start {
+            let at = if cell_y > f.start { cell_y } else { f.start }
+            return w.hinted(span, "cell would conflict with footer also spanning row ${at}", "try reducing the cell's rowspan or moving the footer")?
+        }
+    }
+}
+
+// The final index of a cell in the vector of resolved cells.
+fn resolve_cell_position(
+    mut w: World, r: GridResolver, span: Span, cell_x: Value, cell_y: Value, colspan: u64, rowspan: u64,
+    mut auto_index: u64, first_available_row: u64, in_row_group: bool,
+) -> u64 fails { Err } {
+    let columns = r.columns
+    if cell_x is .Int(_) {
+        let x = grid_uint(cell_x)
+        if x >= columns { return w.bail(span, "cell could not be placed at invalid column ${x}")? }
+        if cell_y is .Int(_) {
+            // The cell has chosen its exact position.
+            let y = grid_uint(cell_y)
+            if !in_row_group { check_for_conflicting_cell_row(mut w, r, span, y, rowspan)? }
+            let .Some(i) = checked_index(x, y, columns) else { return w.bail(span, "cell position too large")? }
+            return i
+        }
+        // Find the first row that has the column available.
+        return find_next_available_position(r, first_available_row * columns + x, true)
+    }
+    if cell_y is .Int(_) {
+        let y = grid_uint(cell_y)
+        if !in_row_group { check_for_conflicting_cell_row(mut w, r, span, y, rowspan)? }
+        // Find the first available column in that row.
+        let .Some(first) = checked_index(0, y, columns) else { return w.bail(span, "cell position too large")? }
+        for i in first..first + columns { if !taken(r.cells, i) { return i } }
+        return w.hinted(span, "cell could not be placed in row ${y} because it was full", "try specifying your cells in a different order")?
+    }
+    // Fully automatic: the first available position from the automatic position counter on.
+    let i = find_next_available_position(r, auto_index, false)
+    // If the cell occupies all columns, no cells can be placed after it until all of its rows have been spanned.
+    auto_index = if colspan == columns && rowspan <= HUGE / columns { i + colspan * rowspan } else { i + colspan }
+    i
+}
+
+// Skips positions that already have cells as well as headers and footers. With `skip_rows`, the column is preserved.
+fn find_next_available_position(r: GridResolver, initial_index: u64, skip_rows: bool) -> u64 {
+    let columns = r.columns
+    let i = initial_index
+    loop {
+        if taken(r.cells, i) { i += if skip_rows { columns } else { 1 } }
+        else if in_header(r, i / columns) { i = if skip_rows { i + columns } else { next_multiple(i + 1, columns) } }
+        else {
+            let .Some(f) = r.footer else { return i }
+            if i < f.start * columns || i >= f.end * columns { return i }
+            i = f.end * columns + (if skip_rows { initial_index % columns } else { 0 })
+        }
+        continue
+    }
+}
+
+// The next empty row. There are no empty rows before automatically positioned cells.
+fn find_next_empty_row(cells: [GridEntry], auto_index: u64, columns: u64) -> u64 {
+    let y = next_multiple(auto_index, columns) / columns
+    while (y + 1) * columns <= cells.len() && row_has_cell(cells, y, columns) { y += 1 }
+    y
+}
+
+// Fully merged rows at the auto index belong to rowspans occupying all columns: skip to the end of the shortest one.
+fn skip_auto_index_through_fully_merged_rows(cells: [GridEntry], mut auto_index: u64, columns: u64) {
+    if auto_index % columns != 0 { return }
+    while auto_index + columns <= cells.len() {
+        for i in auto_index..auto_index + columns { if is_absent(cells[i]) || cells[i] is .Cell(_) { return } }
+        auto_index += columns
+    }
+}

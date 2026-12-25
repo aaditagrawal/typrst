@@ -1,0 +1,330 @@
+// Port of biblatex 0.12.0: src/resolve.rs (field contents: braces, commands, math, abbreviations).
+namespace bib
+
+/// Nesting of abbreviations and cross-references after which a cycle is assumed.
+priv const MAX_DEPTH: u64 = 200
+
+/// Everything `parse_field` needs besides the field itself.
+priv struct FieldContext { abbreviations: Vec<RawPair>, index: std.Map<str, u64> }
+
+/// Fully parse a field, resolving abbreviations and LaTeX commands.
+priv fn parse_field(src: str, verb: bool, field: Vec<RawChunk>, cx: FieldContext, depth: u64) -> Vec<TexChunk> fails { ParseError } {
+    let out: Vec<TexChunk> = []
+    parse_field_into(src, verb, field, cx, depth, mut out)?
+    out
+}
+
+priv fn parse_field_into(src: str, verb: bool, field: Vec<RawChunk>, cx: FieldContext, depth: u64, mut out: Vec<TexChunk>)
+    fails { ParseError } {
+    for e in field {
+        if !e.abbreviation {
+            parse_content(src, e.span.start, e.span.end, verb, true, mut out)?
+            continue
+        }
+        let name: view str = src[e.span.start..e.span.end]
+        if cx.index.lookup_str(name) is .Some(i) {
+            if depth >= MAX_DEPTH { fail ParseError { span: e.span, kind: .Cycle } }
+            parse_field_into(src, verb, cx.abbreviations[i].value, cx, depth + 1, mut out)?
+        } else if month_for_abbr(name) is .Some(m) {
+            push_tex(mut out, true, TexChunk { kind: .Normal, text: MONTHS[m].clone(), span: e.span })
+        } else {
+            fail ParseError { span: e.span, kind: .UnknownAbbreviation(name.to_owned()) }
+        }
+    }
+}
+
+/// Appends a chunk. With `merge`, neighboring normal or verbatim chunks are collapsed (`flatten`).
+priv fn push_tex(mut out: Vec<TexChunk>, merge: bool, move c: TexChunk) {
+    let n = out.len()
+    if merge && n > 0 && c.kind != .Math && out[n - 1].kind == c.kind {
+        out[n - 1].text.push(c.text)
+        out[n - 1].span.end = c.span.end
+        return
+    }
+    out.push(move c)
+}
+
+/// `ContentParser`: parses the source range `from..end` and appends its chunks.
+priv fn parse_content(src: str, from: u64, end: u64, verb: bool, merge: bool, mut out: Vec<TexChunk>) fails { ParseError } {
+    let s: view str = src[0..end]
+    let p = from
+    let start = from
+    let depth: u64 = 0
+    let cur = ""
+    let pushed = false
+    while p < end {
+        let b = s.byte(p)
+        let run = p
+        while run < end && is_plain_byte(s.byte(run)) { run += 1 }
+        if run > p {
+            cur.push(s[p..run])
+            p = run
+            continue
+        }
+        if b == 92u8 {
+            tex_backslash(s, mut p, verb, mut cur)?
+        } else if b == 36u8 && !verb {
+            let kind: ChunkKind = if depth > 0 { .Verbatim } else { .Normal }
+            push_tex(mut out, merge, TexChunk { kind, text: std.mem.replace(mut cur, ""), span: Span { start, end: p } })
+            p += 1
+            let at = p
+            while p < end && s.byte(p) != 36u8 { p += 1 }
+            if p >= end { fail eof(p) }
+            push_tex(mut out, merge, TexChunk { kind: .Math, text: own(s[at..p]), span: Span { start: at, end: p } })
+            p += 1
+            start = p
+            pushed = true
+        } else if b == 123u8 || b == 125u8 {
+            if b == 125u8 && depth == 0 {
+                fail ParseError { span: Span { start: p, end: p + 1 }, kind: .Unexpected(.ClosingBrace) }
+            }
+            let kind: ChunkKind = if depth > 0 { .Verbatim } else { .Normal }
+            push_tex(mut out, merge, TexChunk { kind, text: std.mem.replace(mut cur, ""), span: Span { start, end: p } })
+            depth = if b == 123u8 { depth + 1 } else { depth - 1 }
+            p += 1
+            start = p
+            pushed = true
+        } else if b == 45u8 {
+            let n: u64 = 0
+            while n < 3 && p < end && s.byte(p) == 45u8 {
+                n += 1
+                p += 1
+            }
+            cur.push(if n == 1 { "-" } else if n == 2 { "–" } else { "—" })
+        } else {
+            let c = eat(s, mut p)
+            if is_ws(c) {
+                cur.push(" ")
+                eat_ws(s, mut p)
+            } else {
+                push_c(mut cur, c)
+            }
+        }
+    }
+    if !cur.is_empty() || !pushed {
+        push_tex(mut out, merge, TexChunk { kind: if depth > 0 { .Verbatim } else { .Normal }, text: cur, span: Span { start, end: p } })
+    }
+}
+
+/// Printable ASCII bytes without a meaning in fields.
+@inline
+priv fn is_plain_byte(b: u8) -> bool {
+    b > 32u8 && b < 127u8 && b != 92u8 && b != 36u8 && b != 123u8 && b != 125u8 && b != 45u8
+}
+
+priv fn tex_backslash(s: str, mut p: u64, verb: bool, mut out: str) fails { ParseError } {
+    p += 1
+    let c = peek(s, p)
+    if c != 94u32 && c != 126u32 && is_escapable(c, verb, true) {
+        p += 1
+        push_c(mut out, c)
+    } else if verb {
+        out.push("\\")
+    } else if c == END {
+        fail eof(p)
+    } else if is_ws(c) || is_control(c) {
+        out.push("\\")
+        push_c(mut out, c)
+    } else {
+        tex_command(s, mut p, mut out)?
+    }
+}
+
+priv fn tex_command(s: str, mut p: u64, mut out: str) fails { ParseError } {
+    let pos = p
+    let first = eat(s, mut p)
+    if !is_single_char_func(first, false) { eat_id(s, mut p) }
+    let command: view str = s[pos..p]
+    let single = p == pos + char_len(first)
+    let before = p
+    eat_ws(s, mut p)
+    let ws = p > before
+    if peek(s, p) != 123u32 && single && first != 45u32 && is_single_char_func(first, ws) {
+        let at = p
+        let _ = eat(s, mut p)
+        execute_command(command, true, s[at..p], mut out)
+    } else if !ws && eat_if(s, mut p, 123u32) {
+        let at = p
+        let depth: u64 = 1
+        loop {
+            while p < s.len() && s.byte(p) != 123u8 && s.byte(p) != 125u8 { p += 1 }
+            if p >= s.len() { fail eof(p) }
+            p += 1
+            if s.byte(p - 1) == 123u8 {
+                depth += 1
+            } else {
+                depth -= 1
+                if depth == 0 { break }
+            }
+        }
+        let chunks: Vec<TexChunk> = []
+        parse_content(s, at, p - 1, false, false, mut chunks)?
+        let arg = format_verbatim(chunks)
+        execute_command(command, true, arg, mut out)
+    } else {
+        execute_command(command, false, "", mut out)
+    }
+}
+
+/// Characters that can be escaped. When reading, this includes colons because Zotero escapes them.
+priv fn is_escapable(c: u32, verb: bool, read: bool) -> bool {
+    match c {
+        123 | 125 | 92 => true
+        // ~ ^ # & % $ _
+        126 | 94 | 35 | 38 | 37 | 36 | 95 => !verb
+        58 => read
+        _ => false
+    }
+}
+
+/// Characters that are the name of a single-char command that automatically terminates.
+priv fn is_single_char_func(c: u32, ws: bool) -> bool {
+    match c {
+        // " ´ ` ' ^ ~ = . \ -
+        34 | 180 | 96 | 39 | 94 | 126 | 61 | 46 | 92 | 45 => true
+        // b c d H k r u v
+        98 | 99 | 100 | 72 | 107 | 114 | 117 | 118 => ws
+        _ => false
+    }
+}
+
+/// Adds a combining character to the last character of the argument.
+priv fn last_char_combine(has_arg: bool, arg: str, mark: u32, mut out: str) {
+    if !has_arg {
+        push_c(mut out, mark)
+        return
+    }
+    if arg.is_empty() {
+        push_c(mut out, if mark == 0x302u32 { 94u32 } else if mark == 0x303u32 { 126u32 } else { mark })
+        return
+    }
+    let at = arg.floor_char_boundary(arg.len() - 1)
+    let last = peek(arg, at)
+    // Legacy TeX requires an uncapped i or j to add another diacritic.
+    if last == 0x131u32 { last = 105u32 } else if last == 0x237u32 { last = 106u32 }
+    out.push(arg[0..at])
+    if compose(last, mark) is .Some(c) {
+        push_c(mut out, c)
+    } else {
+        push_c(mut out, last)
+        push_c(mut out, mark)
+    }
+}
+
+/// Best-effort evaluation of LaTeX commands with a focus on diacritics.
+/// Dumps the command and its argument if evaluation is not possible.
+priv fn execute_command(command: str, has_arg: bool, arg: str, mut out: str) {
+    let mark: u32 = match command {
+        "`" => 0x300u32
+        "´" | "'" => 0x301u32
+        "^" => 0x302u32
+        "~" => 0x303u32
+        "=" => 0x304u32
+        "u" => 0x306u32
+        "." => 0x307u32
+        "\"" => 0x308u32
+        "r" => 0x30Au32
+        "H" => 0x30Bu32
+        "v" => 0x30Cu32
+        "d" => 0x323u32
+        "c" => 0x327u32
+        "k" => 0x328u32
+        "b" => 0x332u32
+        "o" => if has_arg { 0x338u32 } else { 0u32 }
+        _ => 0u32
+    }
+    if mark != 0u32 {
+        last_char_combine(has_arg, arg, mark, mut out)
+        return
+    }
+    let text = command_text(command)
+    if !text.is_empty() {
+        out.push(text)
+        if has_arg && command == "copyright" { out.push(arg) }
+        return
+    }
+    if command == "-" { return }
+    out.push("\\")
+    out.push(command)
+    if has_arg {
+        out.push("{")
+        out.push(arg)
+        out.push("}")
+    } else {
+        out.push(" ")
+    }
+}
+
+/// The replacement of commands without argument.
+priv fn command_text(command: str) -> str {
+    match command {
+        "LaTeX" => "LaTeX"
+        "TeX" => "TeX"
+        "textendash" => "–"
+        "textemdash" => "—"
+        "textquotesingle" => "'"
+        "textquotedblleft" => "“"
+        "textquotedblright" => "”"
+        "textquoteleft" => "‘"
+        "textquoteright" => "’"
+        "textquotestraightdblbase" | "quotedblbase" => "„"
+        "textquotestraightbase" | "quotesinglbase" => "‚"
+        "textquotedbl" => "\""
+        "textasciicircum" => "^"
+        "textasciigrave" => "`"
+        "textasciitilde" => "~"
+        "textasteriskcentered" => "⁎"
+        "textbackslash" => "\\"
+        "textbar" => "|"
+        "textbraceleft" => "{"
+        "textbraceright" => "}"
+        "textbullet" => "•"
+        "textdagger" => "†"
+        "textdaggerdbl" => "‡"
+        "textdollar" => "$"
+        "textless" => "<"
+        "textgreater" => ">"
+        "textexclamdown" => "¡"
+        "textquestiondown" => "¿"
+        "textordfeminine" => "ª"
+        "textordmasculine" => "º"
+        "textperiodcentered" => "·"
+        "textregistered" => "®"
+        "texttrademark" => "™"
+        "textsection" => "§"
+        "textunderscore" => "_"
+        "textvisiblespace" => "␣"
+        "guillemotleft" => "«"
+        "guillemotright" => "»"
+        "guilsinglleft" => "‹"
+        "guilsinglright" => "›"
+        "aa" => "å"
+        "AA" => "Å"
+        "ae" => "æ"
+        "AE" => "Æ"
+        "dh" => "ð"
+        "DH" => "Ð"
+        "dj" => "đ"
+        "DJ" => "Đ"
+        "ng" => "ŋ"
+        "NG" => "Ŋ"
+        "l" => "ł"
+        "L" => "Ł"
+        "i" => "ı"
+        "oe" => "œ"
+        "OE" => "Œ"
+        "o" => "ø"
+        "O" => "Ø"
+        "ss" => "ß"
+        "SS" => "ẞ"
+        "th" => "þ"
+        "TH" => "Þ"
+        "P" | "textparagraph" => "¶"
+        "S" => "§"
+        "copyright" => "©"
+        "ddag" => "‡"
+        "dots" | "textellipsis" => "…"
+        "pounds" => "£"
+        _ => ""
+    }
+}

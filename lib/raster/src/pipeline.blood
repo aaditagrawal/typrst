@@ -1,0 +1,388 @@
+// Ports tiny-skia 0.12: pipeline/{mod,lowp}.rs; stages are interpreted eight pixels at a time.
+namespace raster
+
+
+@derive(Copy, Eq)
+enum Stage {
+    MoveDestinationToSource, Clamp0, ClampA, Premultiply, UniformColor, SeedShader, LoadDestination, Store, Gather, MaskU8,
+    ScaleU8, LerpU8, Scale1Float, Lerp1Float, Blend(BlendMode), SourceOverRgba, Transform, Reflect, Repeat, Bilinear, Bicubic,
+    PadX1, ReflectX1, RepeatX1, Gradient, EvenlySpaced2StopGradient, XYToUnitAngle, XYToRadius, ConicalFocalOnCircle,
+    ConicalWellBehaved, ConicalSmaller, ConicalGreater, ConicalStrip, MaskConicalNan, MaskConicalDegenerates,
+    ApplyVectorMask, ConicalCompensateFocal, ConicalUnswap, NegateX, ApplyConcentricScaleBias,
+}
+
+struct StageList { items: Vec<Stage>, has_mask: bool }
+fn StageList.new() -> StageList { StageList { items: Vec.new(), has_mask: false } }
+@inline(always)
+fn StageList.push(mut l: StageList, s: Stage) { l.items.push(s) }
+
+fn Stage.is_lowp(s: Stage) -> bool {
+    match s {
+        .Clamp0 => false, .ClampA => false, .Gather => false, .Reflect => false, .Repeat => false, .Bilinear => false,
+        .Bicubic => false, .XYToUnitAngle => false, .ConicalFocalOnCircle => false, .ConicalWellBehaved => false,
+        .ConicalSmaller => false, .ConicalGreater => false, .ConicalStrip => false, .MaskConicalNan => false,
+        .MaskConicalDegenerates => false, .ApplyVectorMask => false, .ConicalCompensateFocal => false,
+        .ConicalUnswap => false, .NegateX => false, .ApplyConcentricScaleBias => false,
+        .Blend(m) => !m.needs_highp(), _ => true,
+    }
+}
+fn StageList.is_lowp(l: StageList) -> bool {
+    for s in l.items { if !s.is_lowp() { return false } }
+    true
+}
+
+// Everything the stages read; one per blitter.
+struct PipeCtx {
+    uniform: Color, uniform16: [u32; 4], transform: Transform,
+    limit_x: f32, limit_y: f32, inv_x: f32, inv_y: f32, spread: SpreadMode, pattern_coverage: f32,
+    p0: f32, p1: f32, f0: Color, b0: Color,
+    // Four lanes (r, g, b, a) per segment.
+    factors: Vec<f32>, biases: Vec<f32>, t_values: Vec<f32>,
+    src: [u8], src_w: u32, src_h: u32,
+    mask: [u8], mask_base: u64, mask_stride: u64, has_mask: bool,
+    stride: u64, base: u64,
+}
+
+fn PipeCtx.set_uniform(mut c: PipeCtx, k: Color) {
+    c.uniform = k
+    c.uniform16 = [(k.r * 255.0 + 0.5).to_u32(), (k.g * 255.0 + 0.5).to_u32(), (k.b * 255.0 + 0.5).to_u32(), (k.a * 255.0 + 0.5).to_u32()]
+}
+
+// Coverage of one blit: a constant for runs, or up to two bytes for hairline blits.
+@derive(Copy)
+struct Coverage { value: f32, a0: u8, a1: u8, is_rows: bool }
+
+@inline(always)
+fn f8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+@inline(always)
+fn u8s(v: u32) -> simd<u32, 8> { std.simd.u32x8.splat(v) }
+
+const IOTA_LO: [f32; 8] = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5]
+
+@inline(always)
+fn floor8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let r = std.simd.i32x8.to_f32(std.simd.f32x8.to_i32(v))
+    std.simd.f32x8.select(r > v, r - f8(1.0), r)
+}
+@inline(always)
+fn normalize8(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.min(std.simd.f32x8.max(v, f8(0.0)), f8(1.0)) }
+
+@inline(always)
+fn load_px(d: [u8], at: u64, n: u64) -> simd<u32, 8> {
+    if n == 8 { return std.simd.u32x8.load(d, at * 4) }
+    let t = [0u32; 8]
+    for i in 0..n { t[i] = std.bytes.load_u32_le(d, (at + i) * 4) }
+    std.simd.u32x8.from_array(t)
+}
+@inline(always)
+fn store_px(mut d: [u8], at: u64, n: u64, v: simd<u32, 8>) {
+    if n == 8 {
+        std.simd.u32x8.store(v, mut d, at * 4)
+        return
+    }
+    let t = std.simd.u32x8.to_array(v)
+    for i in 0..n { std.bytes.store_u32_le_slice(mut d, (at + i) * 4, t[i]) }
+}
+@inline(always)
+fn load_mask(m: [u8], at: u64, n: u64) -> simd<u32, 8> {
+    let t = [0u32; 8]
+    for i in 0..n { t[i] = m[at + i].to_u32() }
+    std.simd.u32x8.from_array(t)
+}
+@inline(always)
+fn is_mask_zero(m: [u8], at: u64, n: u64) -> bool {
+    let acc: u8 = 0
+    for i in at..at + n { acc = acc | m[i] }
+    acc == 0
+}
+
+@inline(always) @overflow(wrap)
+fn div255(v: simd<u32, 8>) -> simd<u32, 8> { ((v + u8s(255)) & u8s(65535)) >> u8s(8) }
+@inline(always) @overflow(wrap)
+fn inv16(v: simd<u32, 8>) -> simd<u32, 8> { u8s(255) - v }
+@inline(always) @overflow(wrap)
+fn lerp16(from: simd<u32, 8>, to: simd<u32, 8>, t: simd<u32, 8>) -> simd<u32, 8> { div255(from * inv16(t) + to * t) }
+
+struct LowRegs { r: simd<u32, 8>, g: simd<u32, 8>, b: simd<u32, 8>, a: simd<u32, 8>, dr: simd<u32, 8>, dg: simd<u32, 8>, db: simd<u32, 8>, da: simd<u32, 8>, x: simd<f32, 8>, y: simd<f32, 8> }
+
+@inline(always)
+fn low_load_dst(mut p: LowRegs, px: simd<u32, 8>) {
+    let m = u8s(255)
+    p.dr = px & m
+    p.dg = (px >> u8s(8)) & m
+    p.db = (px >> u8s(16)) & m
+    p.da = px >> u8s(24)
+}
+@inline(always)
+fn low_pack(p: LowRegs) -> simd<u32, 8> {
+    let m = u8s(255)
+    (p.r & m) | ((p.g & m) << u8s(8)) | ((p.b & m) << u8s(16)) | ((p.a & m) << u8s(24))
+}
+
+@inline(always) @overflow(wrap)
+fn low_scale(mut p: LowRegs, c: simd<u32, 8>) {
+    p.r = div255(p.r * c)
+    p.g = div255(p.g * c)
+    p.b = div255(p.b * c)
+    p.a = div255(p.a * c)
+}
+@inline(always)
+fn low_lerp(mut p: LowRegs, c: simd<u32, 8>) {
+    p.r = lerp16(p.dr, p.r, c)
+    p.g = lerp16(p.dg, p.g, c)
+    p.b = lerp16(p.db, p.b, c)
+    p.a = lerp16(p.da, p.a, c)
+}
+
+@inline(always)
+fn spot_lanes(cov: Coverage, row: u64) -> (u8, u8) {
+    if cov.is_rows { (if row == 0 { cov.a0 } else { cov.a1 }, 0) } else { (cov.a0, cov.a1) }
+}
+
+@inline(always)
+fn round_to_u16(v: simd<f32, 8>) -> simd<u32, 8> {
+    // `as u16` saturates; values are non-negative except for a hand-made alpha.
+    std.simd.u32x8.min(std.simd.f32x8.to_u32(v * f8(255.0) + f8(0.5)), u8s(65535))
+}
+
+// Counts the t values not above each lane (index of the gradient segment).
+@inline(always)
+fn gradient_index(t: simd<f32, 8>, ts: [f32]) -> [u32; 8] {
+    let n = ts.len
+    if n <= 12 {
+        let acc = u8s(0)
+        for i in 1..n { acc = std.simd.u32x8.select(t >= f8(ts[i]), acc + u8s(1), acc) }
+        return std.simd.u32x8.to_array(acc)
+    }
+    let v = std.simd.f32x8.to_array(t)
+    let out = [0u32; 8]
+    for k in 0..8 {
+        let lo: u64 = 1
+        let hi = n
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if v[k] >= ts[mid] { lo = mid + 1 } else { hi = mid }
+        }
+        out[k] = (lo - 1).to_u32()
+    }
+    out
+}
+
+@inline(always)
+fn gather4(d: [f32], idx: [u32; 8]) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let r = [0.0f32; 8]
+    let g = [0.0f32; 8]
+    let b = [0.0f32; 8]
+    let a = [0.0f32; 8]
+    for i in 0..8 {
+        let k = idx[i].to_u64() * 4
+        r[i] = d[k]
+        g[i] = d[k + 1]
+        b[i] = d[k + 2]
+        a[i] = d[k + 3]
+    }
+    (std.simd.f32x8.from_array(r), std.simd.f32x8.from_array(g), std.simd.f32x8.from_array(b), std.simd.f32x8.from_array(a))
+}
+
+@inline(always)
+fn gradient_colors(t: simd<f32, 8>, c: PipeCtx) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    // Usually the whole batch lies in the segment of its first lane.
+    let ts = c.t_values
+    let t0 = t.lane(0)
+    let seg: u64 = 1
+    while seg < ts.len() && t0 >= ts[seg] { seg += 1 }
+    let is_below = if seg < ts.len() { t < f8(ts[seg]) } else { t == t }
+    let is_above = if seg > 1 { t >= f8(ts[seg - 1]) } else { t == t }
+    if std.simd.boolx8.all(is_below & is_above) {
+        let k = (seg - 1) * 4
+        let f = c.factors[k..k + 4]
+        let b = c.biases[k..k + 4]
+        return (t * f8(f[0]) + f8(b[0]), t * f8(f[1]) + f8(b[1]), t * f8(f[2]) + f8(b[2]), t * f8(f[3]) + f8(b[3]))
+    }
+    let idx = gradient_index(t, ts)
+    let (fr, fg, fb, fa) = gather4(c.factors, idx)
+    let (br, bg, bb, ba) = gather4(c.biases, idx)
+    (t * fr + br, t * fg + bg, t * fb + bb, t * fa + ba)
+}
+
+fn run_low(stages: StageList, c: PipeCtx, x: u32, y: u32, w: u32, h: u32, cov: Coverage, mut dst: [u8]) {
+    let cov16 = u8s((cov.value * 255.0 + 0.5).to_u32())
+    let zero = u8s(0)
+    let zf = f8(0.0)
+    let p = LowRegs { r: zero, g: zero, b: zero, a: zero, dr: zero, dg: zero, db: zero, da: zero, x: zf, y: zf }
+    let width = w.to_u64()
+    for row in 0..h.to_u64() {
+        let py = y.to_u64() + row
+        let dx: u64 = 0
+        let is_skipped = false
+        while dx < width {
+            let n = zmin(8, width - dx)
+            let px = x.to_u64() + dx
+            if stages.has_mask {
+                // Upstream tests whole 16 pixel batches.
+                if dx % 16 == 0 { is_skipped = is_mask_zero(c.mask, c.mask_base + py * c.mask_stride + px, zmin(16, width - dx)) }
+                if is_skipped {
+                    dx += 8
+                    continue
+                }
+            }
+            low_batch(stages.items, c, px, py, n, row, cov, cov16, mut p, mut dst)
+            dx += 8
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn low_batch(stages: [Stage], c: PipeCtx, px: u64, py: u64, n: u64, row: u64, cov: Coverage, cov16: simd<u32, 8>, mut p: LowRegs, mut dst: [u8]) {
+    let at = c.base + py * c.stride + px
+    for s in stages {
+        match s {
+            .UniformColor => {
+                p.r = u8s(c.uniform16[0])
+                p.g = u8s(c.uniform16[1])
+                p.b = u8s(c.uniform16[2])
+                p.a = u8s(c.uniform16[3])
+            }
+            .SeedShader => {
+                p.x = f8(px.to_f32()) + std.simd.f32x8.from_array(IOTA_LO)
+                p.y = f8(py.to_f32() + 0.5)
+            }
+            .Transform => {
+                let t = c.transform
+                let nx = p.x * f8(t.sx) + (p.y * f8(t.kx) + f8(t.tx))
+                p.y = p.x * f8(t.ky) + (p.y * f8(t.sy) + f8(t.ty))
+                p.x = nx
+            }
+            .PadX1 => { p.x = normalize8(p.x) }
+            .ReflectX1 => {
+                let v = p.x - f8(1.0)
+                let q = floor16(v * f8(0.5))
+                p.x = normalize8(std.simd.f32x8.abs(v - (q + q) - f8(1.0)))
+            }
+            .RepeatX1 => { p.x = normalize8(p.x - floor16(p.x)) }
+            .XYToRadius => { p.x = std.simd.f32x8.sqrt(p.x * p.x + p.y * p.y) }
+            .EvenlySpaced2StopGradient => {
+                p.r = round_to_u16(normalize8(p.x * f8(c.f0.r) + f8(c.b0.r)))
+                p.g = round_to_u16(normalize8(p.x * f8(c.f0.g) + f8(c.b0.g)))
+                p.b = round_to_u16(normalize8(p.x * f8(c.f0.b) + f8(c.b0.b)))
+                p.a = round_to_u16(p.x * f8(c.f0.a) + f8(c.b0.a))
+            }
+            .Gradient => {
+                let (r, g, b, a) = gradient_colors(p.x, c)
+                p.r = round_to_u16(normalize8(r))
+                p.g = round_to_u16(normalize8(g))
+                p.b = round_to_u16(normalize8(b))
+                p.a = round_to_u16(a)
+            }
+            .Premultiply => {
+                p.r = div255(p.r * p.a)
+                p.g = div255(p.g * p.a)
+                p.b = div255(p.b * p.a)
+            }
+            .LoadDestination => { low_load_dst(mut p, load_px(dst, at, n)) }
+            .Store => { store_px(mut dst, at, n, low_pack(p)) }
+            .MaskU8 => { low_scale(mut p, load_mask(c.mask, c.mask_base + py * c.mask_stride + px, n)) }
+            .ScaleU8 => {
+                let (a0, a1) = spot_lanes(cov, row)
+                low_scale(mut p, std.simd.u32x8.from_array([a0.to_u32(), a1.to_u32(), 0, 0, 0, 0, 0, 0]))
+            }
+            .LerpU8 => {
+                let (a0, a1) = spot_lanes(cov, row)
+                low_lerp(mut p, std.simd.u32x8.from_array([a0.to_u32(), a1.to_u32(), 0, 0, 0, 0, 0, 0]))
+            }
+            .Scale1Float => { low_scale(mut p, cov16) }
+            .Lerp1Float => { low_lerp(mut p, cov16) }
+            .SourceOverRgba => {
+                low_load_dst(mut p, load_px(dst, at, n))
+                low_source_over(mut p)
+                store_px(mut dst, at, n, low_pack(p))
+            }
+            .Blend(m) => { low_blend(m, mut p) }
+            .MoveDestinationToSource => {
+                p.r = p.dr
+                p.g = p.dg
+                p.b = p.db
+                p.a = p.da
+            }
+            _ => { assert(false) }
+        }
+    }
+}
+
+// lowp's f32x16 floor rounds to nearest first.
+@inline(always)
+fn floor16(v: simd<f32, 8>) -> simd<f32, 8> {
+    let r = round_even8(v)
+    std.simd.f32x8.select(r > v, r - f8(1.0), r)
+}
+
+// Nearest integer, ties to even; lanes outside +-2^22 are already integral enough to pass through.
+@inline(always)
+fn round_even8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let k = f8(12582912.0)
+    let r = (v + k) - k
+    std.simd.f32x8.select(std.simd.f32x8.abs(v) < f8(4194304.0), r, std.simd.i32x8.to_f32(std.simd.f32x8.to_i32(v)))
+}
+
+@inline(always) @overflow(wrap)
+fn low_source_over(mut p: LowRegs) {
+    let ia = inv16(p.a)
+    p.r = p.r + div255(p.dr * ia)
+    p.g = p.g + div255(p.dg * ia)
+    p.b = p.b + div255(p.db * ia)
+    p.a = p.a + div255(p.da * ia)
+}
+
+@inline(always) @overflow(wrap)
+fn low_sep(m: BlendMode, s: simd<u32, 8>, d: simd<u32, 8>, sa: simd<u32, 8>, da: simd<u32, 8>) -> simd<u32, 8> {
+    match m {
+        .Clear => u8s(0),
+        .SourceAtop => div255(s * da + d * inv16(sa)),
+        .DestinationAtop => div255(d * sa + s * inv16(da)),
+        .SourceIn => div255(s * da),
+        .DestinationIn => div255(d * sa),
+        .SourceOut => div255(s * inv16(da)),
+        .DestinationOut => div255(d * inv16(sa)),
+        .DestinationOver => d + div255(s * inv16(da)),
+        .Modulate => div255(s * d),
+        .Multiply => div255(s * inv16(da) + d * inv16(sa) + s * d),
+        .Screen => s + d - div255(s * d),
+        .Xor => div255(s * inv16(da) + d * inv16(sa)),
+        .Plus => std.simd.u32x8.min(s + d, u8s(255)),
+        .Darken => s + d - div255(std.simd.u32x8.max(s * da, d * sa)),
+        .Lighten => s + d - div255(std.simd.u32x8.min(s * da, d * sa)),
+        .Exclusion => s + d - u8s(2) * div255(s * d),
+        .Difference => s + d - u8s(2) * div255(std.simd.u32x8.min(s * da, d * sa)),
+        .HardLight => {
+            let t = std.simd.u32x8.select(s + s <= sa, u8s(2) * s * d, sa * da - u8s(2) * (sa - s) * (da - d))
+            div255(s * inv16(da) + d * inv16(sa) + t)
+        }
+        .Overlay => {
+            let t = std.simd.u32x8.select(d + d <= da, u8s(2) * s * d, sa * da - u8s(2) * (sa - s) * (da - d))
+            div255(s * inv16(da) + d * inv16(sa) + t)
+        }
+        _ => s,
+    }
+}
+
+// Modes whose alpha is plain source-over.
+fn is_blend2(m: BlendMode) -> bool {
+    match m {
+        .Darken => true, .Lighten => true, .Exclusion => true, .Difference => true, .HardLight => true, .Overlay => true,
+        .ColorBurn => true, .ColorDodge => true, .SoftLight => true, _ => false,
+    }
+}
+
+@overflow(wrap)
+fn low_blend(m: BlendMode, mut p: LowRegs) {
+    if m == BlendMode.SourceOver {
+        low_source_over(mut p)
+        return
+    }
+    let sa = p.a
+    let da = p.da
+    p.r = low_sep(m, p.r, p.dr, sa, da)
+    p.g = low_sep(m, p.g, p.dg, sa, da)
+    p.b = low_sep(m, p.b, p.db, sa, da)
+    p.a = if is_blend2(m) { sa + div255(da * inv16(sa)) } else { low_sep(m, sa, da, sa, da) }
+}

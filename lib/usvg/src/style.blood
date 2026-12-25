@@ -1,0 +1,305 @@
+// Ports usvg 0.47 parser/style.rs, parser/shapes.rs, parser/clippath.rs and parser/mask.rs.
+namespace usvg
+
+@derive(Copy)
+struct FillRes { fill: Option<Fill> = .None, path_ctx: bool = false }
+@derive(Copy)
+struct StrokeRes { stroke: Option<Stroke> = .None, path_ctx: bool = false }
+@derive(Copy)
+struct PaintRes { paint: Paint, alpha: f32 = 1.0, ctx: bool = false }
+
+fn parse_fill_rule(v: view str) -> FillRule { if v == "evenodd" { .EvenOdd } else { .NonZero } }
+
+fn Env.resolve_fill(e: Env, st: State, mut c: Cx, node: u32, has_bbox: bool) -> FillRes {
+    let d: view Doc = e.doc
+    if st.in_clip {
+        return FillRes { fill: .Some(Fill { rule: parse_fill_rule(d.find_str(node, .ClipRule) ?? "nonzero") }) }
+    }
+    let p = PaintRes { paint: .Color(Color {}) }
+    let n = d.closest_with(node, .Fill)
+    if n != NIL {
+        let .Some(v) = d.str_attr(n, .Fill) else { return FillRes {} }
+        let q = parse_paint(v) ?? PaintValue.Color(Rgba {})
+        let .Some(r) = e.convert_paint(st, mut c, node, q, has_bbox) else { return FillRes {} }
+        p = r
+    }
+    let op = d.find_opacity(node, .FillOpacity)
+    let f = Fill {
+        paint: p.paint, opacity: p.alpha * op, rule: parse_fill_rule(d.find_str(node, .FillRule) ?? "nonzero"), use_ctx: p.ctx && !st.ctx_path
+    }
+    FillRes { fill: .Some(f), path_ctx: p.ctx && st.ctx_path }
+}
+
+fn Doc.find_opacity(d: Doc, node: u32, aid: AId) -> f32 {
+    let n = d.find_node(node, aid)
+    if n == NIL { 1.0 } else { d.opacity(n, aid) ?? 1.0 }
+}
+
+fn Env.resolve_stroke(e: Env, st: State, mut c: Cx, node: u32, has_bbox: bool) -> StrokeRes {
+    let d: view Doc = e.doc
+    if st.in_clip { return StrokeRes {} }
+    let n = d.closest_with(node, .Stroke)
+    if n == NIL { return StrokeRes {} }
+    let .Some(v) = d.str_attr(n, .Stroke) else { return StrokeRes {} }
+    let .Some(q) = parse_paint(v) else { return StrokeRes {} }
+    let .Some(p) = e.convert_paint(st, mut c, node, q, has_bbox) else { return StrokeRes {} }
+    let width = e.inherited_length(st, node, .StrokeWidth, 1.0)
+    if !valid_len(width) { return StrokeRes {} }
+    let ml = d.find_num(node, .StrokeMiterlimit) ?? 4.0
+    let op = d.find_opacity(node, .StrokeOpacity)
+    let s = Stroke {
+        paint: p.paint
+        dash_offset: e.inherited_length(st, node, .StrokeDashoffset, 0.0)
+        miter_limit: if ml >= 1.0 { ml } else { 1.0 }
+        opacity: p.alpha * op
+        width: width
+        cap: match (d.find_str(node, .StrokeLinecap) ?? "butt") {
+            "round" => .Round
+            "square" => .Square
+            _ => .Butt
+        }
+        join: match (d.find_str(node, .StrokeLinejoin) ?? "miter") {
+            "miter-clip" => .MiterClip
+            "round" => .Round
+            "bevel" => .Bevel
+            _ => .Miter
+        }
+        use_ctx: p.ctx && !st.ctx_path
+    }
+    e.dasharray(st, mut c, node, mut s)
+    StrokeRes { stroke: .Some(s), path_ctx: p.ctx && st.ctx_path }
+}
+
+fn Env.dasharray(e: Env, st: State, mut c: Cx, node: u32, mut s: Stroke) {
+    let n = e.doc.closest_with(node, .StrokeDasharray)
+    if n == NIL { return }
+    let .Some(v) = e.doc.str_attr(n, .StrokeDasharray) else { return }
+    let l: Vec<f32> = []
+    let cur = Cur { t: v }
+    while !cur.end() {
+        let .Some(x) = (try cur.list_length()).ok() else { break }
+        l.push(e.user_length(st, n, .StrokeDasharray, x))
+    }
+    let sum: f32 = 0.0
+    for x in l {
+        if (x.to_bits() >> 31) != 0 { return }
+        sum = sum + x
+    }
+    if approx_zero_ulps(sum, 4) { return }
+    s.dash_a = c.t.dashes.len().to_u32()
+    for x in l { c.t.dashes.push(x) }
+    if l.len() % 2 != 0 { for x in l { c.t.dashes.push(x) } }
+    s.dash_b = c.t.dashes.len().to_u32()
+}
+
+fn solid(c: Rgba) -> PaintRes {
+    let q = c.split()
+    PaintRes { paint: .Color(q.0), alpha: q.1 }
+}
+
+fn Env.convert_paint(e: Env, st: State, mut c: Cx, node: u32, v: PaintValue, has_bbox: bool) -> Option<PaintRes> {
+    match v {
+        .None | .Inherit => .None
+        .ContextFill => .Some(PaintRes { paint: st.ctx_fill?.paint, ctx: true })
+        .ContextStroke => .Some(PaintRes { paint: st.ctx_stroke?.paint, ctx: true })
+        .CurrentColor => .Some(solid(e.doc.current_color(node)))
+        .Color(x) => .Some(solid(x))
+        .Link { id, fallback } => {
+            let .Some(l) = e.doc.by_id(id) else { return e.fallback_paint(node, fallback) }
+            if !e.doc.n(l).tag.is_paint_server() { return .None }
+            match e.convert_server(st, mut c, l) {
+                .Missing => e.fallback_paint(node, fallback)
+                .Flat(x, a) => .Some(PaintRes { paint: .Color(x), alpha: a })
+                .Server(p) => {
+                    if !has_bbox && c.t.units_obb(p) { return e.fallback_paint(node, fallback) }
+                    .Some(PaintRes { paint: p })
+                }
+            }
+        }
+    }
+}
+
+fn Tree.units_obb(t: Tree, p: Paint) -> bool {
+    match p {
+        .Pattern(i) => t.patterns[i.to_u64()].units == .ObjectBoundingBox
+        _ => t.is_obb(p)
+    }
+}
+
+fn Env.fallback_paint(e: Env, node: u32, f: Fallback) -> Option<PaintRes> {
+    match f {
+        .Missing | .None => .None
+        .CurrentColor => .Some(solid(e.doc.current_color(node)))
+        .Color(x) => .Some(solid(x))
+    }
+}
+
+fn Env.shape_path(e: Env, st: State, node: u32) -> Option<Path> {
+    let z = Length.zero()
+    let d: view Doc = e.doc
+    match d.n(node).tag {
+        .Path => parse_path_data(d.str_attr(node, .D)?)
+        .Rect => {
+            let w = e.user(st, node, .Width, z)
+            let h = e.user(st, node, .Height, z)
+            if !valid_len(w) || !valid_len(h) { return .None }
+            let x = e.user(st, node, .X, z)
+            let y = e.user(st, node, .Y, z)
+            let r = e.rx_ry(st, node)
+            let rx = r.x
+            let ry = r.y
+            if rx > w / 2.0 { rx = w / 2.0 }
+            if ry > h / 2.0 { ry = h / 2.0 }
+            if approx_eq_ulps(rx, 0.0, 4) { return .Some(Path.from_rect(Rect.from_xywh(x, y, w, h)?)) }
+            let b = PathBuilder {}
+            b.move_to(x + rx, y)
+            b.line_to(x + w - rx, y)
+            b.arc_to(rx, ry, 0.0, false, true, x + w, y + ry)
+            b.line_to(x + w, y + h - ry)
+            b.arc_to(rx, ry, 0.0, false, true, x + w - rx, y + h)
+            b.line_to(x + rx, y + h)
+            b.arc_to(rx, ry, 0.0, false, true, x, y + h - ry)
+            b.line_to(x, y + ry)
+            b.arc_to(rx, ry, 0.0, false, true, x + rx, y)
+            b.close()
+            b.finish()
+        }
+        .Circle => {
+            let cx = e.user(st, node, .Cx, z)
+            let cy = e.user(st, node, .Cy, z)
+            let r = e.user(st, node, .R, z)
+            ellipse_path(cx, cy, r, r)
+        }
+        .Ellipse => {
+            let r = e.rx_ry(st, node)
+            ellipse_path(e.user(st, node, .Cx, z), e.user(st, node, .Cy, z), r.x, r.y)
+        }
+        .Line => {
+            let b = PathBuilder {}
+            b.move_to(e.user(st, node, .X1, z), e.user(st, node, .Y1, z))
+            b.line_to(e.user(st, node, .X2, z), e.user(st, node, .Y2, z))
+            b.finish()
+        }
+        .Polyline | .Polygon => {
+            let b = PathBuilder {}
+            b.push_points(d.str_attr(node, .Points)?)
+            if b.verbs.len() < 2 { return .None }
+            if d.is(node, .Polygon) { b.close() }
+            b.finish()
+        }
+        _ => .None
+    }
+}
+
+fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Path> {
+    if !valid_len(rx) || !valid_len(ry) { return .None }
+    let b = PathBuilder {}
+    b.move_to(cx + rx, cy)
+    b.arc_to(rx, ry, 0.0, false, true, cx, cy + ry)
+    b.arc_to(rx, ry, 0.0, false, true, cx - rx, cy)
+    b.arc_to(rx, ry, 0.0, false, true, cx, cy - ry)
+    b.arc_to(rx, ry, 0.0, false, true, cx + rx, cy)
+    b.close()
+    b.finish()
+}
+
+fn Env.radius(e: Env, st: State, node: u32, aid: AId) -> Option<f32> {
+    let l = e.doc.len_attr(node, aid)?
+    if is_neg(l.n) { return .None }
+    .Some(e.user_length(st, node, aid, l))
+}
+
+fn Env.rx_ry(e: Env, st: State, node: u32) -> Point {
+    let rx = e.radius(st, node, .Rx)
+    let ry = e.radius(st, node, .Ry)
+    let x = rx ?? (ry ?? 0.0)
+    Point.xy(x, ry ?? x)
+}
+
+// Returns NIL when the element must not be rendered.
+fn Env.convert_clip(e: Env, st: State, mut c: Cx, node: u32, bbox: Option<Rect>) -> u32 {
+    let d: view Doc = e.doc
+    if !d.is(node, .ClipPath) { return NIL }
+    let ts = Transform {}
+    if d.str_attr(node, .Transform) is .Some(v) {
+        let .Some(t) = parse_transform(v) else { return NIL }
+        if !t.is_valid() { return NIL }
+        ts = e.transform(st, node, .Transform)
+    }
+    let cacheable = (d.units(node, .ClipPathUnits) ?? .UserSpaceOnUse) == .UserSpaceOnUse
+    if cacheable { if c.clips.lookup(node) is .Some(i) { return i } }
+    if !cacheable {
+        let .Some(b) = bbox else { return NIL }
+        ts = ts.pre_concat(Transform.from_bbox(b))
+    }
+    let sub = NIL
+    if d.node_attr(node, .ClipPath) is .Some(l) {
+        sub = e.convert_clip(st, mut c, l, bbox)
+        if sub == NIL { return NIL }
+    }
+    if blank(d.element_id(node)) { return NIL }
+    let own = cacheable || c.clips.lookup(node) is .None
+    let id = if own { c.t.intern(d.element_id(node)) } else { c.gen_id(GEN_CLIP) }
+    let root = c.empty_group()
+    let cs = st
+    cs.in_clip = true
+    e.convert_clip_children(cs, mut c, node, root)
+    if !c.t.has_children(root) { return NIL }
+    c.t.calc_boxes(root)
+    let i = c.t.clip_paths.len().to_u32()
+    c.t.clip_paths.push(ClipPath { id: id, transform: ts, clip_path: sub, root: root })
+    if own { c.clips.insert(node, i) }
+    i
+}
+
+fn Env.convert_mask(e: Env, st: State, mut c: Cx, node: u32, bbox: Option<Rect>) -> u32 {
+    let d: view Doc = e.doc
+    if !d.is(node, .Mask) { return NIL }
+    let units = d.units(node, .MaskUnits) ?? .ObjectBoundingBox
+    let content = d.units(node, .MaskContentUnits) ?? .UserSpaceOnUse
+    let cacheable = units == .UserSpaceOnUse && content == .UserSpaceOnUse
+    if cacheable { if c.mask_ids.lookup(node) is .Some(i) { return i } }
+    let m = Length.pct(-10.0)
+    let p = Length.pct(120.0)
+    let .Some(rect) = Rect.nz_from_xywh(
+        e.length(st, node, .X, units, d.len_attr(node, .X) ?? m), e.length(st, node, .Y, units, d.len_attr(node, .Y) ?? m)
+        e.length(st, node, .Width, units, d.len_attr(node, .Width) ?? p), e.length(st, node, .Height, units, d.len_attr(node, .Height) ?? p)
+    ) else { return NIL }
+    let all = false
+    if units == .ObjectBoundingBox {
+        match bbox {
+            .Some(b) => { rect = rect.bbox_transform(b) }
+            .None => { all = true }
+        }
+    }
+    if blank(d.element_id(node)) { return NIL }
+    let own = cacheable || c.mask_ids.lookup(node) is .None
+    let id = if own { c.t.intern(d.element_id(node)) } else { c.gen_id(GEN_MASK) }
+    let root = c.empty_group()
+    let sub = NIL
+    let kind: MaskType = .Luminance
+    if !all {
+        if d.node_attr(node, .Mask) is .Some(l) {
+            sub = e.convert_mask(st, mut c, l, bbox)
+            if sub == NIL { return NIL }
+        }
+        if (d.str_attr(node, .MaskType) ?? "") == "alpha" { kind = .Alpha }
+        let g = root
+        if content == .ObjectBoundingBox {
+            let .Some(b) = bbox else { return NIL }
+            let ts = Transform.from_bbox(b)
+            g = c.group(Group { transform: ts, abs_transform: ts })
+        }
+        e.convert_children(st, mut c, node, g)
+        if !c.t.has_children(g) { return NIL }
+        if g != root {
+            c.t.calc_boxes(g)
+            c.t.push_child(root, .Group, g)
+        }
+        c.t.calc_boxes(root)
+    }
+    let i = c.t.masks.len().to_u32()
+    c.t.masks.push(Mask { id: id, rect: rect, kind: kind, mask: sub, root: root })
+    if own { c.mask_ids.insert(node, i) }
+    i
+}

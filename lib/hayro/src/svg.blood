@@ -1,0 +1,521 @@
+namespace hayro
+
+// hayro-svg/src: the SVG device.
+
+struct ClipDef { path: raster.kurbo.BezPath, even: bool }
+struct ShapeDef { shape: Shape, ts: Affine, glyph_ts: Affine, paint: Paint }
+struct Luma { data: Vec<u8>, w: u32, h: u32, smooth: bool, ts: Affine }
+enum MaskDef { Soft(u32), Image(Luma) }
+struct ShadeDef { pat: u32, matrix: Affine, tf: Vec<u32>, bbox: raster.kurbo.Rect }
+struct ShadePattern { ts: Affine, shade: u32, clip: i32, bbox: raster.kurbo.Rect }
+struct TileDef { tile: u32, ts: Affine }
+struct Svg {
+    x: Xml, seen: Map<str, u32>
+    glyphs: Vec<raster.kurbo.BezPath>, shapes: Vec<ShapeDef>, clips: Vec<ClipDef>, masks: Vec<MaskDef>
+    shades: Vec<ShadeDef>, shade_patterns: Vec<ShadePattern>, tiles: Vec<TileDef>
+    mask: i32 = -1, blend: u8 = 0
+}
+fn Svg.new() -> Svg { Svg { x: Xml.new(), seen: Map.new(), glyphs: [], shapes: [], clips: [], masks: [], shades: [], shade_patterns: [], tiles: [] } }
+
+// hayro_svg::convert
+pub fn page_to_svg(move f: PdfFile, move standard: Vec<Vec<u8>>, page: u32) -> Vec<u8> {
+    let p = f.pages[page.to_u64()]
+    let size = p.size()
+    // Page::initial_transform(true)
+    let root = Affine { d: -1.0, f: size.y }.mul(Affine.new(p.matrix()))
+    let data = f.page_content(page)
+    let r = Run.new(move f, move standard, page, root)
+    let (w, h) = (size.x.to_f32(), size.y.to_f32())
+    r.v.x.start("svg")
+    r.v.x.name("viewBox")
+    r.v.x.buf.push_str("0 0 ")
+    push_f32(mut r.v.x.buf, w)
+    r.v.x.buf.push_byte(32)
+    push_f32(mut r.v.x.buf, h)
+    r.v.x.quote()
+    r.v.x.attr_num("width", w)
+    r.v.x.attr_num("height", h)
+    r.v.x.attr("xmlns", "http://www.w3.org/2000/svg")
+    r.v.x.attr("xmlns:xlink", "http://www.w3.org/1999/xlink")
+    r.interpret(move data)
+    r.glyph_defs()
+    r.mask_defs()
+    r.clip_defs()
+    r.shade_defs()
+    r.shade_pattern_defs()
+    r.tile_defs()
+    r.v.x.finish()
+    std.mem.take(mut r.v.x.buf).into_vec()
+}
+
+priv fn push_list(mut b: std.bytes.Bytes, v: [f32], sep: u8) {
+    for i in 0..v.len() { if i > 0 { b.push_byte(sep) }; push_f32(mut b, v[i]) }
+}
+priv fn floats(m: Affine) -> [f32; 6] { [m.a.to_f32(), m.b.to_f32(), m.c.to_f32(), m.d.to_f32(), m.e.to_f32(), m.f.to_f32()] }
+priv fn Svg.matrix(mut v: Svg, name: str, m: Affine) {
+    v.x.name(name)
+    v.x.buf.push_str("matrix(")
+    push_list(mut v.x.buf, floats(m), 32)
+    v.x.buf.push_byte(')')
+    v.x.quote()
+}
+priv fn Svg.transform(mut v: Svg, m: Affine) {
+    let c = floats(m)
+    let scale = !near(c[0], 1.0) || !near(c[3], 1.0)
+    let skew = !near(c[1], 0.0) || !near(c[2], 0.0)
+    let moved = !near(c[4], 0.0) || !near(c[5], 0.0)
+    if !scale && !skew && !moved { return }
+    if skew || (scale && moved) { v.matrix("transform", m); return }
+    v.x.name("transform")
+    v.x.buf.push_str(if scale { "scale(" } else { "translate(" })
+    push_list(mut v.x.buf, if scale { [c[0], c[3]] } else { [c[4], c[5]] }, 32)
+    v.x.buf.push_byte(')')
+    v.x.quote()
+}
+priv fn push_point(mut b: std.bytes.Bytes, p: raster.kurbo.Point) { push_f32(mut b, p.x.to_f32()); b.push_byte(','); push_f32(mut b, p.y.to_f32()) }
+priv fn Svg.path_data(mut v: Svg, p: raster.kurbo.BezPath) {
+    v.x.name("d")
+    let first = true
+    for e in p.els {
+        if !first { v.x.buf.push_byte(32) }
+        first = false
+        match e {
+            .MoveTo(a) => { v.x.buf.push_byte('M'); push_point(mut v.x.buf, a) },
+            .LineTo(a) => { v.x.buf.push_byte('L'); push_point(mut v.x.buf, a) },
+            .QuadTo(a, b) => { v.x.buf.push_byte('Q'); push_point(mut v.x.buf, a); v.x.buf.push_byte(32); push_point(mut v.x.buf, b) },
+            .CurveTo(a, b, c) => {
+                v.x.buf.push_byte('C')
+                push_point(mut v.x.buf, a)
+                v.x.buf.push_byte(32)
+                push_point(mut v.x.buf, b)
+                v.x.buf.push_byte(32)
+                push_point(mut v.x.buf, c)
+            },
+            .ClosePath => v.x.buf.push_byte('Z'),
+        }
+    }
+    v.x.quote()
+}
+priv fn path_key(p: raster.kurbo.BezPath, mut out: str) {
+    for e in p.els {
+        match e {
+            .MoveTo(a) => out.push("M${a.x.to_bits()},${a.y.to_bits()}"),
+            .LineTo(a) => out.push("L${a.x.to_bits()},${a.y.to_bits()}"),
+            .QuadTo(a, b) => out.push("Q${a.x.to_bits()},${a.y.to_bits()},${b.x.to_bits()},${b.y.to_bits()}"),
+            .CurveTo(a, b, c) => out.push("C${a.x.to_bits()},${a.y.to_bits()},${b.x.to_bits()},${b.y.to_bits()},${c.x.to_bits()},${c.y.to_bits()}"),
+            .ClosePath => out.push("Z"),
+        }
+    }
+}
+
+// ------------------------------------------------------------- the device
+fn Run.set_mask(mut r: Run, i: i32) { if r.forced != 1 { r.v.mask = i } }
+fn Run.set_blend(mut r: Run, b: u8) { if r.forced == 0 { r.v.blend = b } }
+fn Run.push_clip(mut r: Run, p: raster.kurbo.BezPath, even: bool) {
+    if r.t.on { r.target_clip(p, even); return }
+    let key = if even { "c2" } else { "c1" }
+    path_key(p, mut key)
+    let i = match r.v.seen.lookup(key) {
+        .Some(i) => i,
+        .None => {
+            r.v.clips.push(ClipDef { path: clone_path(p), even })
+            let i = r.v.clips.len().to_u32() - 1
+            let _ = r.v.seen.insert(key, i)
+            i
+        },
+    }
+    r.v.x.start("g")
+    r.v.x.attr_id("clip-path", "url(#", Id { kind: 'c', i }, ")")
+}
+fn Run.pop_clip(mut r: Run) { if r.t.on { r.target_pop_clip() } else { r.v.x.end() } }
+fn Run.push_group(mut r: Run, opacity: f32, mask: i32, blend: u8) { if r.forced == 0 { r.open_group(opacity, mask, blend) } }
+fn Run.pop_group(mut r: Run) { if r.forced == 0 { r.close_group() } }
+fn Run.close_group(mut r: Run) { if r.t.on { r.target_pop_group() } else { r.v.x.end() } }
+fn Run.open_group(mut r: Run, opacity: f32, mask: i32, blend: u8) {
+    if r.t.on { r.target_group(opacity, mask, blend); return }
+    let id: i32 = -1
+    if mask >= 0 { id = r.mask_id(mask.to_u32()).to_i32() }
+    r.v.group(opacity, id, blend)
+}
+priv const CSS_BLENDS: [str; 16] = ["normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference",
+    "exclusion", "hue", "saturation", "color", "luminosity"]
+priv fn Svg.group(mut v: Svg, opacity: f32, mask: i32, blend: u8) {
+    v.x.start("g")
+    if mask >= 0 { v.x.attr_id("mask", "url(#", Id { kind: 'm', i: mask.to_u32() }, ")") }
+    if blend != 0 { v.x.attr("style", "mix-blend-mode:${CSS_BLENDS[blend.to_u64()]}") }
+    if !near(opacity, 1.0) { v.x.attr_num("opacity", opacity) }
+}
+priv fn Run.dummy(mut r: Run) -> Xml { std.mem.replace(mut r.v.x, Xml.new()) }
+priv fn Run.mask_id(mut r: Run, i: u32) -> u32 {
+    let key = "m${r.masks[i.to_u64()].id},"
+    affine_key(r.masks[i.to_u64()].root, mut key)
+    if r.v.seen.lookup(key) is .Some(k) { return k }
+    let old = r.dummy()
+    r.run_mask(i.to_u64())
+    r.v.x = move old
+    if r.v.seen.lookup(key) is .Some(k) { return k }
+    r.v.masks.push(.Soft(i))
+    let k = r.v.masks.len().to_u32() - 1
+    let _ = r.v.seen.insert(key, k)
+    k
+}
+// with_group
+priv fn Run.begin_own(mut r: Run) -> bool {
+    let need = !r.t.on && (r.v.mask >= 0 || r.v.blend != 0)
+    if need { r.open_group(1.0, r.v.mask, r.v.blend) }
+    need
+}
+
+fn Run.draw_path(mut r: Run, p: raster.kurbo.BezPath, ts: Affine, paint: Paint, how: Draw) {
+    let q = if r.forced != 0 { r.forced_paint.clone() } else { paint.clone() }
+    let group = r.begin_own()
+    if r.t.on { r.target_path(p, ts, q, how) } else { r.svg_path(p, ts, q, how) }
+    if group { r.close_group() }
+}
+priv fn Run.svg_path(mut r: Run, p: raster.kurbo.BezPath, ts: Affine, paint: Paint, how: Draw) {
+    r.v.x.start("path")
+    r.v.path_data(p)
+    if how.stroke { r.v.pen(how.pen) } else if how.even { r.v.x.attr("fill-rule", "evenodd") }
+    r.svg_paint(paint, p, ts, how)
+    r.v.transform(ts)
+    r.v.x.end()
+}
+priv fn Svg.pen(mut v: Svg, p: Pen) {
+    if !near(p.width, 1.0) { v.x.attr_num("stroke-width", p.width) }
+    if p.cap == 1 { v.x.attr("stroke-linecap", "round") }
+    if p.cap == 2 { v.x.attr("stroke-linecap", "square") }
+    if p.join == 1 { v.x.attr("stroke-linejoin", "round") }
+    if p.join == 2 { v.x.attr("stroke-linejoin", "bevel") }
+    if !near(p.miter, 4.0) { v.x.attr_num("stroke-miterlimit", p.miter) }
+    if !near(p.offset, 0.0) { v.x.attr_num("stroke-dashoffset", p.offset) }
+    if p.dash.len() > 0 {
+        v.x.name("stroke-dasharray")
+        push_list(mut v.x.buf, p.dash, ',')
+        v.x.quote()
+    }
+}
+fn Run.draw_glyph(mut r: Run, glyph: u32, glyph_ts: Affine, paint: Paint, how: Draw) {
+    let group = r.begin_own()
+    let font = r.c.s.font
+    let ts = r.c.s.ctm
+    if r.fonts[font.to_u64()].kind is .Type3 {
+        let g = Shape { font, glyph, state: r.c.s.clone(), depth: r.c.depth + 1, res: r.c.res.clone() }
+        if r.t.on { r.target_shape(g, ts, glyph_ts, paint, how.stroke) } else { r.svg_shape(move g, ts, glyph_ts, paint) }
+    } else if r.t.on { r.target_glyph(font.to_u64(), glyph, ts, glyph_ts, paint, how) } else {
+        let key = "g${r.fonts[font.to_u64()].id},${glyph},"
+        affine_key(glyph_ts, mut key)
+        let need_path = paint.pat >= 0
+        let path = raster.kurbo.BezPath.new()
+        let found = r.v.seen.lookup(key)
+        if need_path || found is .None { path = r.fonts[font.to_u64()].outline(glyph) }
+        let i = match found {
+            .Some(i) => i,
+            .None => {
+                r.v.glyphs.push(glyph_ts.path(path))
+                let i = r.v.glyphs.len().to_u32() - 1
+                let _ = r.v.seen.insert(key, i)
+                i
+            },
+        }
+        r.v.x.start("use")
+        r.v.x.attr_id("xlink:href", "#", Id { kind: 'g', i }, "")
+        r.v.transform(ts)
+        if how.stroke { r.v.pen(how.pen) }
+        r.svg_paint(paint, path, ts, how)
+        r.v.x.end()
+    }
+    if group { r.close_group() }
+}
+priv fn Run.svg_shape(mut r: Run, move g: Shape, ts: Affine, glyph_ts: Affine, paint: Paint) {
+    let key = "e${r.fonts[g.font.to_u64()].id},${g.glyph},"
+    affine_key(ts, mut key)
+    affine_key(glyph_ts, mut key)
+    r.paint_key(paint, mut key)
+    let old = r.dummy()
+    let forced = r.forced
+    r.forced = 0
+    r.run_shape(g, ts, glyph_ts, paint)
+    r.forced = forced
+    r.v.x = move old
+    let i = match r.v.seen.lookup(key) {
+        .Some(i) => i,
+        .None => {
+            r.v.shapes.push(ShapeDef { shape: move g, ts, glyph_ts, paint: paint.clone() })
+            let i = r.v.shapes.len().to_u32() - 1
+            let _ = r.v.seen.insert(key, i)
+            i
+        },
+    }
+    r.v.x.start("use")
+    r.v.x.attr_id("xlink:href", "#", Id { kind: 'e', i }, "")
+    r.v.x.end()
+}
+priv fn Run.paint_key(r: Run, p: Paint, mut key: str) {
+    if p.pat < 0 { for b in rgba8(p.rgba) { key.push("${b},") }; return }
+    let q = r.pats[p.pat.to_u64()]
+    if q.tile >= 0 { key.push("t"); key.push(r.tiles[q.tile.to_u64()].key); return }
+    key.push("s")
+    key.push(r.shadings[q.shading.to_u64()].key)
+    affine_key(p.matrix, mut key)
+}
+
+// write_paint
+priv const HEX: [u8; 16] = b"0123456789abcdef"
+priv fn Run.svg_paint(mut r: Run, paint: Paint, path: raster.kurbo.BezPath, ts: Affine, how: Draw) {
+    let name = if how.stroke { "stroke" } else { "fill" }
+    if paint.pat < 0 {
+        if how.stroke { r.v.x.attr("fill", "none") }
+        let c = rgba8(paint.rgba)
+        r.v.x.name(name)
+        r.v.x.buf.push_byte('#')
+        for k in 0..3 { r.v.x.buf.push_byte(HEX[(c[k] >> 4).to_u64()]); r.v.x.buf.push_byte(HEX[(c[k] & 15).to_u64()]) }
+        r.v.x.quote()
+        if c[3] != 255 { r.v.x.attr_num(if how.stroke { "stroke-opacity" } else { "fill-opacity" }, c[3].to_f32() / 255.0) }
+        return
+    }
+    let inverse = ts.inverse()
+    let key = ""
+    r.paint_key(paint, mut key)
+    let id = Id { kind: 't', i: 0 }
+    let tile = r.pats[paint.pat.to_u64()].tile
+    if tile >= 0 {
+        affine_key(inverse, mut key)
+        id.i = match r.v.seen.lookup(key) {
+            .Some(i) => i,
+            .None => {
+                let old = r.dummy()
+                r.run_tile(tile.to_u64(), Affine {}, false)
+                r.v.x = move old
+                // The matrix is that of the first use.
+                let full = inverse.mul(paint.matrix)
+                r.v.tiles.push(TileDef { tile: tile.to_u32(), ts: full })
+                let i = r.v.tiles.len().to_u32() - 1
+                let _ = r.v.seen.insert(key, i)
+                i
+            },
+        }
+    } else {
+        let b = path.bounding_box()
+        if how.stroke { let w = how.pen.width.to_f64(); b = raster.kurbo.Rect { x0: b.x0 - w, y0: b.y0 - w, x1: b.x1 + w, y1: b.y1 + w } }
+        let bbox = ts.path(rect_path(b)).bounding_box()
+        for x in [bbox.x0, bbox.x1, bbox.y0, bbox.y1] { key.push("${x.to_bits()},") }
+        let shade = match r.v.seen.lookup(key) {
+            .Some(i) => i,
+            .None => {
+                r.v.shades.push(ShadeDef { pat: paint.pat.to_u32(), matrix: paint.matrix, tf: paint.tf.clone(), bbox })
+                let i = r.v.shades.len().to_u32() - 1
+                let _ = r.v.seen.insert(key.clone(), i)
+                i
+            },
+        }
+        let clip: i32 = -1
+        if r.shadings[r.pats[paint.pat.to_u64()].shading.to_u64()].clip is .Some(q) {
+            r.v.clips.push(ClipDef { path: paint.matrix.path(rect_path(q)), even: false })
+            clip = r.v.clips.len().to_i32() - 1
+        }
+        key.push("p")
+        affine_key(inverse, mut key)
+        id.kind = 'v'
+        id.i = match r.v.seen.lookup(key) {
+            .Some(i) => i,
+            .None => {
+                r.v.shade_patterns.push(ShadePattern { ts: inverse, shade, clip, bbox })
+                let i = r.v.shade_patterns.len().to_u32() - 1
+                let _ = r.v.seen.insert(key, i)
+                i
+            },
+        }
+    }
+    if how.stroke { r.v.x.attr("fill", "none") }
+    r.v.x.attr_id(name, "url(#", id, ")")
+}
+
+// --------------------------------------------------------------- images
+fn Run.draw_raster(mut r: Run, m: ImageObject, ts: Affine) {
+    let .Some(im) = r.decode_raster(m) else { return }
+    let full = ts.mul(Affine.scale(im.sx.to_f64(), im.sy.to_f64()))
+    if r.t.on { r.target_image(im, full); return }
+    let rgb: Vec<u8> = []
+    if im.gray { for g in im.data { rgb.push(g); rgb.push(g); rgb.push(g) } } else { rgb = im.data.clone() }
+    let .Some(a) = im.alpha else { r.v.image(rgb, 3, im.w, im.h, im.smooth, .None, full); return }
+    if a.smooth == im.smooth && a.w == im.w && a.h == im.h {
+        let all: Vec<u8> = Vec.with_capacity(a.data.len() * 4)
+        for i in 0..a.data.len() { all.push(rgb[i * 3]); all.push(rgb[i * 3 + 1]); all.push(rgb[i * 3 + 2]); all.push(a.data[i]) }
+        r.v.image(all, 4, im.w, im.h, im.smooth, .None, full)
+        return
+    }
+    let ats = full.mul(Affine.scale(im.w.to_f64() / a.w.to_f64(), im.h.to_f64() / a.h.to_f64()))
+    let id = r.image_mask(Luma { data: a.data.clone(), w: a.w, h: a.h, smooth: a.smooth, ts: ats })
+    r.v.group(1.0, id.to_i32(), 0)
+    r.v.image(rgb, 3, im.w, im.h, im.smooth, .None, full)
+    r.v.x.end()
+}
+@overflow(wrap)
+priv fn hash_bytes(d: [u8]) -> u64 { let h: u64 = 14695981039346656037; for b in d { h = (h ^ b.to_u64()) * 1099511628211 }; h }
+priv fn Run.image_mask(mut r: Run, move l: Luma) -> u32 {
+    let key = "i${l.w},${l.h},${l.smooth},${hash_bytes(l.data)},"
+    affine_key(l.ts, mut key)
+    if r.v.seen.lookup(key) is .Some(i) { return i }
+    r.v.masks.push(.Image(move l))
+    let i = r.v.masks.len().to_u32() - 1
+    let _ = r.v.seen.insert(key, i)
+    i
+}
+fn Run.draw_stencil(mut r: Run, m: ImageObject, ts: Affine, own: Paint) {
+    let paint = if r.forced != 0 { r.forced_paint.clone() } else { own.clone() }
+    let .Some(s) = r.decode_mask(m) else { return }
+    let full = ts.mul(Affine.scale(s.sx.to_f64(), s.sy.to_f64()))
+    if r.t.on { r.target_stencil(s, full, paint); return }
+    if paint.pat < 0 {
+        let c = rgba8(paint.rgba)
+        let all: Vec<u8> = Vec.with_capacity(s.data.len() * 4)
+        for d in s.data { for k in 0..4 { all.push(if d == 255 { c[k] } else { 0 }) } }
+        r.v.image(all, 4, s.w, s.h, s.smooth, .None, full)
+        return
+    }
+    let box = rect_path(raster.kurbo.Rect { x0: 0.0, y0: 0.0, x1: s.w.to_f64(), y1: s.h.to_f64() })
+    let id = r.image_mask(Luma { data: s.data.clone(), w: s.w, h: s.h, smooth: s.smooth, ts: full })
+    r.v.group(1.0, id.to_i32(), 0)
+    r.svg_path(box, full, paint, Draw { pen: Pen { dash: [] } })
+    r.v.x.end()
+}
+priv fn Svg.image(mut v: Svg, data: Vec<u8>, channels: u64, w: u32, h: u32, smooth: bool, id: Option<Id>, ts: Affine) {
+    v.x.start("image")
+    if id is .Some(i) { v.x.attr_id("id", "", i, "") }
+    v.transform(ts)
+    let png = png_encode_fast(w, h, channels, data, .None)
+    v.x.name("xlink:href")
+    let s = "data:image/png;base64,"
+    std.enc.push_base64(mut s, png, png.len(), .Standard)
+    v.x.buf.push_str(s)
+    v.x.quote()
+    v.x.attr_int("width", w.to_u64())
+    v.x.attr_int("height", h.to_u64())
+    v.x.attr("preserveAspectRatio", "none")
+    v.x.attr("style", if smooth { "image-rendering: smooth" } else { "image-rendering: pixelated" })
+    v.x.end()
+}
+
+// ---------------------------------------------------------- definitions
+priv fn Svg.defs(mut v: Svg, id: str) { v.x.start("defs"); v.x.attr("id", id) }
+priv fn Run.glyph_defs(mut r: Run) {
+    if r.v.glyphs.len() > 0 {
+        r.v.defs("outline-glyph")
+        for i in 0..r.v.glyphs.len() {
+            r.v.x.start("path")
+            r.v.x.attr_id("id", "", Id { kind: 'g', i: i.to_u32() }, "")
+            let p = clone_path(r.v.glyphs[i])
+            r.v.path_data(p)
+            r.v.x.end()
+        }
+        r.v.x.end()
+    }
+    let n = r.v.shapes.len()
+    if n == 0 { return }
+    r.v.defs("type3-glyph")
+    for i in 0..n {
+        r.v.x.start("g")
+        r.v.x.attr_id("id", "", Id { kind: 'e', i: i.to_u32() }, "")
+        let d = r.v.shapes[i].clone()
+        r.run_shape(d.shape, d.ts, d.glyph_ts, d.paint)
+        r.v.x.end()
+    }
+    r.v.x.end()
+}
+priv fn Run.mask_defs(mut r: Run) {
+    let n = r.v.masks.len()
+    if n == 0 { return }
+    r.v.defs("mask")
+    for i in 0..n {
+        r.v.x.start("mask")
+        r.v.x.attr_id("id", "", Id { kind: 'm', i: i.to_u32() }, "")
+        r.v.x.attr("maskUnits", "userSpaceOnUse")
+        match r.v.masks[i].clone() {
+            .Soft(k) => {
+                let m = r.masks[k.to_u64()].clone()
+                if m.alpha { r.v.x.attr("mask-type", "alpha") }
+                let c = rgba8(m.background)
+                let fill = c[0] != 0 || c[1] != 0 || c[2] != 0 || c[3] != 255
+                if fill {
+                    let box = rect_path(raster.kurbo.Rect { x0: 0.0, y0: 0.0, x1: r.size.x, y1: r.size.y })
+                    r.svg_path(box, Affine {}, Paint { rgba: m.background, tf: [] }, Draw { pen: Pen { dash: [] } })
+                    r.v.x.start("g")
+                    r.v.x.attr("style", "isolation:isolate")
+                }
+                r.run_mask(k.to_u64())
+                if fill { r.v.x.end() }
+            },
+            .Image(l) => r.v.image(l.data, 1, l.w, l.h, l.smooth, .None, l.ts),
+        }
+        r.v.x.end()
+    }
+    r.v.x.end()
+}
+priv fn Run.clip_defs(mut r: Run) {
+    if r.v.clips.is_empty() { return }
+    r.v.defs("clip-path")
+    for i in 0..r.v.clips.len() {
+        r.v.x.start("clipPath")
+        r.v.x.attr_id("id", "", Id { kind: 'c', i: i.to_u32() }, "")
+        r.v.x.start("path")
+        let p = clone_path(r.v.clips[i].path)
+        r.v.path_data(p)
+        if r.v.clips[i].even { r.v.x.attr("clip-rule", "evenodd") }
+        r.v.x.end()
+        r.v.x.end()
+    }
+    r.v.x.end()
+}
+priv fn Run.shade_defs(mut r: Run) {
+    if r.v.shades.is_empty() { return }
+    r.v.defs("shading")
+    for i in 0..r.v.shades.len() {
+        let d = r.v.shades[i].clone()
+        let w = fmax(d.bbox.width().to_f32().to_f64(), 1.0).ceil().to_u32()
+        let h = fmax(d.bbox.height().to_f32().to_f64(), 1.0).ceil().to_u32()
+        let data = r.shade_pixels(d.pat, d.matrix, d.tf, raster.kurbo.Point.new(d.bbox.x0, d.bbox.y0), w, h)
+        r.v.image(data, 4, w, h, true, .Some(Id { kind: 's', i: i.to_u32() }), Affine.translate(d.bbox.x0, d.bbox.y0))
+    }
+    r.v.x.end()
+}
+priv fn Run.shade_pattern_defs(mut r: Run) {
+    if r.v.shade_patterns.is_empty() { return }
+    r.v.defs("shading-pattern")
+    for i in 0..r.v.shade_patterns.len() {
+        let ts = r.v.shade_patterns[i].ts
+        let bbox = r.v.shade_patterns[i].bbox
+        let clip = r.v.shade_patterns[i].clip
+        let shade = r.v.shade_patterns[i].shade
+        r.v.x.start("pattern")
+        r.v.x.attr_id("id", "", Id { kind: 'v', i: i.to_u32() }, "")
+        r.v.x.attr("patternUnits", "userSpaceOnUse")
+        r.v.x.attr_wide("width", bbox.x1)
+        r.v.x.attr_wide("height", bbox.y1)
+        r.v.matrix("patternTransform", ts)
+        r.v.x.start("use")
+        if clip >= 0 { r.v.x.attr_id("clip-path", "url(#", Id { kind: 'c', i: clip.to_u32() }, ")") }
+        r.v.x.attr_id("xlink:href", "#", Id { kind: 's', i: shade }, "")
+        r.v.x.end()
+        r.v.x.end()
+    }
+    r.v.x.end()
+}
+priv fn Run.tile_defs(mut r: Run) {
+    let n = r.v.tiles.len()
+    if n == 0 { return }
+    r.v.defs("tiling-pattern")
+    for i in 0..n {
+        let k = r.v.tiles[i].tile.to_u64()
+        let ts = r.v.tiles[i].ts
+        let b = r.tiles[k].bbox
+        r.v.x.start("pattern")
+        r.v.x.attr_id("id", "", Id { kind: 't', i: i.to_u32() }, "")
+        r.v.x.attr("patternUnits", "userSpaceOnUse")
+        r.v.x.attr_wide("width", b.x1 - b.x0)
+        r.v.x.attr_wide("height", b.y1 - b.y0)
+        r.v.matrix("patternTransform", ts)
+        r.run_tile(k, Affine.translate(-b.x0, -b.y0), false)
+        r.v.x.end()
+    }
+    r.v.x.end()
+}

@@ -1,0 +1,218 @@
+namespace ty
+
+// typst-layout/src/transforms.rs, typst-layout/src/repeat.rs
+
+const NO_EXPAND: Expand = Expand { x: false, y: false }
+
+pub fn Transform.rotate(angle: f64) -> Transform {
+    let c = ty.libm.cos(angle)
+    let s = ty.libm.sin(angle)
+    Transform { sx: c, ky: s, kx: -s, sy: c }
+}
+pub fn Transform.skew(ax: f64, ay: f64) -> Transform { Transform { kx: ty.libm.tan(ax), ky: ty.libm.tan(ay) } }
+
+// Frame::translate_visual: does not move the baseline.
+pub fn World.ftranslate_visual(mut w: World, f: FrameId, by: Point) {
+    if by.x == 0.0 && by.y == 0.0 { return }
+    let k = f.i.to_u64()
+    for i in 0..w.frames[k].items.len() { let p = w.frames[k].items[i].pos.add(by); w.frames[k].items[i].pos = p }
+}
+
+// Layout the moved content.
+pub fn layout_move(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Region) -> FrameId needs { Io } fails { Err } {
+    let frame = layout_frame(mut w, w.body(elem, MOVE_BODY), loc, st, reg)?
+    let dx = w.field(elem, MOVE_DX, st)
+    let dy = w.field(elem, MOVE_DY, st)
+    let delta = Point { x: rel_to(w.resolve_rel(dx, st), reg.size.x), y: rel_to(w.resolve_rel(dy, st), reg.size.y) }
+    w.ftranslate_visual(frame, delta)
+    frame
+}
+
+fn World.angle_field(mut w: World, elem: Content, f: Fld, st: Chain) -> f64 { if w.field(elem, f, st) is .Angle(a) { a } else { 0.0 } }
+
+// Layout the rotated content.
+pub fn layout_rotate(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Region) -> FrameId needs { Io } fails { Err } {
+    let angle = w.angle_field(elem, ROTATE_ANGLE, st)
+    let origin = w.field(elem, ROTATE_ORIGIN, st)
+    let align = w.resolve_align(origin, st)
+
+    // Compute the new region's approximate size.
+    let size = if is_finite(reg.size.x) && is_finite(reg.size.y) { compute_bounding_box(reg.size, Transform.rotate(-angle)).size } else { Point { x: INF, y: INF } }
+    // Upstream does not calculate a new baseline after rotation.
+    measure_and_layout(mut w, loc, reg, size, st, w.body(elem, ROTATE_BODY), Transform.rotate(angle), align, w.bool_field(elem, ROTATE_REFLOW, st), false)?
+}
+
+// Layout the scaled content.
+pub fn layout_scale(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Region) -> FrameId needs { Io } fails { Err } {
+    // Compute the new region's approximate size.
+    let scale = resolve_scale(mut w, elem, loc, reg.size, st)?
+    let size = Point { x: unscaled(reg.size.x, scale.x), y: unscaled(reg.size.y, scale.y) }
+    let origin = w.field(elem, SCALE_ORIGIN, st)
+    let align = w.resolve_align(origin, st)
+    // The baseline is not preserved if the vertical scale is negative.
+    measure_and_layout(mut w, loc, reg, size, st, w.body(elem, SCALE_BODY), Transform.scale(scale.x, scale.y), align, w.bool_field(elem, SCALE_REFLOW, st), scale.y >= 0.0)?
+}
+fn unscaled(r: f64, s: f64) -> f64 {
+    if !is_finite(r) { return fabs(r) }
+    // Ratio::new(1.0 / s).of(r)
+    let v = flow_nz(1.0 / s) * r
+    if is_finite(v) { fabs(v) } else { 0.0 }
+}
+
+// Resolves scale parameters, preserving aspect ratio if one of the scales
+// is set to `auto`.
+fn resolve_scale(mut w: World, elem: Content, loc: Locator, container: Point, st: Chain) -> Point needs { Io } fails { Err } {
+    let x = w.field(elem, SCALE_X, st)
+    let y = w.field(elem, SCALE_Y, st)
+    if x is .Auto && y is .Auto { return w.bail(w.span_of(elem), "x and y cannot both be auto")? }
+    let size = Point { }
+    if x is .Length(_) || y is .Length(_) {
+        let frame = layout_frame(mut w, w.body(elem, SCALE_BODY), loc, st, Region { size: container, expand: NO_EXPAND })?
+        size = w.fsize(frame)
+    }
+    let rx = scale_axis(mut w, x, size.x, st)
+    let ry = scale_axis(mut w, y, size.y, st)
+    if x is .Auto { Point { x: ry, y: ry } } else if y is .Auto { Point { x: rx, y: rx } } else { Point { x: rx, y: ry } }
+}
+fn scale_axis(mut w: World, v: Value, body: f64, st: Chain) -> f64 {
+    match v { .Ratio(r) => r, .Length(_) => flow_nz(w.res_len(v, st) * RAW / (body * RAW)), _ => 1.0 }
+}
+
+// Layout the skewed content.
+pub fn layout_skew(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Region) -> FrameId needs { Io } fails { Err } {
+    let ax = w.angle_field(elem, SKEW_AX, st)
+    let ay = w.angle_field(elem, SKEW_AY, st)
+    let origin = w.field(elem, SKEW_ORIGIN, st)
+    let align = w.resolve_align(origin, st)
+    let ts = Transform.skew(ax, ay)
+
+    // Compute the new region's approximate size.
+    let size = if is_finite(reg.size.x) && is_finite(reg.size.y) { compute_bounding_box(reg.size, ts).size } else { Point { x: INF, y: INF } }
+    measure_and_layout(mut w, loc, reg, size, st, w.body(elem, SKEW_BODY), ts, align, w.bool_field(elem, SKEW_REFLOW, st), true)?
+}
+
+// Applies a transformation to a frame, reflowing the layout if necessary.
+fn measure_and_layout(mut w: World, loc: Locator, reg: Region, size: Point, st: Chain, body: Content, transform: Transform, align: FixedAxes, reflow: bool, keep_baseline: bool) -> FrameId needs { Io } fails { Err } {
+    if !reflow {
+        // Layout the body.
+        let frame = layout_frame(mut w, body, loc, st, reg)?
+        // Compute and apply the transform.
+        w.ftransform(frame, transform_around(w.fsize(frame), align, transform))
+        return frame
+    }
+
+    // Measure the size of the body.
+    let measured = layout_frame(mut w, body, loc, st, Region { size, expand: NO_EXPAND })?
+
+    // Actually perform the layout.
+    let frame = layout_frame(mut w, body, loc, st, Region { size: w.fsize(measured), expand: Expand { x: true, y: true } })?
+    let fs = w.fsize(frame)
+    let ts = transform_around(fs, align, transform)
+
+    // Compute a new baseline that goes through the transformed baseline
+    // (when seen as a hypothetical line crossing the frame at the baseline
+    // height). To do this, we use the height of one point at baseline
+    // height after it undergoes transformation - in this case, the middle
+    // point.
+    //
+    // For now, however, rotation with reflow, in particular, does not yet
+    // preserve baselines as it's not yet clear that such a baseline change
+    // would be an expected outcome of rotation.
+    let has_baseline = w.fhas_baseline(frame) && keep_baseline
+    let new_baseline = if has_baseline { ts.apply(Point { x: fs.x / 2.0, y: w.fbaseline(frame) }).y } else { 0.0 }
+
+    // Compute the bounding box and offset and wrap in a new frame.
+    let bounds = compute_bounding_box(fs, ts)
+    w.ftransform(frame, ts)
+    w.ftranslate_visual(frame, bounds.offset)
+    w.set_fsize(frame, bounds.size)
+
+    if has_baseline { w.set_baseline(frame, abs_add(new_baseline, bounds.offset.y)) }
+    else if !keep_baseline { w.set_baseline(frame, INF) }   // Post-transformation baseline is not clear.
+    frame
+}
+fn transform_around(size: Point, align: FixedAxes, transform: Transform) -> Transform {
+    let x = align.x.position(size.x)
+    let y = align.y.position(size.y)
+    Transform.translate(x, y).pre_concat(transform).pre_concat(Transform.translate(-x, -y))
+}
+
+@derive(Copy) struct Bounds { offset: Point, size: Point }
+
+// Point::transform_inf, with everything in raw units: infinite coordinates keep their sign.
+fn mul_inf(p: f64, k: f64) -> f64 { flow_nz(p * k) }
+fn transform_inf(p: Point, ts: Transform) -> Point {
+    Point {
+        x: flow_nz(mul_inf(p.x, ts.sx) + mul_inf(p.y, ts.kx) + ts.tx),
+        y: flow_nz(mul_inf(p.x, ts.ky) + mul_inf(p.y, ts.sy) + ts.ty),
+    }
+}
+
+// Computes the bounding box and offset of a transformed area.
+fn compute_bounding_box(size: Point, ts: Transform) -> Bounds {
+    // In Rust's unit of 1/127 pt.
+    let size = Point { x: size.x * RAW, y: size.y * RAW }
+    let ts = ts.raw()
+    let top_left = transform_inf(Point { }, ts)
+    let top_right = transform_inf(Point { x: size.x, y: 0.0 }, ts)
+    let bottom_left = transform_inf(Point { x: 0.0, y: size.y }, ts)
+    let bottom_right = transform_inf(size, ts)
+
+    // We first compute the new bounding box of the rotated area.
+    let min_x = fmin(fmin(fmin(top_left.x, top_right.x), bottom_left.x), bottom_right.x)
+    let min_y = fmin(fmin(fmin(top_left.y, top_right.y), bottom_left.y), bottom_right.y)
+    let max_x = fmax(fmax(fmax(top_left.x, top_right.x), bottom_left.x), bottom_right.x)
+    let max_y = fmax(fmax(fmax(top_left.y, top_right.y), bottom_left.y), bottom_right.y)
+
+    // Then we compute the new size of the area.
+    Bounds { offset: Point { x: -min_x / RAW, y: -min_y / RAW }, size: Point { x: fabs(max_x - min_x) / RAW, y: fabs(max_y - min_y) / RAW } }
+}
+
+// Layout the repeated content.
+pub fn layout_repeat(mut w: World, elem: Content, loc: Locator, st: Chain, reg: Region) -> FrameId needs { Io } fails { Err } {
+    let piece = layout_frame(mut w, w.body(elem, REPEAT_BODY), loc, st, Region { size: reg.size, expand: NO_EXPAND })?
+    let ps = w.fsize(piece)
+    let size = Point { x: reg.size.x, y: ps.y }
+    if !is_finite(size.x) || !is_finite(size.y) { return w.bail(w.span_of(elem), "repeat with no size restrictions")? }
+
+    let frame = w.soft(size)
+    if w.fhas_baseline(piece) { w.set_baseline(frame, w.fbaseline(piece)) }
+
+    let g = w.field(elem, REPEAT_GAP, st)
+    let gap = w.res_len(g, st)
+    let fill = reg.size.x
+    let width = ps.x
+
+    // We need to fit the body N times, but the number of gaps is (N - 1):
+    // N * w + (N - 1) * g <= F
+    // where N - body count (count)
+    //       w - body width (width)
+    //       g - gap width (gap)
+    //       F - available space to fill (fill)
+    //
+    // N = floor((F + g) / (w + g))
+    //
+    // Rust's lengths are in 1/127 pt. Without that scale an exact fit is often rounded to the other side.
+    let whole = fill * RAW + gap * RAW
+    let step = width * RAW + gap * RAW
+    let count = flow_nz(whole / step).floor()
+    let remaining = flow_nz(whole % step) / RAW
+
+    let justify = w.bool_field(elem, REPEAT_JUSTIFY, st)
+    if justify { gap = abs_add(gap, flow_nz(remaining * RAW / (count - 1.0)) / RAW) }
+
+    let a = w.prop(st, ALIGN_ALIGNMENT)
+    let align = w.resolve_align(a, st)
+    let offset = 0.0
+    if count == 1.0 || !justify { offset += align.x.position(remaining) }
+
+    if width > 0.0 && count >= 1.0 {
+        // The pieces share their nested frames: nothing mutates them once they are pushed.
+        let n: u64 = if count >= 1000.0 { 1000 } else { count.to_u64() }
+        for _ in 0..n {
+            w.push_frame(frame, Point { x: offset, y: 0.0 }, piece)
+            offset = abs_add(offset, abs_add(width, gap))
+        }
+    }
+    frame
+}

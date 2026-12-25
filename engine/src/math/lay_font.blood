@@ -1,0 +1,330 @@
+namespace ty
+
+// Fonts, shaping (typst-layout/src/math/shaping.rs) and resolved text properties for math layout.
+
+const TAG_FLAC: u32 = 0x666C6163
+const TAG_SSTY: u32 = 0x73737479
+const TAG_DTLS: u32 = 0x64746C73
+const SCRIPT_MATH: u32 = 0x4D617468       // ISO 15924 form
+
+// ---------------------------------------------------------------- styles
+fn World.lay_inl(mut w: World, st: Chain) -> InlStyle { let i = w.inline_style(st); w.x.inline.styles[i.to_u64()] }
+
+// The index into `styles` for a chain.
+fn lay_style(mut w: World, st: Chain) -> u32 {
+    let i = st.i.to_u64()
+    if i < w.x.math.lay.style_of.len() && w.x.math.lay.style_of[i] != 0 { return w.x.math.lay.style_of[i] - 1 }
+    let s = w.lay_inl(st)
+    let key = LayStyleKey { shape: s.shape, shift: s.baseline.to_bits() }
+    let k = if w.x.math.lay.style_index.lookup(key) is .Some(k) { k } else {
+        w.x.math.lay.styles.push(LayStyle { shape: s.shape, size: s.size, shift: s.baseline })
+        let n = (w.x.math.lay.styles.len() - 1).to_u32()
+        w.x.math.lay.style_index.insert(key, n)
+        n
+    }
+    while w.x.math.lay.style_of.len() <= i { w.x.math.lay.style_of.push(0) }
+    w.x.math.lay.style_of[i] = k + 1
+    k
+}
+
+// The index into `shapes` for an inline shape style.
+fn lay_shape(mut w: World, sh: u32) -> u64 {
+    let i = sh.to_u64()
+    while w.x.math.lay.shape_of.len() <= i { w.x.math.lay.shape_of.push(0) }
+    if w.x.math.lay.shape_of[i] != 0 { return w.x.math.lay.shape_of[i].to_u64() - 1 }
+    // Same as for text, but with "New Computer Modern Math" as the first of the five fallback families.
+    let families: Vec<FontFamily> = []
+    let n = w.x.inline.shapes[i].families.len()
+    let at = if w.x.inline.shapes[i].fallback && n >= 5 { n - 5 } else { INF_INDEX }
+    let ncm = w.str("new computer modern math")
+    for j in 0..n {
+        if j == at { families.push(FontFamily { name: ncm, covers: Option.None }) }
+        families.push(w.x.inline.shapes[i].families[j])
+    }
+    let fonts: Vec<i64> = []
+    for _ in 0..families.len() { fonts.push(-2) }
+    let original = w.x.inline.shapes[i].features
+    let features: Vec<u32> = [original]
+    for f in feat_fallback(w.x.inline.features[original.to_u64()].items) { features.push(w.inline_intern_features(f.clone())) }
+    w.x.math.lay.shapes.push(LayShape { families: move families, fonts: move fonts, features: move features })
+    w.x.math.lay.shape_of[i] = w.x.math.lay.shapes.len().to_u32()
+    w.x.math.lay.shapes.len() - 1
+}
+const INF_INDEX: u64 = 18446744073709551615
+
+// Feature lists that turn `flac`/`ssty` on or off in different combinations, in the order to try them.
+fn feat_fallback(features: [shaper.Feature]) -> Vec<Vec<shaper.Feature>> {
+    let had_flac = false
+    let prev_ssty: u32 = 0
+    let base: Vec<shaper.Feature> = []
+    for f in features {
+        if f.tag == TAG_FLAC { had_flac = f.value != 0 } else if f.tag == TAG_SSTY { prev_ssty = f.value } else { base.push(f) }
+    }
+    let out: Vec<Vec<shaper.Feature>> = []
+    // Whilst there can be more ssty levels above two, only the first two are used, with 0 here
+    // representing disabling the ssty feature.
+    for k in 0..6u32 {
+        let flac = k < 3
+        let ssty = 2 - k % 3
+        // Don't enable a feature the caller didn't pass in, don't retry the original.
+        if (flac && !had_flac) || ssty > prev_ssty { continue }
+        if flac == had_flac && ssty == prev_ssty { continue }
+        let v = base.clone()
+        if flac { v.push(shaper.Feature { tag: TAG_FLAC }) }
+        if ssty > 0 { v.push(shaper.Feature { tag: TAG_SSTY, value: ssty }) }
+        out.push(move v)
+    }
+    out
+}
+// The number of fallback feature sets of a style.
+fn feat_variants(mut w: World, k: u32) -> u32 {
+    let i = lay_shape(mut w, w.x.math.lay.styles[k.to_u64()].shape)
+    (w.x.math.lay.shapes[i].features.len() - 1).to_u32()
+}
+
+// ---------------------------------------------------------------- shaping
+fn lay_family_font(mut w: World, sh: u32, i: u64, j: u64) -> i64 needs { Io } {
+    let have = w.x.math.lay.shapes[i].fonts[j]
+    if have != -2 { return have }
+    let name = w.s(w.x.math.lay.shapes[i].families[j].name).to_owned()
+    let k = sh.to_u64()
+    let v = w.x.inline.shapes[k].variant
+    let size = w.x.inline.shapes[k].size
+    let vars = w.x.inline.shapes[k].variations
+    let f: i64 = if w.find_font(name, v, size, vars) is .Some(id) { id.to_i64() } else { -1 }
+    w.x.math.lay.shapes[i].fonts[j] = f
+    f
+}
+
+// Shape some text with the style's features (variant 0) or one of the fallback feature sets.
+fn shaped_glyph(mut w: World, k: u32, variant: u32, text: Str) -> LayRun needs { Io } {
+    let sh = w.x.math.lay.styles[k.to_u64()].shape
+    // Texts up to seven bytes are their own key.
+    let packed: u64 = 0
+    let short = text.len < 8
+    if short {
+        let b: [u8] = w.s(text)
+        for c in b { packed = packed << 8 | c.to_u64() }
+        packed = packed << 3 | b.len()
+    } else { packed = 1u64 << 63 | w.sym_of(text).i.to_u64() }
+    let key = LayRunKey { shape: sh, variant, text: packed }
+    if w.x.math.lay.runs.lookup(key) is .Some(r) { return r }
+    let r = shape_math(mut w, sh, variant, text)
+    w.x.math.lay.runs.insert(key, r)
+    r
+}
+
+fn shape_math(mut w: World, sh: u32, variant: u32, src: Str) -> LayRun needs { Io } {
+    let i = lay_shape(mut w, sh)
+    let text = w.s(src).to_owned()
+    let features = w.x.math.lay.shapes[i].features[variant.to_u64()]
+    let language = w.x.inline.shapes[sh.to_u64()].language.i
+    let used: Vec<u32> = []
+    let n = w.x.math.lay.shapes[i].families.len()
+    let j: u64 = 0
+    let scratch = shaper.Scratch.new()
+    let out: Vec<shaper.Glyph> = []
+    let len = text.len().to_u16()
+    let glo = w.x.math.lay.glyphs.len()
+    while true {
+        // get_font_and_covers
+        let font: i64 = -1
+        let covers: Option<u32> = .None
+        while j < n && font < 0 {
+            let f = lay_family_font(mut w, sh, i, j)
+            if f >= 0 && !used.contains(f.to_u32()) {
+                font = f
+                covers = w.x.math.lay.shapes[i].families[j].covers
+                if covers is .None { used.push(f.to_u32()) }
+            }
+            j += 1
+        }
+        if font < 0 && w.x.inline.shapes[sh.to_u64()].fallback {
+            let like: Option<u32> = if used.is_empty() { Option.None } else { Option.Some(used[0]) }
+            let f = w.inline_fallback(sh, like, text)
+            if f >= 0 && !used.contains(f.to_u32()) { font = f; used.push(f.to_u32()) }
+        }
+        if font < 0 {
+            // Shape tofus with the first font.
+            if used.is_empty() { return LayRun { ok: false } }
+            let f = used[0]
+            let x_advance = w.font_x_advance(f, 0) ?? 0.0
+            for _ in text.chars() { w.x.math.lay.glyphs.push(Glyph { id: 0, x_advance, lo: 0, hi: len }) }
+            return LayRun { ok: true, font: f, glo: glo.to_u32(), gn: (w.x.math.lay.glyphs.len() - glo).to_u32() }
+        }
+        let f = font.to_u32()
+        let plan = w.inline_plan(PlanKey { font: f, script: SCRIPT_MATH, features, language, rtl: false })
+        out.clear()
+        w.inline_run_shaper(f, plan, features, text, mut scratch, mut out)
+        // Only single grapheme clusters are ever shaped, so assume that the output is a single cluster
+        // that spans the entire range of the text.
+        let bad = false
+        for g in out { if g.id == 0 { bad = true } }
+        if covers is .Some(r) { if !w.x.regexes[r.to_u64()].re.is_match(mut w.x.inline.regex_cache, text) { bad = true } }
+        if bad { continue }
+        if out.is_empty() { return LayRun { ok: false } }
+        let upem = lay_upem(w, f)
+        for g in out {
+            w.x.math.lay.glyphs.push(Glyph {
+                id: (g.id & 65535).to_u16(), x_advance: g.x_advance.to_f64() / upem, x_offset: g.x_offset.to_f64() / upem,
+                y_advance: g.y_advance.to_f64() / upem, y_offset: g.y_offset.to_f64() / upem, lo: 0, hi: len,
+            })
+        }
+        return LayRun { ok: true, font: f, glo: glo.to_u32(), gn: out.len().to_u32() }
+    }
+    LayRun { ok: false }
+}
+
+// ---------------------------------------------------------------- fonts
+fn lay_face(w: World, font: u32) -> view sfnt.Face { w.x.text.fonts[font.to_u64()].hb.face }
+fn lay_upem(w: World, font: u32) -> f64 { w.font(font).metrics.units_per_em }
+fn lay_x_advance(w: World, font: u32, id: u16) -> f64 { w.font_x_advance(font, id) ?? 0.0 }
+fn lay_y_advance(w: World, font: u32, id: u16) -> f64 { w.font_y_advance(font, id) ?? 0.0 }
+fn lay_math(w: World, font: u32) -> MathConstants { w.font_math(font) }
+fn lay_axis_height(w: World, font: u32) -> f64 { w.font(font).math.axis_height }
+fn lay_display_min(w: World, font: u32) -> f64 { w.font(font).math.display_operator_min_height }
+fn lay_has_feature(w: World, font: u32, tag: u32) -> bool { w.font(font).hb.gsub.find_any_feature(w.font_data(font), tag) >= 0 }
+
+fn glyph_info(mut w: World, font: u32, id: u16) -> GlyphInfo {
+    let key = font.to_u64() << 16 | id.to_u64()
+    if w.x.math.lay.infos.lookup(key) is .Some(i) { return w.x.math.lay.info[i.to_u64()] }
+    let upem = lay_upem(w, font)
+    let data = w.font_data(font)
+    let italics = lay_face(w, font).math_italics_correction(data, id)
+    let attach = lay_face(w, font).math_top_accent_attachment(data, id)
+    let g = GlyphInfo {
+        extended: lay_face(w, font).math_is_extended_shape(data, id), italics: (italics ?? 0).to_f64() / upem,
+        has_attach: attach.is_some(), attach: (attach ?? 0).to_f64() / upem,
+    }
+    if w.font_bbox(font, id) is .Some(b) {
+        g.has_bbox = true
+        g.ascent = b.y_max.to_f64() / upem
+        g.descent = -(b.y_min.to_f64() / upem)
+        g.bbox_w = (b.x_max.to_f64() - b.x_min.to_f64()) / upem
+        g.bbox_h = (b.y_max.to_f64() - b.y_min.to_f64()) / upem
+    }
+    w.x.math.lay.info.push(g)
+    w.x.math.lay.infos.insert(key, (w.x.math.lay.info.len() - 1).to_u32())
+    g
+}
+
+// get_font: the first available family that isn't restricted to some codepoints.
+fn lay_get_font(mut w: World, st: Chain, span: Span) -> u32 needs { Io } fails { Err } {
+    let s = w.lay_inl(st)
+    let i = lay_shape(mut w, s.shape)
+    for j in 0..w.x.math.lay.shapes[i].families.len() {
+        if w.x.math.lay.shapes[i].families[j].covers is .Some(_) { continue }
+        let f = lay_family_font(mut w, s.shape, i, j)
+        if f >= 0 { return f.to_u32() }
+    }
+    return w.bail(span, "no font could be found")?
+}
+// Check if the top-level base font has a MATH table.
+fn warn_non_math_font(mut w: World, font: u32, span: Span) {
+    let book = w.font(font).book
+    if w.x.text.faces[book.to_u64()].flags & FONT_MATH == 0 { w.warn_hint(span, "current font is not designed for math", "rendering may be poor") }
+}
+// FontInstance::edges with the bounds of a frame.
+fn lay_edges(mut w: World, font: u32, st: Chain, ascent: f64, descent: f64) -> (f64, f64) {
+    let s = w.lay_inl(st)
+    w.font_edges(font, s.top_edge, s.bottom_edge, s.size, .Extent { ascent, descent })
+}
+
+// ---------------------------------------------------------------- resolved properties
+// The text fill `as_decoration`: gradients and tilings are relative to the parent.
+fn lay_text_fill(mut w: World, st: Chain) -> Paint {
+    let fill = w.lay_inl(st).fill
+    match fill {
+        .Solid(_) => fill,
+        .Gradient(i) => {
+            if w.x.math.lay.gradients.lookup(i) is .Some(k) { return .Gradient(k) }
+            let g = w.x.gradients[i.to_u64()].clone()
+            g.relative = .Parent
+            w.x.gradients.push(move g)
+            let k = (w.x.gradients.len() - 1).to_u32()
+            w.x.math.lay.gradients.insert(i, k)
+            .Gradient(k)
+        },
+        .Tiling(i) => {
+            if w.x.math.lay.tilings.lookup(i) is .Some(k) { return .Tiling(k) }
+            let t = w.x.tilings[i.to_u64()].clone()
+            t.relative = .Parent
+            w.x.tilings.push(move t)
+            let k = (w.x.tilings.len() - 1).to_u32()
+            w.x.math.lay.tilings.insert(i, k)
+            .Tiling(k)
+        },
+    }
+}
+fn lay_text_stroke(mut w: World, st: Chain) -> Option<u32> { w.lay_inl(st).stroke }
+// FixedStroke::from_pair
+fn lay_stroke_pair(mut w: World, paint: Paint, thickness: f64) -> u32 {
+    // Rules of one equation mostly share their stroke.
+    let n = w.x.math.lay.pairs.len()
+    let i = n
+    while i > 0 && n - i < 8 {
+        i -= 1
+        let s = w.x.math.lay.pairs[i]
+        let same = w.x.strokes[s.to_u64()].thickness == thickness
+        if same && w.same_paint(w.x.strokes[s.to_u64()].paint, paint) { return s }
+    }
+    w.x.strokes.push(FixedStroke { paint, thickness, dash: [] })
+    let s = (w.x.strokes.len() - 1).to_u32()
+    w.x.math.lay.pairs.push(s)
+    s
+}
+// Stroke::unwrap_or with the default stroke of augmentation lines.
+fn lay_augment_stroke(mut w: World, partial: u32, st: Chain, paint: Paint, thickness: f64) -> u32 {
+    let s = w.x.strokes_partial[partial.to_u64()]
+    if s.thickness is .Auto {
+        // Before resolving: dashes may depend on the thickness.
+        s.thickness = .Length(Length { abs: thickness })
+        w.x.strokes_partial.push(s)
+        return lay_augment_stroke(mut w, (w.x.strokes_partial.len() - 1).to_u32(), st, paint, thickness)
+    }
+    let i = w.fixed_stroke(partial, st)
+    if !(s.paint is .Auto) && !(s.cap is .Auto) { return i }
+    let k = w.x.strokes[i.to_u64()].clone()
+    if s.paint is .Auto { k.paint = paint }
+    if s.cap is .Auto { k.cap = .Square }
+    w.x.strokes.push(move k)
+    (w.x.strokes.len() - 1).to_u32()
+}
+// The overline of a radical: a rectangle stroked on all sides but the left one.
+fn lay_radical_rect(mut w: World, size: Point, fill: Paint, stroke: u32) -> Vec<Shape> {
+    let s: Option<u32> = .Some(stroke)
+    w.styled_rect(size, RelCorners { }, .Some(fill), StrokeSides { left: .None, top: s, right: s, bottom: s })
+}
+fn lay_char_str(mut w: World, c: u32) -> Str {
+    let b: Vec<u8> = []
+    uni.push_char(mut b, c)
+    w.str(std.text.from_utf8_slice(b) ?? "")
+}
+fn lay_align_x(mut w: World, st: Chain) -> Fixed { let a = w.prop(st, ALIGN_ALIGNMENT); w.resolve_align(a, st).x }
+fn lay_counter_display(mut w: World, elem: Content, loc: Loc, st: Chain, numbering: Value, span: Span) -> Content needs { Io } fails { Err } {
+    let c = w.counter_of(E_EQUATION)
+    w.counter_display_at(c, loc, st, numbering, span)?
+}
+// Whether the font lists of two chains differ.
+fn lay_font_changed(mut w: World, a: Chain, b: Chain) -> bool {
+    let x = w.prop(a, TEXT_FONT)
+    let y = w.prop(b, TEXT_FONT)
+    match (x, y) { (.Array(i), .Array(j)) => if i == j { return false }, _ => () }
+    !w.equal(x, y)
+}
+fn lay_feature_style(mut w: World, tag: str) -> Styles {
+    let key = w.sym(tag)
+    let d = w.dict([Entry { key, val: .Int(1) }])
+    w.style1(TEXT_FEATURES, .Dict(d))
+}
+// style_flac, style_dtls
+fn lay_flac_chain(mut w: World, st: Chain) -> Chain {
+    if w.x.math.lay.flac.n == 0 { let s = lay_feature_style(mut w, "flac"); w.x.math.lay.flac = s }
+    let s = w.x.math.lay.flac
+    w.chain(st, s)
+}
+fn lay_dtls_chain(mut w: World, st: Chain) -> Chain {
+    if w.x.math.lay.dtls.n == 0 { let s = lay_feature_style(mut w, "dtls"); w.x.math.lay.dtls = s }
+    let s = w.x.math.lay.dtls
+    w.chain(st, s)
+}

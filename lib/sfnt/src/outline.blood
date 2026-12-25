@@ -1,0 +1,280 @@
+namespace sfnt
+
+// Outline segments and the collecting pen. Ports the outline parts of
+// ttf-parser 0.25 src/lib.rs and `Builder` of src/tables/glyf.rs.
+
+/// One outline command in font units, y up.
+@derive(Copy)
+pub enum Seg {
+    Move { x: f32, y: f32 }
+    Line { x: f32, y: f32 }
+    Quad { x1: f32, y1: f32, x: f32, y: f32 }
+    Curve { x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32 }
+    Close
+}
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x_min: i16 = 0i16
+    pub y_min: i16 = 0i16
+    pub x_max: i16 = 0i16
+    pub y_max: i16 = 0i16
+}
+
+const F32_MAX: f32 = 3.40282347e38f32
+
+/// A bounding box of floats, empty at first.
+@derive(Copy)
+pub struct RectF {
+    pub x_min: f32 = 3.40282347e38f32
+    pub y_min: f32 = 3.40282347e38f32
+    pub x_max: f32 = -3.40282347e38f32
+    pub y_max: f32 = -3.40282347e38f32
+}
+
+fn RectF.is_default(r: RectF) -> bool {
+    r.x_min == F32_MAX && r.y_min == F32_MAX && r.x_max == -F32_MAX && r.y_max == -F32_MAX
+}
+
+@inline
+fn RectF.extend(mut r: RectF, x: f32, y: f32) {
+    if x < r.x_min { r.x_min = x }
+    if y < r.y_min { r.y_min = y }
+    if x > r.x_max { r.x_max = x }
+    if y > r.y_max { r.y_max = y }
+}
+
+fn RectF.to_rect(r: RectF) -> Rect fails { Bad } {
+    Rect {
+        x_min: f32_to_i16(r.x_min)?
+        y_min: f32_to_i16(r.y_min)?
+        x_max: f32_to_i16(r.x_max)?
+        y_max: f32_to_i16(r.y_max)?
+    }
+}
+
+/// An affine transform; `x' = a*x + c*y + e`, `y' = b*x + d*y + f`.
+@derive(Copy, Eq)
+pub struct Transform {
+    pub a: f32 = 1.0f32
+    pub b: f32 = 0.0f32
+    pub c: f32 = 0.0f32
+    pub d: f32 = 1.0f32
+    pub e: f32 = 0.0f32
+    pub f: f32 = 0.0f32
+}
+
+pub fn Transform.combine(t1: Transform, t2: Transform) -> Transform {
+    Transform {
+        a: t1.a * t2.a + t1.c * t2.b
+        b: t1.b * t2.a + t1.d * t2.b
+        c: t1.a * t2.c + t1.c * t2.d
+        d: t1.b * t2.c + t1.d * t2.d
+        e: t1.a * t2.e + t1.c * t2.f + t1.e
+        f: t1.b * t2.e + t1.d * t2.f + t1.f
+    }
+}
+
+pub fn Transform.is_default(t: Transform) -> bool {
+    t.a == 1.0f32 && t.b == 0.0f32 && t.c == 0.0f32 && t.d == 1.0f32 && t.e == 0.0f32 && t.f == 0.0f32
+}
+
+@derive(Copy)
+struct Pt {
+    x: f32 = 0.0f32
+    y: f32 = 0.0f32
+}
+
+@inline
+fn Pt.mid(a: Pt, b: Pt) -> Pt {
+    Pt { x: a.x + 0.5f32 * (b.x - a.x), y: a.y + 0.5f32 * (b.y - a.y) }
+}
+
+/// Collects an outline. Reuse one value for many glyphs to avoid allocation.
+pub struct Outliner {
+    /// The commands of the last glyph.
+    pub segs: Vec<Seg> = Vec.new<Seg>()
+    /// When false only the bounding box is computed.
+    emit: bool = true
+    bbox: RectF = RectF {}
+    ts: Transform = Transform {}
+    plain: bool = true
+    has_on: bool = false
+    has_off: bool = false
+    has_last: bool = false
+    first_on: Pt = Pt {}
+    first_off: Pt = Pt {}
+    last_off: Pt = Pt {}
+    // Decoded points: bit 0 on curve, bit 1 last of its contour.
+    px: Vec<i16> = Vec.new<i16>()
+    py: Vec<i16> = Vec.new<i16>()
+    pf: Vec<u8> = Vec.new<u8>()
+    // Varied points and the deltas of the current tuple.
+    vx: Vec<f32> = Vec.new<f32>()
+    vy: Vec<f32> = Vec.new<f32>()
+    dx: Vec<f32> = Vec.new<f32>()
+    dy: Vec<f32> = Vec.new<f32>()
+    ds: Vec<u8> = Vec.new<u8>()
+    tuples: Vec<VarTuple> = Vec.new<VarTuple>()
+    // Charstring interpreter memory.
+    stack: Vec<f32> = Vec.new<f32>()
+    scalars: Vec<f32> = Vec.new<f32>()
+}
+
+pub fn Outliner.new() -> Outliner { Outliner {} }
+
+fn Outliner.reset(mut o: Outliner, emit: bool) {
+    o.segs.clear()
+    o.emit = emit
+    o.bbox = RectF {}
+    o.set_transform(Transform {})
+}
+
+fn Outliner.set_transform(mut o: Outliner, t: Transform) {
+    o.ts = t
+    o.plain = t.is_default()
+    o.has_on = false
+    o.has_off = false
+    o.has_last = false
+}
+
+@inline
+fn Outliner.map(o: Outliner, p: Pt) -> Pt {
+    if o.plain { return p }
+    Pt { x: o.ts.a * p.x + o.ts.c * p.y + o.ts.e, y: o.ts.b * p.x + o.ts.d * p.y + o.ts.f }
+}
+
+fn Outliner.move_to(mut o: Outliner, p: Pt) {
+    let q = o.map(p)
+    o.bbox.extend(q.x, q.y)
+    if o.emit { o.segs.push(.Move { x: q.x, y: q.y }) }
+}
+
+fn Outliner.line_to(mut o: Outliner, p: Pt) {
+    let q = o.map(p)
+    o.bbox.extend(q.x, q.y)
+    if o.emit { o.segs.push(.Line { x: q.x, y: q.y }) }
+}
+
+fn Outliner.quad_to(mut o: Outliner, c: Pt, p: Pt) {
+    let r = o.map(c)
+    let q = o.map(p)
+    o.bbox.extend(r.x, r.y)
+    o.bbox.extend(q.x, q.y)
+    if o.emit { o.segs.push(.Quad { x1: r.x, y1: r.y, x: q.x, y: q.y }) }
+}
+
+fn Outliner.curve_to(mut o: Outliner, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+    o.bbox.extend(x1, y1)
+    o.bbox.extend(x2, y2)
+    o.bbox.extend(x, y)
+    if o.emit { o.segs.push(.Curve { x1: x1, y1: y1, x2: x2, y2: y2, x: x, y: y }) }
+}
+
+fn Outliner.close(mut o: Outliner) {
+    if o.emit { o.segs.push(.Close) }
+}
+
+fn Outliner.push_point(mut o: Outliner, x: f32, y: f32, flags: u8) {
+    let p = Pt { x: x, y: y }
+    let on = (flags & 1u8) != 0
+    if !o.has_on {
+        if on {
+            o.has_on = true
+            o.first_on = p
+            o.move_to(p)
+        } else if o.has_off {
+            let mid = o.first_off.mid(p)
+            o.has_on = true
+            o.first_on = mid
+            o.has_last = true
+            o.last_off = p
+            o.move_to(mid)
+        } else {
+            o.has_off = true
+            o.first_off = p
+        }
+    } else if o.has_last {
+        let c = o.last_off
+        if on {
+            o.has_last = false
+            o.quad_to(c, p)
+        } else {
+            o.last_off = p
+            o.quad_to(c, c.mid(p))
+        }
+    } else if on {
+        o.line_to(p)
+    } else {
+        o.has_last = true
+        o.last_off = p
+    }
+    if (flags & 2u8) != 0 { o.finish_contour() }
+}
+
+fn Outliner.finish_contour(mut o: Outliner) {
+    if o.has_off && o.has_last {
+        o.has_last = false
+        let c = o.last_off
+        o.quad_to(c, c.mid(o.first_off))
+    }
+    if o.has_on {
+        let p = o.first_on
+        if o.has_off {
+            o.quad_to(o.first_off, p)
+        } else if o.has_last {
+            o.quad_to(o.last_off, p)
+        } else {
+            o.line_to(p)
+        }
+    }
+    o.has_on = false
+    o.has_off = false
+    o.has_last = false
+    o.close()
+}
+
+/// Writes the outline of a glyph to `o.segs`; returns its control box.
+/// `None` means no outline; `o.segs` can still hold what was drawn before a failure.
+pub fn Face.outline(f: Face, data: [u8], glyph: u16, mut o: Outliner) -> Option<Rect> {
+    o.reset(true)
+    let r = f.outline_into(data, glyph, mut o) catch { _ => return .None }
+    .Some(r)
+}
+
+/// `Face.outline` for a plain segment buffer, which is cleared first.
+pub fn Face.outline_glyph(f: Face, data: [u8], glyph: u16, mut out: Vec<Seg>) -> Option<Rect> {
+    let o = Outliner { segs: std.mem.take(mut out) }
+    let r = f.outline(data, glyph, mut o)
+    out = std.mem.take(mut o.segs)
+    r
+}
+
+/// The control box of the outline, recomputed from the points as ttf-parser does.
+pub fn Face.glyph_bounding_box(f: Face, data: [u8], glyph: u16) -> Option<Rect> {
+    let o = Outliner {}
+    f.bounding_box(data, glyph, mut o)
+}
+
+/// `Face.glyph_bounding_box` with reused scratch memory.
+pub fn Face.bounding_box(f: Face, data: [u8], glyph: u16, mut o: Outliner) -> Option<Rect> {
+    o.reset(false)
+    let r = f.outline_into(data, glyph, mut o) catch { _ => return .None }
+    .Some(r)
+}
+
+fn Face.outline_into(f: Face, data: [u8], glyph: u16, mut o: Outliner) -> Rect fails { Bad } {
+    if f.gvar is .Some(g) {
+        let d = f.glyph_data(data, glyph)?
+        f.outline_var(g, data, glyph, d, 0, mut o) catch { _ => {} }
+        return o.bbox.to_rect()?
+    }
+    if f.glyf is .Some(_) {
+        let d = f.glyph_data(data, glyph)?
+        f.outline_glyf(data, d, 0, mut o)?
+        return o.bbox.to_rect()?
+    }
+    if f.cff is .Some(c) { return c.outline(data, glyph, mut o)? }
+    if f.cff2 is .Some(c) { return c.outline(data, f.coords.view_of(), glyph, mut o)? }
+    fail Bad {}
+}

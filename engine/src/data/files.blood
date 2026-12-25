@@ -1,0 +1,301 @@
+namespace ty
+
+// The virtual file system: typst-kit/files.rs and packages.rs (lookup), typst-eval/import.rs
+// (resolve_package) and PathOrStr::resolve of foundations/path.rs.
+// Files are addressed by (package, absolute virtual path). Results are cached, errors included.
+
+fn World.fail_hints<T>(mut w: World, span: Span, msg: str, hints: [str]) -> T fails { Err } {
+    let list: Vec<Hint> = []
+    for h in hints { list.push(Hint { msg: h.clone() }) }
+    w.errs.push(Diag { severity: .Error, span, msg: msg.clone(), hints: move list, trace: [] })
+    fail Err { }
+}
+fn abs_path(path: str) -> str { if path.starts_with("/") { path.clone() } else { "/${path}" } }
+
+// ---------------------------------------------------------------- paths
+// The index in World.x.paths of a (package, path).
+pub fn World.path_id(mut w: World, pkg: u32, path: str) -> u32 {
+    let key = "${pkg}:${path}"
+    if w.x.data.path_index.lookup(key) is .Some(i) { return i }
+    let id = w.x.paths.len().to_u32()
+    w.x.paths.push(PathObj { pkg, path: path.clone() })
+    w.x.data.path_index.insert(key, id)
+    id
+}
+
+// PathOrStr::resolve: a path string relative to the file that `from` is in.
+pub fn World.resolve_path(mut w: World, from: Span, path: str) -> u32 fails { Err } {
+    if from.is_detached() { return w.bail(from, "cannot access file system from here")? }
+    let f = from.file().to_u64()
+    let pkg = w.sources[f].pkg
+    let base = syn.VirtualPath { path: abs_path(w.sources[f].path) }
+    w.resolve_within(pkg, base, path, from)?
+}
+fn World.resolve_within(mut w: World, pkg: u32, base: syn.VirtualPath, path: str, span: Span) -> u32 fails { Err } {
+    let dir = match base.parent() { .Some(p) => move p, .None => syn.VirtualPath.root() }
+    let out = dir.join(path) catch {
+        syn.PathError.Backslash => {
+            let fixed = str_repr(path.replace("\\", "/"))
+            return w.fail_hints(span, "path must not contain a backslash", [
+                "use forward slashes instead: `${fixed}`",
+                "in earlier Typst versions, backslashes indicated path separators on Windows",
+                "this behavior is no longer supported as it is not portable",
+            ])?
+        },
+        _ => {
+            let kind = if pkg == 0 { "project" } else { "package" }
+            let msg = "path `${str_repr(path)}` would escape the ${kind} root"
+            let hint = "cannot access files outside of the ${kind} sandbox"
+            if pkg == 0 { return w.fail_hints(span, msg, [hint, "you can adjust the project root with the `--root` argument"])? }
+            return w.hinted(span, msg, hint)?
+        },
+    }
+    w.path_id(pkg, out.path.clone())
+}
+
+// ---------------------------------------------------------------- packages
+fn World.package_index(mut w: World, spec: syn.PackageSpec) -> u32 {
+    let text = spec.to_text()
+    if w.x.data.pkg_index.lookup(text) is .Some(i) { return i }
+    let id = w.x.data.pkgs.len().to_u32()
+    w.x.data.pkgs.push(PkgObj { spec: text.clone(), ns: spec.namespace_.clone(), name: spec.name.clone(), version: spec.version.to_text() })
+    w.x.data.pkg_index.insert(text, id)
+    id
+}
+// The text of a package's specification, "" for the project.
+pub fn World.package_spec(w: World, pkg: u32) -> str { w.x.data.pkgs[pkg.to_u64()].spec.clone() }
+
+fn env_dir(name: str) -> str needs { Io } { std.sys.Env.var(name) ?? "" }
+fn xdg_dir(name: str, fallback: str) -> str needs { Io } {
+    let x = env_dir(name)
+    if x.starts_with("/") { return x }
+    let home = env_dir("HOME")
+    if home.is_empty() { "" } else { "${home}/${fallback}" }
+}
+fn default_package_dir(cache: bool) -> str needs { Io } {
+    let base = match std.os.target() {
+        .MacOs => { let h = env_dir("HOME"); if h.is_empty() { "" } else if cache { "${h}/Library/Caches" } else { "${h}/Library/Application Support" } },
+        .Windows => env_dir(if cache { "LOCALAPPDATA" } else { "APPDATA" }),
+        _ => if cache { xdg_dir("XDG_CACHE_HOME", ".cache") } else { xdg_dir("XDG_DATA_HOME", ".local/share") },
+    }
+    if base.is_empty() { "" } else { "${base}/typst/packages" }
+}
+fn World.package_data_dir(w: World) -> str needs { Io } {
+    if !w.x.data.package_path.is_empty() { return w.x.data.package_path.clone() }
+    let e = env_dir("TYPST_PACKAGE_PATH")
+    if e.is_empty() { default_package_dir(false) } else { e }
+}
+fn World.package_cache_dir(w: World) -> str needs { Io } {
+    if !w.x.data.package_cache_path.is_empty() { return w.x.data.package_cache_path.clone() }
+    let e = env_dir("TYPST_PACKAGE_CACHE_PATH")
+    if e.is_empty() { default_package_dir(true) } else { e }
+}
+fn dir_exists(path: str) -> bool needs { Io } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+// SystemPackages::obtain
+fn World.locate_package(mut w: World, pkg: u32) needs { Io } {
+    let k = pkg.to_u64()
+    if w.x.data.pkgs[k].located { return }
+    w.x.data.pkgs[k].located = true
+    let ns = w.x.data.pkgs[k].ns.clone()
+    let name = w.x.data.pkgs[k].name.clone()
+    let version = w.x.data.pkgs[k].version.clone()
+    if w.opts.test_mode { w.x.data.pkgs[k].dir = "tests/packages/${name}-${version}"; return }
+    let sub = "${ns}/${name}/${version}"
+    let dirs: Vec<str> = []
+    for d in w.opts.package_dirs { dirs.push(d.clone()) }
+    let cache = ""
+    if dirs.is_empty() {
+        dirs.push(w.package_data_dir())
+        cache = w.package_cache_dir()
+        dirs.push(cache.clone())
+    }
+    for d in dirs {
+        if d.is_empty() { continue }
+        let dir = "${d}/${sub}"
+        if dir_exists(dir) { w.x.data.pkgs[k].dir = dir; return }
+    }
+    if !cache.is_empty() && ns == "preview" {
+        let spec = w.package_spec(pkg)
+        let err = w.fetch_package(spec, "${cache}/${sub}")
+        if !err.is_empty() { w.x.data.pkgs[k].err = err; return }
+        if dir_exists("${cache}/${sub}") { w.x.data.pkgs[k].dir = "${cache}/${sub}"; return }
+    }
+    w.x.data.pkgs[k].err = "package not found (searched for ${w.package_spec(pkg)})"
+}
+
+// ---------------------------------------------------------------- files
+// The location on disk and the one to show in error messages.
+fn World.realize_path(mut w: World, pkg: u32, path: str) -> (str, str) needs { Io } {
+    let v = syn.VirtualPath { path: path.clone() }
+    if pkg == 0 {
+        let full = v.realize(w.opts.root)
+        if !w.opts.test_mode { return (full.clone(), full) }
+        let shown = path[1..path.len()].clone()
+        if !w.opts.assets.is_empty() && shown.starts_with("assets/") { return ("${w.opts.assets}/${shown[7..shown.len()]}", shown) }
+        return (full, shown)
+    }
+    w.locate_package(pkg)
+    let shown = v.realize(w.x.data.pkgs[pkg.to_u64()].dir)
+    if w.opts.test_mode { ("${w.opts.root}/${shown}", shown) } else { (shown.clone(), shown) }
+}
+fn io_error_text(e: std.sys.IoError, shown: str) -> str {
+    match e.kind {
+        .NotFound => "file not found (searched at ${shown})",
+        .Denied => "failed to load file (access denied)",
+        .IsDir => "failed to load file (is a directory)",
+        .NotDir => "failed to load file (Not a directory (os error 20))",
+        .Other { code } => "failed to load file (${e.kind.message()} (os error ${code}))",
+        _ => "failed to load file (${e.kind.message()})",
+    }
+}
+// The index in World.x.data.files; check `err`. `data`: for anything but Typst code.
+fn World.load_file(mut w: World, pkg: u32, path: str, data: bool) -> u32 needs { Io } {
+    let key = "${pkg}:${path}"
+    if data && w.x.keep.on { let p = w.path_id(pkg, path); w.touch(.Data, p) }
+    if w.x.data.file_index.lookup(key) is .Some(i) { if data { w.x.data.files[i.to_u64()].data = true }; return i }
+    let obj = FileObj { pkg, path: path.clone(), data }
+    // Data files that an earlier compilation read are known to be the same.
+    let old: u32 = 0
+    if w.x.keep.file_index.lookup(key) is .Some(k) {
+        old = w.x.keep.files[k.to_u64()].blob
+        if w.x.keep.files[k.to_u64()].data { obj = w.x.keep.files[k.to_u64()].clone(); return w.add_file(key, move obj) }
+    }
+    let (bytes, err) = w.read_file(pkg, path)
+    if !err.is_empty() { obj.err = err } else {
+        let same = old != 0 && { let b: [u8] = bytes; b == w.bytes(BytesId { i: old }) }
+        obj.blob = if same { old } else { w.blob(move bytes).i }
+    }
+    w.add_file(key, move obj)
+}
+// The contents of a file, or the error.
+fn World.read_file(mut w: World, pkg: u32, path: str) -> (Vec<u8>, str) needs { Io } {
+    let (full, shown) = w.realize_path(pkg, path)
+    let perr = w.x.data.pkgs[pkg.to_u64()].err.clone()
+    if !perr.is_empty() { return ([], perr) }
+    try { (std.sys.Fs.read(full)?, "") } catch { e => {
+        // Whether it is a directory is asked before opening it.
+        let dir = if e.kind is .Denied { (try { std.sys.Fs.stat(full)?.kind is .Dir } catch { _ => false }) } else { false }
+        ([], if dir { "failed to load file (is a directory)" } else { io_error_text(e, shown) })
+    } }
+}
+fn World.add_file(mut w: World, key: str, move obj: FileObj) -> u32 {
+    let id = w.x.data.files.len().to_u32()
+    w.x.data.files.push(move obj)
+    w.x.data.file_index.insert(key.clone(), id)
+    id
+}
+// Put a file into the file system without reading the disk.
+pub fn World.add_memory_file(mut w: World, pkg: u32, path: str, move bytes: Vec<u8>) {
+    let p = abs_path(path)
+    let blob = w.blob(move bytes).i
+    let _ = w.add_file("${pkg}:${p}", FileObj { pkg, path: p.clone(), blob })
+}
+
+// World::source: parse a file, or return the source index it already has. Syntax errors stay in the
+// tree and are reported by eval.
+pub fn World.load_source(mut w: World, path: str, pkg: u32) -> u32 needs { Io } fails { Err } {
+    let v = syn.VirtualPath.new(path) catch { _ => syn.VirtualPath { path: abs_path(path) } }
+    let abs = v.path.clone()
+    let key = "${pkg}:${abs}"
+    if w.source_index.lookup(key) is .Some(i) { w.touch(.Source, i); return i }
+    if pkg == 0 && !w.x.data.main_taken {
+        w.x.data.main_taken = true
+        if w.opts.main_text is .Some(t) {
+            let b: [u8] = t
+            let bytes: Vec<u8> = b.to_vec()
+            w.add_memory_file(0, abs, move bytes)
+        }
+    }
+    let f = w.load_file(pkg, abs, false).to_u64()
+    if !w.x.data.files[f].err.is_empty() { return w.err(w.x.data.files[f].err.clone())? }
+    let text = ""
+    try {
+        let b = w.bytes(BytesId { i: w.x.data.files[f].blob })
+        let from: u64 = if has_bom(b) { 3 } else { 0 }
+        text = std.text.from_utf8_slice(b[from..b.len()])?
+    } catch { std.Malformed { .. } => { return w.err("file is not valid UTF-8")? } }
+    let old = w.x.keep.sources.lookup(key) ?? 0
+    let id = old
+    if old == 0 || w.sources[old.to_u64()].tree.src != text {
+        id = w.add_source(abs, pkg, move text)
+        if old != 0 { w.src_follow(old, id) }
+    }
+    w.source_index.insert(key, id)
+    w.touch(.Source, id)
+    id
+}
+pub fn has_bom(b: [u8]) -> bool { b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF }
+
+// Register a parsed text (not found by load_source).
+pub fn World.add_source(mut w: World, path: str, pkg: u32, move text: str) -> u32 {
+    let tree = syn.parse(move text)
+    w.sources.push(Source { path: path.clone(), pkg, tree: move tree, syms: [] })
+    (w.sources.len() - 1).to_u32()
+}
+
+// `import "..."`: the source index of a path or package.
+pub fn World.resolve_import(mut w: World, from: Span, spec: str) -> u32 needs { Io } fails { Err } {
+    if !spec.starts_with("@") {
+        let p = w.resolve_path(from, spec)?.to_u64()
+        let path = w.x.paths[p].path.clone()
+        return w.load_source(path, w.x.paths[p].pkg)?
+    }
+    let parsed = syn.PackageSpec.parse(spec) catch { syn.SpecError { msg } => { return w.bail(from, msg)? } }
+    let pkg = w.package_index(parsed)
+    let known = w.x.data.pkgs[pkg.to_u64()].main
+    if known != 0 { return known }
+    let entry = w.resolve_package(pkg, parsed, from)?.to_u64()
+    let path = w.x.paths[entry].path.clone()
+    let id = w.load_source(path, pkg)?
+    w.x.data.pkgs[pkg.to_u64()].main = id
+    id
+}
+
+struct Manifest { name: str, version: str, entrypoint: str, compiler: Option<str> }
+
+fn World.resolve_package(mut w: World, pkg: u32, spec: syn.PackageSpec, span: Span) -> u32 needs { Io } fails { Err } {
+    let f = w.load_file(pkg, "/typst.toml", true).to_u64()
+    if !w.x.data.files[f].err.is_empty() { return w.bail(span, w.x.data.files[f].err.clone())? }
+    let text = std.text.from_utf8_slice(w.bytes(BytesId { i: w.x.data.files[f].blob })) catch {
+        std.Malformed { .. } => { return w.bail(span, "file is not valid UTF-8")? }
+    }
+    let m = parse_manifest(text, spec) catch {
+        data.DataError { msg, .. } => { return w.bail(span, "package manifest is malformed (${msg})")? },
+        syn.SpecError { msg } => { return w.bail(span, msg)? },
+    }
+    w.resolve_within(pkg, syn.VirtualPath { path: "/typst.toml" }, m.entrypoint, span)?
+}
+fn malformed<T>(msg: str) -> T fails { data.DataError } { fail data.DataError { msg: msg.clone() } }
+fn manifest_field(t: data.Tree, table: data.Node, name: str) -> Option<u32> {
+    let .Map { first, n } = table else { return .None }
+    for i in 0..n { if t.str_of(t.kid(first + 2 * i)) == name { return .Some(t.kid(first + 2 * i + 1)) } }
+    .None
+}
+fn manifest_str(t: data.Tree, table: data.Node, name: str) -> str fails { data.DataError } {
+    let .Some(id) = manifest_field(t, table, name) else { return malformed("missing field `${name}`")? }
+    match t.node(id) {
+        .Str { .. } => t.str_of(id),
+        .Int(i) => malformed("invalid type: integer `${i}`, expected a string")?,
+        .Bool(b) => malformed("invalid type: boolean `${b}`, expected a string")?,
+        .Float(x) => malformed("invalid type: floating point `${data.fmt.f64_str(x)}`, expected a string")?,
+        .Array { .. } => malformed("invalid type: sequence, expected a string")?,
+        _ => malformed("invalid type: map, expected a string")?,
+    }
+}
+// PackageManifest: deserialization and validate(). Only the fields the compiler needs are checked.
+fn parse_manifest(text: str, spec: syn.PackageSpec) -> Manifest fails { data.DataError, syn.SpecError } {
+    let t = data_toml(text)?
+    let .Some(p) = manifest_field(t, t.node(t.root), "package") else { return malformed("missing field `package`")? }
+    let table = t.node(p)
+    if !(table is .Map { .. }) { return malformed("invalid type: expected struct PackageInfo")? }
+    let m = Manifest { name: manifest_str(t, table, "name")?, version: manifest_str(t, table, "version")?, entrypoint: manifest_str(t, table, "entrypoint")?, compiler: .None }
+    let version = syn.PackageVersion.parse(m.version) catch { syn.SpecError { msg } => { return malformed(msg)? } }
+    let bound: Option<syn.VersionBound> = .None
+    if manifest_field(t, table, "compiler") is .Some(_) {
+        let c = manifest_str(t, table, "compiler")?
+        bound = .Some(syn.VersionBound.parse(c) catch { syn.SpecError { msg } => { return malformed(msg)? } })
+    }
+    syn.validate_manifest(spec, m.name, version, bound)?
+    m
+}

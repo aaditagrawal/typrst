@@ -2,9 +2,10 @@
 """Train a profile-guided Blood build and check it against ordinary -O2.
 
 Run from the checkout root. Supply representative projects as positional
-arguments to replace the default training set. All documents must be
-supported by the native engine. The candidate is installed only after the
-baseline and candidate PDFs match on training and validation inputs.
+arguments to replace the default training set. The complete engine trains on
+PDF, SVG and PNG export; documents the small renderer accepts also train
+`bench`. The candidate is installed only after the baseline and candidate
+PDFs match on training and validation inputs.
 """
 import argparse
 import hashlib
@@ -23,6 +24,9 @@ def workloads(root):
     # Exercise parsing and typesetting across a range of text and math
     # densities. Keep the checked-in small and math fixtures as holdouts.
     yield Path("fixtures/large.typ")
+    # Most features of the complete engine: code that no input runs is compiled
+    # for size, so a narrow set makes other documents slower than plain -O2.
+    yield Path("fixtures/training.typ")
     yield varied(root, False)
     yield varied(root, True)
     for path, _ in math_workloads(root):
@@ -39,14 +43,21 @@ def workloads(root):
     yield table
 
 
-def digest(exe, src, env):
-    data = subprocess.check_output(
-        [exe, "build", src, "--engine", "native", "-o", "-"],
-        env=env, stderr=subprocess.PIPE,
-    )
+def digest(exe, src, env, *flags):
+    """The PDF's hash. None if the small renderer refuses the document."""
+    result = subprocess.run([exe, "build", *flags, "-o", "-", "--", src], env=env, capture_output=True)
+    if result.returncode and "native" in flags:
+        return None
+    if result.returncode:
+        raise SystemExit(f"{exe} failed on {src}\n{result.stderr.decode(errors='replace')}")
+    data = result.stdout
     if not data.startswith(b"%PDF-") or not data.rstrip().endswith(b"%%EOF"):
         raise SystemExit(f"Invalid PDF from {exe} for {src}")
     return hashlib.sha256(data).digest()
+
+
+def digests(exe, src, env):
+    return digest(exe, src, env), digest(exe, src, env, "--engine", "native")
 
 
 def static_pie(path):
@@ -90,7 +101,7 @@ def optimize(args, root):
         return path
 
     baseline = compile_variant("baseline")
-    expected = {src: digest(baseline, src, env) for src in checks}
+    expected = {src: digests(baseline, src, env) for src in checks}
     # Changing LTO between the two PGO builds makes some counters stale.
     lto = ("--lto", args.lto)
     trainer = compile_variant("instrumented", *lto, "--pgo", f"generate={raw}")
@@ -98,8 +109,12 @@ def optimize(args, root):
     train_env = dict(env, LLVM_PROFILE_FILE=str(raw / "%m.profraw"))
     for src in training:
         print(f"Profiling {src.name}", flush=True)
-        subprocess.run([trainer, "bench", src, "-n", str(args.iterations), "--json"],
-                       env=train_env, check=True, stdout=subprocess.DEVNULL)
+        for form in ("pdf", "pdf", "svg", "png"):
+            subprocess.run([trainer, "compile", "--root", src.absolute().parent, "--", src, root / ("train-{p}." + form)],
+                           env=train_env, check=True, stderr=subprocess.DEVNULL)
+        if expected[src][1] is not None:
+            subprocess.run([trainer, "bench", src, "-n", str(args.iterations), "--json"],
+                           env=train_env, check=True, stdout=subprocess.DEVNULL)
     profiles = sorted(raw.glob("*.profraw"))
     if not profiles:
         raise SystemExit("No profile data from the instrumented executable")
@@ -109,17 +124,26 @@ def optimize(args, root):
     if args.static_pie and not static_pie(candidate):
         raise SystemExit("Linker did not produce a static PIE. Check Clang and the static C libraries.")
     for src in checks:
-        if digest(candidate, src, env) != expected[src]:
+        if digests(candidate, src, env) != expected[src]:
             raise SystemExit(f"Profile-guided PDF differs for {src}")
     os.replace(candidate, args.output)
     print(f"Verified {len(checks)} byte-identical PDFs and installed {args.output}")
+
+
+def find_profdata():
+    """LLVM's tool in PATH, or the one of Apple's command line tools."""
+    if not shutil.which("llvm-profdata") and shutil.which("xcrun"):
+        found = subprocess.run(["xcrun", "-f", "llvm-profdata"], capture_output=True, text=True)
+        if found.returncode == 0:
+            return found.stdout.strip()
+    return "llvm-profdata"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", type=Path, nargs="*")
     parser.add_argument("--blood", default="blood")
-    parser.add_argument("--profdata", default=os.environ.get("LLVM_PROFDATA", "llvm-profdata"))
+    parser.add_argument("--profdata", default=os.environ.get("LLVM_PROFDATA") or find_profdata())
     parser.add_argument("--lto", choices=("off", "thin", "full"), default="thin",
                         help="link-time optimization for both profile builds (default: thin)")
     parser.add_argument("-n", "--iterations", type=int, default=11)

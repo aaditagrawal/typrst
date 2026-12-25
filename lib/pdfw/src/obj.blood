@@ -1,0 +1,736 @@
+// Object writer. Ports pdf-writer/src/{buf,object,chunk,renumber}.rs.
+// All object bodies live in one buffer. References are written as a bare "R" plus a fixup; ids are assigned
+// when the file is assembled, in the visit order of krilla's chunk container.
+namespace pdfw
+
+@derive(Copy, Eq)
+pub struct Limits { real: f32 = 0.0, name: u64 = 0, strs: u64 = 0, array: u64 = 0, dict: u64 = 0 }
+
+pub fn Limits.merge(mut a: Limits, b: Limits) {
+    if b.real > a.real { a.real = b.real }
+    if b.name > a.name { a.name = b.name }
+    if b.strs > a.strs { a.strs = b.strs }
+    if b.array > a.array { a.array = b.array }
+    if b.dict > a.dict { a.dict = b.dict }
+}
+
+// Visit order of krilla/src/chunk_container.rs.
+pub const CAT_PAGE_TREE: u8 = 0
+pub const CAT_OUTLINE: u8 = 1
+pub const CAT_PAGE_LABEL_TREE: u8 = 2
+pub const CAT_DEST_PROFILES: u8 = 3
+pub const CAT_STRUCT_ROOT: u8 = 4
+pub const CAT_STRUCT_ELEMS: u8 = 5
+pub const CAT_PAGE_LABELS: u8 = 6
+pub const CAT_ANNOTATIONS: u8 = 7
+pub const CAT_COLOR_SPACES: u8 = 8
+pub const CAT_DESTINATIONS: u8 = 9
+pub const CAT_EXT_G_STATES: u8 = 10
+pub const CAT_RESOURCES: u8 = 11
+pub const CAT_MASKS: u8 = 12
+pub const CAT_FONTS: u8 = 13
+pub const CAT_SHADING_FNS: u8 = 14
+pub const CAT_PATTERNS: u8 = 15
+pub const CAT_PAGES: u8 = 16
+pub const CAT_FILES: u8 = 17
+pub const CAT_EMBEDDED: u8 = 18
+pub const CAT_S_FONTS: u8 = 19
+pub const CAT_S_SHADING_FNS: u8 = 20
+pub const CAT_S_PATTERNS: u8 = 21
+pub const CAT_S_PAGES: u8 = 22
+pub const CAT_S_FILES: u8 = 23
+pub const CAT_S_ICC: u8 = 24
+pub const CAT_S_XOBJECTS: u8 = 25
+pub const CAT_S_IMAGES: u8 = 26
+pub const CAT_TAIL: u8 = 27
+pub const CAT_COUNT: u64 = 28
+
+/// How a stream payload is filtered when the file is assembled (krilla/src/stream.rs).
+@derive(Copy, Eq)
+pub enum Filter {
+    /// Content stream or CMap: flate if enabled.
+    Content,
+    /// Binary data, always flate.
+    Flate,
+    /// Flate only if it saves at least a quarter.
+    Auto,
+    /// Binary data, stored.
+    Stored,
+    /// Already deflated.
+    Deflated,
+    /// JPEG passthrough.
+    Dct,
+    /// XMP: never filtered or hex encoded.
+    Raw,
+}
+
+/// `at` is where /Filter goes: a position in the object buffer. `away`: compressed as part of a `Batch`.
+struct StreamData { data: Vec<u8>, filter: Filter, at: u64, flate: bool = false, hex: bool = false, away: bool = false }
+
+@derive(Copy)
+struct ObjRec { id: u32, cat: u8, stream: u32, start: u64, end: u64, fix0: u32, fix1: u32 }
+@derive(Copy)
+struct Fix { pos: u64, id: u32 }
+
+@derive(Copy)
+struct Ctx { dict: bool, n: u64, indent: u64 }
+
+pub struct Writer {
+    buf: std.bytes.Bytes,
+    pretty: bool,
+    next: u32,
+    fixes: Vec<Fix>,
+    objs: Vec<ObjRec>,
+    streams: Vec<StreamData>,
+    /// The streams before this one went through `take_batch`; the bytes of the ones after.
+    batched: u64,
+    waiting: u64,
+    stack: Vec<Ctx>,
+    cur: Ctx,
+    pad: bool,
+    open: bool,
+    lim: Limits,
+}
+
+const NO_STREAM: u32 = 0xffffffff
+
+pub fn Writer.new(pretty: bool) -> Writer {
+    Writer {
+        buf: std.bytes.Bytes.with_capacity(4096),
+        pretty: pretty,
+        next: 1,
+        fixes: [],
+        objs: [],
+        streams: [], batched: 0, waiting: 0,
+        stack: [],
+        cur: Ctx { dict: false, n: 0, indent: 0 },
+        pad: false,
+        open: false,
+        lim: Limits {},
+    }
+}
+
+/// Ref ids start at 1; 0 means "none" throughout this package.
+pub fn Writer.new_ref(mut w: Writer) -> u32 {
+    let r = w.next
+    w.next += 1
+    r
+}
+
+/// Starts object `id`; exactly one value must follow before `end`.
+pub fn Writer.obj(mut w: Writer, id: u32, cat: u8) {
+    assert !w.open
+    w.open = true
+    w.pad = false
+    w.stack.clear()
+    w.cur = Ctx { dict: false, n: 0, indent: 0 }
+    let at = w.buf.len()
+    let f = w.fixes.len().to_u32()
+    w.objs.push(ObjRec { id: id, cat: cat, stream: NO_STREAM, start: at, end: at, fix0: f, fix1: f })
+}
+
+pub fn Writer.end(mut w: Writer) {
+    assert w.open && w.stack.len() == 0
+    w.open = false
+    let i = w.objs.len() - 1
+    w.objs[i].end = w.buf.len()
+    w.objs[i].fix1 = w.fixes.len().to_u32()
+}
+
+/// Starts a stream object: its dictionary is open, /Length and /Filter are added on assembly.
+pub fn Writer.stream(mut w: Writer, id: u32, cat: u8, move data: Vec<u8>, filter: Filter) {
+    w.obj(id, cat)
+    let i = w.objs.len() - 1
+    w.objs[i].stream = w.streams.len().to_u32()
+    w.waiting += data.len()
+    w.streams.push(StreamData { data: move data, filter: filter, at: w.buf.len() })
+    w.cur = Ctx { dict: true, n: 1, indent: 2 }
+}
+
+/// Puts /Filter behind the entries written so far (`FilterStream.write_filters`).
+pub fn Writer.filter_here(mut w: Writer) {
+    let i = w.streams.len() - 1
+    w.streams[i].at = w.buf.len()
+}
+
+pub fn Writer.end_stream(mut w: Writer) {
+    let n = w.cur.n
+    if n > w.lim.dict { w.lim.dict = n }
+    w.end()
+}
+
+fn self_delimited(b: u8) -> bool {
+    match b {
+        40 | 41 | 60 | 62 | 91 | 93 | 47 | 37 => true
+        _ => false
+    }
+}
+
+// Called before every value; `delim` tells whether the value itself starts with a delimiter.
+fn Writer.pre(mut w: Writer, delim: bool) {
+    let pad = w.pad
+    w.pad = false
+    if !w.cur.dict && w.stack.len() > 0 {
+        pad = w.cur.n > 0
+        w.cur.n += 1
+        if pad && w.pretty {
+            w.buf.push_byte(32)
+            return
+        }
+    }
+    if pad && !delim {
+        let n = w.buf.len()
+        if n > 0 && !self_delimited(w.buf.byte(n - 1)) { w.buf.push_byte(32) }
+    }
+}
+
+pub fn Writer.dict(mut w: Writer) {
+    w.pre(true)
+    w.buf.push_str("<<")
+    let ind = w.cur.indent
+    w.stack.push(w.cur)
+    w.cur = Ctx { dict: true, n: 0, indent: ind + 2 }
+}
+
+pub fn Writer.end_dict(mut w: Writer) {
+    let n = w.cur.n
+    if n > w.lim.dict { w.lim.dict = n }
+    if n != 0 && w.pretty {
+        w.buf.push_byte(10)
+        for _ in 2..w.cur.indent { w.buf.push_byte(32) }
+    }
+    w.buf.push_str(">>")
+    let .Some(c) = w.stack.try_pop() else { return }
+    w.cur = c
+}
+
+pub fn Writer.arr(mut w: Writer) {
+    w.pre(true)
+    w.buf.push_byte(91)
+    let ind = w.cur.indent
+    w.stack.push(w.cur)
+    w.cur = Ctx { dict: false, n: 0, indent: ind }
+}
+
+pub fn Writer.end_arr(mut w: Writer) {
+    let n = w.cur.n
+    if n > w.lim.array { w.lim.array = n }
+    w.buf.push_byte(93)
+    let .Some(c) = w.stack.try_pop() else { return }
+    w.cur = c
+}
+
+pub fn Writer.key(mut w: Writer, k: str) { w.key_bytes(k) }
+
+pub fn Writer.key_bytes(mut w: Writer, k: [u8]) {
+    w.cur.n += 1
+    if w.pretty {
+        w.buf.push_byte(10)
+        for _ in 0..w.cur.indent { w.buf.push_byte(32) }
+    }
+    push_name(mut w.buf, mut w.lim, k)
+    if w.pretty {
+        w.buf.push_byte(32)
+        w.pad = false
+    } else {
+        w.pad = true
+    }
+}
+
+pub fn Writer.name(mut w: Writer, n: str) { w.name_bytes(n) }
+pub fn Writer.name_bytes(mut w: Writer, n: [u8]) {
+    w.pre(true)
+    push_name(mut w.buf, mut w.lim, n)
+}
+pub fn Writer.int(mut w: Writer, v: i64) {
+    w.pre(false)
+    w.buf.push_i64(v)
+}
+pub fn Writer.real(mut w: Writer, v: f32) {
+    w.pre(false)
+    lim_real(mut w.lim, v)
+    push_real(mut w.buf, v)
+}
+pub fn Writer.boolean(mut w: Writer, v: bool) {
+    w.pre(false)
+    w.buf.push_str(if v { "true" } else { "false" })
+}
+pub fn Writer.null(mut w: Writer) {
+    w.pre(false)
+    w.buf.push_str("null")
+}
+pub fn Writer.rf(mut w: Writer, id: u32) {
+    w.pre(false)
+    let at = w.buf.len()
+    w.fixes.push(Fix { pos: at, id: id })
+    w.buf.push_byte(82)
+}
+pub fn Writer.bytes(mut w: Writer, s: [u8]) {
+    w.pre(true)
+    push_pdf_str(mut w.buf, mut w.lim, s)
+}
+pub fn Writer.text(mut w: Writer, s: str) {
+    w.pre(true)
+    push_text_str(mut w.buf, mut w.lim, s)
+}
+pub fn Writer.raw(mut w: Writer, s: [u8]) {
+    w.pre(false)
+    w.buf.push_bytes(s)
+}
+/// Written as [x1 y1 x2 y2] by corner plus size, like krilla's `to_pdf_rect`.
+pub fn Writer.rect(mut w: Writer, r: Rect) {
+    w.pre(true)
+    push_rect(mut w.buf, mut w.lim, r)
+}
+
+fn push_rect(mut b: std.bytes.Bytes, mut l: Limits, r: Rect) {
+    b.push_byte(91)
+    let x2 = r.l + r.width()
+    let y2 = r.t + r.height()
+    lim_real(mut l, r.l)
+    lim_real(mut l, r.t)
+    lim_real(mut l, x2)
+    lim_real(mut l, y2)
+    push_real(mut b, r.l)
+    b.push_byte(32)
+    push_real(mut b, r.t)
+    b.push_byte(32)
+    push_real(mut b, x2)
+    b.push_byte(32)
+    push_real(mut b, y2)
+    b.push_byte(93)
+}
+
+// Key/value shorthands.
+pub fn Writer.kname(mut w: Writer, k: str, v: str) {
+    w.key(k)
+    w.name(v)
+}
+pub fn Writer.kint(mut w: Writer, k: str, v: i64) {
+    w.key(k)
+    w.int(v)
+}
+pub fn Writer.kreal(mut w: Writer, k: str, v: f32) {
+    w.key(k)
+    w.real(v)
+}
+pub fn Writer.kref(mut w: Writer, k: str, v: u32) {
+    w.key(k)
+    w.rf(v)
+}
+pub fn Writer.ktext(mut w: Writer, k: str, v: str) {
+    w.key(k)
+    w.text(v)
+}
+pub fn Writer.kbool(mut w: Writer, k: str, v: bool) {
+    w.key(k)
+    w.boolean(v)
+}
+pub fn Writer.krect(mut w: Writer, k: str, v: Rect) {
+    w.key(k)
+    w.rect(v)
+}
+pub fn Writer.kreals(mut w: Writer, k: str, vs: [f32]) {
+    w.key(k)
+    w.arr()
+    for v in vs { w.real(v) }
+    w.end_arr()
+}
+pub fn Writer.kmatrix(mut w: Writer, k: str, t: Transform) {
+    w.key(k)
+    w.arr()
+    w.real(t.sx)
+    w.real(t.ky)
+    w.real(t.kx)
+    w.real(t.sy)
+    w.real(t.tx)
+    w.real(t.ty)
+    w.end_arr()
+}
+
+fn lim_real(mut l: Limits, v: f32) {
+    let a = std.f32.abs(v)
+    if a > l.real && v.to_i64().to_f32() != v { l.real = a }
+}
+
+const HEXD: [u8; 16] = b"0123456789ABCDEF"
+
+fn push_hex8(mut b: std.bytes.Bytes, v: u8) {
+    b.push_byte(HEXD[(v >> 4).to_u64()])
+    b.push_byte(HEXD[(v & 15).to_u64()])
+}
+
+fn push_hex16(mut b: std.bytes.Bytes, v: u32) {
+    push_hex8(mut b, (v >> 8).to_u8())
+    push_hex8(mut b, (v & 0xff).to_u8())
+}
+
+pub fn push_name(mut b: std.bytes.Bytes, mut l: Limits, n: [u8]) {
+    if n.len() > l.name { l.name = n.len() }
+    b.push_byte(47)
+    for c in n {
+        let regular = c >= 33 && c <= 126 && c != 35 && c != 123 && c != 125 && !self_delimited(c)
+        if regular {
+            b.push_byte(c)
+        } else {
+            b.push_byte(35)
+            push_hex8(mut b, c)
+        }
+    }
+}
+
+fn balanced(s: [u8]) -> bool {
+    let depth: u64 = 0
+    for c in s {
+        if c == 40 {
+            depth += 1
+        } else if c == 41 {
+            if depth == 0 { return false }
+            depth -= 1
+        }
+    }
+    depth == 0
+}
+
+/// The ASCII characters inside of `(...)`: up to four bytes, the first in the low bits, and their number << 32.
+const ESCAPED: [u64; 128] = [
+    0x43030305c, 0x43130305c, 0x43230305c, 0x43330305c, 0x43430305c, 0x43530305c, 0x43630305c, 0x43730305c, 0x20000625c, 0x20000745c, 0x200006e5c, 0x43331305c,
+    0x20000665c, 0x20000725c, 0x43631305c, 0x43731305c, 0x43032305c, 0x43132305c, 0x43232305c, 0x43332305c, 0x43432305c, 0x43532305c, 0x43632305c, 0x43732305c,
+    0x43033305c, 0x43133305c, 0x43233305c, 0x43333305c, 0x43433305c, 0x43533305c, 0x43633305c, 0x43733305c, 0x100000020, 0x100000021, 0x100000022, 0x100000023,
+    0x100000024, 0x100000025, 0x100000026, 0x100000027, 0x20000285c, 0x20000295c, 0x10000002a, 0x10000002b, 0x10000002c, 0x10000002d, 0x10000002e, 0x10000002f,
+    0x100000030, 0x100000031, 0x100000032, 0x100000033, 0x100000034, 0x100000035, 0x100000036, 0x100000037, 0x100000038, 0x100000039, 0x10000003a, 0x10000003b,
+    0x10000003c, 0x10000003d, 0x10000003e, 0x10000003f, 0x100000040, 0x100000041, 0x100000042, 0x100000043, 0x100000044, 0x100000045, 0x100000046, 0x100000047,
+    0x100000048, 0x100000049, 0x10000004a, 0x10000004b, 0x10000004c, 0x10000004d, 0x10000004e, 0x10000004f, 0x100000050, 0x100000051, 0x100000052, 0x100000053,
+    0x100000054, 0x100000055, 0x100000056, 0x100000057, 0x100000058, 0x100000059, 0x10000005a, 0x10000005b, 0x200005c5c, 0x10000005d, 0x10000005e, 0x10000005f,
+    0x100000060, 0x100000061, 0x100000062, 0x100000063, 0x100000064, 0x100000065, 0x100000066, 0x100000067, 0x100000068, 0x100000069, 0x10000006a, 0x10000006b,
+    0x10000006c, 0x10000006d, 0x10000006e, 0x10000006f, 0x100000070, 0x100000071, 0x100000072, 0x100000073, 0x100000074, 0x100000075, 0x100000076, 0x100000077,
+    0x100000078, 0x100000079, 0x10000007a, 0x10000007b, 0x10000007c, 0x10000007d, 0x10000007e, 0x43737315c,
+]
+
+pub fn push_pdf_str(mut b: std.bytes.Bytes, mut l: Limits, s: [u8]) {
+    if s.len() > l.strs { l.strs = s.len() }
+    let all: u8 = 0
+    let parens = false
+    for c in s {
+        all = all | c
+        parens = parens || c == 40 || c == 41
+    }
+    let at = b.len()
+    if all >= 128 {
+        b.resize(at + 2 * s.len() + 2, 60)
+        let out = b.slice_mut(at, at + 2 * s.len() + 2)
+        for i in 0..s.len() {
+            out[2 * i + 1] = HEXD[(s[i] >> 4).to_u64()]
+            out[2 * i + 2] = HEXD[(s[i] & 15).to_u64()]
+        }
+        out[2 * s.len() + 1] = 62
+        return
+    }
+    // Balanced parentheses stay as they are.
+    let plain = parens && balanced(s)
+    // Four bytes are written for every character, whatever its length.
+    b.resize(at + 4 * s.len() + 2, 40)
+    let out = b.slice_mut(at, at + 4 * s.len() + 2)
+    let n: u64 = 1
+    for c in s {
+        let e = ESCAPED[(c & 127).to_u64()]
+        if plain && (c == 40 || c == 41) { e = c.to_u64() | (1 << 32) }
+        std.bytes.store_u32_le_slice(mut out, n, (e & 0xffffffff).to_u32())
+        n += e >> 32
+    }
+    out[n] = 41
+    b.truncate(at + n + 1)
+}
+
+pub fn push_text_str(mut b: std.bytes.Bytes, mut l: Limits, s: str) {
+    let bs: [u8] = s
+    let plain = true
+    for c in bs {
+        if c < 32 || c > 126 { plain = false }
+    }
+    if plain {
+        push_pdf_str(mut b, mut l, bs)
+        return
+    }
+    if bs.len() > l.strs { l.strs = bs.len() }
+    b.push_str("<FEFF")
+    push_utf16_hex(mut b, bs)
+    b.push_byte(62)
+}
+
+/// Decodes one scalar of valid UTF-8 at `i`; returns (scalar, length).
+pub fn utf8_at(s: [u8], i: u64) -> (u32, u64) {
+    let c = s[i].to_u32()
+    if c < 0x80 { return (c, 1) }
+    if c < 0xe0 { return (((c & 0x1f) << 6) | (s[i + 1].to_u32() & 0x3f), 2) }
+    if c < 0xf0 {
+        return (((c & 0x0f) << 12) | ((s[i + 1].to_u32() & 0x3f) << 6) | (s[i + 2].to_u32() & 0x3f), 3)
+    }
+    (((c & 7) << 18) | ((s[i + 1].to_u32() & 0x3f) << 12) | ((s[i + 2].to_u32() & 0x3f) << 6) | (s[i + 3].to_u32() & 0x3f), 4)
+}
+
+fn push_utf16_hex(mut b: std.bytes.Bytes, s: [u8]) {
+    let i: u64 = 0
+    while i < s.len() {
+        let (c, n) = utf8_at(s, i)
+        i += n
+        if c < 0x10000 {
+            push_hex16(mut b, c)
+        } else {
+            let v = c - 0x10000
+            push_hex16(mut b, 0xd800 + (v >> 10))
+            push_hex16(mut b, 0xdc00 + (v & 0x3ff))
+        }
+    }
+}
+
+/// Offset of every object plus the id the ref got; produced by `assemble`.
+struct Assembled { ids: Vec<u32>, offsets: Vec<u64> }
+
+fn push_padded(mut b: std.bytes.Bytes, v: u64, width: u64) {
+    let at = b.len()
+    b.resize(at + width, 48)
+    loop (r: u64 = v, i: u64 = at + width) {
+        if r == 0 || i == at { break }
+        b.set(i - 1, (48 + r % 10).to_u8())
+        continue(r / 10, i - 1)
+    }
+}
+
+/// Appends all objects recorded so far to `out` in category order. `ids` is indexed by ref, 0 = unassigned.
+fn Writer.assemble(mut w: Writer, mut out: std.bytes.Bytes, mut a: Assembled) {
+    let n = w.objs.len()
+    let starts: Vec<u64> = std.Vec.filled(CAT_COUNT + 1, 0)
+    for o in w.objs { starts[o.cat.to_u64() + 1] += 1 }
+    for c in 0..CAT_COUNT { starts[c + 1] += starts[c] }
+    let order: Vec<u64> = std.Vec.filled(n, 0)
+    for i in 0..n {
+        let c = w.objs[i].cat.to_u64()
+        order[starts[c]] = i
+        starts[c] += 1
+    }
+    while a.ids.len() < w.next.to_u64() { a.ids.push(0) }
+    let next = a.offsets.len().to_u32() + 1
+    for i in order {
+        a.ids[w.objs[i].id.to_u64()] = next
+        next += 1
+    }
+    let total = out.len() + w.buf.len() + w.fixes.len() * 6 + n * 40
+    for s in w.streams { total += s.data.len() }
+    if total > out.len() { out.reserve(total - out.len()) }
+    for i in order {
+        let o = w.objs[i]
+        a.offsets.push(out.len())
+        out.push_u64(a.ids[o.id.to_u64()].to_u64())
+        out.push_str(" 0 obj\n")
+        if o.stream != NO_STREAM {
+            let si = o.stream.to_u64()
+            out.push_str(if w.pretty { "<<\n  /Length " } else { "<</Length " })
+            out.push_u64(w.streams[si].data.len())
+        }
+        let pos = o.start
+        // The filter splits the text of the dictionary.
+        let mark: u64 = std.u64.MAX
+        if o.stream != NO_STREAM { mark = w.streams[o.stream.to_u64()].at }
+        for f in o.fix0.to_u64()..o.fix1.to_u64() {
+            let fx = w.fixes[f]
+            if mark <= fx.pos {
+                out.push_bytes(w.buf.view_range(pos, mark))
+                push_filters(mut out, w.streams[o.stream.to_u64()], w.pretty)
+                pos = mark
+                mark = std.u64.MAX
+            }
+            out.push_bytes(w.buf.view_range(pos, fx.pos))
+            out.push_u64(a.ids[fx.id.to_u64()].to_u64())
+            out.push_str(" 0 ")
+            pos = fx.pos
+        }
+        if mark <= o.end {
+            out.push_bytes(w.buf.view_range(pos, mark))
+            push_filters(mut out, w.streams[o.stream.to_u64()], w.pretty)
+            pos = mark
+        }
+        out.push_bytes(w.buf.view_range(pos, o.end))
+        if o.stream != NO_STREAM {
+            out.push_str(if w.pretty { "\n>>\nstream\n" } else { ">>\nstream\n" })
+            out.push_bytes(w.streams[o.stream.to_u64()].data)
+            out.push_str("\nendstream")
+        }
+        out.push_str(if w.pretty { "\nendobj\n\n" } else { "\nendobj\n" })
+    }
+    // Reset for the tail objects (info, XMP, catalog), which refer back to these ids.
+    w.objs.clear()
+    w.fixes.clear()
+    w.streams.clear()
+    w.batched = 0
+    w.waiting = 0
+    w.buf.clear()
+}
+
+fn push_filters(mut out: std.bytes.Bytes, s: StreamData, pretty: bool) {
+    let main = match s.filter {
+        .Dct => "/DCTDecode"
+        _ => if s.flate { "/FlateDecode" } else { "" }
+    }
+    if main == "" && !s.hex { return }
+    out.push_str(if pretty { "\n  /Filter " } else { "/Filter" })
+    if s.hex && main != "" {
+        out.push_str(if pretty { "[/ASCIIHexDecode " } else { "[/ASCIIHexDecode" })
+        out.push_str(main)
+        out.push_byte(93)
+    } else if s.hex {
+        out.push_str("/ASCIIHexDecode")
+    } else {
+        out.push_str(main)
+    }
+}
+
+@derive(Copy)
+pub struct EncodeOptions { compress: bool, ascii: bool, level: u8 }
+
+fn hex_encode(data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(2 * data.len() + data.len() / 35)
+    let i: u64 = 0
+    for c in data {
+        push_hex8(mut b, c)
+        i += 1
+        if i == 35 {
+            b.push_byte(10)
+            i = 0
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Applies the filters of krilla's FilterStreamBuilder to one payload.
+fn StreamData.encode(mut s: StreamData, o: EncodeOptions, mut scratch: Zlib) {
+    if s.away { return }
+    let want = match s.filter {
+        .Content => o.compress
+        .Flate | .Auto => true
+        _ => false
+    }
+    if s.filter == .Deflated { s.flate = true }
+    if want {
+        let out = scratch.compress(s.data)
+        let keep = s.filter != .Auto || (s.data.len() > 0 && 100 * out.len() / s.data.len() <= 75)
+        if keep {
+            s.data = move out
+            s.flate = true
+        }
+    }
+    if !o.ascii || s.data.len() == 0 || s.filter == .Raw { return }
+    let hex = s.flate || s.filter == .Dct
+    if !hex && (s.filter == .Stored || s.filter == .Auto) {
+        for c in s.data {
+            if c >= 128 { hex = true }
+        }
+    }
+    if hex {
+        let enc = hex_encode(s.data)
+        s.data = move enc
+        s.hex = true
+    }
+}
+
+/// Compressed streams of the last document, for programs that write almost the same one again and again. What a
+/// stream is compressed to depends on its bytes only; they are compared by length and a hash of 128 bits.
+pub struct FlateCache { on: bool = false, index: Map<u64, u32> = Map.new(), items: Vec<FlateItem> = Vec.new() }
+struct FlateItem { lo: u64, hi: u64, len: u64, stream: u64, data: Vec<u8> }
+
+/// Fills in what is known and returns what will have to be remembered, still without data for new streams.
+fn FlateCache.fill(mut c: FlateCache, mut w: Writer, o: EncodeOptions) -> Vec<FlateItem> {
+    let next: Vec<FlateItem> = []
+    if !c.on || o.ascii { return next }
+    for i in 0..w.streams.len() {
+        let f = w.streams[i].filter
+        if !(f == .Flate || (f == .Content && o.compress)) { continue }
+        let (lo, hi) = sip128(w.streams[i].data)
+        let item = FlateItem { lo, hi, len: w.streams[i].data.len(), stream: i, data: [] }
+        if c.index.lookup(lo) is .Some(k) {
+            let at = k.to_u64()
+            if c.items[at].hi == hi && c.items[at].len == item.len {
+                item.data = c.items[at].data.clone()
+                w.streams[i].data = item.data.clone()
+                w.streams[i].filter = .Deflated
+            }
+        }
+        next.push(move item)
+    }
+    next
+}
+/// Keeps the streams of this document only.
+fn FlateCache.keep(mut c: FlateCache, w: Writer, move next: Vec<FlateItem>) {
+    c.index = Map.new()
+    for i in 0..next.len() {
+        if next[i].data.is_empty() { let k = next[i].stream; next[i].data = w.streams[k].data.clone() }
+        c.index.insert(next[i].lo, i.to_u32())
+    }
+    c.items = move next
+}
+
+/// One more thread for this many bytes to compress: it takes about a millisecond and 300 KB of tables.
+const PER_THREAD: u64 = 65536
+
+fn Writer.encode_all(mut w: Writer, o: EncodeOptions) { encode_some(mut w.streams, o) }
+
+/// On all cores: the result for a stream depends on its own bytes only.
+fn Writer.encode_all_parallel(mut w: Writer, o: EncodeOptions, jobs: u64) needs { std.tasks.Tasks } {
+    let work: u64 = 0
+    for s in w.streams {
+        if s.away { continue }
+        if s.filter == .Flate || s.filter == .Auto || (s.filter == .Content && o.compress) { work += s.data.len() }
+    }
+    let n = w.streams.len()
+    let parts = std.num.min(work / PER_THREAD, if jobs == 0 { 64 } else { jobs })
+    if parts < 2 || n < 2 {
+        encode_some(mut w.streams, o)
+        return
+    }
+    // There are at most as many threads as parts.
+    std.tasks.par_for_chunks_mut(mut w.streams, (n + parts - 1) / parts, |_, mut chunk| { encode_some(mut chunk, o) })
+}
+
+/// Finished streams with their numbers, to be compressed on another thread while the document grows.
+pub struct Batch { items: Vec<(u64, Vec<u8>)> }
+
+/// This many bytes make a batch: some milliseconds of work.
+const BATCH: u64 = 524288
+
+/// The streams since the last batch if they are many bytes. `put_batch` has to bring them back.
+fn Writer.take_batch(mut w: Writer, o: EncodeOptions) -> Option<Batch> {
+    if o.ascii { return .None }
+    if w.waiting < BATCH { return .None }
+    w.waiting = 0
+    let b = Batch { items: [] }
+    for i in w.batched..w.streams.len() {
+        let f = w.streams[i].filter
+        if f != .Flate && (f != .Content || !o.compress) { continue }
+        b.items.push((i, std.mem.take(mut w.streams[i].data)))
+        w.streams[i].away = true
+    }
+    w.batched = w.streams.len()
+    .Some(move b)
+}
+
+pub fn Batch.compress(move b: Batch) -> Batch {
+    let scratch = Zlib.new()
+    for i in 0..b.items.len() {
+        let out = scratch.compress(b.items[i].1)
+        b.items[i].1 = move out
+    }
+    b
+}
+
+fn Writer.put_batch(mut w: Writer, move b: Batch) {
+    for i in 0..b.items.len() {
+        let k = b.items[i].0
+        w.streams[k].data = std.mem.take(mut b.items[i].1)
+        w.streams[k].flate = true
+    }
+}
+
+fn encode_some(mut streams: [StreamData], o: EncodeOptions) {
+    let scratch = Zlib.new()
+    for i in 0..streams.len() { streams[i].encode(o, mut scratch) }
+}

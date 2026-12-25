@@ -1,5 +1,9 @@
 # Blocks, shapes and inline boxes
 
+> This page describes the small renderer, `--engine native`. The default engine
+> compiles these documents like Typst 0.15.1 does. Where the page says that a
+> document is delegated to Typst, the small renderer refuses it.
+
 Use `block` or `rect` for a separate frame and `box` to keep a short piece
 of content within a line. For example, this note has an outline and the label
 below it uses a solid fill.

@@ -1,0 +1,675 @@
+/// 96-bit decimals with the exact results of rust_decimal 1.36.0 (`decimal.rs`, `ops/*.rs`,
+/// `str.rs`, `maths.rs`) and the operations typst's `foundations/decimal.rs` builds on them.
+namespace data.decimal
+
+/// `(-1)^neg * (hi, mid, lo) / 10^scale` with scale 0..=28. Fields are public for hashing, which must
+/// tell `1.0` from `1.00`; use `eq`/`cmp` for numeric comparison.
+@derive(Copy)
+pub struct Decimal { lo: u32, mid: u32, hi: u32, scale: u32, neg: bool }
+
+pub const ZERO: Decimal = Decimal { lo: 0, mid: 0, hi: 0, scale: 0, neg: false }
+pub const ONE: Decimal = Decimal { lo: 1, mid: 0, hi: 0, scale: 0, neg: false }
+pub const MAX: Decimal = Decimal { lo: 0xffff_ffff, mid: 0xffff_ffff, hi: 0xffff_ffff, scale: 0, neg: false }
+pub const MIN: Decimal = Decimal { lo: 0xffff_ffff, mid: 0xffff_ffff, hi: 0xffff_ffff, scale: 0, neg: true }
+
+const MAX_SCALE: u32 = 28
+
+// Mantissas are worked on as eight little-endian limbs; products of two mantissas and mantissas
+// scaled by 10^28 fit in six.
+
+fn pow10(n: u32) -> u64 {
+    let p: u64 = 1
+    for _ in 0..n { p = p * 10 }
+    p
+}
+
+fn Decimal.limbs(d: Decimal) -> [u32; 8] { [d.lo, d.mid, d.hi, 0, 0, 0, 0, 0] }
+
+/// Zero loses its sign here, as in `Decimal::from_parts`.
+fn from_limbs(a: [u32; 8], neg: bool, scale: u32) -> Decimal {
+    Decimal { lo: a[0], mid: a[1], hi: a[2], scale, neg: neg && (a[0] | a[1] | a[2]) != 0 }
+}
+
+fn mul_small(mut a: [u32; 8], m: u64) {
+    let carry: u64 = 0
+    for i in 0u64..8u64 {
+        let t: u64 = a[i].to_u64() * m + carry
+        a[i] = (t & 0xffff_ffff).to_u32()
+        carry = t >> 32
+    }
+}
+
+fn div_small(mut a: [u32; 8], d: u64) -> u64 {
+    let rem: u64 = 0
+    for k in 0u64..8u64 {
+        let t: u64 = (rem << 32) | a[7 - k].to_u64()
+        a[7 - k] = (t / d).to_u32()
+        rem = t % d
+    }
+    rem
+}
+
+fn mul_pow10(mut a: [u32; 8], n: u32) {
+    let left: u32 = n
+    while left > 0 {
+        let k: u32 = if left > 9 { 9 } else { left }
+        mul_small(mut a, pow10(k))
+        left -= k
+    }
+}
+
+/// `a / 10^n`, truncated; says whether anything was cut off.
+fn div_pow10(mut a: [u32; 8], n: u32) -> bool {
+    let left: u32 = n
+    let cut: bool = false
+    while left > 0 {
+        let k: u32 = if left > 9 { 9 } else { left }
+        if div_small(mut a, pow10(k)) != 0 { cut = true }
+        left -= k
+    }
+    cut
+}
+
+fn add_small(mut a: [u32; 8], v: u64) {
+    let carry: u64 = v
+    for i in 0u64..8u64 {
+        if carry == 0 { return }
+        let t: u64 = a[i].to_u64() + carry
+        a[i] = (t & 0xffff_ffff).to_u32()
+        carry = t >> 32
+    }
+}
+
+fn add_limbs(mut a: [u32; 8], b: [u32; 8]) {
+    let carry: u64 = 0
+    for i in 0u64..8u64 {
+        let t: u64 = a[i].to_u64() + b[i].to_u64() + carry
+        a[i] = (t & 0xffff_ffff).to_u32()
+        carry = t >> 32
+    }
+}
+
+/// `a - b` for `a >= b`.
+fn sub_limbs(mut a: [u32; 8], b: [u32; 8]) {
+    let borrow: u64 = 0
+    for i in 0u64..8u64 {
+        let t: u64 = 0x1_0000_0000 + a[i].to_u64() - b[i].to_u64() - borrow
+        a[i] = (t & 0xffff_ffff).to_u32()
+        borrow = 1 - (t >> 32)
+    }
+}
+
+fn cmp_limbs(a: [u32; 8], b: [u32; 8]) -> std.Ordering {
+    for k in 0u64..8u64 {
+        if a[7 - k] != b[7 - k] { return a[7 - k].cmp(b[7 - k]) }
+    }
+    .Equal
+}
+
+fn is_zero_limbs(a: [u32; 8]) -> bool { (a[0] | a[1] | a[2] | a[3] | a[4] | a[5] | a[6] | a[7]) == 0 }
+
+fn top_limb(a: [u32; 8]) -> u64 {
+    let i: u64 = 7
+    while i > 0 && a[i] == 0 { i -= 1 }
+    i
+}
+
+/// Knuth's algorithm D: returns `a / b` and leaves the remainder in `a`.
+@overflow(wrap)
+fn divmod(mut a: [u32; 8], b: [u32; 8]) -> [u32; 8] {
+    let q: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let n: u64 = top_limb(b) + 1
+    if n == 1 {
+        q = a
+        let r: u64 = div_small(mut q, b[0].to_u64())
+        a = [r.to_u32(), 0, 0, 0, 0, 0, 0, 0]
+        return q
+    }
+    let shift: u64 = 0
+    while ((b[n - 1].to_u64() << shift) & 0x8000_0000) == 0 { shift += 1 }
+    let v: [u32; 8] = b
+    mul_small(mut v, 1u64 << shift)
+    mul_small(mut a, 1u64 << shift)
+    let top: u64 = top_limb(a)
+    if top + 1 >= n {
+        let j: u64 = top + 2 - n
+        while j > 0 {
+            j -= 1
+            let high: u64 = if j + n < 8 { a[j + n].to_u64() } else { 0 }
+            let num: u64 = (high << 32) | a[j + n - 1].to_u64()
+            let guess: u64 = num / v[n - 1].to_u64()
+            let rest: u64 = num % v[n - 1].to_u64()
+            while guess > 0xffff_ffff || guess * v[n - 2].to_u64() > ((rest << 32) | a[j + n - 2].to_u64()) {
+                guess -= 1
+                rest += v[n - 1].to_u64()
+                if rest > 0xffff_ffff { break }
+            }
+            let borrow: u64 = 0
+            let carry: u64 = 0
+            for i in 0u64..n + 1 {
+                if i + j >= 8 { break }
+                let p: u64 = guess * v[i].to_u64() + carry
+                carry = p >> 32
+                let t: u64 = 0x1_0000_0000 + a[i + j].to_u64() - (p & 0xffff_ffff) - borrow
+                a[i + j] = (t & 0xffff_ffff).to_u32()
+                borrow = 1 - (t >> 32)
+            }
+            if borrow != 0 {
+                guess -= 1
+                carry = 0
+                for i in 0u64..n + 1 {
+                    if i + j >= 8 { break }
+                    let t: u64 = a[i + j].to_u64() + v[i].to_u64() + carry
+                    a[i + j] = (t & 0xffff_ffff).to_u32()
+                    carry = t >> 32
+                }
+            }
+            q[j] = guess.to_u32()
+        }
+    }
+    div_small(mut a, 1u64 << shift)
+    q
+}
+
+fn leading_zeros(x: u32) -> i32 {
+    let n: i32 = 0
+    let v: u64 = x.to_u64()
+    while n < 32 && (v & 0x8000_0000) == 0 {
+        v = v << 1
+        n += 1
+    }
+    n
+}
+
+/// `Buf24::rescale`: drops decimal digits, half to even, until 96 bits and scale 28 suffice.
+@overflow(wrap)
+fn rescale(mut a: [u32; 8], from_upper: u64, from_scale: u32) -> Option<u32> {
+    let scale: i32 = from_scale.to_i32()
+    let upper: u64 = from_upper
+    let target: i32 = 0
+    if upper > 2 {
+        target = upper.to_i32() * 32 - 65 - leading_zeros(a[upper])
+        target = ((target * 77) >> 8) + 1
+        if target > scale { return .None }
+    }
+    if target < scale - 28 { target = scale - 28 }
+    if target <= 0 { return .Some(scale.to_u32()) }
+    scale -= target
+    let sticky: u64 = 0
+    let rem: u64 = 0
+    loop {
+        sticky = sticky | rem
+        let power: u64 = pow10(if target > 8 { 9u32 } else { target.to_u32() })
+        for k in upper + 1..8 { a[k] = 0 }
+        rem = div_small(mut a, power)
+        if a[upper] == 0 && upper > 0 { upper -= 1 }
+        if target > 9 {
+            target -= 9
+            continue
+        }
+        if upper > 2 {
+            if scale == 0 { return .None }
+            target = 1
+            scale -= 1
+            continue
+        }
+        let half: u64 = power >> 1
+        if half < rem || (half == rem && ((a[0].to_u64() & 1) | sticky) != 0) {
+            add_small(mut a, 1)
+            if a[3] != 0 {
+                if scale == 0 { return .None }
+                upper = 3
+                sticky = 0
+                rem = 0
+                target = 1
+                scale -= 1
+                continue
+            }
+        }
+        return .Some(scale.to_u32())
+    }
+}
+
+pub fn Decimal.is_zero(d: Decimal) -> bool { (d.lo | d.mid | d.hi) == 0 }
+pub fn Decimal.is_negative(d: Decimal) -> bool { d.neg }
+
+pub fn Decimal.neg_of(d: Decimal) -> Decimal { Decimal { neg: !d.neg, ..d } }
+pub fn Decimal.abs(d: Decimal) -> Decimal { Decimal { neg: false, ..d } }
+
+pub fn Decimal.is_integer(d: Decimal) -> bool {
+    if d.scale == 0 || d.is_zero() { return true }
+    let a: [u32; 8] = d.limbs()
+    !div_pow10(mut a, d.scale)
+}
+
+pub fn Decimal.cmp(x: Decimal, y: Decimal) -> std.Ordering {
+    if x.is_zero() && y.is_zero() { return .Equal }
+    if y.is_zero() { return if x.neg { .Less } else { .Greater } }
+    if x.is_zero() { return if y.neg { .Greater } else { .Less } }
+    if x.neg != y.neg { return if x.neg { .Less } else { .Greater } }
+    if x.neg { cmp_abs(y, x) } else { cmp_abs(x, y) }
+}
+
+pub fn Decimal.eq(x: Decimal, y: Decimal) -> bool { x.cmp(y) == .Equal }
+
+fn cmp_abs(x: Decimal, y: Decimal) -> std.Ordering {
+    let a: [u32; 8] = x.limbs()
+    let b: [u32; 8] = y.limbs()
+    if x.scale < y.scale { mul_pow10(mut a, y.scale - x.scale) }
+    if y.scale < x.scale { mul_pow10(mut b, x.scale - y.scale) }
+    cmp_limbs(a, b)
+}
+
+pub fn Decimal.add(x: Decimal, y: Decimal) -> Option<Decimal> { add_sub(x, y, false) }
+pub fn Decimal.sub(x: Decimal, y: Decimal) -> Option<Decimal> { add_sub(x, y, true) }
+
+fn add_sub(x: Decimal, y: Decimal, flip: bool) -> Option<Decimal> {
+    if x.is_zero() {
+        let r: Decimal = y
+        if flip && !y.is_zero() { r.neg = !y.neg }
+        return .Some(r)
+    }
+    if y.is_zero() { return .Some(x) }
+    let subtract: bool = flip != (x.neg != y.neg)
+    let scale: u32 = if x.scale > y.scale { x.scale } else { y.scale }
+    let a: [u32; 8] = x.limbs()
+    let b: [u32; 8] = y.limbs()
+    mul_pow10(mut a, scale - x.scale)
+    mul_pow10(mut b, scale - y.scale)
+    if !subtract {
+        add_limbs(mut a, b)
+        let upper: u64 = top_limb(a)
+        if upper < 3 { return .Some(from_limbs(a, x.neg, scale)) }
+        let s: u32 = rescale(mut a, upper, scale)?
+        return .Some(from_limbs(a, x.neg, s))
+    }
+    let order: std.Ordering = cmp_limbs(a, b)
+    if order == .Equal {
+        return .Some(Decimal { scale, ..ZERO })
+    }
+    let neg: bool = x.neg
+    if order == .Less {
+        neg = !neg
+        let t: [u32; 8] = a
+        a = b
+        b = t
+    }
+    let wide: bool = top_limb(a) > 2
+    sub_limbs(mut a, b)
+    if wide {
+        let upper: u64 = top_limb(a)
+        if upper > 2 || scale > MAX_SCALE {
+            let s: u32 = rescale(mut a, upper, scale)?
+            return .Some(from_limbs(a, neg, s))
+        }
+    }
+    .Some(from_limbs(a, neg, scale))
+}
+
+pub fn Decimal.mul(x: Decimal, y: Decimal) -> Option<Decimal> {
+    if x.is_zero() || y.is_zero() { return .Some(ZERO) }
+    let scale: u32 = x.scale + y.scale
+    let neg: bool = x.neg != y.neg
+    if (x.hi | x.mid | y.hi | y.mid) == 0 && scale > MAX_SCALE + 19 { return .Some(ZERO) }
+    let a: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let xs: [u32; 8] = x.limbs()
+    let ys: [u32; 8] = y.limbs()
+    for i in 0u64..3u64 {
+        let carry: u64 = 0
+        for j in 0u64..3u64 {
+            let t: u64 = xs[i].to_u64() * ys[j].to_u64() + a[i + j].to_u64() + carry
+            a[i + j] = (t & 0xffff_ffff).to_u32()
+            carry = t >> 32
+        }
+        a[i + 3] = carry.to_u32()
+    }
+    let upper: u64 = top_limb(a)
+    if upper > 2 || scale > MAX_SCALE { scale = rescale(mut a, upper, scale)? }
+    .Some(from_limbs(a, neg, scale))
+}
+
+/// `Buf12::find_scale`: the most digits (up to 9) that still fit behind the quotient.
+fn find_scale(q: [u32; 8], scale: i32) -> Option<u32> {
+    let most: i32 = if scale > 19 { 28 - scale } else { 9 }
+    let x: i32 = most
+    while x > 0 {
+        let t: [u32; 8] = q
+        mul_small(mut t, pow10(x.to_u32()))
+        if t[3] == 0 { break }
+        x -= 1
+    }
+    if x < 9 && x + scale < 0 { return .None }
+    .Some(x.to_u32())
+}
+
+/// Division by ten of a quotient whose 97th bit was carried out.
+fn unscale_carry(mut q: [u32; 8], scale: i32, sticky: bool) -> Option<i32> {
+    if scale < 1 { return .None }
+    q[3] = 1
+    let rem: u64 = div_small(mut q, 10)
+    if rem > 5 || (rem == 5 && (sticky || (q[0] & 1) != 0)) { add_small(mut q, 1) }
+    .Some(scale - 1)
+}
+
+/// The quotient, `None` when it overflows or the divisor is zero.
+pub fn Decimal.div(x: Decimal, y: Decimal) -> Option<Decimal> {
+    if y.is_zero() { return .None }
+    if x.is_zero() { return .Some(ZERO) }
+    let scale: i32 = x.scale.to_i32() - y.scale.to_i32()
+    let d: [u32; 8] = y.limbs()
+    let r: [u32; 8] = x.limbs()
+    let q: [u32; 8] = divmod(mut r, d)
+    let inexact: bool = false
+    loop {
+        let digits: u32 = 0
+        if is_zero_limbs(r) {
+            if scale >= 0 { break }
+            digits = if scale < -9 { 9 } else { (0 - scale).to_u32() }
+        } else {
+            inexact = true
+            if scale != 28 { digits = find_scale(q, scale)? }
+            if digits == 0 {
+                mul_small(mut r, 2)
+                let half: std.Ordering = cmp_limbs(r, d)
+                if half == .Greater || (half == .Equal && (q[0] & 1) != 0) {
+                    add_small(mut q, 1)
+                    if q[3] != 0 {
+                        q[3] = 0
+                        scale = unscale_carry(mut q, scale, true)?
+                    }
+                }
+                break
+            }
+        }
+        scale += digits.to_i32()
+        mul_small(mut q, pow10(digits))
+        if q[3] != 0 { return .None }
+        mul_small(mut r, pow10(digits))
+        let next: [u32; 8] = divmod(mut r, d)
+        add_small(mut q, next[0].to_u64())
+        if q[3] != 0 {
+            q[3] = 0
+            scale = unscale_carry(mut q, scale, !is_zero_limbs(r))?
+            break
+        }
+    }
+    if inexact { scale = drop_zeros(mut q, scale) }
+    .Some(from_limbs(q, x.neg != y.neg, scale.to_u32()))
+}
+
+fn drop_zeros(mut q: [u32; 8], from_scale: i32) -> i32 {
+    let scale: i32 = from_scale
+    while q[0] == 0 && scale >= 8 && try_div(mut q, 100000000) { scale -= 8 }
+    if (q[0] & 15) == 0 && scale >= 4 && try_div(mut q, 10000) { scale -= 4 }
+    if (q[0] & 3) == 0 && scale >= 2 && try_div(mut q, 100) { scale -= 2 }
+    if (q[0] & 1) == 0 && scale >= 1 && try_div(mut q, 10) { scale -= 1 }
+    scale
+}
+
+fn try_div(mut q: [u32; 8], d: u64) -> bool {
+    let t: [u32; 8] = q
+    if div_small(mut t, d) != 0 { return false }
+    q = t
+    true
+}
+
+pub fn Decimal.rem(x: Decimal, y: Decimal) -> Option<Decimal> {
+    if y.is_zero() { return .None }
+    if x.is_zero() { return .Some(ZERO) }
+    let order: std.Ordering = cmp_abs(x, y)
+    if order == .Equal { return .Some(ZERO) }
+    if order == .Less { return .Some(x) }
+    let a: [u32; 8] = x.limbs()
+    let b: [u32; 8] = y.limbs()
+    let scale: u32 = x.scale
+    if x.scale > y.scale { mul_pow10(mut b, x.scale - y.scale) } else {
+        mul_pow10(mut a, y.scale - x.scale)
+        scale = y.scale
+    }
+    divmod(mut a, b)
+    .Some(from_limbs(a, x.neg, scale))
+}
+
+pub fn Decimal.trunc(d: Decimal) -> Decimal {
+    if d.scale == 0 { return d }
+    let a: [u32; 8] = d.limbs()
+    div_pow10(mut a, d.scale)
+    Decimal { lo: a[0], mid: a[1], hi: a[2], scale: 0, neg: d.neg }
+}
+
+pub fn Decimal.fract(d: Decimal) -> Decimal { d.sub(d.trunc()) ?? ZERO }
+
+pub fn Decimal.floor(d: Decimal) -> Decimal {
+    if d.scale == 0 { return d }
+    let t: Decimal = d.trunc()
+    if d.neg && !d.fract().is_zero() { t.sub(ONE) ?? t } else { t }
+}
+
+pub fn Decimal.ceil(d: Decimal) -> Decimal {
+    if d.scale == 0 { return d }
+    let t: Decimal = d.trunc()
+    if !d.neg && !d.fract().is_zero() { t.add(ONE) ?? t } else { t }
+}
+
+/// `round_dp_with_strategy(digits, MidpointAwayFromZero)`.
+fn round_dp(d: Decimal, digits: u32) -> Decimal {
+    if d.scale <= digits { return d }
+    if d.is_zero() { return Decimal { lo: 0, mid: 0, hi: 0, scale: digits, neg: d.neg } }
+    let a: [u32; 8] = d.limbs()
+    div_pow10(mut a, d.scale - digits - 1)
+    if div_small(mut a, 10) >= 5 { add_small(mut a, 1) }
+    from_limbs(a, d.neg, digits)
+}
+
+/// Rounds half away from zero; negative `digits` round left of the point. `None` on overflow.
+pub fn Decimal.round(d: Decimal, digits: i32) -> Option<Decimal> {
+    if digits >= 0 { return .Some(round_dp(d, digits.to_u32())) }
+    let n: i64 = 0i64 - digits.to_i64()
+    if d.scale.to_i64() + n > 28 { return .Some(Decimal { neg: d.neg, ..ZERO }) }
+    let ten: Decimal = Decimal { lo: 10, ..ONE }
+    let power: Decimal = ten.powi(n)?
+    round_dp(Decimal { scale: d.scale + n.to_u32(), ..d }, 0).mul(power)
+}
+
+pub fn Decimal.div_euclid(x: Decimal, y: Decimal) -> Option<Decimal> {
+    let q: Decimal = x.div(y)?.trunc()
+    let r: Decimal = x.rem(y) ?? ZERO
+    if !r.neg { return .Some(q) }
+    if y.neg { q.add(ONE) } else { q.sub(ONE) }
+}
+
+pub fn Decimal.rem_euclid(x: Decimal, y: Decimal) -> Option<Decimal> {
+    let r: Decimal = x.rem(y)?
+    if r.neg { r.add(y.abs()) } else { .Some(r) }
+}
+
+pub fn Decimal.powi(d: Decimal, exp: i64) -> Option<Decimal> {
+    if exp >= 0 { return powu(d, exp.to_u64()) }
+    let magnitude: u64 = (0i64 - (exp + 1)).to_u64() + 1
+    ONE.div(powu(d, magnitude)?)
+}
+
+fn powu(d: Decimal, exp: u64) -> Option<Decimal> {
+    if exp == 0 { return .Some(ONE) }
+    if d.is_zero() { return .Some(ZERO) }
+    if d.eq(ONE) { return .Some(ONE) }
+    if exp == 1 { return .Some(d) }
+    if exp == 2 { return d.mul(d) }
+    let product: Decimal = ONE
+    let power: Decimal = d
+    let mask: u64 = exp
+    loop {
+        if (mask & 1) != 0 { product = product.mul(power)? }
+        mask = mask >> 1
+        if mask == 0 { break }
+        power = power.mul(power)?
+    }
+    if product.is_zero() { return .Some(ZERO) }
+    let a: [u32; 8] = product.limbs()
+    while product.scale > 0 && try_div(mut a, 10) { product.scale -= 1 }
+    .Some(from_limbs(a, product.neg, product.scale))
+}
+
+pub fn from_i64(v: i64) -> Decimal {
+    let m: u64 = if v < 0 { (0i64 - (v + 1)).to_u64() + 1 } else { v.to_u64() }
+    Decimal { lo: (m & 0xffff_ffff).to_u32(), mid: (m >> 32).to_u32(), hi: 0, scale: 0, neg: v < 0 }
+}
+
+/// `Decimal::from_str_exact`; the callers only show their own message. typst's constructor first
+/// replaces U+2212 by `-`.
+pub fn parse(s: str) -> Option<Decimal> {
+    let b: [u8] = std.bytes.of_str(s)
+    let big: bool = b.len() >= 18
+    let a: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let i: u64 = 0
+    let neg: bool = false
+    if b.len() > 0 && (b[0] == '-' || b[0] == '+') {
+        neg = b[0] == '-'
+        i = 1
+    }
+    let point: bool = false
+    let has: bool = false
+    let scale: u32 = 0
+    // The upstream parser moves to 128 bits when 64 no longer suffice and checks the scale a
+    // little differently there: a separator may still follow digit 28 in the short form only.
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c >= '0' && c <= '9' {
+            let t: [u32; 8] = a
+            mul_small(mut t, 10)
+            add_small(mut t, (c - '0').to_u64())
+            if t[3] != 0 { return .None }
+            a = t
+            has = true
+            if point { scale += 1 }
+            if point && big && scale >= 28 && i + 1 < b.len() { return .None }
+        } else if c == '.' && !point { point = true }
+        else if !(c == '_' && has) { return .None }
+        i += 1
+    }
+    if !has { return .None }
+    .Some(from_limbs(a, neg, scale))
+}
+
+/// `Decimal::from_f64_retain`: all digits the float carries, as far as they fit.
+pub fn from_f64(v: f64) -> Option<Decimal> {
+    let raw: u64 = v.to_bits()
+    let neg: bool = (raw >> 63) != 0
+    let biased: i32 = ((raw >> 52) & 0x7ff).to_i32()
+    let mantissa: u64 = raw & 0x000f_ffff_ffff_ffff
+    if biased == 0x7ff { return .None }
+    if biased == 0 && mantissa == 0 { return .Some(Decimal { neg, ..ZERO }) }
+    let e2: i32 = biased - 1023 - 52
+    if biased == 0 { e2 += 1 } else { mantissa = mantissa | 0x0010_0000_0000_0000 }
+    let a: [u32; 8] = [(mantissa & 0xffff_ffff).to_u32(), (mantissa >> 32).to_u32(), 0, 0, 0, 0, 0, 0]
+    let e5: i32 = 0 - e2
+    let e10: i32 = e2
+    while e5 > 0 {
+        e5 -= 1
+        if (a[0] & 1) != 0 {
+            let t: [u32; 8] = a
+            mul_small(mut t, 5)
+            if t[3] == 0 {
+                a = t
+                continue
+            }
+        }
+        e10 += 1
+        div_small(mut a, 2)
+    }
+    while e5 < 0 {
+        e5 += 1
+        if (a[2] & 0x8000_0000) == 0 {
+            e10 -= 1
+            mul_small(mut a, 2)
+        } else { div_small(mut a, 5) }
+    }
+    while e10 > 0 {
+        mul_small(mut a, 10)
+        if a[3] != 0 { return .None }
+        e10 -= 1
+    }
+    while e10 < -28 {
+        let r: u64 = div_small(mut a, 10)
+        e10 += 1
+        if is_zero_limbs(a) { e10 = 0 } else if r >= 5 { add_small(mut a, 1) }
+    }
+    .Some(Decimal { lo: a[0], mid: a[1], hi: a[2], scale: (0 - e10).to_u32(), neg })
+}
+
+/// The integer nearest zero, if it fits.
+pub fn Decimal.to_i64(d: Decimal) -> Option<i64> {
+    let t: Decimal = d.trunc()
+    if t.hi != 0 { return .None }
+    let m: u64 = (t.mid.to_u64() << 32) | t.lo.to_u64()
+    if m > 0x8000_0000_0000_0000 || (m == 0x8000_0000_0000_0000 && !d.neg) { return .None }
+    if !d.neg { return .Some(m.to_i64()) }
+    if m == 0 { return .Some(0) }
+    .Some(0i64 - (m - 1).to_i64() - 1)
+}
+
+/// A 96-bit integer rounded to the nearest float.
+fn limbs_f64(a: [u32; 8]) -> f64 {
+    let low: u64 = (a[1].to_u64() << 32) | a[0].to_u64()
+    if a[2] == 0 { return low.to_f64() }
+    let m: u64 = (a[2].to_u64() << 32) | a[1].to_u64()
+    let scale: f64 = 4294967296.0
+    let rest: u32 = a[0]
+    while (m & 0x8000_0000_0000_0000) == 0 {
+        m = (m << 1) | (rest >> 31).to_u64()
+        rest = rest & 0x7fff_ffff
+        rest = (rest.to_u64() << 1).to_u32()
+        scale = scale / 2.0
+    }
+    if rest != 0 { m = m | 1 }
+    m.to_f64() * scale
+}
+
+pub fn Decimal.to_f64(d: Decimal) -> f64 {
+    let a: [u32; 8] = d.limbs()
+    if d.scale == 0 {
+        let v: f64 = limbs_f64(a)
+        return if d.neg && !d.is_zero() { 0.0 - v } else { v }
+    }
+    let one: [u32; 8] = ONE.limbs()
+    mul_pow10(mut one, d.scale)
+    let whole: f64 = limbs_f64(divmod(mut a, one))
+    let frac: f64 = limbs_f64(a) / limbs_f64(one)
+    if frac == 0.0 { return if d.neg { -whole } else { whole } }
+    let power: f64 = 1.0
+    let base: f64 = 10.0
+    let n: u32 = d.scale
+    loop {
+        if (n & 1) != 0 { power = power * base }
+        n = n / 2
+        if n == 0 { break }
+        base = base * base
+    }
+    let v: f64 = data.fmt.round_away((whole + frac) * power) / power
+    if d.neg { -v } else { v }
+}
+
+/// Appends rust_decimal's `{}` form.
+pub fn Decimal.push_to(d: Decimal, mut o: str) {
+    if d.neg { o.push("-") }
+    d.push_abs(mut o)
+}
+
+/// typst's `str(decimal)`: the sign is U+2212.
+pub fn Decimal.display(d: Decimal) -> str {
+    let o: str = if d.neg { "\u{2212}" } else { "" }
+    d.push_abs(mut o)
+    o
+}
+
+fn Decimal.push_abs(d: Decimal, mut o: str) {
+    let a: [u32; 8] = d.limbs()
+    let digits: Vec<u8> = []
+    while !is_zero_limbs(a) { digits.push(div_small(mut a, 10).to_u8()) }
+    while digits.len() <= d.scale.to_u64() { digits.push(0) }
+    for k in 0..digits.len() {
+        let at: u64 = digits.len() - 1 - k
+        o.push_scalar(48 + digits[at].to_u32())
+        if at == d.scale.to_u64() && at > 0 { o.push(".") }
+    }
+}

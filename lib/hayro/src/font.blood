@@ -1,0 +1,483 @@
+namespace hayro
+
+// hayro-interpret/src/font: which glyph a code shows, how wide it is and its outline at 1000 units.
+
+enum FontKind { Standard, Cff, Type1, TrueType, Type0, Type3 }
+enum Program { None, Cff(sfnt.CffFont), Sized(sfnt.SizedFont), Type1(Type1) }
+struct Font {
+    kind: FontKind
+    // The key that glyphs are shared by; 0 is Helvetica without a dictionary.
+    id: u32
+    data: Vec<u8>, program: Program
+    encoding: i32 = -1, differences: Map<u32, str>
+    // Empty, or at least 257 entries; NaN for a missing one.
+    widths: Vec<f32>, missing: f32 = 0.0
+    standard: i32 = -1, fallback: bool = false
+    glyph_of: Vec<i64>, code_of: Map<u32, u32>, names: Map<str, u32>
+    symbolic: bool = true
+    // Type 0
+    cmap: CMap, to_unicode: Option<CMap>, vertical: bool = false
+    cid_widths: Map<u32, f32>, dw: f32 = 1000.0, cid_widths2: Map<u32, [f32; 3]>, dw2: [f32; 2] = [880.0, -1000.0]
+    has_gid_map: bool = false, gid_map: Vec<u8>
+    // Type 3
+    dict: PdfObj = PdfObj.Null, matrix: Affine = Affine {}, glyph_names: Vec<str>
+}
+fn Font.new(move kind: FontKind, id: u32) -> Font {
+    Font {
+        kind, id, data: [], program: .None, differences: Map.new(), widths: [], glyph_of: Vec.filled(256, -1i64), code_of: Map.new(), names: Map.new(),
+        cmap: CMap { cid: [], notdef: [], bf: [] }, to_unicode: .None, cid_widths: Map.new(), cid_widths2: Map.new(), gid_map: [], glyph_names: [],
+    }
+}
+priv fn nan32() -> f32 { std.f32.NAN }
+
+// ------------------------------------------------------------- loading
+// Context::resolve_font: an index into `fonts` and whether it is the fallback.
+fn Run.resolve_font(mut r: Run, dict: PdfObj) -> (i32, bool) {
+    let key = ""
+    r.f.key_of(dict, mut key)
+    let i = match r.font_of.lookup(key) {
+        .Some(i) => i,
+        .None => {
+            let i: i32 = match r.load_font(dict) { .Some(f) => { r.fonts.push(move f); r.fonts.len().to_i32() - 1 }, .None => -1 }
+            let _ = r.font_of.insert(key, i)
+            i
+        },
+    }
+    if i >= 0 { (i, false) } else { (r.default_font(), true) }
+}
+// Helvetica, or -1.
+fn Run.default_font(mut r: Run) -> i32 {
+    if r.helvetica > -2 { return r.helvetica }
+    r.helvetica = -1
+    let f = Font.new(.Standard, 0)
+    f.fallback = true
+    if r.standard_program(HELVETICA, mut f) { r.fonts.push(move f); r.helvetica = r.fonts.len().to_i32() - 1 }
+    r.helvetica
+}
+priv fn Run.standard_program(mut r: Run, font: u32, mut f: Font) -> bool {
+    if r.standard.len() <= font.to_u64() { return false }
+    f.standard = font.to_i32()
+    f.data = r.standard[font.to_u64()].clone()
+    let c = sfnt.CffFont.open(f.data) catch { _ => return false }
+    f.program = .Cff(move c)
+    if font >= DINGBATS { f.encoding = BUILT_IN }
+    true
+}
+priv fn Run.load_font(mut r: Run, d: PdfObj) -> Option<Font> {
+    let .Some(kind) = r.f.look_name(d, "Subtype") else { return .None }
+    let id = r.fonts.len().to_u32() + 1
+    match kind {
+        "Type1" | "MMType1" => r.load_type1(d, id),
+        "TrueType" | "OpenType" => r.load_truetype(d, id),
+        "Type0" => r.load_type0(d, id),
+        "Type3" => r.load_type3(d, id),
+        _ => .None,
+    }
+}
+priv fn Run.read_widths(mut r: Run, d: PdfObj, descriptor: PdfObj, mut f: Font) -> bool {
+    f.missing = r.f.look_f32(descriptor, "MissingWidth") ?? 0.0
+    let .Some(first) = r.f.look_int(d, "FirstChar") else { return true }
+    let .Some(last) = r.f.look_int(d, "LastChar") else { return true }
+    let .Some(w) = r.f.look_nums(d, "Widths") else { return true }
+    if first < 0 || last < 0 { return true }
+    if last < first { return false }
+    if first > 65536 { return false }
+    for _ in 0..first { f.widths.push(nan32()) }
+    let n = (last - first + 1).to_u64()
+    for i in 0..w.len() { if i < n { f.widths.push(w[i]) } }
+    while f.widths.len() <= 256 { f.widths.push(nan32()) }
+    true
+}
+priv fn Run.read_encoding(mut r: Run, d: PdfObj, mut f: Font) {
+    let base: Option<PdfObj> = .Some(d)
+    let key = "Encoding"
+    if r.f.look_dict(d, "Encoding") is .Some(e) {
+        base = .Some(e)
+        key = "BaseEncoding"
+        let code: i64 = 0
+        for x in r.f.list(r.f.look(e, "Differences")) {
+            match x {
+                .Int(_) => code = int_of(x),
+                .Real(_) => code = int_of(x),
+                .Name { .. } => { if code >= 0 && code < 256 { let _ = f.differences.insert(code.to_u32(), r.f.text_of(x)) }; code += 1 },
+                _ => {},
+            }
+        }
+    }
+    f.encoding = match r.f.look_name(base ?? d, key) ?? "" { "WinAnsiEncoding" => WIN_ANSI, "MacRomanEncoding" => MAC_ROMAN, "MacExpertEncoding" => MAC_EXPERT, "StandardEncoding" => STANDARD, _ => BUILT_IN }
+}
+// select_standard_font: the font and whether its name is exact.
+priv fn Run.select_standard(mut r: Run, d: PdfObj, descriptor: PdfObj) -> Option<(u32, bool)> {
+    let .Some(base) = r.f.look_name(d, "BaseFont") else { return .None }
+    let name = strip_subset(base)
+    for i in 0..14 { if STANDARD_NAMES[i] == name { return .Some((i.to_u32(), true)) } }
+    let low = lower(name)
+    let weight = r.f.look_int(descriptor, "FontWeight") ?? 0
+    let bold = weight >= 700 || low.contains("bold") || low.contains("demi")
+    let italic = (r.f.look_f32(descriptor, "ItalicAngle") ?? 0.0) != 0.0 || low.contains("italic") || low.contains("oblique")
+    let (family, exact) = if low.contains("helvetica") { (HELVETICA, true) } else if low.contains("arial") || low.contains("sans") { (HELVETICA, false)
+        } else if low.contains("courier") { (COURIER, true) } else if low.contains("mono") { (COURIER, false)
+        } else if low.contains("times") { (TIMES, true) } else if low.contains("serif") { (TIMES, false)
+        } else if low.contains("dingbats") { return .Some((DINGBATS, false)) } else { return .None }
+    .Some((family + (if bold { 1 } else { 0 }) + (if italic { 2 } else { 0 }), exact))
+}
+fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    let b: [u8] = s
+    for c in b { out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    std.text.from_utf8(out) catch { _ => "" }
+}
+// FallbackFontQuery::pick_standard_font
+priv fn Run.pick_standard(mut r: Run, d: PdfObj) -> u32 {
+    let name = strip_subset(r.f.look_name(d, "BaseFont") ?? "")
+    let serif = false
+    let italic = name.contains("Italic")
+    if r.f.look_dict(d, "FontDescriptor") is .Some(e) {
+        let flags = r.f.look_int(e, "Flags") ?? 0
+        serif = flags & 2 != 0
+        italic = italic || flags & 64 != 0
+    }
+    (if serif { TIMES } else { HELVETICA }) + (if name.contains("Bold") { 1 } else { 0 }) + (if italic { 2 } else { 0 })
+}
+priv fn Run.load_standard(mut r: Run, d: PdfObj, id: u32, font: u32, fallback: bool) -> Option<Font> {
+    let f = Font.new(.Standard, id)
+    let descriptor = r.f.look_dict(d, "FontDescriptor") ?? PdfObj.Null
+    if !r.read_widths(d, descriptor, mut f) { return .None }
+    r.read_encoding(d, mut f)
+    if !r.standard_program(font, mut f) { return .None }
+    f.fallback = fallback
+    .Some(f)
+}
+// StandardKind::new, else the fallback.
+priv fn Run.load_plain(mut r: Run, d: PdfObj, id: u32) -> Option<Font> {
+    let descriptor = r.f.look_dict(d, "FontDescriptor") ?? PdfObj.Null
+    if r.select_standard(d, descriptor) is .Some((font, exact)) {
+        if r.load_standard(d, id, font, !exact) is .Some(f) { return .Some(f) }
+    }
+    let font = r.pick_standard(d)
+    r.load_standard(d, id, font, true)
+}
+priv fn Run.load_type1(mut r: Run, d: PdfObj, id: u32) -> Option<Font> {
+    if r.f.look_dict(d, "FontDescriptor") is .Some(e) {
+        let cff = r.f.has(e, "FontFile3")
+        if cff || r.f.has(e, "FontFile") {
+            if r.load_embedded(d, e, id, cff) is .Some(f) { return .Some(f) }
+            let font = r.pick_standard(d)
+            return r.load_standard(d, id, font, true)
+        }
+    }
+    r.load_plain(d, id)
+}
+priv fn Run.load_embedded(mut r: Run, d: PdfObj, descriptor: PdfObj, id: u32, cff: bool) -> Option<Font> {
+    let f = Font.new(if cff { FontKind.Cff } else { FontKind.Type1 }, id)
+    let .Some(data) = r.f.decoded(r.f.look(descriptor, if cff { "FontFile3" } else { "FontFile" })) else { return .None }
+    f.data = move data
+    if cff {
+        let c = sfnt.CffFont.open(f.data) catch { _ => return .None }
+        for g in 0..c.glyph_count() { if c.glyph_name(f.data, g) is .Some(s) { let _ = f.names.insert(s, g) } }
+        f.program = .Cff(move c)
+    } else {
+        let .Some(t) = Type1.open(f.data) else { return .None }
+        for g in 0..t.names.len() { let _ = f.names.insert(t.names[g].clone(), g.to_u32()) }
+        f.program = .Type1(move t)
+    }
+    r.read_encoding(d, mut f)
+    if !r.read_widths(d, descriptor, mut f) { return .None }
+    if r.select_standard(d, descriptor) is .Some((font, _)) { f.standard = font.to_i32() }
+    .Some(f)
+}
+priv fn Run.load_truetype(mut r: Run, d: PdfObj, id: u32) -> Option<Font> {
+    let descriptor = r.f.look_dict(d, "FontDescriptor") ?? PdfObj.Null
+    let f = Font.new(.TrueType, id)
+    if r.f.decoded(r.f.look(descriptor, "FontFile2")) is .Some(data) {
+        f.data = move data
+        let ok = true
+        let s: Option<sfnt.SizedFont> = try { .Some(sfnt.SizedFont.open(f.data, 0)?) } catch { _ => .None }
+        if move s is .Some(sized) {
+            f.program = .Sized(move sized)
+            r.read_encoding(d, mut f)
+            ok = r.read_widths(d, descriptor, mut f)
+            let flags = r.f.look_int(descriptor, "Flags") ?? 0
+            // Unknown bits make all of the flags invalid.
+            f.symbolic = flags & 32 == 0 || flags < 0 || flags & ~458863 != 0
+            if ok { return .Some(f) }
+        }
+    }
+    r.load_plain(d, id)
+}
+priv fn Run.load_type3(mut r: Run, d: PdfObj, id: u32) -> Option<Font> {
+    let f = Font.new(.Type3, id)
+    r.read_encoding(d, mut f)
+    if !r.read_widths(d, d, mut f) { return .None }
+    f.dict = d
+    f.matrix = if r.f.look(d, "FontMatrix") is .Arr { .. } { r.f.look_matrix(d, "FontMatrix") } else { Affine.scale(0.001, 0.001) }
+    f.glyph_names.push("notdef")
+    .Some(f)
+}
+priv fn Run.load_type0(mut r: Run, d: PdfObj, id: u32) -> Option<Font> {
+    let f = Font.new(.Type0, id)
+    let e = r.f.look(d, "Encoding")
+    match e {
+        .Name { .. } => {
+            let name = r.f.text_of(e)
+            if name != "Identity-H" && name != "Identity-V" { return .None }
+            f.cmap = CMap.identity(name == "Identity-V")
+        },
+        .Stream { .. } => { let .Some(data) = r.f.decoded(e) else { return .None }; f.cmap = CMap.parse(data) },
+        _ => return .None,
+    }
+    f.vertical = f.cmap.vertical
+    let kids = r.f.list(r.f.look(d, "DescendantFonts"))
+    if kids.is_empty() || !(kids[0] is .Dict { .. }) { return .None }
+    let kid = kids[0]
+    let descriptor = r.f.look_dict(kid, "FontDescriptor") ?? PdfObj.Null
+    let file = r.f.look(descriptor, "FontFile2")
+    if !(file is .Stream { .. }) { file = r.f.look(descriptor, "FontFile3") }
+    if !(file is .Stream { .. }) { file = r.f.look(descriptor, "FontFile") }
+    if r.f.decoded(file) is .Some(data) {
+        f.data = move data
+        let s: Option<sfnt.SizedFont> = try { .Some(sfnt.SizedFont.open(f.data, 0)?) } catch { _ => .None }
+        if move s is .Some(sized) { f.program = .Sized(move sized) } else {
+            let c: Option<sfnt.CffFont> = try { .Some(sfnt.CffFont.open(f.data)?) } catch { _ => .None }
+            if move c is .Some(cff) { f.program = .Cff(move cff) } else if Type1.open(f.data) is .Some(t) { f.program = .Type1(move t) }
+        }
+    }
+    if f.program is .None {
+        f.fallback = true
+        let font: u32 = match r.select_standard(d, descriptor) { .Some((i, _)) => i, .None => r.pick_standard(d) }
+        if !r.standard_program(font, mut f) { return .None }
+        f.standard = -1
+    }
+    f.dw = r.f.look_f32(kid, "DW") ?? 1000.0
+    let dw2 = r.f.look_nums(kid, "DW2") ?? []
+    if dw2.len() >= 2 { f.dw2 = [dw2[0], dw2[1]] }
+    let w = r.f.list(r.f.look(kid, "W"))
+    let i: u64 = 0
+    while i + 1 < w.len() {
+        let .Some(first) = num_of(w[i]) else { break }
+        let c = int_of(w[i]).to_u32()
+        if w[i + 1] is .Arr { .. } {
+            for x in r.f.nums(w[i + 1]) { let _ = f.cid_widths.insert(c, x); c += 1 }
+            i += 2
+        } else {
+            if i + 2 >= w.len() || first < 0.0 { break }
+            let .Some(x) = f32_of(w[i + 2]) else { break }
+            let last = int_of(w[i + 1])
+            let k = c.to_i64()
+            while k <= last && k < 1114112 { let _ = f.cid_widths.insert(k.to_u32(), x); k += 1 }
+            i += 3
+        }
+    }
+    let w2 = r.f.list(r.f.look(kid, "W2"))
+    i = 0
+    while i + 1 < w2.len() {
+        let c = int_of(w2[i]).to_u32()
+        if w2[i + 1] is .Arr { .. } {
+            let v = r.f.nums(w2[i + 1])
+            let k: u64 = 0
+            while k + 3 <= v.len() { let _ = f.cid_widths2.insert(c, [v[k], v[k + 1], v[k + 2]]); c += 1; k += 3 }
+            i += 2
+        } else {
+            if i + 4 >= w2.len() { break }
+            let v: [f32; 3] = [f32_of(w2[i + 2]) ?? 0.0, f32_of(w2[i + 3]) ?? 0.0, f32_of(w2[i + 4]) ?? 0.0]
+            let last = int_of(w2[i + 1])
+            let k = c.to_i64()
+            while k <= last && k < 1114112 { let _ = f.cid_widths2.insert(k.to_u32(), v); k += 1 }
+            i += 5
+        }
+    }
+    let map = r.f.look(kid, "CIDToGIDMap")
+    if map is .Stream { .. } { if r.f.decoded(map) is .Some(b) { f.has_gid_map = true; f.gid_map = move b } }
+    if f.fallback { if r.f.decoded(r.f.look(d, "ToUnicode")) is .Some(b) { f.to_unicode = .Some(CMap.parse(b)) } }
+    .Some(f)
+}
+
+// -------------------------------------------------------- codes to glyphs
+fn Font.ps_name(f: Font, code: u8) -> Option<str> {
+    if f.differences.get_view(code.to_u32()) is .Some(s) { return .Some(s.to_owned()) }
+    if f.encoding != BUILT_IN { return encoding_name(f.encoding, code) }
+    match f.program {
+        .Cff(c) => {
+            if f.kind is .Standard { return standard_code_name(f.standard.to_u32(), code) }
+            match c.glyph_by_code(f.data, code) { .Some(g) => c.glyph_name(f.data, g), .None => .None }
+        },
+        .Type1(t) => t.code_name(code),
+        _ => .None,
+    }
+}
+priv fn Font.named(f: Font, name: str) -> Option<u32> {
+    if f.names.lookup(name) is .Some(g) { return .Some(g) }
+    if f.kind is .Cff { f.names.lookup(plain_name(name)) } else { .None }
+}
+// The glyph of a code of a font with one byte per code.
+fn Font.map_code(mut f: Font, code: u8) -> u32 {
+    let k = code.to_u64()
+    if f.glyph_of[k] < 0 { f.glyph_of[k] = f.find_glyph(code).to_i64() }
+    let g = f.glyph_of[k].to_u32()
+    if f.kind is .Standard { let _ = f.code_of.insert(g, code.to_u32()) }
+    g
+}
+priv fn Font.find_glyph(mut f: Font, code: u8) -> u32 {
+    match f.kind {
+        .Standard => {
+            let .Some(name) = f.ps_name(code) else { return 0 }
+            match f.program { .Cff(c) => c.glyph_by_name(f.data, name) ?? 0, _ => 0 }
+        },
+        .Cff | .Type1 => {
+            if !f.differences.contains(code.to_u32()) && f.encoding == BUILT_IN {
+                return match f.program { .Cff(c) => c.glyph_by_code(f.data, code) ?? 0, .Type1(t) => t.glyph_of_code(code) ?? 0, _ => 0 }
+            }
+            let .Some(name) = f.ps_name(code) else { return 0 }
+            f.named(name) ?? 0
+        },
+        .TrueType => f.truetype_glyph(code),
+        .Type0 => 0,
+        .Type3 => {
+            let .Some(name) = f.ps_name(code) else { return 0 }
+            for i in 0..f.glyph_names.len() { if f.glyph_names[i] == name { return i.to_u32() } }
+            f.glyph_names.push(name)
+            f.glyph_names.len().to_u32() - 1
+        },
+    }
+}
+priv fn Font.truetype_glyph(f: Font, code: u8) -> u32 {
+    let .Sized(s) = f.program else { return 0 }
+    let name = f.ps_name(code)
+    if name is .None { name = code_name(STANDARD, code) }
+    if s.has_cff() { return match name { .Some(n) => s.cff_glyph_by_name(f.data, n) ?? 0, .None => 0 } }
+    let glyph: u32 = 0
+    if !f.symbolic {
+        let .Some(n) = name else { return 0 }
+        let c = name_char(n)
+        if c is .None { c = unicode_from_name(n) }
+        for i in 0..s.map_count() {
+            let (platform, encoding) = s.map_kind(i)
+            if platform == 3 && encoding == 1 && glyph == 0 { if c is .Some(u) { glyph = s.map_code(f.data, i, u) ?? 0 } }
+        }
+        let m = name_code(MAC_OS_ROMAN, n)
+        if m is .None { m = name_code(MAC_ROMAN, n) }
+        for i in 0..s.map_count() {
+            let (platform, encoding) = s.map_kind(i)
+            if platform == 1 && encoding == 0 && glyph == 0 { if m is .Some(u) { glyph = s.map_code(f.data, i, u.to_u32()) ?? 0 } }
+        }
+        if glyph == 0 {
+            if s.glyph_by_name(f.data, n) is .Some(g) { return g }
+            let b: [u8] = n
+            if b.len() >= 2 && b[0] == 'g' { let at: u64 = 1; if pdf_uint(b, mut at) is .Some(v) { if at == b.len() { return v } } }
+        }
+        return glyph
+    }
+    for i in 0..s.map_count() {
+        let (platform, encoding) = s.map_kind(i)
+        if platform == 3 && encoding <= 1 {
+            for offset in [0u32, 0xf000, 0xf100, 0xf200] { if glyph == 0 { glyph = s.map_code(f.data, i, code.to_u32() + offset) ?? 0 } }
+        } else if (platform == 1 || platform == 0) && encoding == 0 && glyph == 0 { glyph = s.map_code(f.data, i, code.to_u32()) ?? 0 }
+    }
+    glyph
+}
+fn Font.cid(f: Font, code: u32) -> Option<u32> {
+    for len in 1..5 { if f.cmap.cid_of(code, len.to_u32()) is .Some(c) { return .Some(c) } }
+    .None
+}
+// Font::read_code: the code and its length.
+fn Font.read_code(f: Font, b: [u8], at: u64) -> (u32, u64) {
+    if !(f.kind is .Type0) { return (b[at].to_u32(), 1) }
+    let code: u32 = 0
+    for n in 0..4 {
+        if at + n >= b.len() { break }
+        code = code << 8 | b[at + n].to_u32()
+        if f.cmap.cid_of(code, n.to_u32() + 1) is .Some(_) { return (code, n + 1) }
+    }
+    (0, 1)
+}
+priv fn Font.type0_glyph(f: Font, code: u32) -> u32 {
+    let .Some(cid) = f.cid(code) else { return 0 }
+    if f.fallback { if f.to_unicode is .Some(u) { if u.char_of(code) is .Some(c) { if char_name(c) is .Some(name) { if f.program is .Cff(p) { if p.glyph_by_name(f.data, name) is .Some(g) { return g } } } } } }
+    let low = cid & 65535
+    match f.program {
+        .Cff(c) => {
+            if c.is_cid() {
+                if !f.has_gid_map { return c.glyph_by_sid(low.to_u16()) ?? 0 }
+                // The last entry of the map with this glyph.
+                let k = f.gid_map.len() / 2
+                while k > 0 { k -= 1; if be16(f.gid_map, k).to_u32() == cid { return k.to_u32() } }
+                return low
+            }
+            f.mapped(low)
+        },
+        .Type1(_) => cid,
+        _ => f.mapped(low),
+    }
+}
+priv fn Font.mapped(f: Font, cid: u32) -> u32 {
+    if !f.has_gid_map { return cid }
+    if cid.to_u64() * 2 + 1 < f.gid_map.len() { be16(f.gid_map, cid.to_u64()).to_u32() } else { 0 }
+}
+fn Font.glyph(mut f: Font, code: u32) -> u32 { if f.kind is .Type0 { f.type0_glyph(code) } else { f.map_code((code & 255).to_u8()) } }
+
+// ------------------------------------------------------------- metrics
+// Font::code_advance: along the writing direction.
+fn Font.advance(mut f: Font, code: u32) -> f32 {
+    if f.kind is .Type0 {
+        let cid = f.cid(code) ?? 0
+        if !f.vertical { return f.cid_widths.lookup(cid) ?? f.dw }
+        return if f.cid_widths2.lookup(cid) is .Some(v) { v[0] } else { f.dw2[1] }
+    }
+    let c = (code & 255).to_u8()
+    if c.to_u64() < f.widths.len() {
+        let w = f.widths[c.to_u64()]
+        if f.kind is .Type3 { return (if w != w { f.missing } else { w }) * f.matrix.a.to_f32() * 1000.0 }
+        return if w != w { f.missing } else { w }
+    }
+    match f.kind {
+        .Type3 => f.missing * f.matrix.a.to_f32() * 1000.0,
+        .TrueType => { let g = f.map_code(c); if f.program is .Sized(s) { s.advance_width(f.data, g) ?? 0.0 } else { 0.0 } },
+        _ => {
+            if f.standard < 0 { return 0.0 }
+            match f.ps_name(c) { .Some(n) => standard_width(f.standard.to_u32(), n) ?? 0.0, .None => 0.0 }
+        },
+    }
+}
+fn Font.displacement(f: Font, code: u32) -> (f64, f64) {
+    if !(f.kind is .Type0) || !f.vertical { return (0.0, 0.0) }
+    let cid = f.cid(code) ?? 0
+    if f.cid_widths2.lookup(cid) is .Some(v) { return (-v[1].to_f64(), -v[2].to_f64()) }
+    let w = f.cid_widths.lookup(cid) ?? f.dw
+    (-w.to_f64() / 2.0, -f.dw2[0].to_f64())
+}
+// OutlineGlyph::outline
+fn Font.outline(mut f: Font, glyph: u32) -> raster.kurbo.BezPath {
+    if f.kind is .Standard && glyph == 0 { return raster.kurbo.BezPath.new() }
+    let segs: Vec<sfnt.Seg> = []
+    if f.program is .Cff(c) { c.draw(f.data, glyph, mut segs) }
+    if f.program is .Sized(_) {
+        let p = std.mem.replace(mut f.program, Program.None)
+        if move p is .Sized(s) { s.draw(f.data, glyph, mut segs); f.program = .Sized(move s) }
+    }
+    if f.program is .Type1(t) { t.draw(glyph, mut segs) }
+    let p = raster.kurbo.BezPath.new()
+    for s in segs {
+        if s is .Move { x, y } { p.move_to(wide(x, y)); continue }
+        if p.is_empty() { continue }
+        match s {
+            .Move { .. } => {},
+            .Line { x, y } => p.line_to(wide(x, y)),
+            .Quad { x1, y1, x, y } => p.quad_to(wide(x1, y1), wide(x, y)),
+            .Curve { x1, y1, x2, y2, x, y } => p.curve_to(wide(x1, y1), wide(x2, y2), wide(x, y)),
+            .Close => p.close_path(),
+        }
+    }
+    if f.kind is .Standard && f.fallback {
+        // Only a fallback has widths that differ from its metrics.
+        if f.code_of.lookup(glyph) is .Some(code) {
+            if code.to_u64() < f.widths.len() {
+                let want = f.widths[code.to_u64()]
+                if f.ps_name(code.to_u8()) is .Some(n) { if standard_width(f.standard.to_u32(), n) is .Some(real) {
+                    if want == want && real != 0.0 && real != want { return Affine.scale((want / real).to_f64(), 1.0).path(p) }
+                } }
+            }
+        }
+    }
+    p
+}
+priv fn wide(x: f32, y: f32) -> raster.kurbo.Point { raster.kurbo.Point.new(x.to_f64(), y.to_f64()) }

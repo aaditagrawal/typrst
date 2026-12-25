@@ -1,0 +1,298 @@
+/// IR to a scalar-level NFA. The shape of repetitions follows regex-automata 0.4.9
+/// `nfa/thompson/compiler.rs`, so captures inside loops come out the same. Scalars are first mapped
+/// to "atoms", the classes of scalars no set of the pattern can tell apart.
+namespace rx
+
+@derive(Copy, Eq)
+enum Op { Set, Any, Split, Look, Save, Match, Fail }
+
+/// Set: a = set, b = next. Any: b = next. Split: a before b. Look: a = code, b = next.
+/// Save: a = slot, b = next.
+@derive(Copy)
+struct Inst { op: Op, a: u32, b: u32 }
+
+/// Facts about the scalar on one side of a position.
+const AT_EDGE: u32 = 1
+const IS_WORD: u32 = 2
+const IS_WORD_ASCII: u32 = 4
+const IS_LF: u32 = 8
+const IS_CR: u32 = 16
+
+/// Bytes regex-automata may use for one NFA, and what its builder spends per state.
+const SIZE_LIMIT: u64 = 10485760
+const STATE_BYTES: u64 = 32
+
+struct Program {
+    insts: Vec<Inst>,
+    /// Entry of the anchored program, and of the one that also skips ahead.
+    start: u32,
+    seek: u32,
+}
+
+struct Alphabet {
+    ascii: Vec<u32>,
+    /// `atoms[i]` holds for scalars in `bounds[i]..bounds[i + 1]`.
+    bounds: Vec<u32>,
+    atoms: Vec<u32>,
+    count: u64,
+    flags: Vec<u32>,
+    /// One row of `row` words per set: which atoms it has.
+    member: Vec<u64>,
+    row: u64,
+}
+
+struct Builder {
+    ir: Translator,
+    insts: Vec<Inst>,
+    lits: Map<u32, u32>,
+    looks: u32,
+    reverse: bool,
+    cost: u64,
+    /// Highest group that made it into the program; groups under `{0}` do not.
+    groups: u32,
+    set_cost: Vec<u64>,
+}
+
+@derive(Copy)
+pub struct TooBig {}
+
+fn Builder.put(mut b: Builder, op: Op, x: u32, y: u32) -> u32 fails { TooBig } {
+    if b.insts.len() > 2000000 { fail TooBig {} }
+    let id: u32 = b.insts.len().to_u32()
+    b.insts.push(Inst { op, a: x, b: y })
+    id
+}
+
+fn Builder.spend(mut b: Builder, bytes: u64) fails { TooBig } {
+    b.cost += bytes
+    if !b.reverse && b.cost > SIZE_LIMIT { fail TooBig {} }
+}
+
+fn utf8_len(c: u32) -> u64 { if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 } }
+
+fn Builder.split(mut b: Builder, greedy: bool, body: u32, next: u32) -> u32 fails { TooBig } {
+    if greedy { b.put(.Split, body, next)? } else { b.put(.Split, next, body)? }
+}
+
+fn Builder.patch(mut b: Builder, at: u32, greedy: bool, body: u32, next: u32) {
+    b.insts[at.to_u64()] = if greedy { Inst { op: .Split, a: body, b: next } } else { Inst { op: .Split, a: next, b: body } }
+}
+
+/// Emits `id` so that it continues at `next`; answers its entry.
+fn Builder.emit(mut b: Builder, id: u32, next: u32) -> u32 fails { TooBig } {
+    let n: Ir = b.ir.nodes[id.to_u64()]
+    match n.k {
+        .Empty => {
+            b.spend(STATE_BYTES)?
+            next
+        }
+        .Lit => {
+            b.spend(STATE_BYTES * utf8_len(n.a))?
+            b.put(.Set, b.lits.get(n.a) ?? 0, next)?
+        }
+        .Class => {
+            b.spend(b.set_cost[n.a.to_u64()])?
+            if b.ir.sets[n.a.to_u64()].len() == 0 { return b.put(.Fail, 0, 0)? }
+            b.put(.Set, n.a, next)?
+        }
+        .Look => {
+            b.spend(STATE_BYTES)?
+            b.looks = b.looks | (1u32 << n.a)
+            b.put(.Look, n.a, next)?
+        }
+        .Cap => {
+            b.spend(2 * STATE_BYTES)?
+            if b.reverse { return b.emit(n.a, next)? }
+            b.groups = std.num.max(b.groups, n.b)
+            let close: u32 = b.put(.Save, 2 * n.b + 1, next)?
+            let body: u32 = b.emit(n.a, close)?
+            b.put(.Save, 2 * n.b, body)?
+        }
+        .Concat => {
+            let at: u32 = next
+            for i in 0..n.b {
+                let k: u32 = if b.reverse { i } else { n.b - 1 - i }
+                at = b.emit(b.ir.kids[(n.a + k).to_u64()], at)?
+            }
+            at
+        }
+        .Alt => {
+            let trie: u64 = if b.reverse { 0 } else { trie_bytes(b.ir, n) }
+            let spent: u64 = b.cost
+            b.spend(2 * STATE_BYTES + 4 * n.b.to_u64())?
+            let at: u32 = b.emit(b.ir.kids[(n.a + n.b - 1).to_u64()], next)?
+            for i in 1..n.b {
+                let one: u32 = b.emit(b.ir.kids[(n.a + n.b - 1 - i).to_u64()], next)?
+                at = b.put(.Split, one, at)?
+            }
+            if trie != 0 {
+                b.cost = spent
+                b.spend(trie)?
+            }
+            at
+        }
+        .Rep => b.repeat(n, next)?
+    }
+}
+
+fn Builder.repeat(mut b: Builder, n: Ir, next: u32) -> u32 fails { TooBig } {
+    let at: u32 = next
+    let exact: u32 = n.min
+    let body_empty: bool = b.ir.nodes[n.a.to_u64()].can_empty
+    if n.max == NO_MAX {
+        b.spend(STATE_BYTES + 8)?
+        let loop_at: u32 = b.put(.Split, 0, 0)?
+        let body: u32 = b.emit(n.a, loop_at)?
+        b.patch(loop_at, n.greedy, body, next)
+        if n.min == 0 {
+            if !body_empty { return loop_at }
+            b.spend(2 * STATE_BYTES + 8)?
+            return b.split(n.greedy, body, next)?
+        }
+        at = body
+        exact = n.min - 1
+    } else if n.max > n.min {
+        b.spend(if n.min == 0 { 2 * STATE_BYTES } else { STATE_BYTES })?
+        for _ in n.min..n.max {
+            b.spend(STATE_BYTES + 8)?
+            let body: u32 = b.emit(n.a, at)?
+            at = b.split(n.greedy, body, next)?
+        }
+    }
+    for _ in 0..exact { at = b.emit(n.a, at)? }
+    at
+}
+
+fn Builder.finish(mut b: Builder, root: u32) -> Program fails { TooBig } {
+    b.insts.clear()
+    b.cost = 6 * STATE_BYTES + 8
+    let done: u32 = b.put(.Match, 0, 0)?
+    let start: u32 = b.emit(root, done)?
+    let any: u32 = b.put(.Any, 0, 0)?
+    let seek: u32 = b.put(.Split, start, any)?
+    b.insts[any.to_u64()].b = seek
+    Program { insts: std.mem.take(mut b.insts), start, seek }
+}
+
+/// Splits the scalars into atoms from the sets of the pattern plus the sets look-arounds ask about.
+fn build_alphabet(sets: Vec<Vec<Range>>, looks: u32) -> Alphabet {
+    let n: u64 = sets.len()
+    let extra: Vec<Vec<Range>> = []
+    let word: bool = (looks & 0x3ffc0) != 0
+    if word {
+        extra.push(perl_word())
+        extra.push(ascii_set(12))
+    } else {
+        extra.push([])
+        extra.push([])
+    }
+    let lines: bool = (looks & 0x3c) != 0
+    if lines {
+        extra.push([Range { lo: 10, hi: 10 }])
+        extra.push([Range { lo: 13, hi: 13 }])
+    } else {
+        extra.push([])
+        extra.push([])
+    }
+    // An event toggles one set; packed as position then set so plain integer order sorts them.
+    let events: Vec<u64> = []
+    for s in 0..n + 4 {
+        let set: [Range] = if s < n { sets[s] } else { extra[s - n] }
+        for r in set {
+            events.push((r.lo.to_u64() << 32) | s)
+            events.push(((r.hi.to_u64() + 1) << 32) | s)
+        }
+    }
+    events.sort_unstable()
+    let words: u64 = (n + 4 + 63) / 64
+    let active: Vec<u64> = Vec.filled(words, 0)
+    let ids: Map<Vec<u64>, u32> = Map.new()
+    let sigs: Vec<Vec<u64>> = [active.clone()]
+    ids.insert(active.clone(), 0)
+    let bounds: Vec<u32> = [0]
+    let atoms: Vec<u32> = [0]
+    let i: u64 = 0
+    while i < events.len() {
+        let at: u64 = events[i] >> 32
+        while i < events.len() && (events[i] >> 32) == at {
+            let s: u64 = events[i] & 0xffff_ffff
+            active[s / 64] = active[s / 64] ^ (1u64 << (s % 64))
+            i += 1
+        }
+        let id: u32 = sigs.len().to_u32()
+        if ids.contains(active) { id = ids.get(active) ?? 0 }
+        else {
+            ids.insert(active.clone(), id)
+            sigs.push(active.clone())
+        }
+        if at == 0 { atoms[0] = id }
+        else if atoms[atoms.len() - 1] != id && at <= SCALAR_MAX.to_u64() {
+            bounds.push(at.to_u32())
+            atoms.push(id)
+        }
+    }
+    let count: u64 = sigs.len()
+    let row: u64 = (count + 63) / 64
+    let member: Vec<u64> = Vec.filled(row * n, 0)
+    let flags: Vec<u32> = []
+    for a in 0..count {
+        let sig: view Vec<u64> = sigs[a]
+        for s in 0..n {
+            if ((sig[s / 64] >> (s % 64)) & 1) == 1 { member[s * row + a / 64] = member[s * row + a / 64] | (1u64 << (a % 64)) }
+        }
+        let f: u32 = 0
+        for k in 0..4 {
+            let s: u64 = n + k
+            if ((sig[s / 64] >> (s % 64)) & 1) == 1 { f = f | (IS_WORD << k.to_u32()) }
+        }
+        flags.push(f)
+    }
+    let ascii: Vec<u32> = Vec.with_capacity(128)
+    let k: u64 = 0
+    for c in 0u32..128u32 {
+        while k + 1 < bounds.len() && bounds[k + 1] <= c { k += 1 }
+        ascii.push(atoms[k])
+    }
+    Alphabet { ascii, bounds, atoms, count, flags, member, row }
+}
+
+@inline
+fn Alphabet.has(al: Alphabet, set: u32, atom: u64) -> bool {
+    ((al.member[set.to_u64() * al.row + atom / 64] >> (atom % 64)) & 1) == 1
+}
+
+fn Alphabet.classify(al: Alphabet, c: u32) -> u64 {
+    if c < 128 { return al.ascii[c.to_u64()].to_u64() }
+    let lo: u64 = 0
+    let hi: u64 = al.bounds.len()
+    while hi - lo > 1 {
+        let mid: u64 = (lo + hi) / 2
+        if al.bounds[mid] <= c { lo = mid } else { hi = mid }
+    }
+    al.atoms[lo].to_u64()
+}
+
+/// Whether look-around `code` holds between scalars with facts `bf` before and `af` after.
+fn look_ok(code: u32, bf: u32, af: u32) -> bool {
+    match code {
+        0 => (bf & AT_EDGE) != 0
+        1 => (af & AT_EDGE) != 0
+        2 => (bf & (AT_EDGE | IS_LF)) != 0
+        3 => (af & (AT_EDGE | IS_LF)) != 0
+        4 => (bf & (AT_EDGE | IS_LF)) != 0 || ((bf & IS_CR) != 0 && (af & IS_LF) == 0)
+        5 => (af & (AT_EDGE | IS_CR)) != 0 || ((af & IS_LF) != 0 && (bf & IS_CR) == 0)
+        _ => {
+            let bit: u32 = if code >= L_WORD + L_ASCII { IS_WORD_ASCII } else { IS_WORD }
+            let b: bool = (bf & bit) != 0
+            let a: bool = (af & bit) != 0
+            match (code - L_WORD) % L_ASCII {
+                0 => b != a
+                1 => b == a
+                2 => !b && a
+                3 => b && !a
+                4 => !b
+                _ => !a
+            }
+        }
+    }
+}

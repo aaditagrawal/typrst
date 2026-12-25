@@ -1,0 +1,404 @@
+/// TOML strings, numbers and datetimes: toml_edit's `parser/{strings,numbers,datetime,value}.rs`.
+namespace data.toml
+
+const BAD_ESCAPE: str = "invalid escape sequence\nexpected `b`, `f`, `n`, `r`, `t`, `u`, `U`, `\\`, `\"`"
+const TOO_LARGE: str = "number too large to fit in target type"
+const BAD_FLOAT: str = "invalid floating-point number"
+
+// Strings. Text is written to the tree as it is read.
+
+fn Parser.close_text(mut p: Parser, at: u64) -> u32 {
+    p.tree.add(.Str { at: at.to_u32(), len: (p.tree.text.len() - at).to_u32() })
+}
+
+fn is_plain(c: u8) -> bool { c == '\t' || (c >= 0x20 && c != '"' && c != '\\' && c != 0x7f) }
+fn is_literal(c: u8) -> bool { c == '\t' || (c >= 0x20 && c != '\'' && c != 0x7f) }
+
+fn Parser.basic_string(mut p: Parser) -> u32 fails { Fail } {
+    p.i += 1
+    let at: u64 = p.tree.text.len()
+    loop {
+        p.plain_run()
+        if p.peek() == '\\' && p.i + 1 < p.b.len() { p.escape()? } else { break }
+    }
+    if p.peek() != '"' { fail cut("invalid basic string") }
+    p.i += 1
+    p.close_text(at)
+}
+
+fn Parser.plain_run(mut p: Parser) {
+    let from: u64 = p.i
+    while p.i < p.b.len() && is_plain(p.b[p.i]) { p.i += 1 }
+    p.tree.text.push_bytes(p.b[from..p.i])
+}
+
+/// The escape at `\`, which some byte follows.
+fn Parser.escape(mut p: Parser) -> () fails { Fail } {
+    let c: u8 = p.b[p.i + 1]
+    p.i += 2
+    if c == 'u' || c == 'U' {
+        let want: u64 = if c == 'u' { 4 } else { 8 }
+        let label: str = if c == 'u' { "invalid unicode 4-digit hex code" } else { "invalid unicode 8-digit hex code" }
+        let n: u64 = 0
+        let v: u64 = 0
+        while n < want {
+            let h: u8 = p.at(n)
+            let d: u8 = if h >= '0' && h <= '9' { h - '0' } else if (h | 32) >= 'a' && (h | 32) <= 'f' { (h | 32) - 'a' + 10 } else { 16 }
+            if d == 16 { fail cut(label) }
+            v = v * 16 + d.to_u64()
+            n += 1
+        }
+        if v > 0x10ffff || (v >= 0xd800 && v < 0xe000) { fail cut("${label}\nvalue is out of range") }
+        p.i += want
+        let _ = p.tree.text.push_scalar(v.to_u32())
+        return
+    }
+    let out: u8 = if c == 'b' { 8 } else if c == 'f' { 12 } else if c == 'n' { 10 } else if c == 'r' { 13 } else if c == 't' { 9 } else if c == '\\' || c == '"' { c } else { 0 }
+    if out == 0 { fail cut(BAD_ESCAPE) }
+    p.tree.text.push_byte(out)
+}
+
+/// `\`, blanks and line ends: joins lines. False when that is not what is here.
+fn Parser.escaped_newline(mut p: Parser) -> bool {
+    let start: u64 = p.i
+    p.i += 1
+    p.ws()
+    if !p.newline() {
+        p.i = start
+        return false
+    }
+    loop {
+        p.ws()
+        if !p.newline() { break }
+    }
+    true
+}
+
+/// One step of `mlb_content`; false when there is none.
+fn Parser.multiline_content(mut p: Parser) -> bool fails { Fail } {
+    let c: u8 = p.peek()
+    if is_plain(c) {
+        p.plain_run()
+        return true
+    }
+    if c == '\\' {
+        if p.escaped_newline() { return true }
+        if p.i + 1 >= p.b.len() { return false }
+        p.escape()?
+        return true
+    }
+    if p.newline() {
+        p.tree.text.push_byte('\n')
+        return true
+    }
+    false
+}
+
+/// How many quotes stand here, up to `max`.
+fn Parser.quotes(p: Parser, quote: u8, max: u64) -> u64 {
+    let n: u64 = 0
+    while n < max && p.at(n) == quote { n += 1 }
+    n
+}
+
+fn Parser.multiline_basic_string(mut p: Parser) -> u32 fails { Fail } {
+    p.i += 3
+    let _ = p.newline()
+    let at: u64 = p.tree.text.len()
+    loop {
+        while p.multiline_content()? {}
+        let n: u64 = p.quotes('"', 3)
+        // One or two quotes followed by something else belong to the text, if more text follows.
+        if n == 0 || n == 3 || p.i + n >= p.b.len() { break }
+        p.i += n
+        let mark: u64 = p.tree.text.len()
+        for _ in 0..n { p.tree.text.push_byte('"') }
+        if !p.multiline_content()? {
+            p.tree.text.truncate(mark)
+            break
+        }
+    }
+    p.closing_quotes('"', "invalid multiline basic string")?
+    p.close_text(at)
+}
+
+/// The end of a multi-line string, which up to two more quotes may precede.
+fn Parser.closing_quotes(mut p: Parser, quote: u8, msg: str) -> () fails { Fail } {
+    let n: u64 = p.quotes(quote, 5)
+    if n < 3 { fail cut(msg) }
+    for _ in 3..n { p.tree.text.push_byte(quote) }
+    p.i += n
+}
+
+fn Parser.literal_string(mut p: Parser) -> u32 fails { Fail } {
+    p.i += 1
+    let from: u64 = p.i
+    while p.i < p.b.len() && is_literal(p.b[p.i]) { p.i += 1 }
+    if p.peek() != '\'' { fail cut("invalid literal string") }
+    p.i += 1
+    p.tree.add_text(p.b[from..p.i - 1])
+}
+
+fn Parser.literal_content(mut p: Parser) -> bool {
+    let from: u64 = p.i
+    loop {
+        while p.i < p.b.len() && is_literal(p.b[p.i]) {
+            p.tree.text.push_byte(p.b[p.i])
+            p.i += 1
+        }
+        if !p.newline() { break }
+        p.tree.text.push_byte('\n')
+    }
+    p.i > from
+}
+
+fn Parser.multiline_literal_string(mut p: Parser) -> u32 fails { Fail } {
+    p.i += 3
+    let _ = p.newline()
+    let at: u64 = p.tree.text.len()
+    let _ = p.literal_content()
+    loop {
+        let n: u64 = p.quotes('\'', 3)
+        if n == 0 || n == 3 || p.i + n >= p.b.len() { break }
+        let mark: u64 = p.tree.text.len()
+        for _ in 0..n { p.tree.text.push_byte('\'') }
+        p.i += n
+        if !p.literal_content() {
+            p.i -= n
+            p.tree.text.truncate(mark)
+            break
+        }
+    }
+    p.closing_quotes('\'', "invalid multiline literal string")?
+    p.close_text(at)
+}
+
+// Scalars.
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn Parser.word(p: Parser, w: str) -> bool {
+    for k in 0..w.len() { if p.at(k) != std.text.byte(w, k) { return false } }
+    true
+}
+
+fn Parser.scalar(mut p: Parser, c: u8) -> u32 fails { Fail } {
+    if is_digit(c) || c == '+' || c == '-' { return p.number()? }
+    if c == '_' { fail back("invalid integer\nexpected leading digit") }
+    if c == '.' { fail back("invalid floating-point number\nexpected leading digit") }
+    let known: bool = c == 't' || c == 'f'
+    if p.word("true") {
+        p.i += 4
+        return p.tree.add(.Bool(true))
+    }
+    if p.word("false") {
+        p.i += 5
+        return p.tree.add(.Bool(false))
+    }
+    if p.word("inf") || p.word("nan") {
+        p.i += 3
+        return p.tree.add(.Float(if c == 'i' { std.f64.from_bits(0x7ff0000000000000) } else { std.f64.from_bits(0x7ff8000000000000) }))
+    }
+    fail Fail { msg: "invalid string\nexpected `\"`, `'`", cut: known }
+}
+
+fn Parser.number(mut p: Parser) -> u32 fails { Fail } {
+    if is_digit(p.at(0)) && is_digit(p.at(1)) {
+        if is_digit(p.at(2)) && is_digit(p.at(3)) && p.at(4) == '-' { return p.date()? }
+        if p.at(2) == ':' && (p.at(0) - '0') * 10 + (p.at(1) - '0') <= 23 {
+            let o: str = ""
+            p.time("invalid time", mut o)?
+            return p.datetime(o)
+        }
+    }
+    let start: u64 = p.i
+    let signed: bool = p.peek() == '+' || p.peek() == '-'
+    let negative: bool = p.peek() == '-'
+    if signed { p.i += 1 }
+    if !is_digit(p.peek()) {
+        if signed && (p.word("inf") || p.word("nan")) {
+            let bits: u64 = if p.peek() == 'i' { 0x7ff0000000000000 } else { 0x7ff8000000000000 }
+            if negative { bits = bits | 0x8000000000000000 }
+            p.i += 3
+            return p.tree.add(.Float(std.f64.from_bits(bits)))
+        }
+        fail back("invalid integer")
+    }
+    if p.peek() == '0' && !signed {
+        let c: u8 = p.at(1)
+        if c == 'x' { return p.radix(16, "invalid hexadecimal integer")? }
+        if c == 'o' { return p.radix(8, "invalid octal integer")? }
+        if c == 'b' { return p.radix(2, "invalid binary integer")? }
+    }
+    if p.peek() == '0' { p.i += 1 } else { p.digits("invalid integer\nexpected digit")? }
+    let float: bool = false
+    if p.peek() == '.' {
+        float = true
+        p.i += 1
+        if !is_digit(p.peek()) { fail cut("${BAD_FLOAT}\nexpected digit") }
+        p.digits("${BAD_FLOAT}\nexpected digit, digit")?
+    }
+    if p.peek() == 'e' || p.peek() == 'E' {
+        float = true
+        p.i += 1
+        if p.peek() == '+' || p.peek() == '-' { p.i += 1 }
+        if !is_digit(p.peek()) { fail cut(BAD_FLOAT) }
+        p.digits("${BAD_FLOAT}\nexpected digit")?
+    }
+    if float {
+        let digits: str = ""
+        for k in start..p.i { if p.b[k] != '_' { digits.push_scalar(p.b[k].to_u32()) } }
+        let v: f64 = parse_float(digits)
+        if v == std.f64.from_bits(0x7ff0000000000000) {
+            p.i = start
+            fail cut(BAD_FLOAT)
+        }
+        return p.tree.add(.Float(v))
+    }
+    let v: u64 = 0
+    let limit: u64 = if negative { 0x8000000000000000 } else { 0x7fffffffffffffff }
+    for k in start..p.i {
+        let c: u8 = p.b[k]
+        if !is_digit(c) { continue }
+        let d: u64 = (c - '0').to_u64()
+        if v > (limit - d) / 10 {
+            p.i = start
+            fail cut(if negative { "number too small to fit in target type" } else { TOO_LARGE })
+        }
+        v = v * 10 + d
+    }
+    p.tree.add(.Int(if v == 0x8000000000000000 { -9223372036854775807 - 1 } else if negative { -v.to_i64() } else { v.to_i64() }))
+}
+
+fn parse_float(s: str) -> f64 {
+    let r: Result<f64, std.Malformed> = try { std.num.parse_f64(s)? }
+    match r {
+        .Ok(v) => v
+        .Err(_) => 0.0
+    }
+}
+
+/// Digits with single `_` between them; the caller has seen the first.
+fn Parser.digits(mut p: Parser, msg: str) -> () fails { Fail } {
+    loop {
+        if p.peek() == '_' {
+            p.i += 1
+            if !is_digit(p.peek()) { fail cut(msg) }
+        } else if !is_digit(p.peek()) { break }
+        p.i += 1
+    }
+}
+
+fn Parser.radix(mut p: Parser, radix: u64, label: str) -> u32 fails { Fail } {
+    let start: u64 = p.i
+    p.i += 2
+    let v: u64 = 0
+    let large: bool = false
+    let first: bool = true
+    let after_bar: bool = false
+    loop {
+        let c: u8 = p.peek()
+        let d: u64 = if is_digit(c) { (c - '0').to_u64() } else if (c | 32) >= 'a' && (c | 32) <= 'f' { ((c | 32) - 'a').to_u64() + 10 } else { 99 }
+        if d < radix {
+            if v > (0x7fffffffffffffff - d) / radix { large = true } else { v = v * radix + d }
+            after_bar = false
+        } else if first { fail cut(label) } else if after_bar { fail cut("${label}\nexpected digit") } else if c == '_' { after_bar = true } else { break }
+        first = false
+        p.i += 1
+    }
+    if large {
+        p.i = start
+        fail cut(TOO_LARGE)
+    }
+    p.tree.add(.Int(v.to_i64()))
+}
+
+// Datetimes, kept as the text toml_datetime prints until typst's own reading of it.
+
+/// Two digits in `low..=high`, appended to `o`.
+fn Parser.two(mut p: Parser, low: u8, high: u8, label: str, mut o: str) -> u8 fails { Fail } {
+    if !is_digit(p.at(0)) || !is_digit(p.at(1)) { fail cut(label) }
+    let v: u8 = (p.at(0) - '0') * 10 + (p.at(1) - '0')
+    if v < low || v > high { fail cut("${label}\nvalue is out of range") }
+    o.push_scalar(p.at(0).to_u32())
+    o.push_scalar(p.at(1).to_u32())
+    p.i += 2
+    v
+}
+
+fn Parser.mark(mut p: Parser, c: u8, label: str, mut o: str) -> () fails { Fail } {
+    if p.peek() != c { fail cut(label) }
+    o.push_scalar(c.to_u32())
+    p.i += 1
+}
+
+/// `HH:MM:SS[.frac]`; the caller has seen `HH:`.
+fn Parser.time(mut p: Parser, label: str, mut o: str) -> () fails { Fail } {
+    let _ = p.two(0, 23, label, mut o)?
+    p.mark(':', label, mut o)?
+    let _ = p.two(0, 59, label, mut o)?
+    p.mark(':', label, mut o)?
+    let _ = p.two(0, 60, label, mut o)?
+    if p.peek() == '.' && is_digit(p.at(1)) {
+        p.i += 1
+        let from: u64 = p.i
+        while is_digit(p.peek()) { p.i += 1 }
+        let end: u64 = if p.i - from > 9 { from + 9 } else { p.i }
+        while end > from && p.b[end - 1] == '0' { end -= 1 }
+        if end > from { o.push(".") }
+        for k in from..end { o.push_scalar(p.b[k].to_u32()) }
+    }
+}
+
+fn Parser.date(mut p: Parser) -> u32 fails { Fail } {
+    let label: str = "invalid date-time"
+    let o: str = ""
+    let year: u64 = 0
+    for _ in 0..4 {
+        year = year * 10 + (p.b[p.i] - '0').to_u64()
+        o.push_scalar(p.b[p.i].to_u32())
+        p.i += 1
+    }
+    p.mark('-', label, mut o)?
+    let month: u8 = p.two(1, 12, label, mut o)?
+    p.mark('-', label, mut o)?
+    let at: u64 = p.i
+    let day: u8 = p.two(1, 31, label, mut o)?
+    let leap: bool = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let most: u8 = if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+    if day > most {
+        p.i = at
+        fail cut("${label}\nvalue is out of range")
+    }
+    let sep: u8 = p.peek()
+    let time: bool = (sep == 'T' || sep == 't' || sep == ' ') && is_digit(p.at(1)) && is_digit(p.at(2)) && p.at(3) == ':'
+    if time && (p.at(1) - '0') * 10 + (p.at(2) - '0') <= 23 {
+        p.i += 1
+        o.push("T")
+        p.time(label, mut o)?
+        let z: u8 = p.peek()
+        if z == 'Z' || z == 'z' {
+            p.i += 1
+            o.push("Z")
+        } else if z == '+' || z == '-' { p.offset(z, mut o)? }
+    }
+    p.datetime(o)
+}
+
+fn Parser.offset(mut p: Parser, sign: u8, mut o: str) -> () fails { Fail } {
+    let label: str = "invalid time offset"
+    p.i += 1
+    let shown: str = ""
+    let hours: u8 = p.two(0, 23, label, mut shown)?
+    p.mark(':', label, mut shown)?
+    let minutes: u8 = p.two(0, 59, label, mut shown)?
+    o.push(if sign == '-' && (hours > 0 || minutes > 0) { "-" } else { "+" })
+    o.push(shown)
+}
+
+fn Parser.datetime(mut p: Parser, text: str) -> u32 {
+    if data.datetime.parse_toml(text) is .Some(d) { return p.tree.add(.Datetime(d)) }
+    let v: u32 = p.tree.add_str(text)
+    let ids: [u32; 2] = [0, v]
+    p.tree.add_map(ids)
+}

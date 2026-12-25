@@ -18,7 +18,7 @@ class LanguageTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.src = self.root / "main.typ"
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("TYPST_", "TYPRST_"))}

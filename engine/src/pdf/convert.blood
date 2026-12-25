@@ -1,0 +1,205 @@
+namespace ty
+
+// Port of typst-pdf/src/{convert,page}.rs: the export of w.doc. Errors are in error.blood.
+
+/// Exports w.doc. The introspector of the document must be current.
+pub fn export_pdf(mut w: World, opts: PdfOpts) -> Vec<u8> needs { Io, std.tasks.Tasks } fails { Err } {
+    let cross: Map<u64, str> = Map.new()
+    export_pdf_in_bundle(mut w, opts, [], move cross)?
+}
+
+/// The same for a document of a bundle: `anchors` become named destinations, `cross` maps locations in other
+/// documents (Loc.v) to relative URIs.
+pub fn export_pdf_in_bundle(mut w: World, opts: PdfOpts, anchors: [(Loc, str)], move cross: Map<u64, str>) -> Vec<u8> needs { Io, std.tasks.Tasks } fails { Err } {
+    let g = pdf_build(mut w, opts, anchors, move cross)?
+    if w.x.keep.on { g.d.flate = std.mem.replace(mut w.x.pdf.flate, pdfw.FlateCache { }); g.d.flate.on = true }
+    let out = g.d.finish_parallel(opts.jobs) catch { e => return pdf_fail(mut w, g, e)? }
+    if w.x.keep.on { w.x.pdf.flate = std.mem.replace(mut g.d.flate, pdfw.FlateCache { }) }
+    out
+}
+
+// Everything except writing the file.
+priv fn pdf_build(mut w: World, opts: PdfOpts, anchors: [(Loc, str)], move cross: Map<u64, str>) -> PdfCx needs { Io, std.tasks.Tasks } fails { Err } {
+    let settings = pdfw.Settings {
+        config: pdfw.Configuration { validators: opts.validators, version: opts.version },
+        pretty: opts.pretty, compress_content: !opts.pretty, ascii: opts.pretty, no_device_cs: true, xmp: true, tagging: opts.tagged, level: opts.level,
+    }
+    let pages: Vec<u32> = []
+    let skipped: u32 = 0
+    for i in 0..w.doc.pages.len().to_u32() {
+        let keep = if opts.page_ranges is .Some(r) { pages_include(r, i + 1) } else { true }
+        if keep { pages.push(i - skipped + 1) } else { pages.push(0); skipped += 1 }
+    }
+    let tags = pdf_tags_init(mut w, opts)?
+    let g = PdfCx {
+        d: pdfw.Doc.new(move settings), opts: opts.clone(), tags: move tags, fonts: Map.new(), font_keys: Map.new(), font_src: [], glyphs: [], segs: [],
+        images: Map.new(), pdfs: Map.new(), pdf_src: [], stops: Map.new(), blob_hashes: Map.new(), image_spans: Set.new(), names: Map.new(), pages: move pages, skipped, cross: move cross,
+    }
+    named_destinations(mut w, mut g, anchors)?
+    pdf_pages(mut w, mut g, opts.jobs)?
+    pdf_attach_files(mut w, mut g)?
+    let done = pdf_tags_resolve(mut w, mut g)?
+    pdf_outline(mut w, mut g)
+    pdf_metadata(w, mut g, done.lang, done.country)
+    g.d.set_tag_tree(done.tree.clone())
+    pdf_embed_fonts(mut w, mut g)?
+    for i in 0..g.pdf_src.len() { g.d.embed_pdf(i.to_u32(), w.bytes(g.pdf_src[i])) }
+    g
+}
+
+priv fn pdf_batch(work: std.sync.Channel<pdfw.Batch>) -> Option<pdfw.Batch> {
+    match work.try_recv() {
+        .Ok(b) => .Some(pdfw.Batch.compress(move b)),
+        .Err(_) => .None,
+    }
+}
+// Draws all pages. Of long documents, other threads compress the first ones meanwhile.
+priv fn pdf_pages(mut w: World, mut g: PdfCx, limit: u64) needs { std.tasks.Tasks } fails { Err } {
+    // Every job takes one batch from here, no matter which.
+    let work = std.sync.Channel.new<pdfw.Batch>(0)
+    let failed: Option<Err> = scope {
+        let jobs: Vec<std.tasks.Task<Option<pdfw.Batch>, std.tasks.NoError>> = Vec.new_linear()
+        let bad: Option<Err> = .None
+        for i in 0..w.doc.pages.len().to_u32() {
+            let .Some(k) = g.pdf_page(i) else { continue }
+            try { pdf_page(mut w, mut g, i, k)? } catch { e => { bad = .Some(e) } }
+            if bad.is_some() { break }
+            // Nothing here counts threads, so with a limit all streams wait for `finish_parallel`.
+            if limit != 0 { continue }
+            if g.d.take_batch() is .Some(b) {
+                work.send(move b)
+                jobs.push_linear(fork { pdf_batch(work) })
+            }
+        }
+        for t in move jobs { if std.tasks.Task.join_ok(move t) is .Some(b) { g.d.put_batch(move b) } }
+        bad
+    }
+    std.sync.Channel.release(move work)
+    if failed is .Some(e) { fail e }
+}
+
+// collect_named_destinations: the anchors and all headings that are the first with their label.
+priv fn named_destinations(mut w: World, mut g: PdfCx, anchors: [(Loc, str)]) fails { Err } {
+    let seen: Set<str> = Set.new()
+    for (loc, name) in anchors {
+        if seen.insert(name.clone()) { named_destination(mut w, mut g, loc, name)? }
+    }
+    for h in w.query_elem(E_HEADING) {
+        let loc = w.node(h).loc
+        let label = w.node(h).label
+        if loc.is_none() || label.is_none() { continue }
+        let name = w.name(label).to_owned()
+        if seen.insert(name.clone()) { named_destination(mut w, mut g, loc, name)? }
+    }
+}
+priv fn named_destination(mut w: World, mut g: PdfCx, loc: Loc, name: str) fails { Err } {
+    let .Some(d) = loc_to_xyz(w, g, loc) else { return }
+    g.d.named_dest(name, d.0, d.1, d.2) catch { e => return pdf_fail(mut w, g, e)? }
+    let _ = g.names.insert(loc.v, name.clone())
+}
+
+// PageLabel::generate
+fn pdf_page_label(w: World, numbering: Value, number: u64) -> Option<pdfw.PageLabel> {
+    let num = numbering
+    let trimmed = false
+    if num is .Opaque(q) { num = w.quad_at(q).a; trimmed = true }
+    let .Str(s) = num else { return .None }
+    let pat = w.owned(s)
+    let (first, suffix) = numbering_first(pat)
+    if first.sys == 0 { return .None }
+    // PDF has no suffixes, so the common styles only work without one.
+    let style: Option<pdfw.NumberStyle> = .None
+    if suffix == pat.len() {
+        style = match first.sys {
+            1 => .Some(.Arabic), 6 => .Some(.LowerRoman), 7 => .Some(.UpperRoman),
+            4 => if number <= 26 { .Some(.LowerAlpha) } else { .None },
+            5 => if number <= 26 { .Some(.UpperAlpha) } else { .None },
+            _ => .None,
+        }
+    }
+    if style.is_some() {
+        let prefix: Option<str> = .None
+        if first.hi > first.lo { let p = pat[first.lo..first.hi].clone(); prefix = .Some(move p) }
+        return .Some(pdfw.PageLabel { style, prefix: move prefix, offset: label_offset(number) })
+    }
+    // Otherwise, everything goes into the prefix.
+    let text = ""
+    let errs: Vec<NumErr> = []
+    numbering_format(pat, trimmed, [number], mut text, mut errs)
+    .Some(pdfw.PageLabel { prefix: if errs.is_empty() { .Some(move text) } else { .None } })
+}
+priv fn label_offset(n: u64) -> u32 { if n > 4294967295 { 0 } else { n.to_u32() } }
+
+priv fn pdf_page(mut w: World, mut g: PdfCx, i: u32, index: u32) fails { Err } {
+    let p = w.doc.pages[i.to_u64()]
+    let size = w.fsize(p.frame)
+    let full = pt(size.x + (p.bleed.left + p.bleed.right), size.y + (p.bleed.top + p.bleed.bottom))
+    if !is_finite(full.x) || !is_finite(full.y) { return w.hinted(NO_SPAN, "internal error: invalid page size", "please report this as a bug")? }
+    let boxes = pdfw.PageBoxes { }
+    if p.bleed.left != 0.0 || p.bleed.top != 0.0 || p.bleed.right != 0.0 || p.bleed.bottom != 0.0 {
+        boxes.trim = .Some(pdfw.Rect.ltrb(p.bleed.left.to_f32(), p.bleed.top.to_f32(), (p.bleed.left + size.x).to_f32(), (p.bleed.top + size.y).to_f32()))
+    }
+    // If pages were skipped, unnumbered pages show their real number.
+    let label = pdfw.PageLabel { }
+    if pdf_page_label(w, p.numbering, p.number) is .Some(l) { label = move l }
+    else if g.skipped > 0 { label = pdfw.PageLabel { style: .Some(.Arabic), offset: i + 1 } }
+    g.page_at = i
+    // The minimum page size of PDF 1.4 up to 1.7.
+    g.d.start_page(std.f32.max(full.x.to_f32(), 3.0), std.f32.max(full.y.to_f32(), 3.0), boxes, move label)
+    let fc = PdfFrame.new(.Some(index), full)
+    pdf_tag_page(mut w, mut g)
+    pdf_frame(mut w, mut g, mut fc, p.frame, p.bleed, to_paint(p.fill))?
+    pdf_tag_page_end(mut w, mut g)
+    pdf_link_annotations(mut g, fc)
+    g.d.end_page()
+}
+
+fn pdf_frame(mut w: World, mut g: PdfCx, mut fc: PdfFrame, frame: FrameId, padding: Sides, fill: Option<Paint>) fails { Err } {
+    fc.push()
+    let size = w.fsize(frame)
+    if w.fr(frame).hard { fc.register_container(size) }
+    if fill is .Some(paint) {
+        let full = pt(size.x + (padding.left + padding.right), size.y + (padding.top + padding.bottom))
+        pdf_shape(mut w, mut g, fc, Shape { geometry: .Rect(full), fill: .Some(paint) }, NO_SPAN, .Background)?
+    }
+    fc.push()
+    fc.pre_concat(Transform.translate(padding.left, padding.top))
+    for i in 0..w.fitems(frame) {
+        let it = w.fitem(frame, i)
+        fc.push()
+        fc.pre_concat(Transform.translate(it.pos.x, it.pos.y))
+        match it.item {
+            .Group(x) => pdf_group(mut w, mut g, mut fc, x)?,
+            .Text(t) => pdf_text(mut w, mut g, fc, t)?,
+            .Shape { shape, span } => pdf_shape(mut w, mut g, fc, shape, span, .Layout)?,
+            .Image { image, size: s, span } => pdf_image(mut w, mut g, fc, image, s, span)?,
+            .Link { dest, size: s } => pdf_link(mut w, mut g, mut fc, dest, s)?,
+            .Tag(t) => if t.tagged { if t.start { pdf_tag_start(mut w, mut g, fc) } else { pdf_tag_end(mut w, mut g, fc) } },
+        }
+        fc.pop()
+    }
+    fc.pop()
+    fc.pop()
+}
+
+priv fn pdf_group(mut w: World, mut g: PdfCx, mut fc: PdfFrame, x: Group) fails { Err } {
+    fc.push()
+    fc.pre_concat(x.transform)
+    let tagged = pdf_tag_group(mut w, mut g, fc, x.parent)
+    let clipped = false
+    if x.clip is .Some(c) {
+        let raw: Vec<pdfw.Seg> = []
+        pdf_curve(w.x.curves[c.to_u64()], mut raw)
+        // An empty path does not clip.
+        if pdfw.path_build(raw, mut g.segs) {
+            let ts = pdf_ts(fc.state().ts)
+            for k in 0..g.segs.len() { g.segs[k] = g.segs[k].transform(ts) }
+            g.d.push_clip(g.segs, false)
+            clipped = true
+        }
+    }
+    pdf_frame(mut w, mut g, mut fc, x.frame, Sides { }, .None)?
+    if clipped { g.d.pop() }
+    if tagged { pdf_tag_group_end(mut w, mut g) }
+    fc.pop()
+}

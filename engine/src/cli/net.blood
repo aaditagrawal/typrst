@@ -1,0 +1,358 @@
+namespace ty
+
+// The system downloader of typst-kit (downloader.rs): one HTTP/1.1 GET over TLS 1.3 with a progress display.
+// Certificates are always checked against the system's authorities, plus those of `--cert`.
+// Honors HTTPS_PROXY, HTTP_PROXY, ALL_PROXY and NO_PROXY for http proxies.
+
+pub struct HttpErr { missing: bool, msg: str }
+fn http_err(msg: str) -> HttpErr { HttpErr { missing: false, msg: msg.clone() } }
+
+pub struct HttpUrl { secure: bool, host: str, port: u16, path: str }
+pub fn http_url(url: str) -> Option<HttpUrl> {
+    let secure = url.starts_with("https://")
+    if !secure && !url.starts_with("http://") { return .None }
+    let rest = url[(if secure { 8 } else { 7 })..url.len()].clone()
+    let cut = cli_at(rest, "/") ?? rest.len()
+    let host = rest[0..cut].clone()
+    let path = if cut < rest.len() { rest[cut..rest.len()].clone() } else { "/" }
+    if cli_at(host, "@") is .Some(k) { host = host[k + 1..host.len()].clone() }
+    let port: u16 = if secure { 443 } else { 80 }
+    if cli_at(host, ":") is .Some(k) {
+        let n = cli_parse_int(host[k + 1..host.len()], 0, 65535) catch { CliBad { .. } => return .None }
+        port = n.1.to_u16()
+        host = host[0..k].clone()
+    }
+    if host.is_empty() { return .None }
+    .Some(HttpUrl { secure: secure, host: host, port: port, path: path })
+}
+
+fn proxy_var(low: str, up: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(low) ?? ""
+    if v.is_empty() { std.sys.Env.var(up) ?? "" } else { v }
+}
+pub fn proxy_skips(list: str, host: str) -> bool {
+    if list == "*" { return true }
+    for part in list.replace(" ", ",").split(",") {
+        let p = std.text.ascii_lower_str(if part.starts_with(".") { part[1..part.len()].clone() } else { part.clone() })
+        if p.is_empty() { continue }
+        if host == p || host.ends_with(".${p}") { return true }
+    }
+    false
+}
+fn http_proxy(u: HttpUrl) -> Option<HttpUrl> needs { std.sys.Env } {
+    if proxy_skips(proxy_var("no_proxy", "NO_PROXY"), u.host) { return .None }
+    let v = if u.secure { proxy_var("https_proxy", "HTTPS_PROXY") } else { proxy_var("http_proxy", "") }
+    if v.is_empty() { v = proxy_var("all_proxy", "ALL_PROXY") }
+    if v.is_empty() { return .None }
+    http_url(if v.contains("://") { v } else { "http://${v}" })
+}
+
+// Descriptors are kept as integers: an error path closes them with `http_close`.
+enum HttpConn { Plain { fd: i32 }, Secure { s: tls.io.Stream } }
+bundle HttpIo = { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env }
+
+const HTTP_TIMEOUT_NS: u64 = 60000000000
+
+fn http_close(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+fn http_dial(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys.Dns } fails { HttpErr } {
+    let names = std.sys.Dns.resolve(host) catch { _ => fail http_err("Dns Failed: resolve dns name '${host}:${port}': failed to lookup address information") }
+    let last = "no address"
+    for n in names {
+        let addr = std.sys.SocketAddr.localhost(port)
+        if n.contains(":") { addr = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.parse(n) catch { _ => continue }, port) }
+        else { addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse(n) catch { _ => continue }, port) }
+        try { return std.os.into_raw(std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 20, nsec: 0 }))?) } catch { e => { last = io_text(e) } }
+    }
+    fail http_err("Connection Failed: Connect error: ${last}")
+}
+// Both close the connection when they fail.
+fn http_send_plain(raw: i32, text: str) needs { std.sys.Net } fails { HttpErr } {
+    let fd = std.os.from_raw(raw)
+    let bad = ""
+    std.sys.Net.send(fd, text) catch { e => { bad = io_text(e) } }
+    let _ = std.os.into_raw(move fd)
+    if !bad.is_empty() { http_close(raw); fail http_err("Network Error: ${bad}") }
+}
+fn http_recv_plain(raw: i32, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { HttpErr } {
+    let fd = std.os.from_raw(raw)
+    let bad = ""
+    let n: u64 = std.sys.Net.recv(fd, mut into) catch { e => { bad = io_text(e); 0 } }
+    let _ = std.os.into_raw(move fd)
+    if !bad.is_empty() { http_close(raw); fail http_err("Network Error: ${bad}") }
+    n > 0
+}
+fn http_open(u: HttpUrl, cert: str) -> HttpConn needs { HttpIo } fails { HttpErr } {
+    if !u.secure { return .Plain { fd: http_dial(u.host, u.port)? } }
+    let (cfg, seed) = http_tls_config(u, cert)?
+    http_tls(http_dial(u.host, u.port)?, cfg, seed)?
+}
+fn http_open_proxy(p: HttpUrl, u: HttpUrl, cert: str) -> HttpConn needs { HttpIo } fails { HttpErr } {
+    if p.secure { fail http_err("typrst: https proxies are not supported yet") }
+    if !u.secure { return .Plain { fd: http_dial(p.host, p.port)? } }
+    let (cfg, seed) = http_tls_config(u, cert)?
+    let fd = http_dial(p.host, p.port)?
+    http_send_plain(fd, "CONNECT ${u.host}:${u.port} HTTP/1.1\r\nHost: ${u.host}:${u.port}\r\nProxy-Connection: Keep-Alive\r\n\r\n")?
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let more = http_recv_plain(fd, mut buf)?
+        if std.text.from_utf8_lossy(buf).ends_with("\r\n\r\n") { break }
+        if !more || buf.len() > 16384 { http_close(fd); fail http_err("Proxy failed to connect") }
+    }
+    if http_status(std.text.from_utf8_lossy(buf)) != 200 { http_close(fd); fail http_err("Proxy failed to connect") }
+    http_tls(fd, cfg, seed)?
+}
+// The certificates in a PEM file.
+fn pem_certs(text: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new()
+    let inside = false
+    let code = ""
+    for l in text.split("\n") {
+        let line = l.trim()
+        if line == "-----BEGIN CERTIFICATE-----" { inside = true; code = "" }
+        else if line == "-----END CERTIFICATE-----" { inside = false; out.push(std.enc.base64_decode_vec(code, .Standard) catch { _ => continue }) }
+        else if inside { code.push(line) }
+    }
+    out
+}
+fn http_tls_config(u: HttpUrl, cert: str) -> (tls.ClientConfig, [u8; 32]) needs { HttpIo } fails { HttpErr } {
+    let roots = tls.TrustStore.system() catch { _ => fail http_err("failed to load the certificates of the system") }
+    if !cert.is_empty() {
+        let pem = std.sys.Fs.read(cert) catch { e => fail http_err(io_text(e)) }
+        let list = pem_certs(std.text.from_utf8_lossy(pem))
+        if list.is_empty() { fail http_err("no certificate in ${cert}") }
+        for der in list { roots.insert_der(der) catch { _ => fail http_err("invalid certificate in ${cert}") } }
+    }
+    let noise = std.sys.Random.bytes(32) catch { _ => fail http_err("no source of random numbers") }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = noise[i] }
+    (tls.ClientConfig { server_name: .Dns { name: u.host.clone() }, roots: move roots, alpn: ["http/1.1"] }, seed)
+}
+fn http_tls(raw: i32, cfg: tls.ClientConfig, seed: [u8; 32]) -> HttpConn needs { HttpIo } fails { HttpErr } {
+    let fd = std.os.from_raw(raw)
+    let bad = ""
+    std.sys.Net.set_nonblocking(fd, true) catch { e => { bad = io_text(e) } }
+    if !bad.is_empty() { std.sys.Net.close_quiet(move fd); fail http_err(bad) }
+    let ms = std.sys.Clock.now() / 1000000
+    let hs = tls.io.Handshake.client(cfg, move fd, seed, std.sys.Clock.wall(), ms, 30000)
+    loop {
+        // `drive` closes the connection when it fails.
+        let step = hs.drive(std.sys.Clock.now() / 1000000) catch { e => {
+            fail http_err(match e { .Timeout => "Network Error: timed out", .Io => "Connection Failed: tls connection init failed", .Protocol => "Connection Failed: tls connection init failed: the server or its certificate was not accepted" })
+        } }
+        match move step {
+            .Open { stream } => return .Secure { s: move stream },
+            .Waiting { hs: next } => { hs = move next; std.sys.Clock.sleep(std.time.millis(1)) },
+        }
+    }
+}
+fn HttpConn.send(move c: HttpConn, text: str) -> HttpConn needs { std.sys.Net, std.sys.Clock } fails { HttpErr } {
+    match move c {
+        .Plain { fd } => { http_send_plain(fd, text)?; .Plain { fd: fd } },
+        .Secure { s } => {
+            let bytes: [u8] = text
+            let at: u64 = 0
+            let ok = true
+            while ok && at < bytes.len() {
+                let (next, flow) = s.write(bytes[at..bytes.len()])
+                s = move next
+                match flow {
+                    .Moved { n } => at += n,
+                    .Blocked => std.sys.Clock.sleep(std.time.millis(1)),
+                    _ => ok = false,
+                }
+            }
+            let done = !ok
+            while !done {
+                match s.flush() { .Done => done = true, .Pending => std.sys.Clock.sleep(std.time.millis(1)), .Failed { .. } => { ok = false; done = true } }
+            }
+            if !ok { s.close(); fail http_err("Network Error: connection closed") }
+            .Secure { s: move s }
+        },
+    }
+}
+// Appends what arrives next; false at the end of the stream.
+fn HttpConn.recv(move c: HttpConn, mut into: std.bytes.Bytes) -> (HttpConn, bool) needs { std.sys.Net, std.sys.Clock } fails { HttpErr } {
+    match move c {
+        .Plain { fd } => { let more = http_recv_plain(fd, mut into)?; (.Plain { fd: fd }, more) },
+        .Secure { s } => {
+            let start = std.sys.Clock.now()
+            let bad = ""
+            let more = false
+            loop {
+                let (next, flow) = s.read(mut into)
+                s = move next
+                match flow {
+                    .Moved { .. } => { more = true; break },
+                    .Ended => break,
+                    .Failed { .. } => { bad = "Network Error: connection closed"; break },
+                    .Blocked => (),
+                }
+                if std.sys.Clock.now() - start > HTTP_TIMEOUT_NS { bad = "Network Error: timed out reading response"; break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            if !bad.is_empty() { s.close(); fail http_err(bad) }
+            (.Secure { s: move s }, more)
+        },
+    }
+}
+fn HttpConn.close(move c: HttpConn) needs { std.sys.Net } {
+    match move c { .Plain { fd } => http_close(fd), .Secure { s } => s.close() }
+}
+
+pub fn http_status(head: str) -> u64 {
+    if !head.starts_with("HTTP/1.") || head.len() < 12 { return 0 }
+    let n = cli_parse_int(head[9..12], 0, 999) catch { CliBad { .. } => (false, 0u64) }
+    n.1
+}
+pub fn http_header(head: str, name: str) -> Option<str> {
+    let first = true
+    for line in head.split("\r\n") {
+        if first { first = false; continue }
+        let k = cli_at(line, ":") ?? 0
+        if k > 0 && std.text.eq_ignore_ascii_case(line[0..k], name) { return .Some(line[k + 1..line.len()].trim().clone()) }
+    }
+    .None
+}
+// Decodes as many complete chunks as `raw` holds from `at`; true after the last one.
+pub fn http_chunks(raw: [u8], mut at: u64, mut out: Vec<u8>) -> bool fails { HttpErr } {
+    loop {
+        let i = at
+        let n: u64 = 0
+        let digits: u64 = 0
+        while i < raw.len() && raw[i] != '\r' && raw[i] != ';' {
+            let c = raw[i]
+            let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 99 }
+            if d == 99 || digits > 8 { fail http_err("Network Error: chunk length cannot be read as a number") }
+            n = n * 16 + d.to_u64()
+            digits += 1
+            i += 1
+        }
+        while i < raw.len() && raw[i] != '\n' { i += 1 }
+        if i >= raw.len() || i + 1 + n + 2 > raw.len() { return false }
+        if digits == 0 { fail http_err("Network Error: chunk length cannot be read as a number") }
+        if n == 0 { return true }
+        for b in raw[i + 1..i + 1 + n] { out.push(b) }
+        at = i + 1 + n + 2
+    }
+}
+
+// `name`: what the progress display calls the download; "" prints nothing.
+pub fn http_get(url: str, cert: str, t: Term, name: str) -> Vec<u8> needs { HttpIo, std.sys.Stdio } fails { HttpErr } {
+    let at = url.clone()
+    for _ in 0..6 {
+        let .Some(u) = http_url(at) else { fail http_err("Bad URL: ${at}") }
+        let proxy = http_proxy(u)
+        let target = u.path.clone()
+        let conn = if proxy is .Some(p) {
+            if !u.secure { target = at.clone() }
+            http_open_proxy(p, u, cert) catch { e => fail http_err("${at}: ${e.msg}") }
+        } else { http_open(u, cert) catch { e => fail http_err("${at}: ${e.msg}") } }
+        conn = conn.send("GET ${target} HTTP/1.1\r\nHost: ${u.host}\r\nUser-Agent: typst/${CLI_VERSION}\r\nAccept: */*\r\nConnection: close\r\n\r\n")?
+        let buf = std.bytes.Bytes.new()
+        let end: u64 = 0
+        while end == 0 {
+            let (next, more) = conn.recv(mut buf)?
+            conn = move next
+            let b: [u8] = buf
+            for i in 3..b.len() { if b[i] == '\n' && b[i - 1] == '\r' && b[i - 2] == '\n' && b[i - 3] == '\r' { end = i + 1; break } }
+            if end == 0 && (!more || b.len() > 262144) { conn.close(); fail http_err("${at}: Bad Status") }
+        }
+        let all: [u8] = buf
+        let head = std.text.from_utf8_lossy(all[0..end])
+        let status = http_status(head)
+        if status >= 300 && status < 400 && http_header(head, "Location") is .Some(to) {
+            conn.close()
+            // Never leave https.
+            let next = if to.starts_with("/") { "${if u.secure { "https" } else { "http" }}://${u.host}:${u.port}${to}" } else { to }
+            if u.secure && !next.starts_with("https://") { fail http_err("${at}: Bad redirect") }
+            at = next
+            continue
+        }
+        if status != 200 { conn.close(); fail HttpErr { missing: status == 404, msg: "${at}: status code ${status}" } }
+        let body = http_body(move conn, head, all[end..all.len()].to_vec(), t, name)?
+        return body
+    }
+    fail http_err("${at}: Too Many Redirects: reached max redirects (5)")
+}
+fn http_body(move conn_in: HttpConn, head: str, move first: Vec<u8>, t: Term, name: str) -> Vec<u8> needs { HttpIo, std.sys.Stdio } fails { HttpErr } {
+    let conn = move conn_in
+    let chunked = std.text.ascii_lower_str(http_header(head, "Transfer-Encoding") ?? "").contains("chunked")
+    let known = http_header(head, "Content-Length")
+    let total: u64 = 0
+    if known is .Some(k) { let n = cli_parse_int(k, 0, 0xffff_ffff_ffff) catch { CliBad { .. } => (false, 0u64) }; total = n.1 }
+    let sized = known.is_some() && !chunked
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(first)
+    let out: Vec<u8> = Vec.new()
+    let pos: u64 = 0
+    let bad = ""
+    let done = if chunked { http_chunks(raw, mut pos, mut out) catch { e => { bad = e.msg.clone(); true } } } else { sized && raw.len() >= total }
+    let progress = Progress { t: t, sized: sized, total: total, last: std.sys.Clock.now() }
+    if !name.is_empty() { term_err("${t.styled(TERM_HELP, "downloading")} ${name}\n\n") }
+    progress.show(name, 0)
+    while !done {
+        let (next, more) = conn.recv(mut raw)?
+        conn = move next
+        if chunked { done = http_chunks(raw, mut pos, mut out) catch { e => { bad = e.msg.clone(); true } } } else if sized { done = raw.len() >= total }
+        if !more {
+            if !done && (chunked || sized) { bad = "response body closed before all bytes were read" }
+            break
+        }
+        if raw.len() > 1073741824 { bad = "response is too large"; break }
+        progress.tick(name, if chunked { out.len() } else { raw.len() })
+    }
+    conn.close()
+    if !bad.is_empty() { fail http_err(bad) }
+    progress.show(name, if chunked { out.len() } else { raw.len() })
+    if chunked { return out }
+    let all: [u8] = raw
+    if sized { all[0..total].to_vec() } else { all.to_vec() }
+}
+
+// The progress line of ProgressDownloader: samples of 100 ms, the last 25 of them.
+struct Progress { t: Term, sized: bool, total: u64, last: u64, seen: u64 = 0, samples: Vec<u64> = Vec.new() }
+fn Progress.tick(mut p: Progress, name: str, got: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    if now - p.last < 100000000 { return }
+    p.last = now
+    if p.samples.len() == 25 { let _ = p.samples.remove(0) catch { _ => 0 } }
+    p.samples.push(got - p.seen)
+    p.seen = got
+    p.show(name, got)
+}
+fn Progress.show(p: Progress, name: str, got: u64) needs { std.sys.Stdio } {
+    if name.is_empty() { return }
+    let sum: u64 = 0
+    for s in p.samples { sum += s }
+    let step = if p.samples.is_empty() { if p.sized { p.total } else { 0 } } else { sum / p.samples.len() }
+    let line = "${byte_unit(got)}"
+    if p.sized {
+        let pct = if p.total == 0 { "NaN" } else { "${std.f64.round(100.0 * got.to_f64() / p.total.to_f64()).to_u64()}" }
+        let left = if step == 0 || got > p.total { 0 } else { (p.total - got) / step }
+        line.push(" / ${byte_unit(p.total)} (${std.text.repeat(" ", 3 - std.num.min(3, pct.len()))}${pct} %), ${byte_unit(step * 10)}/s, ETA: ${left / 10} s")
+    } else { line.push(", ${byte_unit(step * 10)}/s") }
+    p.t.clear_last_line()
+    term_err("${line}\n")
+}
+pub fn byte_unit(n: u64) -> str {
+    if n < 1024 { let s = "${n}"; return "${std.text.repeat(" ", 3 - std.num.min(3, s.len()))}${s} B" }
+    let unit: u64 = 1024
+    let name = "KiB"
+    if n >= 1073741824 { unit = 1073741824; name = "GiB" } else if n >= 1048576 { unit = 1048576; name = "MiB" }
+    let tenths = std.f64.round(n.to_f64() * 10.0 / unit.to_f64()).to_u64()
+    let s = "${tenths / 10}.${tenths % 10}"
+    "${std.text.repeat(" ", 5 - std.num.min(5, s.len()))}${s} ${name}"
+}
+
+test "cli: http pieces" {
+    let u = http_url("https://a.b:81/x?y") ?? HttpUrl { secure: false, host: "", port: 0, path: "" }
+    assert u.secure && u.host == "a.b" && u.port == 81 && u.path == "/x?y"
+    assert proxy_skips("foo.org, .b.c", "a.b.c") && !proxy_skips("b.c", "ab.c")
+    assert http_status("HTTP/1.1 404 Not Found\r\n") == 404
+    assert (http_header("HTTP/1.1 200 OK\r\ncontent-length: 12\r\n\r\n", "Content-Length") ?? "") == "12"
+    let at: u64 = 0
+    let out: Vec<u8> = Vec.new()
+    let done = http_chunks("4\r\nWiki\r\nA;x=1\r\n0123456789\r\n0\r\n\r\n", mut at, mut out) catch { _ => false }
+    assert done && std.text.from_utf8_lossy(out) == "Wiki0123456789"
+    assert byte_unit(12) == " 12 B" && byte_unit(1536) == "  1.5 KiB"
+}

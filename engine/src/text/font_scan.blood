@@ -1,0 +1,374 @@
+namespace ty
+
+// Font discovery: fontdb's directory walk and system locations, Adobe fonts (typst-kit/src/fonts.rs), the parts
+// of fontconfig-parser that yield directories, and an on-disk cache of the results.
+//
+// The cache (<cache dir>/typrst/fonts-<hash>.bin) lists every directory with its mtime and every file with mtime and
+// size. It is valid if the directories are unchanged and the files outside of /System still match; otherwise the
+// directories are walked again and only new or changed files are parsed.
+//
+// Deviation: directory entries are visited by name (std.sys.Fs.list sorts), fontdb uses the order of the file system.
+
+pub struct ScanFace { family: str, variant: FontVariant, flags: u8, axes: Vec<FontAxis>, cov: u32, index: u32 }
+pub struct ScanFile { path: str, mtime: i64 = 0, size: u64 = 0, lo: u32 = 0, n: u32 = 0 }
+pub struct ScanDir { path: str, mtime: i64 }
+pub struct ScanDb { dirs: Vec<ScanDir>, files: Vec<ScanFile>, faces: Vec<ScanFace>, covers: Vec<Cover>, runs: Vec<u32>, index: Map<u64, u32> }
+priv fn ScanDb.new() -> ScanDb { ScanDb { dirs: [], files: [], faces: [], covers: [], runs: [], index: Map.new() } }
+
+priv const FONT_CACHE_MAGIC: u32 = 0x31465954
+priv const FONT_CACHE_VERSION: u32 = 1
+
+pub fn system_font_dirs() -> Vec<str> needs { Io } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if std.os.target_os() == 1 {
+        let out: Vec<str> = ["/Library/Fonts", "/System/Library/Fonts", "/System/Library/AssetsV2/?com_apple_MobileAsset_Font", "/Network/Library/Fonts"]
+        if !home.is_empty() {
+            out.push("${home}/Library/Fonts")
+            out.push("${home}/Library/Application Support/Adobe/!")
+        }
+        return out
+    }
+    let dirs = fontconfig_dirs(home)
+    if !dirs.is_empty() { return dirs }
+    let out: Vec<str> = ["/usr/share/fonts/", "/usr/local/share/fonts/"]
+    if !home.is_empty() { out.push("${home}/.fonts"); out.push("${home}/.local/share/fonts") }
+    out
+}
+
+// All faces below the given roots, from the cache if possible.
+pub fn scan_fonts(roots: [str], system: bool) -> ScanDb needs { Io } {
+    let abs: Vec<str> = []
+    for r in roots { abs.push(if system { r.clone() } else { std.sys.Fs.resolve(r) catch { _ => r.clone() } }) }
+    let cache = font_cache_path(abs)
+    let old = load_font_cache(cache)
+    if old.dirs.len() > 0 && cache_is_current(old) { return old }
+    let walk = FontWalk { files: [], dirs: [], seen: Set.new() }
+    for r in abs { walk.root(r) }
+    let db = ScanDb.new()
+    db.dirs = std.mem.take(mut walk.dirs)
+    let known: Map<str, u32> = Map.new()
+    for i in 0..old.files.len() { known.insert(old.files[i].path.clone(), i.to_u32()) }
+    let changed = walk.files.len() != old.files.len()
+    for path in walk.files {
+        let st = font_stat(path)
+        let file = ScanFile { path: path.clone(), mtime: st.0, size: st.1, lo: db.faces.len().to_u32() }
+        let hit = known.lookup(path)
+        if hit is .Some(k) && old.files[k.to_u64()].mtime == file.mtime && old.files[k.to_u64()].size == file.size {
+            for j in old.files[k.to_u64()].lo.to_u64()..(old.files[k.to_u64()].lo + old.files[k.to_u64()].n).to_u64() {
+                let c = old.covers[old.faces[j].cov.to_u64()]
+                let cov = db.cover(old.runs.view_of()[c.lo.to_u64()..(c.lo + c.n).to_u64()])
+                let face = old.faces[j].clone()
+                face.cov = cov
+                db.faces.push(move face)
+            }
+        } else {
+            changed = true
+            scan_file(path, mut db)
+        }
+        file.n = db.faces.len().to_u32() - file.lo
+        db.files.push(move file)
+    }
+    // A directory of the project changes with every output; do not rewrite the cache for that alone.
+    if changed || system { save_font_cache(cache, db) }
+    db
+}
+priv fn scan_file(path: str, mut db: ScanDb) needs { Io } {
+    let opened: Option<std.ReadMap> = try { .Some(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?) } catch { std.sys.IoError { .. } => .None }
+    if move opened is .Some(map) {
+        let data = map.view_of()
+        let n = if data.len() < 12 { 0u32 } else { sfnt.face_count(data) }
+        if n > 4096 { n = 0 }
+        for index in 0..n {
+            if font_info(data, index, true) is .Some(info) {
+                let cov = db.cover(info.runs)
+                db.faces.push(ScanFace { family: info.family.clone(), variant: info.variant, flags: info.flags, axes: info.axes.clone(), cov, index })
+            }
+        }
+        try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => () }
+    }
+}
+// Many faces of a family cover the same codepoints.
+priv fn ScanDb.cover(mut db: ScanDb, runs: [u32]) -> u32 {
+    let h: u64 = runs.len()
+    for r in runs { h = mix(h, r.to_u64()) }
+    if db.index.lookup(h) is .Some(i) { return i }
+    let id = db.covers.len().to_u32()
+    db.covers.push(Cover { lo: db.runs.len().to_u32(), n: runs.len().to_u32() })
+    for r in runs { db.runs.push(r) }
+    db.index.insert(h, id)
+    id
+}
+
+// ---------------------------------------------------------------- directory walk (fontdb load_fonts_dir)
+
+priv struct FontWalk { files: Vec<str>, dirs: Vec<ScanDir>, seen: Set<str> }
+
+priv fn FontWalk.root(mut k: FontWalk, root: str) needs { Io } {
+    // "<dir>/?<prefix>": each entry of dir that starts with the prefix. "<dir>/!": the Adobe locations.
+    if root.ends_with("/!") {
+        let base = root[0..root.len() - 1].clone()
+        for sub in ["CoreSync/plugins/livetype/.r", ".User Owned Fonts"] {
+            let dir = "${base}${sub}"
+            let list = k.list(dir)
+            if list is .None { return }
+            for e in list ?? [] { if e.kind == .File { k.files.push("${dir}/${e.name}") } }
+        }
+        return
+    }
+    let q = root.find("/?") catch { _ => 0 }
+    if q > 0 {
+        let base = root[0..q].clone()
+        let prefix = root[q + 2..root.len()].clone()
+        let list = k.list(base) ?? []
+        for e in list { if e.name.starts_with(prefix) { k.dir("${base}/${e.name}") } }
+        return
+    }
+    k.dir(root)
+}
+priv fn FontWalk.list(mut k: FontWalk, dir: str) -> Option<Vec<std.sys.DirEntry>> needs { Io } {
+    k.dirs.push(ScanDir { path: dir.clone(), mtime: font_stat(dir).0 })
+    try { .Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => .None }
+}
+priv fn FontWalk.dir(mut k: FontWalk, dir: str) needs { Io } {
+    let list = k.list(dir) ?? []
+    for e in list {
+        let path = if dir.ends_with("/") { "${dir}${e.name}" } else { "${dir}/${e.name}" }
+        let kind = e.kind
+        if kind != .Symlink {
+            if k.seen.len() > 0 {
+                if k.seen.contains(path) { continue }
+                k.seen.insert(path.clone())
+            }
+        } else {
+            let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => "" }
+            if real.is_empty() || k.seen.contains(real) { continue }
+            kind = try { std.sys.Fs.stat(real)?.kind } catch { std.sys.IoError { .. } => .Other }
+            path = move real
+            k.seen.insert(path.clone())
+        }
+        if kind == .File { if is_font_file(path) { k.files.push(move path) } }
+        else if kind == .Dir { k.dir(path) }
+    }
+}
+priv fn is_font_file(path: str) -> bool {
+    let n = path.len()
+    if n < 5 || path.byte(n - 4) != 46 || path.byte(n - 5) == 47 { return false }
+    let ext = path[n - 3..n]
+    ext == "ttf" || ext == "ttc" || ext == "TTF" || ext == "TTC" || ext == "otf" || ext == "otc" || ext == "OTF" || ext == "OTC"
+}
+// mtime and size, (0, 0) if there is no such file.
+priv fn font_stat(path: str) -> (i64, u64) needs { Io } {
+    try { let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?; (s.modified.ns, s.len) } catch { std.sys.IoError { .. } => (0, 0) }
+}
+
+// ---------------------------------------------------------------- cache
+
+priv fn font_cache_path(roots: [str]) -> str needs { Io } {
+    let base = std.sys.Env.var("HOME") ?? ""
+    let dir = ""
+    if std.os.target_os() == 1 { if !base.is_empty() { dir = "${base}/Library/Caches" } }
+    else {
+        dir = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+        if !dir.starts_with("/") { dir = if base.is_empty() { "" } else { "${base}/.cache" } }
+    }
+    if dir.is_empty() { return "" }
+    let h: u64 = 0
+    for r in roots { let b: [u8] = r; h = mix(mix(h, b.len()), hash_bytes(b).to_u64()) }
+    let hex = std.bytes.Bytes.new()
+    hex.push_u64(h)
+    let name = hex.to_str() catch { _ => "0" }
+    "${dir}/typrst/fonts-${name}.bin"
+}
+priv fn cache_is_current(db: ScanDb) -> bool needs { Io } {
+    for d in db.dirs { if font_stat(d.path).0 != d.mtime { return false } }
+    for f in db.files {
+        if f.path.starts_with("/System/") { continue }
+        let s = font_stat(f.path)
+        if s.0 != f.mtime || s.1 != f.size { return false }
+    }
+    true
+}
+
+priv struct CacheReader { data: Vec<u8>, at: u64 = 0, bad: bool = false }
+priv fn CacheReader.need(mut r: CacheReader, n: u64) -> bool {
+    if r.bad || n > r.data.len() - r.at { r.bad = true; return false }
+    true
+}
+priv fn CacheReader.u32(mut r: CacheReader) -> u32 {
+    if !r.need(4) { return 0 }
+    r.at += 4
+    std.bytes.load_u32_le(r.data, r.at - 4)
+}
+priv fn CacheReader.u64(mut r: CacheReader) -> u64 { let lo = r.u32().to_u64(); lo | r.u32().to_u64() << 32 }
+priv fn CacheReader.str(mut r: CacheReader) -> str {
+    let n = r.u32().to_u64()
+    if !r.need(n) { return "" }
+    r.at += n
+    std.text.from_utf8_slice(r.data.view_of()[r.at - n..r.at]) catch { _ => "" }
+}
+// The number of items that follow, each at least `size` bytes long.
+priv fn CacheReader.count(mut r: CacheReader, size: u64) -> u32 {
+    let n = r.u32()
+    if !r.need(n.to_u64() * size) { return 0 }
+    n
+}
+
+priv fn load_font_cache(path: str) -> ScanDb needs { Io } {
+    if path.is_empty() { return ScanDb.new() }
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+    let n = data.len()
+    if n < 16 || std.bytes.load_u32_le(data, 0) != FONT_CACHE_MAGIC || std.bytes.load_u32_le(data, 4) != FONT_CACHE_VERSION { return ScanDb.new() }
+    if std.bytes.load_u32_le(data, n - 4) != hash_bytes(data.view_of()[0..n - 4]) { return ScanDb.new() }
+    let r = CacheReader { data: move data, at: 8 }
+    let db = ScanDb.new()
+    for _ in 0..r.count(12) { let path = r.str(); let mtime = r.u64().to_i64(); db.dirs.push(ScanDir { path, mtime }) }
+    for _ in 0..r.count(28) {
+        let path = r.str()
+        let mtime = r.u64().to_i64()
+        let size = r.u64()
+        let lo = r.u32()
+        db.files.push(ScanFile { path, mtime, size, lo, n: r.u32() })
+    }
+    for _ in 0..r.count(24) {
+        let family = r.str()
+        let v = r.u32()
+        let s = r.u32()
+        let cov = r.u32()
+        let index = r.u32()
+        let axes: Vec<FontAxis> = []
+        for _ in 0..r.count(16) {
+            let tag = r.u32()
+            let min = std.f32.from_bits(r.u32())
+            let max = std.f32.from_bits(r.u32())
+            axes.push(FontAxis { tag, min, max, def: std.f32.from_bits(r.u32()) })
+        }
+        db.faces.push(ScanFace {
+            family, variant: FontVariant { style: font_style_of((v & 255).to_u8()), weight: (v >> 16).to_u16(), stretch: (s & 65535).to_u16() },
+            flags: (v >> 8 & 255).to_u8(), axes: move axes, cov, index,
+        })
+    }
+    for _ in 0..r.count(8) { let lo = r.u32(); db.covers.push(Cover { lo, n: r.u32() }) }
+    let m = r.count(4)
+    db.runs.reserve(m.to_u64())
+    for _ in 0..m { db.runs.push(r.u32()) }
+    if r.bad { return ScanDb.new() }
+    for f in db.files { if (f.lo + f.n).to_u64() > db.faces.len() { return ScanDb.new() } }
+    for f in db.faces { if f.cov.to_u64() >= db.covers.len() { return ScanDb.new() } }
+    for c in db.covers { if (c.lo + c.n).to_u64() > db.runs.len() { return ScanDb.new() } }
+    db
+}
+priv fn put_cache_str(mut b: std.bytes.Bytes, s: str) { b.push_u32_le(s.len().to_u32()); b.push_str(s) }
+priv fn save_font_cache(path: str, db: ScanDb) needs { Io } {
+    if path.is_empty() { return }
+    let b = std.bytes.Bytes.with_capacity(db.runs.len() * 4 + db.faces.len() * 64 + db.files.len() * 160 + 4096)
+    b.push_u32_le(FONT_CACHE_MAGIC)
+    b.push_u32_le(FONT_CACHE_VERSION)
+    b.push_u32_le(db.dirs.len().to_u32())
+    for d in db.dirs { put_cache_str(mut b, d.path); b.push_u64_le(d.mtime.to_u64()) }
+    b.push_u32_le(db.files.len().to_u32())
+    for f in db.files { put_cache_str(mut b, f.path); b.push_u64_le(f.mtime.to_u64()); b.push_u64_le(f.size); b.push_u32_le(f.lo); b.push_u32_le(f.n) }
+    b.push_u32_le(db.faces.len().to_u32())
+    for f in db.faces {
+        put_cache_str(mut b, f.family)
+        b.push_u32_le(f.variant.style.index().to_u32() | f.flags.to_u32() << 8 | f.variant.weight.to_u32() << 16)
+        b.push_u32_le(f.variant.stretch.to_u32())
+        b.push_u32_le(f.cov)
+        b.push_u32_le(f.index)
+        b.push_u32_le(f.axes.len().to_u32())
+        for a in f.axes { b.push_u32_le(a.tag); b.push_u32_le(a.min.to_bits()); b.push_u32_le(a.max.to_bits()); b.push_u32_le(a.def.to_bits()) }
+    }
+    b.push_u32_le(db.covers.len().to_u32())
+    for c in db.covers { b.push_u32_le(c.lo); b.push_u32_le(c.n) }
+    b.push_u32_le(db.runs.len().to_u32())
+    for r in db.runs { b.push_u32_le(r) }
+    let h = hash_bytes(b.view_of())
+    b.push_u32_le(h)
+    // Without a cache the next run is slower, nothing else.
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        let seed = std.sys.Fs.temp_seed(path)
+        let tmp = "${path}.${seed.0.to_i64()}-${seed.1}"
+        std.sys.Fs.write(tmp, std.bytes.Bytes.into_vec(move b))?
+        std.sys.Fs.rename(tmp, path)?
+    } catch { std.sys.IoError { .. } | NotFound { .. } => () }
+}
+
+// ---------------------------------------------------------------- fontconfig (Linux)
+
+priv struct FontConf { dirs: Vec<str>, files: Set<str>, home: str }
+
+priv fn fontconfig_dirs(home: str) -> Vec<str> needs { Io } {
+    let c = FontConf { dirs: [], files: Set.new(), home: home.clone() }
+    if std.sys.Env.var("FONTCONFIG_FILE") is .Some(f) { let _ = c.merge(f, 0) }
+    else {
+        let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? (if home.is_empty() { "" } else { "${home}/.config" })
+        let global = config.is_empty() || !c.merge("${config}/fontconfig/fonts.conf", 0)
+        if global { let _ = c.merge("/etc/fonts/local.conf", 0) }
+        let _ = c.merge("/etc/fonts/fonts.conf", 0)
+    }
+    let out: Vec<str> = []
+    for d in c.dirs {
+        if d.starts_with("~") { if !home.is_empty() { out.push(c.tilde(d)) } } else { out.push(d.clone()) }
+    }
+    out
+}
+priv fn FontConf.tilde(c: FontConf, p: str) -> str {
+    if p == "~" { return c.home.clone() }
+    if p.starts_with("~/") { let h = if c.home.is_empty() { "/" } else { c.home.clone() }; let rest = p[2..p.len()].clone(); return std.path.join(h, rest) }
+    p.clone()
+}
+// FontConfig::merge_config, reduced to <dir>, <include> and <reset-dirs>. False if the file cannot be read.
+priv fn FontConf.merge(mut c: FontConf, path: str, depth: u32) -> bool needs { Io } {
+    let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => "" }
+    if real.is_empty() { return false }
+    if depth > 32 || !c.files.insert(real) { return true }
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    if text.is_empty() { return false }
+    let at: u64 = 0
+    loop {
+        let lt = text.find_from("<", at) catch { _ => break }
+        if text[lt..text.len()].starts_with("<!--") {
+            at = text.find_from("-->", lt) catch { _ => break }
+            continue
+        }
+        let gt = text.find_from(">", lt) catch { _ => break }
+        let tag = text[lt + 1..gt].clone()
+        at = gt + 1
+        let name = tag.clone()
+        for i in 0..tag.len() { let b = tag.byte(i); if b == 32 || b == 47 && i > 0 || b == 10 || b == 9 || b == 13 { name = tag[0..i].clone(); break } }
+        if name == "reset-dirs" { c.dirs.clear(); continue }
+        if name != "dir" && name != "include" || tag.ends_with("/") { continue }
+        let end = text.find_from("<", at) catch { _ => break }
+        let body = text[at..end].trim()
+        let prefix = xml_attr(tag, "prefix")
+        let p = c.locate(body, prefix, path, name == "dir")
+        if name == "dir" { c.dirs.push(p); continue }
+        let kind: std.sys.FileKind = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?.kind } catch { std.sys.IoError { .. } => .Other }
+        if kind == .File { let _ = c.merge(p, depth + 1) }
+        else if kind == .Dir {
+            let list: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(p)? } catch { std.sys.IoError { .. } => [] }
+            for e in list { if e.kind == .File || e.kind == .Symlink { let _ = c.merge(std.path.join(p, e.name), depth + 1) } }
+        }
+    }
+    true
+}
+priv fn FontConf.locate(c: FontConf, body: str, prefix: str, config: str, dir: bool) -> str needs { Io } {
+    let p = c.tilde(body)
+    if p.starts_with("/") { return p }
+    if prefix == "xdg" {
+        let v = if dir { "XDG_DATA_HOME" } else { "XDG_CONFIG_HOME" }
+        let base = std.sys.Env.var(v) ?? (if dir { "~/.local/share" } else { "~/.config" })
+        return std.path.join(c.tilde(base), p)
+    }
+    if prefix == "relative" { return std.path.join(std.path.parent(config) catch { _ => "." }, p) }
+    if prefix == "cwd" || dir { return "./${p}" }
+    std.path.join("/etc/fonts", p)
+}
+priv fn xml_attr(tag: str, name: str) -> str {
+    let at = tag.find("${name}=") catch { _ => return "" }
+    let from = at + name.len() + 1
+    if from >= tag.len() { return "" }
+    let q = tag[from..from + 1].clone()
+    let end = tag.find_from(q, from + 1) catch { _ => return "" }
+    tag[from + 1..end].clone()
+}

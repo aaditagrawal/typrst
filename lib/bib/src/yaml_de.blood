@@ -1,0 +1,620 @@
+// Port of serde_yaml 0.9: src/de.rs (reading values from the events of a document), with the
+// error texts of src/error.rs, src/path.rs and serde_core.
+//
+// The original buffers the input of untagged enums in a `Content` tree and converts that. Here
+// `buffer` checks what the original would check while buffering and the conversion reads the same
+// events again with `content` set, which switches to the rules for `Content`. Errors in that mode
+// are never shown.
+namespace bib
+
+@derive(Copy)
+priv struct PathPart {
+    /// 0 for a key, 1 for an index, 2 for a key that is not a scalar.
+    kind: u8,
+    /// Event of the key, or the index.
+    n: u64
+}
+
+/// The map or sequence whose items are read; errors without a position of their own get its mark.
+@derive(Copy)
+priv struct Level { mark: Mark = Mark {}, path: u64 = 0 }
+
+priv struct Decoder {
+    doc: YamlDocument,
+    path: Vec<PathPart> = [],
+    level: Level = Level {},
+    depth: u64 = 128,
+    jumps: u64 = 0,
+    content: bool = false
+}
+
+/// Position in a map or sequence.
+@derive(Copy)
+priv struct Walk { at: u64, empty: bool = false, index: u64 = 0, outer: Level = Level {} }
+
+/// What a node is for `deserialize_any`.
+priv enum Shape { Text, Unit, Bool(bool), Unsigned(u64), Signed(i64), Big(str), Float(f64), Seq, Map, Enum }
+
+priv const TAG_NULL: str = "tag:yaml.org,2002:null"
+priv const TAG_BOOL: str = "tag:yaml.org,2002:bool"
+priv const TAG_INT: str = "tag:yaml.org,2002:int"
+priv const TAG_FLOAT: str = "tag:yaml.org,2002:float"
+
+priv fn path_text(d: Decoder, len: u64) -> str {
+    let out = ""
+    for k in 0..len {
+        let p = d.path[k]
+        if p.kind == 1u8 {
+            if k == 0 { out.push(".") }
+            out.push("[${p.n}]")
+        } else {
+            if k > 0 { out.push(".") }
+            if p.kind == 0u8 { out.push(d.doc.events[p.n].text) } else { out.push("?") }
+        }
+    }
+    out
+}
+
+priv fn placed_error(d: Decoder, message: str, mark: Mark, path_len: u64) -> YamlError {
+    if d.content { return no_match() }
+    let m = path_text(d, path_len)
+    if path_len == 0 || m == "." { m = "" } else { m.push(": ") }
+    m.push(message)
+    if mark.line != 0 || mark.column != 0 { m.push(" at ${mark_text(mark)}") }
+    error_at(m, mark)
+}
+
+/// An error in the node of event `i`.
+priv fn node_error(d: Decoder, i: u64, message: str) -> YamlError { placed_error(d, message, d.doc.events[i].mark, d.path.len()) }
+
+/// An error in the current map or sequence.
+priv fn level_error(d: Decoder, message: str) -> YamlError { placed_error(d, message, d.level.mark, d.level.path) }
+
+/// The error for `Content` that does not fit.
+priv fn no_match() -> YamlError { YamlError { message: "", has_location: false, index: 0, line: 0, column: 0 } }
+
+priv fn bare_error(message: str) -> YamlError { YamlError { message: message.clone(), has_location: false, index: 0, line: 0, column: 0 } }
+
+/// The error at the end of the events.
+priv fn end_error(d: Decoder) -> YamlError {
+    if d.doc.error is .Some(e) { return copy_error(e) }
+    bare_error("EOF while parsing a value")
+}
+
+/// Resolves an alias.
+priv fn follow(mut d: Decoder, i: u64) -> u64 fails { YamlError } {
+    if i >= d.doc.events.len() { fail end_error(d) }
+    if d.doc.events[i].kind != .Alias { return i }
+    if !d.content {
+        d.jumps += 1
+        if d.jumps > d.doc.events.len() * 100 { fail bare_error("repetition limit exceeded") }
+    }
+    d.doc.aliases[d.doc.events[i].link]
+}
+
+/// The event after the node at `i`.
+priv fn after(d: Decoder, i: u64) -> u64 fails { YamlError } {
+    if i >= d.doc.events.len() { fail end_error(d) }
+    let k = d.doc.events[i].kind
+    if k != .SeqStart && k != .MapStart { return i + 1 }
+    let e = d.doc.events[i].link
+    if e >= d.doc.events.len() { fail end_error(d) }
+    e + 1
+}
+
+priv fn is_null_text(s: str) -> bool { s == "null" || s == "Null" || s == "NULL" || s == "~" }
+
+priv fn bool_text(s: str) -> Option<bool> {
+    if s == "true" || s == "True" || s == "TRUE" { return .Some(true) }
+    if s == "false" || s == "False" || s == "FALSE" { return .Some(false) }
+    .None
+}
+
+/// Digits of `s[from..]` in a radix, `.None` if there are none or others.
+priv fn radix_value(s: str, from: u64, radix: u64) -> Option<u64> {
+    if from >= s.len() { return .None }
+    let v: u64 = 0
+    for p in from..s.len() {
+        let d = (hex_digit(s.byte(p)) ?? 99u32).to_u64()
+        if d >= radix { return .None }
+        if v > (0xFFFFFFFFFFFFFFFFu64 - d) / radix { return .None }
+        v = v * radix + d
+    }
+    .Some(v)
+}
+
+/// Like `radix_value` for 128 bit numbers, as decimal text. `limit` is the largest value.
+priv fn big_radix_value(s: str, from: u64, radix: u64, limit: str) -> Option<str> {
+    if from >= s.len() { return .None }
+    // Base 10^9, least significant first.
+    let limbs: Vec<u64> = [0]
+    for p in from..s.len() {
+        let d = (hex_digit(s.byte(p)) ?? 99u32).to_u64()
+        if d >= radix { return .None }
+        let carry = d
+        for k in 0..limbs.len() {
+            let v = limbs[k] * radix + carry
+            limbs[k] = v % 1000000000
+            carry = v / 1000000000
+        }
+        if carry > 0 { limbs.push(carry) }
+        if limbs.len() > 5 { return .None }
+    }
+    let out = "${limbs[limbs.len() - 1]}"
+    let k = limbs.len() - 1
+    while k > 0 {
+        k -= 1
+        let part = "${limbs[k]}"
+        for _i in part.len()..9 { out.push("0") }
+        out.push(part)
+    }
+    if out.len() > limit.len() || (out.len() == limit.len() && out > limit) { return .None }
+    .Some(out)
+}
+
+priv fn radix_prefix(s: str, at: u64) -> u64 {
+    if at + 1 >= s.len() || s.byte(at) != 48u8 { return 0 }
+    let b = s.byte(at + 1)
+    if b == 120u8 { 16 } else if b == 111u8 { 8 } else if b == 98u8 { 2 } else { 0 }
+}
+
+/// Leading zeros followed by digits make a string.
+priv fn digits_but_not_number(s: str) -> bool {
+    let from: u64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    if s.len() < from + 2 || s.byte(from) != 48u8 { return false }
+    for p in from + 1..s.len() {
+        if s.byte(p) < 48u8 || s.byte(p) > 57u8 { return false }
+    }
+    true
+}
+
+/// `parse_unsigned_int` for `u64`.
+priv fn yaml_unsigned(s: str) -> Option<u64> {
+    let from: u64 = if s.starts_with("+") { 1 } else { 0 }
+    let radix = radix_prefix(s, from)
+    if radix > 0 {
+        if radix_value(s, from + 2, radix) is .Some(v) { return .Some(v) }
+        return .None
+    }
+    if digits_but_not_number(s) { return .None }
+    radix_value(s, from, 10)
+}
+
+/// `parse_negative_int` for `i64`, only for texts that start with a minus.
+priv fn yaml_negative(s: str) -> Option<i64> {
+    if !s.starts_with("-") { return .None }
+    let radix = radix_prefix(s, 1)
+    if radix == 0 && digits_but_not_number(s) { return .None }
+    let .Some(m) = radix_value(s, if radix > 0 { 3 } else { 1 }, if radix > 0 { radix } else { 10 }) else { return .None }
+    if m > 0x8000000000000000u64 { return .None }
+    if m == 0x8000000000000000u64 { return .Some(-9223372036854775807i64 - 1i64) }
+    .Some(0i64 - m.to_i64())
+}
+
+/// `parse_signed_int` for `i64`.
+priv fn yaml_signed(s: str) -> Option<i64> {
+    if s.starts_with("-") { return yaml_negative(s) }
+    let .Some(v) = yaml_unsigned(s) else { return .None }
+    if v > 0x7FFFFFFFFFFFFFFFu64 { return .None }
+    .Some(v.to_i64())
+}
+
+priv fn yaml_int(s: str) -> Option<Shape> {
+    if s.len() == 0 { return .None }
+    let b = s.byte(0)
+    if !(b == 45u8 || b == 43u8 || (b >= 48u8 && b <= 57u8)) { return .None }
+    if yaml_unsigned(s) is .Some(v) { return .Some(.Unsigned(v)) }
+    if yaml_negative(s) is .Some(v) { return .Some(.Signed(v)) }
+    if digits_but_not_number(s) { return .None }
+    let from: u64 = if b == 45u8 || b == 43u8 { 1 } else { 0 }
+    let radix = radix_prefix(s, from)
+    let start = if radix > 0 { from + 2 } else { from }
+    if radix == 0 { radix = 10 }
+    if b == 45u8 {
+        let .Some(t) = big_radix_value(s, start, radix, "170141183460469231731687303715884105728") else { return .None }
+        return .Some(.Big("integer `-${t}` as i128"))
+    }
+    let .Some(t) = big_radix_value(s, start, radix, "340282366920938463463374607431768211455") else { return .None }
+    .Some(.Big("integer `${t}` as u128"))
+}
+
+/// `parse_f64`
+priv fn yaml_float(s: str) -> Option<f64> {
+    if s == ".inf" || s == ".Inf" || s == ".INF" || s == "+.inf" || s == "+.Inf" || s == "+.INF" { return .Some(1.0 / 0.0) }
+    if s == "-.inf" || s == "-.Inf" || s == "-.INF" { return .Some(-1.0 / 0.0) }
+    if s == ".nan" || s == ".NaN" || s == ".NAN" { return .Some(0.0 / 0.0) }
+    let p: u64 = if s.starts_with("+") || s.starts_with("-") { 1 } else { 0 }
+    let from: u64 = if s.starts_with("+") { 1 } else { 0 }
+    let a = p
+    eat_ascii_digits(s, mut p)
+    let digits = p - a
+    let text = own(s[from..p])
+    if digits == 0 { text.push("0") }
+    if p < s.len() && s.byte(p) == 46u8 {
+        p += 1
+        let f = p
+        eat_ascii_digits(s, mut p)
+        digits += p - f
+        if p > f {
+            text.push(".")
+            text.push(s[f..p])
+        }
+    }
+    if digits == 0 { return .None }
+    if p < s.len() && (s.byte(p) == 101u8 || s.byte(p) == 69u8) {
+        let e = p
+        p += 1
+        if p < s.len() && (s.byte(p) == 43u8 || s.byte(p) == 45u8) { p += 1 }
+        let x = p
+        eat_ascii_digits(s, mut p)
+        if p == x { return .None }
+        text.push(s[e..p])
+    }
+    if p != s.len() { return .None }
+    let r = try std.num.parse_f64(text)
+    if r is .Ok(v) {
+        if v - v == 0.0 { return .Some(v) }
+    }
+    .None
+}
+
+/// `Display` of a float: the shortest digits, never with an exponent.
+priv fn float_text(v: f64) -> str {
+    if v != v { return "NaN" }
+    if v - v != 0.0 { return if v > 0.0 { "inf" } else { "-inf" } }
+    let t = "${v}"
+    let out = if t.starts_with("-") { "-" } else { "" }
+    let digits = ""
+    // Decimal exponent of the point relative to the start of `digits`.
+    let point: i64 = 0i64
+    let seen_point = false
+    let p: u64 = out.len()
+    while p < t.len() {
+        let b = t.byte(p)
+        if b == 46u8 {
+            seen_point = true
+        } else if b == 101u8 || b == 69u8 {
+            point += parse_i64(t[p + 1..t.len()]) ?? 0i64
+            break
+        } else {
+            digits.push(t[p..p + 1])
+            if !seen_point { point += 1i64 }
+        }
+        p += 1
+    }
+    let a: u64 = 0
+    while a < digits.len() && digits.byte(a) == 48u8 {
+        a += 1
+        point -= 1i64
+    }
+    let z = digits.len()
+    while z > a && digits.byte(z - 1) == 48u8 { z -= 1 }
+    if a == z {
+        out.push("0")
+        return out
+    }
+    let n = (z - a).to_i64()
+    if point <= 0i64 {
+        out.push("0.")
+        for _i in point..0i64 { out.push("0") }
+        out.push(digits[a..z])
+    } else if point >= n {
+        out.push(digits[a..z])
+        for _i in n..point { out.push("0") }
+    } else {
+        let m = a + point.to_u64()
+        out.push(digits[a..m])
+        out.push(".")
+        out.push(digits[m..z])
+    }
+    out
+}
+
+/// `visit_scalar`; the failure is the message.
+priv struct ScalarError { message: str }
+
+priv fn scalar_shape(e: Event) -> Shape fails { ScalarError } {
+    if e.tag is .Some(tag) {
+        if tag == TAG_BOOL {
+            if bool_text(e.text) is .Some(b) { return .Bool(b) }
+            fail ScalarError { message: "invalid value: string ${debug_str(e.text)}, expected a boolean" }
+        }
+        if tag == TAG_INT {
+            if yaml_int(e.text) is .Some(v) { return own_shape(v) }
+            fail ScalarError { message: "invalid value: string ${debug_str(e.text)}, expected an integer" }
+        }
+        if tag == TAG_FLOAT {
+            if yaml_float(e.text) is .Some(v) { return .Float(v) }
+            fail ScalarError { message: "invalid value: string ${debug_str(e.text)}, expected a float" }
+        }
+        if tag == TAG_NULL {
+            if is_null_text(e.text) { return .Unit }
+            fail ScalarError { message: "invalid value: string ${debug_str(e.text)}, expected null" }
+        }
+        if !tag.starts_with("!") { return .Text }
+    }
+    if e.style != .Plain { return .Text }
+    if e.text.len() == 0 || is_null_text(e.text) { return .Unit }
+    if bool_text(e.text) is .Some(b) { return .Bool(b) }
+    if yaml_int(e.text) is .Some(v) { return own_shape(v) }
+    if !digits_but_not_number(e.text) {
+        if yaml_float(e.text) is .Some(v) { return .Float(v) }
+    }
+    .Text
+}
+
+priv fn own_shape(v: Shape) -> Shape {
+    match v {
+        .Unsigned(n) => .Unsigned(n)
+        .Signed(n) => .Signed(n)
+        .Big(s) => .Big(s.clone())
+        _ => .Text
+    }
+}
+
+priv fn has_enum_tag(e: Event) -> bool {
+    if e.tag is .Some(t) { return t.starts_with("!") }
+    false
+}
+
+/// `deserialize_any` for the node at `i`, which is not an alias.
+priv fn shape(d: Decoder, i: u64) -> Shape fails { YamlError } {
+    let k = d.doc.events[i].kind
+    if has_enum_tag(d.doc.events[i]) { return .Enum }
+    if k == .SeqStart { return .Seq }
+    if k == .MapStart { return .Map }
+    try { scalar_shape(d.doc.events[i])? } catch { ScalarError { message } => fail node_error(d, i, message) }
+}
+
+priv fn shape_text(d: Decoder, i: u64, v: Shape) -> str {
+    match v {
+        .Text => "string ${debug_str(d.doc.events[i].text)}"
+        .Unit => "unit value"
+        .Bool(b) => "boolean `${b}`"
+        .Unsigned(n) => "integer `${n}`"
+        .Signed(n) => "integer `${n}`"
+        .Big(s) => s.clone()
+        .Float(f) => {
+            let t = float_text(f)
+            if f - f == 0.0 && !t.contains(".") { "floating point `${t}.0`" } else { "floating point `${t}`" }
+        }
+        .Seq => "sequence"
+        .Map => "map"
+        .Enum => "enum"
+    }
+}
+
+/// `invalid_type` for a value from `shape`.
+priv fn wrong_shape(d: Decoder, i: u64, v: Shape, expected: str) -> YamlError {
+    if d.content { return no_match() }
+    node_error(d, i, "invalid type: ${shape_text(d, i, v)}, expected ${expected}")
+}
+
+/// `invalid_type` for an event; ignores `!` tags.
+priv fn wrong_event(d: Decoder, i: u64, expected: str) -> YamlError {
+    if d.content { return no_match() }
+    let k = d.doc.events[i].kind
+    if k == .SeqStart { return wrong_shape(d, i, .Seq, expected) }
+    if k == .MapStart { return wrong_shape(d, i, .Map, expected) }
+    let r = try scalar_shape(d.doc.events[i])
+    match r {
+        .Ok(v) => wrong_shape(d, i, v, expected)
+        .Err(e) => node_error(d, i, e.message)
+    }
+}
+
+/// Starts the items of the collection at `i`.
+priv fn enter(mut d: Decoder, i: u64) -> Walk fails { YamlError } {
+    if d.content { return Walk { at: i + 1 } }
+    let mark = d.doc.events[i].mark
+    if d.depth == 0 {
+        let m = "recursion limit exceeded"
+        if mark.line != 0 || mark.column != 0 { m.push(" at ${mark_text(mark)}") }
+        fail error_at(m, mark)
+    }
+    d.depth -= 1
+    let outer = d.level
+    d.level = Level { mark, path: d.path.len() }
+    Walk { at: i + 1, outer }
+}
+
+priv fn leave(mut d: Decoder, w: Walk) {
+    if d.content { return }
+    if !w.empty { d.depth += 1 }
+    d.level = w.outer
+}
+
+/// `deserialize_map` for the node at `i`.
+priv fn enter_map(mut d: Decoder, i: u64, expected: str) -> Walk fails { YamlError } {
+    let k = d.doc.events[i].kind
+    if k == .MapStart { return enter(mut d, i)? }
+    let empty = k == .Void || (k == .Scalar && d.doc.events[i].text.len() == 0 && d.doc.events[i].style == .Plain)
+    if d.content || !empty { fail wrong_event(d, i, expected) }
+    let outer = d.level
+    d.level = Level { mark: d.doc.events[i].mark, path: d.path.len() }
+    Walk { at: i, empty: true, outer }
+}
+
+/// Whether another item follows.
+@inline
+priv fn more(d: Decoder, w: Walk) -> bool fails { YamlError } {
+    if w.empty { return false }
+    if w.at >= d.doc.events.len() { fail end_error(d) }
+    let k = d.doc.events[w.at].kind
+    k != .MapEnd && k != .SeqEnd
+}
+
+priv fn push_key(mut d: Decoder, key: u64) {
+    if d.content { return }
+    d.path.push(PathPart { kind: if d.doc.events[key].kind == .Scalar { 0u8 } else { 2u8 }, n: key })
+}
+
+priv fn push_index(mut d: Decoder, index: u64) {
+    if !d.content { d.path.push(PathPart { kind: 1u8, n: index }) }
+}
+
+priv fn pop_path(mut d: Decoder) {
+    if !d.content { let _ = try d.path.pop() }
+}
+
+/// Checks a node as the original does when it buffers it.
+priv fn buffer(mut d: Decoder, at: u64) fails { YamlError } {
+    if d.content { return }
+    let i = follow(mut d, at)?
+    let v = shape(d, i)?
+    match v {
+        .Big(_x) => fail wrong_shape(d, i, v, "any value")
+        .Enum => fail node_error(d, i, "untagged and internally tagged enums do not support enum input")
+        .Seq => {
+            let w = enter(mut d, i)?
+            while more(d, w)? {
+                push_index(mut d, w.index)
+                buffer(mut d, w.at)?
+                pop_path(mut d)
+                w.index += 1
+                w.at = after(d, w.at)?
+            }
+            leave(mut d, w)
+        }
+        .Map => {
+            let w = enter(mut d, i)?
+            buffer_items(mut d, w)?
+            leave(mut d, w)
+        }
+        _ => {}
+    }
+}
+
+/// Buffers the entries of a map that has been entered.
+priv fn buffer_items(mut d: Decoder, start: Walk) fails { YamlError } {
+    if d.content { return }
+    let w = start
+    while more(d, w)? {
+        let key = w.at
+        buffer(mut d, key)?
+        let value = after(d, key)?
+        push_key(mut d, key)
+        buffer(mut d, value)?
+        pop_path(mut d)
+        w.at = after(d, value)?
+    }
+}
+
+/// `deserialize_option`: the resolved node, or `.None`.
+priv fn optional(mut d: Decoder, at: u64) -> Option<u64> fails { YamlError } {
+    let i = follow(mut d, at)?
+    if d.content {
+        if shape(d, i)? is .Unit { return .None }
+        return .Some(i)
+    }
+    if d.doc.events[i].kind != .Scalar || d.doc.events[i].style != .Plain { return .Some(i) }
+    if d.doc.events[i].tag is .Some(t) {
+        if t != TAG_NULL { return .Some(i) }
+        if is_null_text(d.doc.events[i].text) { return .None }
+        fail level_error(d, "invalid value: string ${debug_str(d.doc.events[i].text)}, expected null")
+    }
+    if d.doc.events[i].text.len() == 0 || is_null_text(d.doc.events[i].text) { return .None }
+    .Some(i)
+}
+
+/// `deserialize_str`: the resolved scalar.
+priv fn text_node(mut d: Decoder, at: u64, expected: str) -> u64 fails { YamlError } {
+    let i = follow(mut d, at)?
+    if d.content {
+        if shape(d, i)? is .Text { return i }
+        fail no_match()
+    }
+    if d.doc.events[i].kind != .Scalar { fail wrong_event(d, i, expected) }
+    i
+}
+
+priv fn string_value(mut d: Decoder, at: u64) -> str fails { YamlError } {
+    let i = text_node(mut d, at, "a string")?
+    d.doc.events[i].text.clone()
+}
+
+priv const OTHER_FIELD: u64 = 0xFFFFu64
+
+/// Index of the field that the key at `at` names. In buffered content, numbers select fields too.
+priv fn field(mut d: Decoder, at: u64, names: [str]) -> u64 fails { YamlError } {
+    let i = follow(mut d, at)?
+    if d.content {
+        match shape(d, i)? {
+            .Text => {}
+            .Unsigned(n) => return if n < names.len { n } else { OTHER_FIELD }
+            _ => fail no_match()
+        }
+    } else if d.doc.events[i].kind != .Scalar {
+        fail wrong_event(d, i, "field identifier")
+    }
+    for k in 0..names.len {
+        if names[k] == d.doc.events[i].text { return k }
+    }
+    OTHER_FIELD
+}
+
+/// Marks a field as present.
+priv fn claim(d: Decoder, mut seen: u64, f: u64, names: [str]) fails { YamlError } {
+    let bit = 1u64 << f
+    if (seen & bit) != 0 { fail level_error(d, "duplicate field `${names[f]}`") }
+    seen |= bit
+}
+
+/// Plain scalars, and literal ones with the given tag, can be numbers and booleans.
+priv fn typed_scalar(e: Event, tag: str) -> bool {
+    if e.kind != .Scalar { return false }
+    if e.style == .Plain { return true }
+    if e.style != .Literal { return false }
+    if e.tag is .Some(t) { return t == tag }
+    false
+}
+
+priv fn bool_value(mut d: Decoder, at: u64) -> bool fails { YamlError } {
+    let i = follow(mut d, at)?
+    if d.content {
+        match shape(d, i)? {
+            .Bool(b) => return b
+            _ => fail no_match()
+        }
+    }
+    if typed_scalar(d.doc.events[i], TAG_BOOL) {
+        if bool_text(d.doc.events[i].text) is .Some(b) { return b }
+    }
+    fail wrong_event(d, i, "a boolean")
+}
+
+/// `deserialize_i32` and `deserialize_u8`
+priv fn int_value(mut d: Decoder, at: u64, unsigned: bool) -> i64 fails { YamlError } {
+    let i = follow(mut d, at)?
+    let name = if unsigned { "u8" } else { "i32" }
+    let lo: i64 = if unsigned { 0i64 } else { -2147483648i64 }
+    let hi: i64 = if unsigned { 255i64 } else { 2147483647i64 }
+    if d.content {
+        match shape(d, i)? {
+            .Unsigned(n) => {
+                if n > hi.to_u64() { fail no_match() }
+                return n.to_i64()
+            }
+            .Signed(n) => {
+                if n < lo || n > hi { fail no_match() }
+                return n
+            }
+            _ => fail no_match()
+        }
+    }
+    if typed_scalar(d.doc.events[i], TAG_INT) {
+        if unsigned {
+            if yaml_unsigned(d.doc.events[i].text) is .Some(v) {
+                if v <= 255 { return v.to_i64() }
+                fail node_error(d, i, "invalid value: integer `${v}`, expected ${name}")
+            }
+        } else if yaml_signed(d.doc.events[i].text) is .Some(v) {
+            if v >= lo && v <= hi { return v }
+            fail node_error(d, i, "invalid value: integer `${v}`, expected ${name}")
+        }
+    }
+    fail wrong_event(d, i, name)
+}
+
+/// Raises the error of an untagged enum.
+priv fn untagged_error(d: Decoder, name: str) -> YamlError { level_error(d, "data did not match any variant of untagged enum ${name}") }

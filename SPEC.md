@@ -1,39 +1,100 @@
 # Compatibility with Typst
 
-The reference for this release is Typst **0.15.1**. The command-line
-interface offers two renderers. Files under [blood/](blood/) implement the
-native renderer. The official compiler supplies full language evaluation,
-package handling and export through its CLI.
+The reference is Typst **0.15.1**. The default engine is a port of its
+Rust sources to Blood, under [engine/](engine/) and [lib/](lib/). Every
+file names the Rust file it ports. [docs/engine.md](docs/engine.md)
+explains the structure. The port covers the language and the standard
+library, realization, layout, math, introspection, bibliographies (CSL and
+Hayagriva), WebAssembly plugins, syntax highlighting with custom syntaxes
+and themes, packages, and export to PDF, PNG, SVG, HTML and bundles.
 
-## Routing contract
+The default engine never starts another program. If it can't compile a
+document that Typst compiles, that is a bug.
 
-| Request | Automatic behavior |
+## How it is measured
+
+The official crates and typrst lay out the same document. The result, the
+diagnostics with their source ranges and hints, the document information
+and every glyph, shape, image and link must agree: lengths within 0.01 pt
+and everything else as described in [tools/oracle](tools/oracle/README.md).
+One difference fails the whole document.
+
+| Set | Cases | Pass |
+| --- | ---: | ---: |
+| Typst's test suite at tag v0.15.1 (`scripts/conform/suite.py`) | 4,045 | 4,045 |
+| Templates and examples from Typst Universe and Typst's documentation (`corpus.py`) | 1,288 | 1,287 |
+| Held out: documents from 359 other public repositories, first run | 1,495 | 1,491 |
+| Exported PDF files of the suite, object by object (`export.py`) | 2,089 | 2,088 |
+| Exported SVG files, byte by byte | 2,117 | 2,110 |
+| Exported PNG files, pixel by pixel | 2,668 | 2,650 |
+| Command lines of both programs: exit code, messages, files and their modes (`cli.py`) | 496 | 496 |
+
+The first two sets guided the work, so the held-out set is the better
+estimate for a new document. An earlier held-out set of 1,641 documents
+passed 94.45% on its first run. Its failures were then fixed.
+
+```sh
+make conform   # Typst's test suite, then the exported PDF, SVG and PNG files
+make corpus    # templates, documentation and package examples
+```
+
+## Known differences
+
+Layout and export:
+
+- Lengths are stored in points. Rust stores multiples of 1/127 pt. A few
+  values differ in the last bit, which can change ids in SVG files, a bent
+  edge or a random shape seeded from a position.
+- `bubble-zju` draws one dashed line too long.
+- In PNG files, a glyph cut off by the right edge of the page can differ in a
+  few pixels on that edge.
+- In PDF images, JPEG 2000, JBIG2 and CCITT data is skipped, ICC profiles
+  with lookup tables count as the device color space, and encrypted files
+  are an error. Embedding them in PDF output is not affected.
+- With `--font-path`, equally good fallback fonts are chosen by file name,
+  not in the order of the directory.
+- Nesting limits differ: 64 nested `place` or 16 nested `table` elements
+  compile here and fail in Typst.
+- Errors in malformed CSL files are worded differently.
+
+Command line:
+
+- `--jobs` limits the threads that compress PDF streams and the processes
+  that draw PNG and SVG pages. The default is one for each core, and 1 uses
+  neither. Layout always runs on one core.
+- `watch` polls the files every 60 ms.
+- `--timings` records whole phases, not single function calls.
+- Downloads need a server with TLS 1.3. `http://` proxies work, proxies that
+  are themselves reached over `https://` don't.
+- Package archives with symbolic or hard links are refused.
+- `update` doesn't replace the program.
+
+Loops that build a long string with `s = s + x` need memory quadratic in its
+length.
+
+## Engines
+
+| Request | Engine |
 | --- | --- |
-| Ordinary PDF build from a file | Evaluate in Blood, then paginate and export if supported |
-| Native limitation, including one discovered during pagination | Report the first limitation and run Typst on the original input |
-| Explicit Typst options for layout, inputs, diagnostics or dependency output | Use Typst from the start |
-| `--package-path` or `--package-cache-path` | Try the specified installed packages in Blood and pass the same overrides on fallback |
-| Stdin, watch, non-PDF format | Use Typst |
-| `bench` | Require native compilation and report failures |
+| Everything by default, `--engine auto` | The complete engine |
+| `--engine native`, `bench` | The small renderer. Reports the first limitation and exits with status 1. |
+| `--engine typst`, or `--typst PATH` without `--engine` | The official compiler. An unavailable executable is an error. |
 
-The decision applies to the **whole document**. A supported first chapter
-doesn't get combined with a separately compiled second chapter. This
-preserves the official compiler's scopes, numbering, references, queries
-and page layout when a document requires fallback. A limitation in a
-header or footer can surface only after pagination. The PDF writer runs
-after these checks.
+See [CLI parsing](blood/cli_args.blood) and
+[process invocation](blood/reference.blood) for typrst's own options. The
+Typst commands are in [engine/src/cli](engine/src/cli/).
 
-Use `--engine native` to make a native limitation a nonzero exit. This
-also prevents automatic package downloads. Use `--engine typst` to skip
-the native attempt, including for a PDF that might otherwise succeed.
-An unavailable Typst executable is an error when that engine is needed.
-See [CLI parsing](blood/cli_args.blood) and [process invocation](blood/reference.blood)
-for the accepted option spellings and forwarding rules.
+# The small renderer
+
+The rest of this page and most of [docs/](docs/) describe the renderer
+behind `--engine native`. It handles a subset with approximate layout.
+Where these pages say that automatic mode delegates a document to Typst,
+the small renderer refuses it, and the default engine compiles it.
 
 ## Native surface
 
 Features below describe the tested subset. A given combination may need
-the official compiler even if both features work individually.
+the default engine even if both features work individually.
 
 | Area | Native examples | Notes |
 | --- | --- | --- |
@@ -106,50 +167,24 @@ See also #cite(label("second")).
 
 ## Output and fidelity
 
-Native PDF output is self-contained and deterministic for a given input,
-font selection and build. Its font subsets, object structure, whitespace,
-metadata and text extraction can differ from Typst. In particular, it does
-not provide Typst's semantic PDF tagging, accessibility structure, archival
-standards or full color management. Use Typst for those requirements.
-Native `--svg` is a stacked preview with text rendered by the viewer's
-installed fonts. It is unsuitable as a reference for exact glyph shapes.
+PDF output of the small renderer is self-contained and deterministic for a
+given input, font selection and build. Its layout, font subsets, object
+structure and metadata differ from Typst. It has no semantic PDF tagging,
+accessibility structure, archival standards or full color management. The
+default engine has all of these. With `--engine native`, `--svg` is a
+preview with text rendered by the viewer's installed fonts.
 
-The fast path may accept a document for which the official compiler would
-warn or report an error. Rendering success alone cannot establish full
-compatibility. Unsupported combinations, highly contextual show rules,
-complex scripts, advanced math, packages using unsupported language
-features and resource limits can also select Typst. Paths and installed
-fonts matter. The native engine treats the entry file's directory as the
-project root. Explicit `--root` and `--font-path` select Typst.
+The small renderer may accept a document for which Typst would warn or
+report an error. It treats the entry file's directory as the project root
+and rejects `--root` and `--font-path`.
 
-For reproducible official output, pin the executable and all data, fonts
-and packages. Use the same creation timestamp in both processes.
+## Its checks
 
-```sh
-export SOURCE_DATE_EPOCH=1700000000
-./typrst compile main.typ exact.pdf --engine typst
-typst compile main.typ reference.pdf
-cmp exact.pdf reference.pdf
-```
-
-## Verification
-
-The test suites report native matches and delegated outputs separately.
-A matching error on invalid input is distinct from a successful render.
-
-- [Integration tests](scripts/) exercise command routing, diagnostics,
+- [Integration tests](scripts/) exercise the command line, diagnostics,
   files, language features, drawing, annotations, text and math.
-- [Layout comparison](scripts/compare_layout.py) forces native rendering
-  and compares positions, page breaks and optionally page pixels.
+- [Layout comparison](scripts/compare_layout.py) compares positions, page
+  breaks and optionally page pixels.
 - [Math comparison](scripts/check_math.py) checks glyph origins, sizes and
   rule geometry. Pixel checks include ink beyond glyph bounding boxes.
-- [Upstream suite comparison](scripts/compat.py) runs extracted sections
-  as standalone inputs. Some depend on custom fixtures provided by Typst's
-  own test runner. This comparison measures the two CLIs in the same
-  environment.
-- [Public projects](docs/public-corpus.md) exercise the official examples,
-  installed packages and complete templates. A fixed timestamp allows
-  byte-for-byte checks of delegated PDFs.
 
-See [performance](docs/performance.md) for the measurement protocol and
-where native execution actually saves time.
+See [performance](docs/performance.md) for the measurement protocol.

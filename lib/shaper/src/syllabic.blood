@@ -1,0 +1,264 @@
+namespace shaper
+
+// Port of rustybuzz `hb/ot_shaper_{indic,khmer,myanmar,use}_machine.rs`, `hb/ot_shaper_syllabic.rs`
+// and `hb/ot_shaper_vowel_constraints.rs`.
+
+/// A generated syllable automaton with its tables and position.
+@derive(Copy)
+struct Machine {
+    state: u64
+    act: u32 = 0
+    p: i64 = 0
+    ts: u64 = 0
+    te: u64 = 0
+    serial: u32 = 1
+}
+
+/// One automaton step over category `cat` (64 or more at the end of input); returns the syllable
+/// kind found at `ts..te`, or -1.
+@inline(always)
+fn Machine.step(mut m: Machine, t: [u8], e: [u8], g: [u8], a: [u8], cat: u32) -> i32 {
+    let tr = (if cat >= 64 { e[m.state] } else { t[m.state * 64 + cat.to_u64()] }).to_u64()
+    m.state = g[tr].to_u64()
+    let x = a[tr].to_u32()
+    if x == 0 {
+        return -1
+    }
+    let kind = x >> 3
+    match x & 7 {
+        1 => {
+            m.te = (m.p + 1).to_u64()
+            -1
+        }
+        2 => {
+            m.te = (m.p + 1).to_u64()
+            m.act = kind
+            -1
+        }
+        3 => {
+            m.te = (m.p + 1).to_u64()
+            kind.to_i32()
+        }
+        4 => {
+            m.te = m.p.to_u64()
+            m.p -= 1
+            kind.to_i32()
+        }
+        5 => {
+            m.p = m.te.to_i64() - 1
+            kind.to_i32()
+        }
+        _ => {
+            m.p = m.te.to_i64() - 1
+            m.act.to_i32()
+        }
+    }
+}
+
+fn Machine.mark(mut m: Machine, mut b: Buf, from: u64, to: u64, kind: u32) {
+    let s = ((m.serial << 4) | kind).to_u8()
+    for i in from..to {
+        b.info[i].syl = s
+    }
+    m.serial += 1
+    if m.serial == 16 {
+        m.serial = 1
+    }
+}
+
+fn find_syllables(mut b: Buf, start: u64, broken: u32, t: [u8], e: [u8], g: [u8], a: [u8]) {
+    let m = Machine { state: start }
+    let n = b.len.to_i64()
+    loop {
+        if m.state == start {
+            m.ts = m.p.to_u64()
+        }
+        let end = m.p == n
+        let k = m.step(t, e, g, a, if end { 64 } else { b.info[m.p.to_u64()].cat.to_u32() & 63 })
+        if k >= 0 {
+            m.mark(mut b, m.ts, m.te, k.to_u32())
+            if k.to_u32() == broken {
+                b.scratch |= SF_BROKEN_SYLLABLE
+            }
+        }
+        if m.p == n {
+            break
+        }
+        m.p += 1
+    }
+}
+
+fn find_syllables_indic(mut b: Buf) {
+    find_syllables(mut b, INDIC_START, 4, INDIC_T, INDIC_E, INDIC_G, INDIC_A)
+}
+
+fn find_syllables_khmer(mut b: Buf) {
+    find_syllables(mut b, KHMER_START, 1, KHMER_T, KHMER_E, KHMER_G, KHMER_A)
+}
+
+fn find_syllables_myanmar(mut b: Buf) {
+    find_syllables(mut b, MYANMAR_START, 2, MYANMAR_T, MYANMAR_E, MYANMAR_G, MYANMAR_A)
+}
+
+/// Whether the universal machine sees a glyph.
+fn use_included(b: Buf, i: u64) -> bool {
+    let x = b.info[i]
+    if x.cat == USE_CGJ {
+        return false
+    }
+    if x.cat == USE_ZWNJ {
+        for j in i + 1..b.len {
+            if b.info[j].cat != USE_CGJ {
+                return !b.info[j].is_unicode_mark()
+            }
+        }
+    }
+    true
+}
+
+fn find_syllables_use(mut b: Buf) {
+    // Positions the machine sees, with the end behind them.
+    b.tmp.clear()
+    for i in 0..b.len {
+        if use_included(b, i) {
+            b.tmp.push(i.to_u32())
+        }
+    }
+    let n = b.tmp.len().to_i64()
+    b.tmp.push(b.len.to_u32())
+    let m = Machine { state: USE_START }
+    loop {
+        if m.state == USE_START {
+            m.ts = m.p.to_u64()
+        }
+        let cat: u32 = if m.p == n { 64 } else { b.info[b.tmp[m.p.to_u64()].to_u64()].cat.to_u32() & 63 }
+        let k = m.step(USE_T, USE_E, USE_G, USE_A, cat)
+        if k >= 0 {
+            let from = b.tmp[m.ts].to_u64()
+            let to = b.tmp[m.te].to_u64()
+            m.mark(mut b, from, to, k.to_u32())
+            if k == 8 {
+                b.scratch |= SF_BROKEN_SYLLABLE
+            }
+        }
+        if m.p == n {
+            break
+        }
+        m.p += 1
+    }
+}
+
+fn break_syllables(mut b: Buf) {
+    let start: u64 = 0
+    while start < b.len {
+        let end = b.next_syllable(start)
+        b.unsafe_to_break(start, end)
+        start = end
+    }
+}
+
+/// Inserts a dotted circle into broken syllables, after a repha of category `repha` (255 for none).
+fn insert_dotted_circles(font: Font, d: [u8], mut b: Buf, broken: u8, category: u8, repha: u8, position: u8) -> bool {
+    if b.flags & DO_NOT_INSERT_DOTTED_CIRCLE != 0 || b.scratch & SF_BROKEN_SYLLABLE == 0 {
+        return false
+    }
+    let g = font.nominal(d, 0x25CC)
+    if g == NO_GLYPH {
+        return false
+    }
+    b.clear_output()
+    let last: u8 = 0
+    while b.idx < b.len && b.successful {
+        let x = b.info[b.idx]
+        if last != x.syl && x.syl & 15 == broken {
+            last = x.syl
+            while repha != 255 && b.idx < b.len && b.info[b.idx].syl == last && b.info[b.idx].cat == repha {
+                b.next_glyph()
+            }
+            b.output_info(Info { glyph: g, cluster: x.cluster, mask: x.mask, syl: x.syl, cat: category, aux: position })
+        } else {
+            b.next_glyph()
+        }
+    }
+    let _ = b.sync()
+    true
+}
+
+// Script, block and pairs of letter and sign offsets that must not combine.
+const CONSTRAINTS: [str; 16] = [
+    "Deva000900053A053B053E054505460549054A054B054C054F05560557063A064506460647064809410F450F460F47"
+    "Beng00090085BE8BC38CE2"
+    "Guru000A00053E0548054C723F7240724773417342734B"
+    "Gujr000A0085BE85C585C785C885C985CB85CCC5BE"
+    "Orya000B00053E0F571357"
+    "Taml000B0085C2"
+    "Telu000C00124C12553F5546554A55"
+    "Knda000C0089BE8BBE92CC"
+    "Mlym000D00075709570E46123E1257"
+    "Sinh000D0085CF85D085D18BDF8DD88FDF91CA91D991DA91DC91DD91DE94DF"
+    "Brah01100005380B3E0F42"
+    "Khoj011200002C00310033062C2C302C31402E"
+    "Sind011200B0E0B0E5B0E6B0E7B0E8"
+    "Tirh01140081B08BBA8DBAAAB5AAB6"
+    "Modi0116000039003A0139013A"
+    "Takr01160080AD80B480B586B2"
+]
+
+fn hex_at(b: [u8], i: u64, n: u64) -> u32 {
+    let r: u32 = 0
+    for k in i..i + n {
+        let c = b[k].to_u32()
+        r = r * 16 + (if c >= 65 { c - 55 } else { c - 48 })
+    }
+    r
+}
+
+fn vowel_constraints(mut b: Buf) {
+    if b.flags & DO_NOT_INSERT_DOTTED_CIRCLE != 0 {
+        return
+    }
+    let at = NO_END
+    for i in 0..CONSTRAINTS.len() {
+        if tag_at(CONSTRAINTS[i], 0) == b.script {
+            at = i
+        }
+    }
+    if at == NO_END {
+        return
+    }
+    let rules: [u8] = CONSTRAINTS[at]
+    let block = hex_at(rules, 4, 6)
+    let n = (rules.len() - 10) / 4
+    b.clear_output()
+    while b.idx + 1 < b.len && b.successful {
+        let x = b.info[b.idx].glyph
+        let y = b.info[b.idx + 1].glyph
+        let matched = false
+        if x >= block && x < block + 256 && y >= block && y < block + 256 {
+            for i in 0..n {
+                if hex_at(rules, 10 + i * 4, 2) == x - block && hex_at(rules, 12 + i * 4, 2) == y - block {
+                    matched = true
+                    break
+                }
+            }
+            if x == 0x0930 && y == 0x094D && b.idx + 2 < b.len && b.info[b.idx + 2].glyph == 0x0907 {
+                b.next_glyph()
+                b.next_glyph()
+                output_dotted_circle(mut b)
+            }
+        }
+        b.next_glyph()
+        if matched {
+            output_dotted_circle(mut b)
+            b.next_glyph()
+        }
+    }
+    let _ = b.sync()
+}
+
+fn output_dotted_circle(mut b: Buf) {
+    b.output_glyph(0x25CC)
+    let x = b.prev()
+    x.uprops &= ~(UP_CONTINUATION.to_u16())
+    b.set_out(b.out_len - 1, x)
+}

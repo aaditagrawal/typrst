@@ -1,6 +1,7 @@
 """Layout regressions for scoped alignment, lists, terms and numbering."""
 import unittest
 
+from oracle import assert_same_pdf
 import test_markup
 
 try:
@@ -61,7 +62,7 @@ class BlockTests(test_markup.MarkupFixture):
             '9. There are plenty of people learning about *type* and decoration.\n'
             '10. Hello.', encoding="utf-8")
         self.assertIn(b"shrink limit", self.compile("native", 1).stderr)
-        self.assertEqual(self.compile("reference", 0).stdout, self.compile("auto", 0).stdout)
+        assert_same_pdf(self, self.compile("auto", 0).stdout, self.compile("reference", 0).stdout)
 
     def test_numbering_and_lookahead(self):
         self.compare(

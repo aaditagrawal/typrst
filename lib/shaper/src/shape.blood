@@ -1,0 +1,478 @@
+namespace shaper
+
+// Port of rustybuzz `hb/ot_shape.rs` (`shape_internal`) and `apply_layout_table` of
+// `hb/ot_layout.rs`.
+
+/// Reusable buffers for `shape`.
+pub struct Scratch {
+    buf: Buf
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch { buf: Buf.new() }
+}
+
+/// Buffer flags, `REMOVE_DEFAULT_IGNORABLES` by default.
+pub fn Scratch.set_flags(mut s: Scratch, flags: u32) {
+    s.buf.flags = flags
+}
+
+/// One of the `CLUSTER_*` levels.
+pub fn Scratch.set_cluster_level(mut s: Scratch, level: u32) {
+    s.buf.cluster_level = level
+}
+
+/// Whether every text so far used so little of the work and length limits, which grow with the text,
+/// that it would not reach them as a part of a longer text either.
+pub fn Scratch.frugal(s: Scratch) -> bool {
+    s.buf.frugal
+}
+
+@inline
+fn Buf.check_limits(mut b: Buf) {
+    // Two characters may be context.
+    let n = if b.chars > 3 { b.chars - 2 } else { 1 }
+    let used = std.num.max(b.chars * 1024, 16384).to_i64() - b.max_ops
+    if !b.successful || used > (n * 1024).to_i64() || b.len > n * 64 {
+        b.frugal = false
+    }
+}
+
+/// Shapes a text. `features` are the ones the plan was made with (their values for cluster ranges
+/// are read here). `out` is replaced.
+pub fn shape(plan: Plan, font: Font, data: [u8], text: str, mut scratch: Scratch, features: [Feature], mut out: Vec<Glyph>) {
+    let p = plan
+    let d = data
+    out.clear()
+    if text.len() == 0 {
+        return
+    }
+    shape_buffer(p, font, d, text, features, mut scratch.buf)
+    let n = scratch.buf.len
+    scratch.buf.check_limits()
+    out.reserve(n)
+    for i in 0..n {
+        let x = scratch.buf.info[i]
+        let q = scratch.buf.pos[i]
+        out.push(Glyph { id: x.glyph, cluster: x.cluster, x_advance: q.xa, y_advance: q.ya, x_offset: q.xo, y_offset: q.yo, unsafe_to_break: x.mask & UNSAFE_TO_BREAK != 0 })
+    }
+}
+
+fn shape_buffer(p: Plan, font: Font, d: [u8], text: str, features: [Feature], mut b: Buf) {
+    b.set_text(text)
+    b.dir = p.dir
+    // The plan has the unknown script (Zzzz) where the buffer has none.
+    b.script = if p.script == 0x5A7A7A7A { 0 } else { p.script }
+    b.set_unicode_props(p.map.global_mask)
+    let ascii = b.scratch & SF_NON_ASCII == 0
+    if !ascii {
+        b.form_clusters()
+    }
+    b.ensure_native_direction()
+    match p.shaper {
+        3 => preprocess_hangul(font, d, mut b)
+        5 => preprocess_thai(p, font, d, mut b)
+        6 | 10 => vowel_constraints(mut b)
+        _ => {}
+    }
+    p.rotate_chars(font, d, mut b)
+    normalize(p, font, d, mut b)
+    p.setup_masks(mut b, features)
+    if p.fallback_marks {
+        recategorize_marks(mut b)
+    }
+    for i in 0..b.len {
+        let x = b.info[i]
+        let g = x.gprops.to_u32()
+        x.glyph = g
+        x.gprops = if p.fallback_glyph_classes {
+            (if x.gc() != GC_NON_SPACING_MARK || x.uprops.to_u32() & UP_IGNORABLE != 0 { GP_BASE } else { GP_MARK }).to_u16()
+        } else {
+            font.glyph_props(d, g).to_u16()
+        }
+        x.lig = 0
+        b.info[i] = x
+    }
+    if p.apply_morx {
+        apply_morx(font, d, mut b, p.aat)
+    } else {
+        p.substitute(font, d, mut b)
+    }
+    if p.apply_morx && p.apply_gpos {
+        remove_deleted_glyphs(mut b)
+    }
+    p.position(font, d, mut b)
+    if p.apply_morx && !p.apply_gpos {
+        remove_deleted_glyphs(mut b)
+    }
+    hide_default_ignorables(font, d, mut b)
+    if p.shaper == SH_ARABIC {
+        apply_stch(font, d, mut b)
+    }
+    if b.scratch & SF_GLYPH_FLAGS != 0 {
+        b.propagate_flags()
+    }
+}
+
+/// Sets the masks and the Unicode properties with the grapheme continuations.
+fn Buf.set_unicode_props(mut b: Buf, mask: u32) {
+    let i: u64 = 0
+    while i < b.len {
+        b.info[i].mask = mask
+        let c = b.info[i].glyph
+        let u = init_props(c, mut b.scratch)
+        b.info[i].uprops = u
+        i += 1
+        if c < 0x80 {
+            continue
+        }
+        if c >= 0x1F3FB && c <= 0x1F3FF && u.to_u32() & UP_GC == GC_MODIFIER_SYMBOL {
+            b.info[i - 1].uprops |= UP_CONTINUATION.to_u16()
+        } else if is_regional(c) {
+            if i > 1 && is_regional(b.info[i - 2].glyph) && !b.info[i - 2].is_continuation() {
+                b.info[i - 1].uprops |= UP_CONTINUATION.to_u16()
+            }
+        } else if c == 0x200D {
+            b.info[i - 1].uprops |= UP_CONTINUATION.to_u16()
+            if i < b.len && is_extended_pictographic(b.info[i].glyph) {
+                b.info[i].uprops = init_props(b.info[i].glyph, mut b.scratch) | UP_CONTINUATION.to_u16()
+                b.info[i].mask = mask
+                i += 1
+            }
+        } else if c == 0xFF9E || c == 0xFF9F || (c >= 0xE0020 && c <= 0xE007F) {
+            b.info[i - 1].uprops |= UP_CONTINUATION.to_u16()
+        }
+    }
+}
+
+fn is_regional(c: u32) -> bool {
+    c >= 0x1F1E6 && c <= 0x1F1FF
+}
+
+fn Buf.form_clusters(mut b: Buf) {
+    let start: u64 = 0
+    while start < b.len {
+        let end = b.grapheme_end(start)
+        if end > start + 1 {
+            if b.cluster_level == CLUSTER_MONOTONE_GRAPHEMES {
+                b.merge_clusters(start, end)
+            } else {
+                b.unsafe_to_break(start, end)
+            }
+        }
+        start = end
+    }
+}
+
+fn Buf.ensure_native_direction(mut b: Buf) {
+    let dir = b.dir
+    if !dir.horizontal() {
+        if dir != Dir.Ttb {
+            b.reverse_graphemes(b.cluster_level == CLUSTER_MONOTONE_CHARACTERS)
+            b.dir = dir.reverse()
+        }
+        return
+    }
+    if b.script == 0 {
+        return
+    }
+    let hor = script_direction(b.script) ?? return
+    if hor == Dir.Rtl && dir == Dir.Ltr {
+        let number = false
+        let letter = false
+        for i in 0..b.len {
+            let gc = b.info[i].gc()
+            if gc >= GC_LOWERCASE_LETTER && gc <= GC_UPPERCASE_LETTER {
+                letter = true
+                break
+            }
+            if gc == GC_DECIMAL_NUMBER || is_regional(b.info[i].glyph) {
+                number = true
+            }
+        }
+        if number && !letter {
+            hor = .Ltr
+        }
+    }
+    if dir != hor {
+        b.reverse_graphemes(b.cluster_level == CLUSTER_MONOTONE_CHARACTERS)
+        b.dir = dir.reverse()
+    }
+}
+
+fn Plan.rotate_chars(p: Plan, font: Font, d: [u8], mut b: Buf) {
+    if p.dir.backward() {
+        for i in 0..b.len {
+            let c = mirrored(b.info[i].glyph)
+            if c != 0 && font.has_glyph(d, c) {
+                b.info[i].glyph = c
+            } else {
+                b.info[i].mask |= p.rtlm_mask
+            }
+        }
+    }
+    if !p.dir.horizontal() && !p.has_vert {
+        for i in 0..b.len {
+            let c = vertical_form(b.info[i].glyph)
+            if c != 0 && font.has_glyph(d, c) {
+                b.info[i].glyph = c
+            }
+        }
+    }
+}
+
+fn Plan.setup_masks(p: Plan, mut b: Buf, features: [Feature]) {
+    if p.has_frac && b.scratch & SF_NON_ASCII != 0 {
+        p.fraction_masks(mut b)
+    }
+    match p.shaper {
+        2 => p.arabic_masks(mut b)
+        3 => p.hangul_masks(mut b)
+        6 => indic_masks(mut b)
+        7 | 8 => south_east_masks(mut b)
+        10 => p.use_setup_masks(mut b)
+        _ => {}
+    }
+    for f in features {
+        if !f.is_global() {
+            let shift = p.map.shift(f.tag)
+            b.set_masks(f.value << shift, p.map.mask(f.tag), f.start, f.end)
+        }
+    }
+}
+
+fn Plan.fraction_masks(p: Plan, mut b: Buf) {
+    let pre = p.numr_mask | p.frac_mask
+    let post = p.frac_mask | p.dnom_mask
+    if b.dir.backward() {
+        let t = pre
+        pre = post
+        post = t
+    }
+    let i: u64 = 0
+    while i < b.len {
+        if b.info[i].glyph != 0x2044 {
+            i += 1
+            continue
+        }
+        let start = i
+        while start > 0 && b.info[start - 1].gc() == GC_DECIMAL_NUMBER {
+            start -= 1
+        }
+        let end = i + 1
+        while end < b.len && b.info[end].gc() == GC_DECIMAL_NUMBER {
+            end += 1
+        }
+        if start == i || end == i + 1 {
+            if start == i {
+                b.unsafe_to_concat(start, start + 1)
+            }
+            if end == i + 1 {
+                b.unsafe_to_concat(end - 1, end)
+            }
+            i += 1
+            continue
+        }
+        b.unsafe_to_break(start, end)
+        for k in start..i {
+            b.info[k].mask |= pre
+        }
+        b.info[i].mask |= p.frac_mask
+        for k in i + 1..end {
+            b.info[k].mask |= post
+        }
+        i = end
+    }
+}
+
+@inline
+fn Ctx.set_lookup(mut c: Ctx, m: LookupMap) {
+    c.mask = m.mask
+    c.last_base = -1
+    c.last_base_until = 0
+    c.auto_zwnj = m.flags & F_MANUAL_ZWNJ == 0
+    c.auto_zwj = m.flags & F_MANUAL_ZWJ == 0
+    c.random = m.flags & F_RANDOM != 0
+    c.per_syllable = m.flags & F_PER_SYLLABLE != 0
+}
+
+fn Plan.substitute(p: Plan, font: Font, d: [u8], mut b: Buf) {
+    let c = Ctx { gpos: false, digest: b.digest() }
+    let i: u64 = 0
+    for s in 0..p.map.gsub_stages.len() {
+        let stage = p.map.gsub_stages[s]
+        while i < stage.last {
+            let m = p.map.gsub[i]
+            i += 1
+            if font.gsub.lookups[m.index.to_u64()].digest.may_have(c.digest) {
+                c.set_lookup(m)
+                subst_string(font, d, mut b, mut c, font.gsub.lookups[m.index.to_u64()])
+            }
+        }
+        if stage.pause != P_NONE && run_pause(p, font, d, mut b, stage.pause) {
+            c.digest = b.digest()
+        }
+    }
+}
+
+fn Plan.position(p: Plan, font: Font, d: [u8], mut b: Buf) {
+    b.clear_positions()
+    if b.dir.horizontal() {
+        for i in 0..b.len {
+            b.pos[i].xa = font.h_advance(d, b.info[i].glyph & 0xFFFF)
+        }
+    } else {
+        for i in 0..b.len {
+            let g = b.info[i].glyph & 0xFFFF
+            b.pos[i].ya = font.v_advance(d, g)
+            b.pos[i].xo = -font.h_origin(d, g)
+            b.pos[i].yo = -font.v_origin(d, g)
+        }
+    }
+    if b.scratch & SF_SPACE_FALLBACK != 0 {
+        fallback_spaces(font, d, mut b)
+    }
+    let adjust = p.adjust_marks && !b.dir.backward()
+    position_start(mut b)
+    let zero = if p.zero_marks { zero_width_marks(p.shaper) } else { ZERO_NONE }
+    if zero == ZERO_EARLY {
+        zero_mark_widths(mut b, adjust)
+    }
+    if p.apply_gpos {
+        let c = Ctx { gpos: true, digest: b.digest() }
+        for i in 0..p.map.gpos.len() {
+            let m = p.map.gpos[i]
+            if font.gpos.lookups[m.index.to_u64()].digest.may_have(c.digest) {
+                c.set_lookup(m)
+                pos_string(font, d, mut b, mut c, font.gpos.lookups[m.index.to_u64()])
+            }
+        }
+    } else if p.apply_kerx {
+        apply_kerx(font, d, mut b, p.kern_mask, p.requested_kerning)
+    }
+    if p.apply_kern {
+        apply_kern(font, d, mut b, p.kern_mask, p.requested_kerning)
+    }
+    if zero == ZERO_LATE {
+        zero_mark_widths(mut b, adjust)
+    }
+    if b.scratch & SF_DEFAULT_IGNORABLES != 0 && b.flags & (PRESERVE_DEFAULT_IGNORABLES | REMOVE_DEFAULT_IGNORABLES) == 0 {
+        for i in 0..b.len {
+            if b.info[i].is_default_ignorable() {
+                b.pos[i].xa = 0
+                b.pos[i].ya = 0
+                b.pos[i].xo = 0
+                b.pos[i].yo = 0
+            }
+        }
+    }
+    if p.apply_morx {
+        zero_deleted_glyphs(mut b)
+    }
+    position_finish_offsets(mut b)
+    if p.fallback_marks {
+        fallback_position_marks(p, font, d, mut b, adjust)
+    }
+    if b.dir.backward() {
+        b.reverse()
+    }
+}
+
+fn zero_mark_widths(mut b: Buf, adjust: bool) {
+    for i in 0..b.len {
+        if b.info[i].is_mark_class() {
+            b.pos[i].zero_advance(adjust)
+        }
+    }
+}
+
+fn hide_default_ignorables(font: Font, d: [u8], mut b: Buf) {
+    if b.scratch & SF_DEFAULT_IGNORABLES == 0 || b.flags & PRESERVE_DEFAULT_IGNORABLES != 0 {
+        return
+    }
+    if b.flags & REMOVE_DEFAULT_IGNORABLES == 0 {
+        let g = font.nominal(d, 0x20)
+        if g != NO_GLYPH {
+            for i in 0..b.len {
+                if b.info[i].is_default_ignorable() {
+                    b.info[i].glyph = g
+                }
+            }
+            return
+        }
+    }
+    let j: u64 = 0
+    for i in 0..b.len {
+        if b.info[i].is_default_ignorable() {
+            b.drop_inplace(i, j)
+        } else {
+            b.keep_inplace(i, j)
+            j += 1
+        }
+    }
+    b.len = j
+}
+
+fn Buf.propagate_flags(mut b: Buf) {
+    let flip = b.flags & PRODUCE_SAFE_TO_INSERT_TATWEEL != 0
+    let clear_concat = b.flags & PRODUCE_UNSAFE_TO_CONCAT == 0
+    let start: u64 = 0
+    while start < b.len {
+        let end = b.cluster_end(start)
+        let mask: u32 = 0
+        for i in start..end {
+            mask |= b.info[i].mask & GLYPH_FLAGS_DEFINED
+        }
+        if flip {
+            if mask & UNSAFE_TO_BREAK != 0 {
+                mask &= ~SAFE_TO_INSERT_TATWEEL
+            }
+            if mask & SAFE_TO_INSERT_TATWEEL != 0 {
+                mask |= UNSAFE_TO_BREAK | UNSAFE_TO_CONCAT
+            }
+        }
+        if clear_concat {
+            mask &= ~UNSAFE_TO_CONCAT
+            for i in start..end {
+                b.info[i].mask = mask
+            }
+        }
+        start = end
+    }
+}
+
+/// Whether the substitution feature with a tag covers every character of a text (what typst's
+/// `determine_shift` asks for `subs` and `sups`).
+pub fn Font.feature_covers(f: Font, data: [u8], t: u32, text: str) -> bool {
+    let i = f.gsub.find_any_feature(data, t)
+    if i < 0 {
+        return false
+    }
+    let a = f.gsub.feature_lookups(data, i.to_u32(), -1)
+    if a == 0 {
+        return false
+    }
+    for c: u32 in text.chars() {
+        let g = f.glyph_index(data, c) ?? return false
+        if !f.lookups_cover(data, a, g) {
+            return false
+        }
+    }
+    true
+}
+
+fn Font.lookups_cover(f: Font, d: [u8], a: u64, g: u32) -> bool {
+    for k in 0..be16(d, a).to_u64() {
+        let l = be16(d, a + 2 + k * 2).to_u64()
+        if l >= f.gsub.lookups.len() {
+            continue
+        }
+        let x = f.gsub.lookups[l]
+        for s in x.first..x.first + x.count {
+            if coverage(d, f.gsub.subs[s.to_u64()].cov, g) >= 0 {
+                return true
+            }
+        }
+    }
+    false
+}

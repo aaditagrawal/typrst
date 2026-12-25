@@ -1,0 +1,464 @@
+namespace ty
+
+// Port of clap_builder's parser (parser.rs, validator.rs) for the commands in args_table.blood: same order of
+// checks, same messages. typst's own value parsers (page ranges, `--input` pairs) are here too.
+
+struct CliMatch { id: str, vals: Vec<str>, typed: bool }
+pub struct CliArgs { cmd: str, color: str = "auto", cert: str = "", list: Vec<CliMatch> = Vec.new(), guard: Vec<str> = Vec.new(),
+    last: bool = false }   // the process ends with this command, see cli_main_last
+// `code` 0 goes to standard output, everything else to standard error.
+pub struct CliExit { text: str, code: i32, bare: bool = false }
+
+pub fn CliArgs.has(a: CliArgs, id: str) -> bool { for m in a.list { if m.id == id { return true } }; false }
+pub fn CliArgs.get(a: CliArgs, id: str) -> str { for m in a.list { if m.id == id && !m.vals.is_empty() { return m.vals[0].clone() } }; "" }
+pub fn CliArgs.all(a: CliArgs, id: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for m in a.list { if m.id == id { for v in m.vals { out.push(v.clone()) } } }
+    out
+}
+pub fn CliArgs.flag(a: CliArgs, id: str) -> bool { a.get(id) == "true" }
+
+struct CliPending { on: bool = false, opt: CliOpt, vals: Vec<str> = Vec.new() }
+struct CliParser { cmd: CliCmd, list: Vec<CliMatch> = Vec.new(), pend: CliPending, spots: u64 = 0 }
+
+fn CliParser.new(cmd: CliCmd) -> CliParser { CliParser { cmd: cmd.clone(), pend: CliPending { opt: CliOpt { id: "", help: "" } } } }
+fn CliParser.used(p: CliParser) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for m in p.list { if m.typed { for o in p.cmd.opts { if o.id == m.id && !o.hidden { out.push(m.id.clone()) } } } }
+    if p.pend.on && !p.pend.opt.hidden && !out.contains(p.pend.opt.id) { out.push(p.pend.opt.id.clone()) }
+    out
+}
+fn cli_fail(message: str, tip: str, usage: str) fails { CliExit } { fail CliExit { text: cli_error(message, tip, usage), code: 2 } }
+
+fn CliOpt.no_value(o: CliOpt, set: [str]) fails { CliExit } {
+    cli_fail("a value is required for '${invalid(o.spec(o.required))}' but none was supplied${cli_possible("possible values", set)}", "", "")?
+}
+fn CliOpt.check(o: CliOpt, v: str) fails { CliExit } {
+    let why = ""
+    match o.kind {
+        .Text => (),
+        .Path => if v.is_empty() { o.no_value([])? },
+        .Input => if v.is_empty() { why = "error: one of the values isn't valid for an argument\n" },
+        .Choice => {
+            let names = o.choice_names()
+            if v.is_empty() { o.no_value(names)? }
+            if !names.contains(v) {
+                let near = cli_similar(v, names)
+                let tip = if near.is_empty() { "" } else { cli_similar_tip("value", [near[near.len() - 1].clone()]) }
+                cli_fail("invalid value '${invalid(v)}' for '${lit(o.spec(o.required))}'${cli_possible("possible values", names)}", tip, "")?
+            }
+        },
+        .Pages => { let _ = cli_page_range(v) catch { CliBad { text } => { why = text; (0u64, 0u64) } } },
+        .Float => { let _ = cli_parse_float(v) catch { CliBad { text } => { why = text; 0.0f64 } } },
+        .Count => { let _ = cli_parse_int(v, 0, 0xffff_ffff_ffff_ffff) catch { CliBad { text } => { why = text; (false, 0u64) } } },
+        .Port => {
+            let n = cli_parse_int(v, 0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff) catch { CliBad { text } => { why = text; (false, 0u64) } }
+            if why.is_empty() && (n.0 && n.1 > 0 || n.1 > 65535) { why = "${if n.0 { "-" } else { "" }}${n.1} is not in 0..=65535" }
+        },
+        .Stamp => { let _ = cli_parse_int(v, 0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff) catch { CliBad { text } => { why = text; (false, 0u64) } } },
+        .Pair => {
+            let at = cli_at(v, "=")
+            if at is .Some(k) { if v[0..k].trim().is_empty() { why = "the key was missing or empty" } }
+            else { why = "input must be a key and a value separated by an equal sign" }
+        },
+        .Semver => { let _ = cli_parse_semver(v) catch { CliBad { text } => { why = text; (0u64, 0u64, 0u64) } } },
+    }
+    if !why.is_empty() { cli_fail("invalid value '${invalid(v)}' for '${lit(o.spec(o.required))}': ${why}", "", "")? }
+}
+
+// Hand the values collected for the current option over.
+fn CliParser.flush(mut p: CliParser) fails { CliExit } {
+    if !p.pend.on { return }
+    p.pend.on = false
+    let o = p.pend.opt.clone()
+    let vals = std.mem.take(mut p.pend.vals)
+    if vals.is_empty() && !o.bare { o.no_value(o.choice_names())? }
+    if o.act == .Set {
+        for m in p.list {
+            if m.id == o.id { cli_fail("the argument '${invalid(o.spec(o.required))}' cannot be used multiple times", "", cli_usage(p.cmd, [], ""))? }
+        }
+    }
+    p.store(o, vals, true)?
+}
+fn CliParser.store(mut p: CliParser, o: CliOpt, vals: [str], typed: bool) fails { CliExit } {
+    let out: Vec<str> = Vec.new()
+    for v in vals {
+        if o.delim.is_empty() { o.check(v)?; out.push(v.clone()) } else {
+            for part in v.split(o.delim) { o.check(part)?; out.push(part.clone()) }
+        }
+    }
+    for i in 0..p.list.len() { if p.list[i].id == o.id { for v in out { p.list[i].vals.push(v.clone()) }; return } }
+    p.list.push(CliMatch { id: o.id.clone(), vals: out, typed: typed })
+}
+fn CliParser.set_flag(mut p: CliParser, o: CliOpt) fails { CliExit } {
+    p.flush()?
+    for m in p.list {
+        if m.id == o.id { cli_fail("the argument '${invalid(o.spec(true))}' cannot be used multiple times", "", cli_usage(p.cmd, [], ""))? }
+    }
+    p.list.push(CliMatch { id: o.id.clone(), vals: ["true"], typed: true })
+}
+
+struct CliInfo { term: u64 }
+// The table of all commands is only made for help texts and mistakes.
+fn CliInfo.all(info: CliInfo) -> Vec<CliCmd> { cli_commands("") }
+fn CliInfo.special(info: CliInfo, cmd: CliCmd, o: CliOpt, long: bool) needs { std.sys.Env } fails { CliExit } {
+    if o.act == .Help { fail CliExit { text: cli_help(cmd, info.all(), long, info.term), code: 0 } }
+    if o.act == .Version { fail CliExit { text: "typst ${cli_version_text()}\n", code: 0 } }
+}
+
+fn CliParser.long_flag(mut p: CliParser, info: CliInfo, arg: str, rest: [str]) needs { std.sys.Env } fails { CliExit } {
+    let body = arg[2..arg.len()].clone()
+    let value: Option<str> = .None
+    if cli_at(body, "=") is .Some(k) { value = .Some(body[k + 1..body.len()].clone()); body = body[0..k].clone() }
+    for i in 0..p.cmd.opts.len() {
+        if p.cmd.opts[i].long != body || body.is_empty() { continue }
+        let o = p.cmd.opts[i].clone()
+        if o.act == .Set || o.act == .Append {
+            p.flush()?
+            p.pend = CliPending { on: true, opt: o.clone() }
+            if value is .Some(v) { p.pend.vals.push(v.clone()); p.flush()? }
+            return
+        }
+        if value is .Some(v) {
+            let used = p.used()
+            used.push(o.id.clone())
+            cli_fail("unexpected value '${invalid(v)}' for '${lit("--${o.long}")}' found; no more were expected", "", cli_usage(p.cmd, used, ""))?
+        }
+        if o.act == .Flag { p.set_flag(o)? } else { p.flush()?; info.special(p.cmd, o, true)? }
+        return
+    }
+    let names: Vec<str> = Vec.new()
+    let spots = false
+    for o in p.cmd.opts { if o.positional() { spots = true } else { names.push(o.long.clone()) } }
+    let near = cli_similar(body, names)
+    let tip = ""
+    let used = p.used()
+    let group = ""
+    if !near.is_empty() {
+        let best = near[near.len() - 1].clone()
+        tip = cli_similar_tip("argument", ["--${best}"])
+        for o in p.cmd.opts { if o.long == best { used.push(o.id.clone()); group = o.group.clone() } }
+    } else {
+        // An option of a subcommand that follows.
+        let place: u64 = rest.len()
+        if p.cmd.name == "typst" {
+            for c in info.all() {
+                let list: Vec<str> = Vec.new()
+                for o in c.opts { if !o.long.is_empty() { list.push(o.long.clone()) } }
+                let best = cli_similar(body, list)
+                if best.is_empty() { continue }
+                for i in 0..rest.len() {
+                    if rest[i] == c.name {
+                        if i < place { place = i; tip = "'${valid("${c.name} --${best[best.len() - 1]}")}' exists" }
+                        break
+                    }
+                }
+            }
+        }
+        if tip.is_empty() && spots { tip = "to pass '${invalid("--${body}")}' as a value, use '${valid("-- --${body}")}'" }
+    }
+    cli_fail("unexpected argument '${invalid("--${body}")}' found", tip, cli_usage(p.cmd, used, group))?
+}
+fn CliParser.short_flags(mut p: CliParser, info: CliInfo, arg: str) needs { std.sys.Env } fails { CliExit } {
+    let i: u64 = 1
+    while i < arg.len() {
+        let next = i + 1
+        let b: [u8] = arg
+        while next < b.len() && b[next] & 0xc0 == 0x80 { next += 1 }
+        let name = arg[i..next].clone()
+        i = next
+        let found = false
+        for o in p.cmd.opts.clone() {
+            if o.short != name || name.is_empty() { continue }
+            found = true
+            if o.act == .Set || o.act == .Append {
+                p.flush()?
+                p.pend = CliPending { on: true, opt: o.clone() }
+                if i < arg.len() {
+                    p.pend.vals.push(arg[(if b[i] == '=' { i + 1 } else { i })..arg.len()].clone())
+                    p.flush()?
+                }
+                return
+            }
+            if o.act == .Flag { p.set_flag(o)? } else { p.flush()?; info.special(p.cmd, o, false)? }
+            break
+        }
+        if !found {
+            let spots = false
+            for o in p.cmd.opts { if o.positional() { spots = true } }
+            let tip = if spots { "to pass '${invalid("-${name}")}' as a value, use '${valid("-- -${name}")}'" } else { "" }
+            cli_fail("unexpected argument '${invalid("-${name}")}' found", tip, cli_usage(p.cmd, [], ""))?
+        }
+    }
+}
+fn CliParser.positional(mut p: CliParser, arg: str) fails { CliExit } {
+    let n: u64 = 0
+    for o in p.cmd.opts.clone() {
+        if !o.positional() { continue }
+        if n == p.spots {
+            p.flush()?
+            p.spots += 1
+            p.pend = CliPending { on: true, opt: o.clone(), vals: [arg.clone()] }
+            return
+        }
+        n += 1
+    }
+    cli_fail("unexpected argument '${invalid(arg)}' found", "", cli_usage(p.cmd, [], ""))?
+}
+// Environment, conflicts and required arguments.
+fn CliParser.finish(mut p: CliParser) needs { std.sys.Env } fails { CliExit } {
+    p.flush()?
+    for o in p.cmd.opts.clone() {
+        if o.env.is_empty() { continue }
+        let set = false
+        for m in p.list { if m.id == o.id { set = true } }
+        if set { continue }
+        if std.sys.Env.var(o.env) is .Some(v) {
+            if o.act == .Flag {
+                let sw = CliOpt { id: o.id.clone(), long: o.long.clone(), act: .Flag, kind: .Choice, set: "bool", help: "" }
+                p.store(sw, [v], false)?
+            } else { p.store(o, [v], false)? }
+        }
+    }
+    if p.cmd.name == "update" {
+        let used = p.used()
+        if used.contains("revert") {
+            if used[0] == "revert" && used.contains("version") && used.contains("force") {
+                cli_fail("the argument '${invalid("--revert")}' cannot be used with:\n  ${invalid("[VERSION]")}\n  ${invalid("--force")}", "", cli_usage(p.cmd, ["revert"], ""))?
+            }
+            for o in p.cmd.opts {
+                if (o.id == "version" || o.id == "force") && used.contains(o.id) {
+                    let first = if o.positional() { o.spec(false) } else { o.spec(true) }
+                    let other = "--revert"
+                    let keep = o.id.clone()
+                    if used[0] == "revert" { other = std.mem.replace(mut first, "--revert"); keep = "revert" }
+                    cli_fail("the argument '${invalid(first)}' cannot be used with '${invalid(other)}'", "", cli_usage(p.cmd, [keep], ""))?
+                }
+            }
+        }
+    }
+    let missing = ""
+    // Here values from the environment count too.
+    let used: Vec<str> = Vec.new()
+    for m in p.list { used.push(m.id.clone()) }
+    let stdin = false
+    for m in p.list { if m.id == "input" && m.vals.contains("-") { stdin = true } }
+    for o in p.cmd.opts {
+        if (o.required || o.id == "output" && stdin) && !used.contains(o.id) {
+            missing.push("\n  ${valid(o.spec(true))}")
+            used.push(o.id.clone())
+        }
+    }
+    if !missing.is_empty() { cli_fail("the following required arguments were not provided:${missing}", "", cli_usage(p.cmd, used, ""))? }
+}
+
+fn CliInfo.unknown_command(info: CliInfo, cmd: CliCmd, name: str) fails { CliExit } {
+    let names: Vec<str> = Vec.new()
+    if cmd.name == "typst" { for c in info.all() { names.push(c.name.clone()); if !c.alias.is_empty() { names.push(c.alias.clone()) } }; names.push("help") }
+    cli_fail("unrecognized subcommand '${invalid(name)}'", if name.starts_with("-") { "" } else { cli_similar_tip("subcommand", cli_similar(name, names)) }, cli_usage(cmd, [], ""))?
+}
+
+// `args` without the program name; `term` is the width help texts are wrapped to.
+pub fn cli_parse(args: [str], term: u64) -> CliArgs needs { std.sys.Env } fails { CliExit } {
+    let info = CliInfo { term: term }
+    let root = cli_root()
+    if args.is_empty() { fail CliExit { text: cli_help(root, info.all(), false, term), code: 2, bare: true } }
+    let p = CliParser.new(root)
+    let out = CliArgs { cmd: "" }
+    let i: u64 = 0
+    let only = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !only && a == "--" { only = true; continue }
+        if !only && a.starts_with("--") { p.long_flag(info, a, args[i..args.len()])?; continue }
+        if !only && a.starts_with("-") && a.len() > 1 { p.short_flags(info, a)?; continue }
+        if p.pend.on && p.pend.vals.is_empty() { p.pend.vals.push(a); continue }
+        if only {
+            let tip = ""
+            for c in info.all() { if a == c.name || a == c.alias { tip = "subcommand '${valid(a)}' exists; to use it, remove the '${invalid("--")}' before it" } }
+            cli_fail("unexpected argument '${invalid(a)}' found", tip, cli_usage(root, [], ""))?
+        }
+        if a == "help" {
+            let cmd = root.clone()
+            for name in args[i..args.len()] {
+                let hit = false
+                if cmd.name == "typst" {
+                    if name == "help" { cmd = CliCmd { name: "help", about: "" }; hit = true }
+                    for c in info.all() { if name == c.name || !c.alias.is_empty() && name == c.alias { cmd = c.clone(); hit = true } }
+                }
+                if !hit { info.unknown_command(cmd, name)? }
+            }
+            fail CliExit { text: cli_help(cmd, info.all(), true, term), code: 0 }
+        }
+        for c in cli_commands(a) {
+            if a == c.name || !c.alias.is_empty() && a == c.alias {
+                out.cmd = c.name.clone()
+                out.list = info.sub(c, args[i..args.len()])?
+                break
+            }
+        }
+        if out.cmd.is_empty() { info.unknown_command(root, a)? }
+        break
+    }
+    p.finish()?
+    if out.cmd.is_empty() {
+        let names: Vec<str> = Vec.new()
+        for c in info.all() { names.push(c.name.clone()); if !c.alias.is_empty() { names.push(c.alias.clone()) } }
+        names.push("help")
+        cli_fail("'${invalid("typst")}' requires a subcommand but one was not provided${cli_possible("subcommands", names)}", "", cli_usage(root, [], ""))?
+    }
+    for m in p.list {
+        if m.id == "color" { out.color = m.vals[0].clone() }
+        if m.id == "cert" { out.cert = m.vals[0].clone() }
+    }
+    out
+}
+fn CliInfo.sub(info: CliInfo, cmd: CliCmd, args: [str]) -> Vec<CliMatch> needs { std.sys.Env } fails { CliExit } {
+    let p = CliParser.new(cmd)
+    let only = false
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        if !only {
+            if a == "--" { only = true; continue }
+            if a.starts_with("--") { p.long_flag(info, a, args[i + 1..args.len()])?; continue }
+            if a.starts_with("-") && a.len() > 1 { p.short_flags(info, a)?; continue }
+            if p.pend.on && p.pend.vals.is_empty() { p.pend.vals.push(a); continue }
+        }
+        p.positional(a)?
+    }
+    p.finish()?
+    for o in cmd.opts {
+        let set = o.def.is_empty()
+        for m in p.list { if m.id == o.id { set = true } }
+        if !set { p.list.push(CliMatch { id: o.id.clone(), vals: [o.def.clone()], typed: false }) }
+    }
+    p.list
+}
+
+// ---------------------------------------------------------------------------- values
+pub struct CliBad { text: str }
+
+// Rust's integer parsing: (negative, magnitude). `low` is the magnitude of the smallest value; 0 rejects a minus sign.
+pub fn cli_parse_int(s: str, low: u64, high: u64) -> (bool, u64) fails { CliBad } {
+    let b: [u8] = s
+    if b.is_empty() { fail CliBad { text: "cannot parse integer from empty string" } }
+    let i: u64 = 0
+    let neg = b[0] == '-' && low > 0
+    if b[0] == '+' || neg { i = 1 }
+    if i == b.len() { fail CliBad { text: "invalid digit found in string" } }
+    let n: u64 = 0
+    let max = if neg { low } else { high }
+    while i < b.len() {
+        if b[i] < '0' || b[i] > '9' { fail CliBad { text: "invalid digit found in string" } }
+        let d = (b[i] - '0').to_u64()
+        if n > (max - d) / 10 { fail CliBad { text: if neg { "number too small to fit in target type" } else { "number too large to fit in target type" } } }
+        n = n * 10 + d
+        i += 1
+    }
+    (neg, n)
+}
+pub fn cli_parse_float(s: str) -> f64 fails { CliBad } {
+    if s.is_empty() { fail CliBad { text: "cannot parse float from empty string" } }
+    let t = std.text.ascii_lower_str(s)
+    let neg = t.starts_with("-")
+    if neg || t.starts_with("+") { t = t[1..t.len()].clone() }
+    let v = match t {
+        "inf" | "infinity" => std.f64.INFINITY,
+        "nan" => std.f64.NAN,
+        _ => {
+            let b: [u8] = t
+            let digits: u64 = 0
+            for c in b { if c >= '0' && c <= '9' { digits += 1 } }
+            if digits == 0 || !(b[0] == '.' || b[0] >= '0' && b[0] <= '9') { fail CliBad { text: "invalid float literal" } }
+            if b[0] == '.' { t = "0${t}" }
+            if t.ends_with(".") { t.push("0") }
+            std.num.parse_f64(t.replace(".e", ".0e")) catch { _ => fail CliBad { text: "invalid float literal" } }
+        },
+    }
+    if neg { -v } else { v }
+}
+// (first, last) with 0 for an open end.
+pub fn cli_page_range(s: str) -> (u64, u64) fails { CliBad } {
+    let parts: Vec<str> = Vec.new()
+    for p in s.split("-") { parts.push(p.trim().clone()) }
+    if parts.len() == 1 {
+        if parts[0].is_empty() { fail CliBad { text: "page export range must not be empty" } }
+        let n = cli_page_number(parts[0])?
+        return (n, n)
+    }
+    if parts.len() > 2 { fail CliBad { text: "page export range must have a single hyphen" } }
+    if parts[0].is_empty() && parts[1].is_empty() { fail CliBad { text: "page export range must have start or end" } }
+    let a = if parts[0].is_empty() { 0 } else { cli_page_number(parts[0])? }
+    let b = if parts[1].is_empty() { 0 } else { cli_page_number(parts[1])? }
+    if b > 0 && a > b { fail CliBad { text: "page export range must end at a page after the start" } }
+    (a, b)
+}
+fn cli_page_number(s: str) -> u64 fails { CliBad } {
+    if s == "0" { fail CliBad { text: "page numbers start at one" } }
+    let n = cli_parse_int(s, 0, 0xffff_ffff_ffff_ffff) catch { CliBad { .. } => (false, 0u64) }
+    if n.1 == 0 { fail CliBad { text: "not a valid page number" } }
+    n.1
+}
+
+fn cli_char_at(s: str, i: u64) -> str { for c: u32 in s[i..s.len()].chars() { return std.text.from_scalar(c) }; "" }
+pub fn cli_parse_semver(s: str) -> (u64, u64, u64) fails { CliBad } {
+    if s.is_empty() { fail CliBad { text: "empty string, expected a semver version" } }
+    let b: [u8] = s
+    let i: u64 = 0
+    let out: Vec<u64> = Vec.new()
+    for k in 0..3 {
+        let pos = match k { 0 => "major version number", 1 => "minor version number", _ => "patch version number" }
+        let from = i
+        let n: u64 = 0
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+            if i > from && b[from] == '0' { fail CliBad { text: "invalid leading zero in ${pos}" } }
+            let d = (b[i] - '0').to_u64()
+            if n > (0xffff_ffff_ffff_ffff - d) / 10 { fail CliBad { text: "value of ${pos} exceeds u64::MAX" } }
+            n = n * 10 + d
+            i += 1
+        }
+        if i == from {
+            if i == b.len() { fail CliBad { text: "unexpected end of input while parsing ${pos}" } }
+            fail CliBad { text: "unexpected character '${cli_char_at(s, i)}' while parsing ${pos}" }
+        }
+        out.push(n)
+        if k < 2 {
+            if i == b.len() { fail CliBad { text: "unexpected end of input while parsing ${pos}" } }
+            if b[i] != '.' { fail CliBad { text: "unexpected character '${cli_char_at(s, i)}' after ${pos}" } }
+            i += 1
+        }
+    }
+    let pos = "patch version number"
+    for k in 0..2 {
+        if i == b.len() || b[i] != (if k == 0 { '-' } else { '+' }) { continue }
+        i += 1
+        pos = if k == 0 { "pre-release identifier" } else { "build metadata" }
+        let from = i
+        let alpha = false
+        while true {
+            let c = if i < b.len() { b[i] } else { 0 }
+            if c >= '0' && c <= '9' { i += 1; continue }
+            if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-' { alpha = true; i += 1; continue }
+            if i == from { fail CliBad { text: "empty identifier segment in ${pos}" } }
+            if k == 0 && !alpha && i > from + 1 && b[from] == '0' { fail CliBad { text: "invalid leading zero in ${pos}" } }
+            if c != '.' { break }
+            i += 1
+            from = i
+            alpha = false
+        }
+    }
+    if i < b.len() { fail CliBad { text: "unexpected character '${cli_char_at(s, i)}' after ${pos}" } }
+    (out[0], out[1], out[2])
+}
+
+priv fn bad_range(s: str) -> str { let _ = cli_page_range(s) catch { CliBad { text } => return text }; "" }
+test "cli: value parsers" {
+    assert cli_page_range("3")? == (3, 3)
+    assert cli_page_range("2-")? == (2, 0)
+    assert cli_page_range("-7")? == (0, 7)
+    assert bad_range("1-2-3") == "page export range must have a single hyphen"
+    assert cli_parse_semver("1.20.3-rc.1+b")? == (1, 20, 3)
+    assert cli_parse_float("1.")? == 1.0 && cli_parse_float(".5e1")? == 5.0
+    assert cli_similar("compil", ["compile", "c", "watch"])[1] == "compile"
+}

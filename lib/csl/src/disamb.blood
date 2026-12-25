@@ -1,0 +1,586 @@
+// Ports the disambiguation, cite grouping, collapsing and subsequent-author-substitute steps of hayagriva 0.10.1
+// src/csl/mod.rs. Entries, persons and states are compared by their interned ids.
+namespace csl
+
+fn Dis.may_names(s: Dis) -> bool { match s { .None | .Names { .. } => true, _ => false } }
+fn Dis.may_year_suffix(s: Dis) -> bool { if s is .YearSuffix { .. } { false } else { true } }
+
+fn dis_rank(s: Dis) -> u8 { match s { .None => 0, .Names { .. } => 1, .Choose => 2, .YearSuffix { .. } => 3 } }
+
+/// DisambiguateState::max
+fn Writer.max_state(w: Writer, a: Dis, b: Dis) -> Dis {
+    let ra = dis_rank(a)
+    let rb = dis_rank(b)
+    if ra != rb { return if ra > rb { a } else { b } }
+    if a is .YearSuffix { n } { if b is .YearSuffix { n: m } { return if n > m { a } else { b } } }
+    if a is .Names { ix: i } { if b is .Names { ix: j } { return if w.props_greater(i, j) { a } else { b } } }
+    b
+}
+
+/// Whether `i` shows more names than `j`, or has the greater forms.
+fn Writer.props_greater(w: Writer, i: u32, j: u32) -> bool {
+    let a = w.props[i.to_u64()].forms
+    let b = w.props[j.to_u64()].forms
+    let na: u32 = 0
+    let nb: u32 = 0
+    for k in 0..a.len { if w.forms[(a.at + k).to_u64()] != F_NONE { na += 1 } }
+    for k in 0..b.len { if w.forms[(b.at + k).to_u64()] != F_NONE { nb += 1 } }
+    if na != nb { return na > nb }
+    let k: u32 = 0
+    while k < a.len && k < b.len {
+        let x = w.forms[(a.at + k).to_u64()]
+        let y = w.forms[(b.at + k).to_u64()]
+        if x != y { return x > y }
+        k += 1
+    }
+    a.len > b.len
+}
+
+/// Copies the forms, so that the copy can be changed.
+fn Writer.clone_props(mut w: Writer, i: u32) -> u32 {
+    let p = w.props[i.to_u64()]
+    let at = w.forms.len().to_u32()
+    for k in 0..p.forms.len { let f = w.forms[(p.forms.at + k).to_u64()]; w.forms.push(f) }
+    w.props.push(NameProps { forms: Range { at, len: p.forms.len }, ..p })
+    (w.props.len() - 1).to_u32()
+}
+
+/// Makes the first `num` names of the first list that is long enough visible.
+fn Writer.add_name(mut w: Writer, i: u32, num: u32) {
+    let p = w.props[i.to_u64()]
+    let at = p.forms.at
+    for l in 0..p.lens.len {
+        let len = w.form_lens[(p.lens.at + l).to_u64()]
+        if len >= num {
+            for k in at..at + num { if w.forms[k.to_u64()] == F_NONE { w.forms[k.to_u64()] = p.default_form } }
+            return
+        }
+        at += len
+    }
+}
+
+/// One pass over all ambiguous sets. Returns the new state per entry, or nothing if nothing changed.
+fn disambiguate(d: Driver, mut w: Writer, cites: Vec<CiteRender>, items: Vec<ItemRender>) -> Vec<Dis> {
+    let groups = ambiguous_sets(w.t, items)
+    if groups.is_empty() { return Vec.new() }
+    let states: Vec<Dis> = Vec.filled(d.db.keys.len(), .None)
+    let changed = false
+    // Citation of every item.
+    let cite_of: Vec<u32> = Vec.with_capacity(items.len())
+    for c in 0..cites.len() { for _ in 0..cites[c].items.len { cite_of.push(c.to_u32()) } }
+    let dated: Option<bool> = .None
+    for g in groups {
+        if disambiguate_names(d, mut w, cites, cite_of, items, g, mut states) { changed = true }
+        // Do not try other methods if one succeeded.
+        if changed { continue }
+        if disambiguate_with_choose(mut w, items, g, mut states) { changed = true; continue }
+        if dated is .None { dated = .Some(any_dated(d.db, w.t, items)) }
+        if dated == .Some(true) { if disambiguate_year_suffix(d, mut w, cites, cite_of, items, g, mut states) { changed = true } }
+    }
+    if changed { states } else { Vec.new() }
+}
+
+fn Writer.mark(w: Writer, mut states: Vec<Dis>, entry: u32, s: Dis) { states[entry.to_u64()] = w.max_state(states[entry.to_u64()], s) }
+
+/// All sets of items with the same output but not all from one entry (find_ambiguous_sets).
+fn ambiguous_sets(t: Tree, items: Vec<ItemRender>) -> Vec<Vec<u32>> {
+    // First item with a text, or the set: single items are stored as -1 - index.
+    let map: Map<str, i64> = Map.new()
+    let sets: Vec<Vec<u32>> = Vec.new()
+    for i in 0..items.len() {
+        if !items[i].p.dis.may_year_suffix() { continue }
+        let text = ""
+        for k in 0..items[i].kids.len { t.write_vt100(t.at(items[i].kids, k), mut text) }
+        if map.lookup(text) is .Some(v) {
+            if v < 0 {
+                map.insert(move text, sets.len().to_i64())
+                sets.push([(-1 - v).to_u32(), i.to_u32()])
+            } else { sets[v.to_u64()].push(i.to_u32()) }
+        } else { map.insert(move text, -1 - i.to_i64()) }
+    }
+    let out: Vec<Vec<u32>> = Vec.new()
+    for s in sets {
+        let first = items[s[0].to_u64()].entry
+        let mixed = false
+        for i in s { if items[i.to_u64()].entry != first { mixed = true; break } }
+        if mixed { out.push(s.clone()) }
+    }
+    out
+}
+
+/// The persons of all names in the output, including those that are not shown (get_names).
+fn collect_names(t: Tree, db: Db, r: Range, mut out: Vec<u32>) {
+    for i in 0..r.len {
+        let e = t.get(t.at(r, i))
+        if e.kind != .Elem { continue }
+        if e.meta is .Names { ix } {
+            let of = t.names[ix.to_u64()]
+            for k in 0..of.len {
+                let p = t.names_of[(of.at + k).to_u64()].persons
+                for m in 0..p.len { out.push(db.person_ids[(p.at + m).to_u64()]) }
+            }
+        }
+        collect_names(t, db, e.kids, mut out)
+    }
+}
+
+/// Which parts of a name take part in the comparison.
+@derive(Copy, Eq)
+enum NameParts { Full, Initials, Family }
+
+/// What `rule` compares of the name at position `i` (name_parts); `.None` if given names must not be added.
+fn parts_for(rule: Option<DisambiguationRule>, i: u64) -> NameParts {
+    let .Some(r) = rule else { return .Family }
+    match r {
+        .AllNames | .ByCite => .Full,
+        .AllNamesWithInitials => .Initials,
+        .PrimaryName => if i == 0 { .Full } else { .Family },
+        .PrimaryNameWithInitials => if i == 0 { .Initials } else { .Family }
+    }
+}
+
+fn initials_of(p: bib.Person) -> str {
+    let out = ""
+    p.initials(mut out, .None, false)
+    out
+}
+
+/// Interns lists of names: a list is the id of its prefix and its last name.
+struct NameLists { names: Map<bib.Person, u64>, lists: Map<str, u32> }
+
+fn NameLists.name(mut l: NameLists, db: Db, id: u32, parts: NameParts) -> u64 {
+    let p = db.persons[id.to_u64()].clone()
+    match parts {
+        .Full => {},
+        .Family => { p.given_name = .None },
+        .Initials => { p.given_name = .Some(initials_of(db.persons[id.to_u64()])) }
+    }
+    if l.names.lookup(p) is .Some(x) { return x }
+    let n = l.names.len()
+    l.names.insert(move p, n)
+    n
+}
+
+fn NameLists.extend(mut l: NameLists, list: u32, name: u64) -> u32 {
+    let key = ""
+    key.push_u64(list.to_u64())
+    key.push(",")
+    key.push_u64(name)
+    if l.lists.lookup(key) is .Some(x) { return x }
+    let n = l.lists.len().to_u32() + 1
+    l.lists.insert(move key, n)
+    n
+}
+
+/// The name properties to start from for an item: changed ones, those of its state or of its first render.
+fn slot_of(items: Vec<ItemRender>, item: u32, changed: u32) -> u32 {
+    if changed != NONE { return changed }
+    if items[item.to_u64()].p.dis is .Names { ix } { ix } else { items[item.to_u64()].first_name }
+}
+
+/// Adds names, and given names with the rule "by-cite", until the items differ (disambiguate_names).
+fn disambiguate_names(
+    d: Driver, mut w: Writer, cites: Vec<CiteRender>, cite_of: Vec<u32>, items: Vec<ItemRender>, g: Vec<u32>, mut states: Vec<Dis>
+) -> bool {
+    let n = g.len()
+    let names: Vec<Vec<u32>> = Vec.with_capacity(n)
+    let rules: Vec<Option<DisambiguationRule>> = Vec.with_capacity(n)
+    let max_names: u64 = 0
+    for i in g {
+        let list: Vec<u32> = Vec.new()
+        collect_names(w.t, d.db, items[i.to_u64()].kids, mut list)
+        if list.len() > max_names { max_names = list.len() }
+        names.push(move list)
+        let c = d.styles[d.uses[cites[cite_of[i.to_u64()].to_u64()].ctx.to_u64()].style.to_u64()].citation
+        rules.push(if c.disambiguate_add_givenname { .Some(c.givenname_disambiguation_rule) } else { .None })
+    }
+    if !d.styles[d.uses[cites[0].ctx.to_u64()].style.to_u64()].citation.disambiguate_add_names { max_names = 1 }
+    // The distinct rules; almost always one.
+    let kinds: Vec<Option<DisambiguationRule>> = Vec.new()
+    for r in rules { let known = false; for k in kinds { if k == r { known = true } }; if !known { kinds.push(r) } }
+    // Per rule: the list of the first `i` names of every item.
+    let lists: Vec<Vec<u32>> = Vec.new()
+    for _ in 0..kinds.len() { lists.push(Vec.filled(n, 0u32)) }
+    let interned = NameLists { names: Map.new(), lists: Map.new() }
+
+    let changed: Vec<u32> = Vec.filled(n, NONE)
+    let done: Vec<bool> = Vec.filled(n, false)
+    let n_done: u64 = 0
+    for i in 0..max_names {
+        if n_done == n { break }
+        let before = n_done
+        let unique: Vec<Vec<bool>> = Vec.new()
+        for k in 0..kinds.len() {
+            let count: Map<u32, u32> = Map.new()
+            for m in 0..n {
+                if i < names[m].len() { lists[k][m] = interned.extend(lists[k][m], interned.name(d.db, names[m][i], parts_for(kinds[k], i))) }
+                let c = count.lookup(lists[k][m]) ?? 0
+                count.insert(lists[k][m], c + 1)
+            }
+            let u: Vec<bool> = Vec.with_capacity(n)
+            for m in 0..n { u.push(count.lookup(lists[k][m]) == .Some(1)) }
+            unique.push(move u)
+        }
+        for m in 0..n {
+            if done[m] || !items[g[m].to_u64()].p.dis.may_names() { continue }
+            let hit = false
+            for k in 0..kinds.len() { if kinds[k] == rules[m] { hit = unique[k][m] } }
+            if !hit { continue }
+            // Adding a name would disambiguate, so add it.
+            done[m] = true
+            n_done += 1
+            if rules[m] != .Some(.ByCite) || i >= names[m].len() { continue }
+            let slot = slot_of(items, g[m], changed[m])
+            if slot == NONE { continue }
+            let p = w.props[slot.to_u64()]
+            let form = p.default_form
+            let own = i < p.forms.len.to_u64()
+            if own { own = w.forms[p.forms.at.to_u64() + i] != F_NONE }
+            if own { form = w.forms[p.forms.at.to_u64() + i] }
+            let next = given_name_form(d.db, names, m, i, form)
+            if next == F_NONE { continue }
+            let c = w.clone_props(slot)
+            let q = w.props[c.to_u64()]
+            if own { w.forms[q.forms.at.to_u64() + i] = next } else { w.props[c.to_u64()].default_form = next }
+            changed[m] = c
+        }
+        if n_done > before {
+            for m in 0..n {
+                let slot = slot_of(items, g[m], changed[m])
+                if slot == NONE { continue }
+                let c = w.clone_props(slot)
+                w.add_name(c, i.to_u32() + 1)
+                changed[m] = c
+            }
+        }
+    }
+    let any = false
+    for m in 0..n {
+        if changed[m] != NONE {
+            any = true
+            w.mark(mut states, items[g[m].to_u64()].entry, .Names { ix: changed[m] })
+        }
+    }
+    any
+}
+
+/// The form of name `i` of item `m` that differs from the names of the other items, or `F_NONE` if it stays
+/// (disamb_cite_add_given_name).
+fn given_name_form(db: Db, names: Vec<Vec<u32>>, m: u64, i: u64, form: u8) -> u8 {
+    if form == F_COUNT || form == F_LONG_FULL { return F_NONE }
+    let x: view bib.Person = db.persons[names[m][i].to_u64()]
+    let xi = initials_of(x)
+    let out = F_NONE
+    let now = form
+    for o in 0..names.len() {
+        if o == m { continue }
+        for id in names[o] {
+            if id == names[m][i] || db.persons[id.to_u64()].name != x.name { continue }
+            if initials_of(db.persons[id.to_u64()]) == xi { return F_LONG_FULL }
+            if now != F_LONG_INIT { now = F_LONG_INIT; out = F_LONG_INIT }
+        }
+    }
+    out
+}
+
+/// Lets `cs:choose` tell the items apart, except for the first one.
+fn disambiguate_with_choose(mut w: Writer, items: Vec<ItemRender>, g: Vec<u32>, mut states: Vec<Dis>) -> bool {
+    let able = false
+    for i in g { if items[i.to_u64()].checked_disambiguate && items[i.to_u64()].p.dis.may_names() { able = true; break } }
+    if !able { return false }
+    let armed = false
+    let any = false
+    for i in g {
+        if !items[i.to_u64()].checked_disambiguate { continue }
+        if armed { w.mark(mut states, items[i.to_u64()].entry, .Choose); any = true } else { armed = true }
+    }
+    any
+}
+
+fn has_date_meta(t: Tree, r: Range, label: bool) -> bool {
+    for i in 0..r.len {
+        let e = t.get(t.at(r, i))
+        if e.kind != .Elem { continue }
+        if e.meta == .Date || (label && e.meta == .CitationLabel) { return true }
+        if has_date_meta(t, e.kids, label) { return true }
+    }
+    false
+}
+
+/// Whether any item shows a date, or a citation label made from one.
+fn any_dated(db: Db, t: Tree, items: Vec<ItemRender>) -> bool {
+    for it in items {
+        let has = false
+        for v in 0..N_DATEVAR { if db.date(it.entry, DateVar.from_index(v)) is .Some(_) { has = true; break } }
+        if has_date_meta(t, it.kids, has) { return true }
+    }
+    false
+}
+
+fn disambiguate_year_suffix(
+    d: Driver, mut w: Writer, cites: Vec<CiteRender>, cite_of: Vec<u32>, items: Vec<ItemRender>, g: Vec<u32>, mut states: Vec<Dis>
+) -> bool {
+    let able = false
+    for i in g {
+        let c = d.styles[d.uses[cites[cite_of[i.to_u64()].to_u64()].ctx.to_u64()].style.to_u64()].citation
+        if c.disambiguate_add_year_suffix && items[i.to_u64()].p.dis.may_year_suffix() { able = true; break }
+    }
+    if !able { return false }
+    let seen: Map<u32, bool> = Map.new()
+    let next: u32 = 0
+    for i in g {
+        let e = items[i.to_u64()].entry
+        if !items[i.to_u64()].p.dis.may_year_suffix() || seen.contains(e) { continue }
+        seen.insert(e, true)
+        w.mark(mut states, e, .YearSuffix { n: next & 255 })
+        next += 1
+    }
+    next > 0
+}
+
+// 3. Grouping.
+
+/// A string that is equal for equal elements.
+fn Tree.write_key(t: Tree, db: Db, id: u32, mut out: str) {
+    let e = t.get(id)
+    let f = e.fmt
+    match e.kind {
+        .Text | .Link | .Markup => {
+            out.push(if e.kind == .Text { "T" } else if e.kind == .Link { "L" } else { "M" })
+            if e.kind != .Markup {
+                let bits: u64 = 0
+                if f.font_style == .Italic { bits += 1 }
+                if f.font_variant == .SmallCaps { bits += 2 }
+                bits += match f.font_weight { .Normal => 0u64, .Bold => 4u64, .Light => 8u64 }
+                if f.text_decoration == .Underline { bits += 16 }
+                bits += match f.vertical_align { .None => 0u64, .Baseline => 32u64, .Sup => 64u64, .Sub => 96u64 }
+                out.push_u64(bits)
+                out.push(":")
+            }
+            out.push_u64(t.text(e).len())
+            out.push(":")
+            out.push(t.text(e))
+        },
+        .Transparent => { out.push("X"); out.push_u64(e.idx.to_u64()); out.push(";") },
+        .Elem => {
+            out.push("(")
+            if e.display is .Some(x) { out.push(match x { .Block => "b", .LeftMargin => "l", .RightInline => "r", .Indent => "i" }) }
+            match e.meta {
+                .None => {},
+                .Names { ix } => {
+                    let r = t.names[ix.to_u64()]
+                    out.push("N")
+                    for i in 0..r.len {
+                        let of = t.names_of[(r.at + i).to_u64()]
+                        out.push("/")
+                        out.push_u64(NameVar.index(of.v).to_u64())
+                        for k in 0..of.persons.len { out.push(","); out.push_u64(db.person_ids[(of.persons.at + k).to_u64()].to_u64()) }
+                    }
+                },
+                .Name { v, ix } => { out.push("n"); out.push_u64(NameVar.index(v).to_u64()); out.push(","); out.push_u64(ix.to_u64()) },
+                .Entry { ix } => { out.push("e"); out.push_u64(ix.to_u64()) },
+                .Date => out.push("D"), .Text => out.push("t"), .Number => out.push("#"), .Label => out.push("a"),
+                .CitationNumber => out.push("c"), .CitationLabel => out.push("A")
+            }
+            out.push(" ")
+            for i in 0..e.kids.len { t.write_key(db, t.at(e.kids, i), mut out) }
+            out.push(")")
+        }
+    }
+}
+
+/// Moves items with the same names next to each other and notes their group.
+fn group_items(st: Style, db: Db, w: Writer, r: Range, mut items: Vec<ItemRender>) {
+    let delim = st.citation.cite_group_delimiter
+    if delim == NONE && st.citation.collapse is .Some(_) { delim = st.citation.layout.delimiter }
+    if delim == NONE { return }
+    // The last position of an item with these names, as hayagriva tracks it.
+    let map: Map<str, u64> = Map.new()
+    let group: u32 = 0
+    for i in r.at.to_u64()..(r.at + r.len).to_u64() {
+        let .Some(names) = w.t.find_names(items[i].kids) else { continue }
+        let key = ""
+        w.t.write_key(db, names, mut key)
+        let target = i
+        let prev: Option<u64> = .None
+        if map.lookup(key) is .Some(p) { prev = .Some(p); target = p + 1 } else { group += 1 }
+        map.insert(move key, target)
+        let pos = i
+        while target < pos {
+            items.swap(pos, pos - 1)
+            pos -= 1
+        }
+        items[target].delim = delim
+        items[target].group = group
+        if prev is .Some(p) { items[p].delim = NONE }
+    }
+}
+
+// 5. Collapsing.
+
+/// State of the range of consecutive citation numbers.
+@derive(Copy)
+struct NumberRange { open: bool = false, start: u64 = 0, end: u64 = 0, collapsed: bool = false }
+
+fn end_range(mut n: NumberRange, after: u32, mut items: Vec<ItemRender>) {
+    let use_after = n.collapsed
+    n.collapsed = false
+    if n.open {
+        if use_after { items[n.start].delim = after }
+        // At least three items are needed.
+        if n.start + 1 < n.end {
+            items[n.end].delim = DASH
+            for i in n.start + 1..n.end { items[i].hidden = true }
+            n.collapsed = true
+        }
+    }
+    n.open = false
+}
+
+fn collapse_items(st: Style, t: Tree, from: u64, to: u64, mut items: Vec<ItemRender>) {
+    let c = st.citation
+    let .Some(mode) = c.collapse else { return }
+    let after = sid_or(c.after_collapse_delimiter, c.layout.delimiter)
+    if mode == .CitationNumber {
+        let n = NumberRange {}
+        for i in from..to {
+            if items[i].hidden || t.find_meta(items[i].kids, .CitationNumber) is .None {
+                end_range(mut n, after, mut items)
+                continue
+            }
+            if n.open && n.end + 1 == i && items[n.end].p.citation_number + 1 == items[i].p.citation_number { n.end = i }
+            else {
+                end_range(mut n, after, mut items)
+                n.open = true
+                n.start = i
+                n.end = i
+            }
+        }
+        end_range(mut n, after, mut items)
+        return
+    }
+    let suffix_delim = sid_or(c.year_suffix_delimiter, c.cite_group_delimiter)
+    // Start and id of the current group; 0 if there is none.
+    let start: u64 = 0
+    let group: u32 = 0
+    for i in from..to {
+        if group != 0 && items[i].group == group {
+            if mode == .YearSuffix {
+                if items[i].p.dis is .YearSuffix { n } {
+                    // The item follows another one of the same year.
+                    if n > 0 { items[i].delim = suffix_delim; items[i].verdict = .YearSuffix; continue }
+                }
+            }
+            items[i].delim = c.cite_group_delimiter
+            items[i].verdict = .First
+        } else {
+            if group != 0 && start + 1 < i { items[i].delim = after }
+            start = i
+            group = items[i].group
+        }
+    }
+}
+
+// Subsequent author substitution.
+
+fn is_name(e: Elem) -> bool { if e.meta is .Name { .. } { true } else { false } }
+
+/// The single names below an element.
+fn single_names(t: Tree, id: u32, mut out: Vec<u32>) {
+    let e = t.get(id)
+    if is_name(e) { out.push(id); return }
+    for i in 0..e.kids.len { let k = t.at(e.kids, i); if t.get(k).kind == .Elem { single_names(t, k, mut out) } }
+}
+
+/// A copy of the element without its names.
+fn without_names(mut t: Tree, id: u32) -> Option<u32> {
+    let e = t.get(id)
+    if e.kind != .Elem { return .Some(id) }
+    if is_name(e) { return .None }
+    let kids: Vec<u32> = Vec.new()
+    for i in 0..e.kids.len { let k = t.at(e.kids, i); if without_names(mut t, k) is .Some(x) { kids.push(x) } }
+    let r = t.add_list(kids.view_of())
+    .Some(t.push(Elem { kids: r, ..e }))
+}
+
+/// A copy of the element with its first name replaced.
+fn replace_name(mut t: Tree, id: u32, sub: u32) -> (u32, bool) {
+    let e = t.get(id)
+    if is_name(e) { let r = t.add_list([sub]); return (t.push(Elem { kids: r, ..e }), true) }
+    let kids: Vec<u32> = Vec.new()
+    let changed = false
+    for i in 0..e.kids.len {
+        let k = t.at(e.kids, i)
+        if !changed && t.get(k).kind == .Elem {
+            let r = replace_name(mut t, k, sub)
+            kids.push(r.0)
+            changed = r.1
+        } else { kids.push(k) }
+    }
+    let r = t.add_list(kids.view_of())
+    (t.push(Elem { kids: r, ..e }), changed)
+}
+
+/// Replaces the names that repeat those of the previous item (substitute_subsequent_authors).
+fn substitute_authors(mut t: Tree, db: Db, with: str, first_rule: SubsequentRule, mut lists: Vec<Range>) {
+    let rule = first_rule
+    let sub = t.add_text(with.clone(), Formatting {})
+    let ids: view [u32] = db.person_ids.view_of()
+    let last: Option<u32> = .None
+    let last_names: Vec<u32> = Vec.new()
+    for l in lists {
+        let .Some(names) = t.find_names(l) else { continue }
+        let own: Vec<u32> = Vec.new()
+        single_names(t, names, mut own)
+        let .Some(prev) = last else {
+            // The substitution edits `names`, so keep a copy.
+            last = .Some(t.push(t.get(names)))
+            last_names = move own
+            continue
+        }
+        if own.is_empty() { rule = .CompleteAll }
+        let matches: u64 = 0
+        while matches < own.len() && matches < last_names.len() {
+            if !t.same(own[matches], last_names[matches], ids) { break }
+            matches += 1
+        }
+        let equal = matches == own.len() && matches == last_names.len()
+        let old = t.get(names).kids
+        let kids: Vec<u32> = Vec.new()
+        kids.push(sub)
+        let hit = false
+        match rule {
+            .CompleteAll => if equal && (!own.is_empty() || t.same(names, prev, ids)) {
+                hit = true
+                if !own.is_empty() {
+                    for i in 0..old.len { let k = t.at(old, i); if without_names(mut t, k) is .Some(x) { kids.push(x) } }
+                }
+            },
+            .CompleteEach => if equal {
+                hit = true
+                for i in 0..old.len {
+                    let k = t.at(old, i)
+                    kids.push(if t.get(k).kind == .Elem { replace_name(mut t, k, sub).0 } else { k })
+                }
+            },
+            .PartialEach | .PartialFirst => if matches > 0 {
+                hit = true
+                let num = if rule == .PartialEach { matches } else { 1u64 }
+                for i in 0..old.len {
+                    if num == 0 { break }
+                    let k = t.at(old, i)
+                    if t.get(k).kind == .Elem {
+                        let r = replace_name(mut t, k, sub)
+                        kids.push(r.0)
+                        if r.1 { num -= 1 }
+                    } else { kids.push(k) }
+                }
+            }
+        }
+        if hit { let r = t.add_list(kids.view_of()); t.elems[names.to_u64()].kids = r }
+        else {
+            last = .Some(t.push(t.get(names)))
+            last_names = move own
+        }
+    }
+}

@@ -1,0 +1,388 @@
+namespace shaper
+
+// Port of the phantom point part of ttf-parser `tables/{gvar,glyf,loca}.rs`: advances of variable
+// fonts without `HVAR` or `VVAR`. As with `gvar-alloc` (usvg enables it), the number of variation
+// tuples is not limited.
+
+/// Tables read to vary metrics with the outline.
+@derive(Copy)
+struct Outlines {
+    glyf: Tab = Tab {}
+    loca: u64 = 0
+    /// Number of `loca` entries.
+    count: u32 = 0
+    long: bool = false
+    gvar: Tab = Tab {}
+}
+
+/// The x delta of the right phantom point and the y delta of the bottom one.
+@derive(Copy)
+struct Phantom {
+    right_x: f32 = 0.0
+    bottom_y: f32 = 0.0
+}
+
+fn parse_outlines(d: [u8], dir: Directory, glyphs: u32, long: bool) -> Outlines {
+    let o = Outlines { long }
+    let loca = dir.find(d, "loca")
+    let actual = (loca.end - loca.off) / (if long { 4 } else { 2 })
+    if loca.off == 0 || actual > 0xFFFF {
+        return o
+    }
+    o.glyf = dir.find(d, "glyf")
+    o.loca = loca.off
+    o.count = std.num.min(if glyphs == 0xFFFF { glyphs } else { glyphs + 1 }, actual.to_u32())
+    let g = dir.find(d, "gvar")
+    if g.off == 0 || !fits(g.end, g.off, 20) || be32(d, g.off) != 0x00010000 {
+        return o
+    }
+    let axes = be16(d, g.off + 4)
+    let shared = axes * be16(d, g.off + 6)
+    let n = be16(d, g.off + 12).to_u64() + 1
+    let size: u64 = if be16(d, g.off + 14) & 1 != 0 { 4 } else { 2 }
+    if axes == 0 || shared > 0xFFFF || !fits(g.end, g.off + be32(d, g.off + 8).to_u64(), shared.to_u64() * 2) || n > 0xFFFF {
+        return o
+    }
+    if !fits(g.end, g.off + be32(d, g.off + 16).to_u64(), 0) || !fits(g.end, g.off + 20, n * size) {
+        return o
+    }
+    o.gvar = g
+    o
+}
+
+/// Byte range of the outline of a glyph; missing when empty.
+fn Outlines.glyph(o: Outlines, d: [u8], g: u32) -> Tab {
+    if o.glyf.off == 0 || g == 0xFFFF || g + 1 >= o.count {
+        return Tab {}
+    }
+    let i = g.to_u64()
+    let a: u64 = 0
+    let b: u64 = 0
+    if o.long {
+        a = be32(d, o.loca + i * 4).to_u64()
+        b = be32(d, o.loca + i * 4 + 4).to_u64()
+    } else {
+        a = be16(d, o.loca + i * 2).to_u64() * 2
+        b = be16(d, o.loca + i * 2 + 2).to_u64() * 2
+    }
+    if a >= b || o.glyf.off + b > o.glyf.end {
+        return Tab {}
+    }
+    Tab { off: o.glyf.off + a, end: o.glyf.off + b }
+}
+
+fn outline_points(d: [u8], t: Tab) -> u32 {
+    if t.off == 0 || !fits(t.end, t.off, 10) {
+        return 0
+    }
+    let contours = bei16(d, t.off)
+    let p = t.off + 10
+    if contours < 0 {
+        return component_count(d, p, t.end)
+    }
+    let n = contours.to_u64()
+    if n == 0 || !fits(t.end, p, n * 2) {
+        return 0
+    }
+    let total = be16(d, p + n * 2 - 2) + 1
+    p += n * 2
+    if total == 1 || total > 0xFFFF || !fits(t.end, p, 2) {
+        return 0
+    }
+    p += 2 + be16(d, p).to_u64()
+    let left = total
+    let coords: u64 = 0
+    while left > 0 {
+        if !fits(t.end, p, 1) {
+            return 0
+        }
+        let f = be8(d, p)
+        let k: u32 = 1
+        p += 1
+        if f & 8 != 0 {
+            if !fits(t.end, p, 1) {
+                return 0
+            }
+            k = be8(d, p) + 1
+            p += 1
+        }
+        if k > left {
+            return 0
+        }
+        let x: u32 = if f & 2 != 0 { 1 } else if f & 0x10 != 0 { 0 } else { 2 }
+        let y: u32 = if f & 4 != 0 { 1 } else if f & 0x20 != 0 { 0 } else { 2 }
+        coords += (k * (x + y)).to_u64()
+        left -= k
+    }
+    if fits(t.end, p, coords) { total } else { 0 }
+}
+
+fn component_count(d: [u8], p0: u64, end: u64) -> u32 {
+    let p = p0
+    let n: u32 = 0
+    loop {
+        if !fits(end, p, 4) {
+            break n
+        }
+        let f = be16(d, p)
+        p += 4
+        if f & 2 != 0 {
+            p += if f & 1 != 0 { 4 } else { 2 }
+        }
+        p += if f & 0x80 != 0 { 8 } else if f & 0x40 != 0 { 4 } else if f & 8 != 0 { 2 } else { 0 }
+        if p > end {
+            break n
+        }
+        n += 1
+        if f & 0x20 == 0 {
+            break n
+        }
+    }
+}
+
+fn Outlines.phantom(o: Outlines, d: [u8], g: u32, coords: [i16]) -> Option<Phantom> {
+    let t = o.gvar
+    if t.off == 0 || o.glyf.off == 0 {
+        return .None
+    }
+    let axes = be16(d, t.off + 4)
+    if coords.len() != axes.to_u64() || g >= be16(d, t.off + 12) {
+        return .None
+    }
+    let base = t.off + be32(d, t.off + 16).to_u64()
+    let i = g.to_u64()
+    let a: u64 = 0
+    let b: u64 = 0
+    if be16(d, t.off + 14) & 1 != 0 {
+        a = be32(d, t.off + 20 + i * 4).to_u64()
+        b = be32(d, t.off + 24 + i * 4).to_u64()
+    } else {
+        a = be16(d, t.off + 20 + i * 2).to_u64() * 2
+        b = be16(d, t.off + 22 + i * 2).to_u64() * 2
+    }
+    let r = Phantom {}
+    if a == b {
+        return .Some(r)
+    }
+    let start = base + a
+    let end = base + b
+    if a > b || end > t.end || !fits(end, start, 4) {
+        return .None
+    }
+    let points = outline_points(d, o.glyph(d, g))
+    let head = be16(d, start)
+    let tuples = head & 0x0FFF
+    let data = start + be16(d, start + 2).to_u64()
+    if tuples == 0 || data > end || points + 4 > 0xFFFF {
+        return .None
+    }
+    let shared = Tab {}
+    let shared_n: u32 = 0
+    if head & 0x8000 != 0 {
+        if !packed_points(d, mut data, end, mut shared, mut shared_n) {
+            return .None
+        }
+    }
+    let p = start + 4
+    for _k in 0..tuples {
+        if !fits(end, p, 4) {
+            return .None
+        }
+        let size = be16(d, p).to_u64()
+        let index = be16(d, p + 2)
+        p += 4
+        let scalar = tuple_scalar(d, t, end, index, mut p, coords) ?? return .None
+        if !(scalar > 0.0) {
+            data += size
+            continue
+        }
+        let first = data
+        let set = shared
+        let n = shared_n
+        if index & 0x2000 != 0 {
+            if !packed_points(d, mut data, end, mut set, mut n) {
+                return .None
+            }
+        }
+        if data - first > size || !fits(end, first, size) || data > end {
+            return .None
+        }
+        let last = first + size
+        let count = if n == 0 { points + 4 } else { n }
+        let dx = point_delta(d, data, last, set, n, points + 1, count, false)
+        if dx is .Some(v) {
+            r.right_x = r.right_x + v * scalar
+        }
+        let dy = point_delta(d, data, last, set, n, points + 3, count, true)
+        if dy is .Some(v) {
+            r.bottom_y = r.bottom_y + v * scalar
+        }
+        data = last
+    }
+    .Some(r)
+}
+
+/// Reads the header of packed point numbers; `n` stays zero for "all points".
+fn packed_points(d: [u8], mut p: u64, end: u64, mut set: Tab, mut n: u32) -> bool {
+    if !fits(end, p, 1) {
+        return false
+    }
+    let count = be8(d, p)
+    p += 1
+    if count & 0x80 != 0 {
+        if !fits(end, p, 1) {
+            return false
+        }
+        count = ((count & 0x7F) << 8) | be8(d, p)
+        p += 1
+    }
+    set = Tab {}
+    n = 0
+    if count == 0 {
+        return true
+    }
+    let start = p
+    let i: u32 = 0
+    while i < count {
+        if !fits(end, p, 1) {
+            return false
+        }
+        let c = be8(d, p)
+        let run = (c & 0x7F) + 1
+        p += 1
+        let len = (if c & 0x80 != 0 { run * 2 } else { run }).to_u64()
+        if !fits(end, p, len) {
+            return false
+        }
+        p += len
+        i += run
+    }
+    if i > count || p - start > 0xFFFF {
+        return false
+    }
+    set = Tab { off: start, end: p }
+    n = count
+    true
+}
+
+/// Scalar of a variation tuple at the coordinates.
+fn tuple_scalar(d: [u8], t: Tab, end: u64, index: u32, mut p: u64, coords: [i16]) -> Option<f32> {
+    let n = coords.len()
+    let peak = p
+    if index & 0x8000 != 0 {
+        if !fits(end, p, n * 2) {
+            return .None
+        }
+        p += n * 2
+    } else {
+        let k = (index & 0x0FFF).to_u64()
+        if (k + 1) * n > be16(d, t.off + 6).to_u64() * n {
+            return .None
+        }
+        peak = t.off + be32(d, t.off + 8).to_u64() + k * n * 2
+    }
+    let inner = p
+    let inter = index & 0x4000 != 0
+    if inter {
+        if !fits(end, p, n * 4) {
+            return .None
+        }
+        p += n * 4
+    }
+    let s: f32 = 1.0
+    for i in 0..n {
+        let v = coords[i].to_i32()
+        let pk = bei16(d, peak + i * 2)
+        if pk == 0 || v == pk {
+            continue
+        }
+        if inter {
+            let a = bei16(d, inner + i * 2)
+            let b = bei16(d, inner + (n + i) * 2)
+            if a > pk || pk > b || (a < 0 && b > 0 && pk != 0) {
+                continue
+            }
+            if v < a || v > b {
+                return .Some(0.0)
+            }
+            if v < pk {
+                if pk != a {
+                    s = s * ((v - a).to_f32() / (pk - a).to_f32())
+                }
+            } else if pk != b {
+                s = s * ((b - v).to_f32() / (b - pk).to_f32())
+            }
+        } else if v == 0 || v < std.num.min(0, pk) || v > std.num.max(0, pk) {
+            return .Some(0.0)
+        } else {
+            s = s * (v.to_f32() / pk.to_f32())
+        }
+    }
+    .Some(s)
+}
+
+/// The unscaled delta of one point of a tuple, none when the tuple does not move it.
+fn point_delta(d: [u8], data: u64, end: u64, set: Tab, n: u32, point: u32, count: u32, vertical: bool) -> Option<f32> {
+    let k = if n == 0 { point } else { set_index(d, set, point) ?? return .None }
+    let y = packed_delta(d, data, end, count + k) ?? return .None
+    let x = packed_delta(d, data, end, k) ?? return .None
+    .Some(if vertical { y } else { x })
+}
+
+/// Index of a point among the referenced points; after the last one every point counts as set.
+fn set_index(d: [u8], set: Tab, point: u32) -> Option<u32> {
+    let p = set.off
+    let at: u32 = 0
+    let k: u32 = 0
+    while p < set.end {
+        let c = be8(d, p)
+        p += 1
+        for _i in 0..(c & 0x7F) + 1 {
+            let v: u32 = 0
+            if c & 0x80 != 0 {
+                v = be16(d, p)
+                p += 2
+            } else {
+                v = be8(d, p)
+                p += 1
+            }
+            at = if k == 0 { v } else { at + std.num.max(v, 1) }
+            if at == point {
+                return .Some(k)
+            }
+            if at > point {
+                return .None
+            }
+            k += 1
+        }
+    }
+    .Some(k + (point - at - 1))
+}
+
+fn packed_delta(d: [u8], p0: u64, end: u64, index: u32) -> Option<f32> {
+    let p = p0
+    let i: u32 = 0
+    while p < end {
+        let c = be8(d, p)
+        let run = (c & 0x3F) + 1
+        p += 1
+        let size: u64 = if c & 0x80 != 0 { 0 } else if c & 0x40 != 0 { 2 } else { 1 }
+        if index < i + run {
+            let q = p + (index - i).to_u64() * size
+            if size == 0 {
+                return .Some(0.0)
+            }
+            if !fits(end, q, size) {
+                return .None
+            }
+            if size == 2 {
+                return .Some(bei16(d, q).to_f32())
+            }
+            let v = be8(d, q).to_i32()
+            return .Some((if v >= 128 { v - 256 } else { v }).to_f32())
+        }
+        p += run.to_u64() * size
+        i += run
+    }
+    .None
+}

@@ -1,0 +1,685 @@
+// Ports crates/typst-syntax/src/parser.rs: the code grammar.
+namespace syn
+
+/// Parses a sequence of code expressions.
+fn code_exprs(mut p: P, stop: KindSet) {
+    if p.depth >= MAX_DEPTH { depth_error(mut p, .Some(stop)); return }
+    while !at_set(p, stop) {
+        let previous: Nl = nl_begin(mut p, .Contextual)
+        if at_set(p, CODE_EXPR) {
+            code_expr(mut p)
+            if !at_set(p, stop) && !eat_if(mut p, .Semicolon) {
+                expected(mut p, "semicolon or line break")
+                if at_kind(p, .Label) {
+                    hint(mut p, "labels can only be applied in markup mode")
+                    hint(mut p, "try wrapping your code in a markup block (`[ ]`)")
+                }
+            }
+        } else {
+            unexpected(mut p)
+        }
+        nl_end(mut p, .Contextual, previous)
+    }
+}
+
+/// Parses an atomic code expression embedded in markup or math.
+fn embedded_code_expr(mut p: P) {
+    let mode: Mode = mode_begin(mut p, .Code)
+    let previous: Nl = nl_begin(mut p, .Stop)
+    eat(mut p)
+    if p.tok.n_trivia > 0 || at_kind(p, .End) {
+        expected(mut p, "expression")
+    } else {
+        let stmt: bool = at_set(p, STMT)
+        code_expr_prec(mut p, true, 0)
+
+        // Note: 2d math arguments rely on the `directly_at` check.
+        let semi: bool = (stmt || directly_at(p, .Semicolon)) && eat_if(mut p, .Semicolon)
+        if stmt && !semi && !at_kind(p, .End) && !at_kind(p, .RightBracket) {
+            expected(mut p, "semicolon or line break")
+        }
+    }
+    nl_end(mut p, .Stop, previous)
+    mode_end(mut p, .Code, mode)
+}
+
+/// Parses a single code expression.
+fn code_expr(mut p: P) { code_expr_prec(mut p, false, 0) }
+
+/// Whether the token after the current (directly preceding) dot is an identifier.
+fn ident_follows(p: P) -> bool {
+    let b: [u8] = p.b
+    let n: u64 = id_start_at(b, p.at)
+    n != 0 && ident_kind(b, p.at, skip_id(b, p.at + n)) == .Ident
+}
+
+/// Parses a code expression with at least the given precedence.
+fn code_expr_prec(mut p: P, atomic: bool, min_prec: u64) {
+    if p.depth >= MAX_DEPTH { depth_error(mut p, .None); return }
+    p.depth += 1
+
+    let m: u64 = marker(p)
+    if !at_set(p, UNARY_OP) {
+        code_primary(mut p, atomic)
+    } else if !atomic {
+        let prec: u64 = if at_kind(p, .Not) { 4 } else { 7 }
+        eat(mut p)
+        code_expr_prec(mut p, atomic, prec)
+        wrap(mut p, m, .Unary)
+    } else {
+        unexpected(mut p)
+        hint(mut p, "to use a unary operator here, wrap the entire expression in parentheses")
+    }
+
+    while true {
+        if directly_at(p, .LeftParen) || directly_at(p, .LeftBracket) {
+            args(mut p)
+            wrap(mut p, m, .FuncCall)
+            continue
+        }
+
+        if atomic && !(directly_at(p, .Dot) && ident_follows(p)) { break }
+
+        if eat_if(mut p, .Dot) {
+            expect(mut p, .Ident)
+            wrap(mut p, m, .FieldAccess)
+            continue
+        }
+
+        let op: Option<BinOp> = .None
+        if at_set(p, BINARY_OP) {
+            op = BinOp.from_kind(p.tok.kind)
+        } else if min_prec <= 4 && eat_if(mut p, .Not) {
+            if !at_kind(p, .In) {
+                expected(mut p, "keyword `in`")
+                break
+            }
+            op = .Some(BinOp.NotIn)
+        }
+        let .Some(o) = op else { break }
+        let prec: u64 = o.precedence()
+        if prec < min_prec { break }
+        if o.assoc() is .Left { prec += 1 }
+        eat(mut p)
+        code_expr_prec(mut p, false, prec)
+        wrap(mut p, m, .Binary)
+    }
+    p.depth -= 1
+}
+
+/// Parses a primary in a code expression.
+fn code_primary(mut p: P, atomic: bool) {
+    let m: u64 = marker(p)
+    match p.tok.kind {
+        .Ident => {
+            eat(mut p)
+            if !atomic && at_kind(p, .Arrow) { arrow_function(mut p, m) }
+        }
+        .Underscore if !atomic => {
+            eat(mut p)
+            if at_kind(p, .Arrow) {
+                arrow_function(mut p, m)
+            } else if eat_if(mut p, .Eq) {
+                code_expr(mut p)
+                wrap(mut p, m, .DestructAssignment)
+            } else {
+                node_expected(mut p, m, "expression")
+            }
+        }
+        .LeftBrace => { code_block(mut p) }
+        .LeftBracket => { content_block(mut p) }
+        .LeftParen => { expr_with_paren(mut p, atomic) }
+        .Dollar => { equation(mut p) }
+        .Let => { let_binding(mut p) }
+        .Set => { set_rule(mut p) }
+        .Show => { show_rule(mut p) }
+        .Context => {
+            eat(mut p)
+            code_expr_prec(mut p, atomic, 0)
+            wrap(mut p, m, .Contextual)
+        }
+        .If => { conditional(mut p) }
+        .While => {
+            eat(mut p)
+            code_expr(mut p)
+            block(mut p)
+            wrap(mut p, m, .WhileLoop)
+        }
+        .For => { for_loop(mut p) }
+        .Import => { module_import(mut p) }
+        .Include => {
+            eat(mut p)
+            code_expr(mut p)
+            wrap(mut p, m, .ModuleInclude)
+        }
+        .Break => {
+            eat(mut p)
+            wrap(mut p, m, .LoopBreak)
+        }
+        .Continue => {
+            eat(mut p)
+            wrap(mut p, m, .LoopContinue)
+        }
+        .Return => {
+            eat(mut p)
+            if at_set(p, CODE_EXPR) { code_expr(mut p) }
+            wrap(mut p, m, .FuncReturn)
+        }
+        .None | .Auto | .Int | .Float | .Bool | .Numeric | .Str | .Label | .Raw => { eat(mut p) }
+        // Consume erroneous tokens for things like `#12p`, `#]`, or `#"abc\"`.
+        _ => { if atomic { unexpected(mut p) } else { expected(mut p, "expression") } }
+    }
+}
+
+/// Finishes `x => body` when at the arrow.
+fn arrow_function(mut p: P, m: u64) {
+    wrap(mut p, m, .Params)
+    eat(mut p)
+    code_expr(mut p)
+    wrap(mut p, m, .Closure)
+}
+
+/// Parses a content or code block.
+fn block(mut p: P) {
+    match p.tok.kind {
+        .LeftBracket => { content_block(mut p) }
+        .LeftBrace => { code_block(mut p) }
+        _ => { expected(mut p, "block") }
+    }
+}
+
+/// Parses a code block: `{ let x = 1; x + 2 }`.
+fn code_block(mut p: P) {
+    let m: u64 = marker(p)
+    let mode: Mode = mode_begin(mut p, .Code)
+    let previous: Nl = nl_begin(mut p, .Continue)
+    eat(mut p)
+    let m_body: u64 = marker(p)
+    code_exprs(mut p, S_CODE)
+    wrap(mut p, m_body, .Code)
+    expect_closing(mut p, m, .RightBrace)
+    nl_end(mut p, .Continue, previous)
+    mode_end(mut p, .Code, mode)
+    wrap(mut p, m, .CodeBlock)
+}
+
+/// Parses a content block: `[*Hi* there!]`.
+fn content_block(mut p: P) {
+    let m: u64 = marker(p)
+    let mode: Mode = mode_begin(mut p, .Markup)
+    let previous: Nl = nl_begin(mut p, .Continue)
+    eat(mut p)
+    markup(mut p, true, true, S_CONTENT)
+    expect_closing(mut p, m, .RightBracket)
+    nl_end(mut p, .Continue, previous)
+    mode_end(mut p, .Markup, mode)
+    wrap(mut p, m, .ContentBlock)
+}
+
+/// Parses a let binding: `let x = 1`.
+fn let_binding(mut p: P) {
+    let m: u64 = marker(p)
+    eat(mut p)
+
+    let m2: u64 = marker(p)
+    let closure: bool = false
+    let other: bool = false
+    if eat_if(mut p, .Ident) {
+        if directly_at(p, .LeftParen) {
+            params(mut p)
+            closure = true
+        }
+    } else {
+        let seen: Scope = scope_begin(mut p)
+        pattern(mut p, false, seen, false)
+        scope_end(mut p, seen)
+        other = true
+    }
+
+    let init: bool = if closure || other { expect(mut p, .Eq) } else { eat_if(mut p, .Eq) }
+    if init { code_expr(mut p) }
+    if closure { wrap(mut p, m2, .Closure) }
+    wrap(mut p, m, .LetBinding)
+}
+
+/// Parses a set rule: `set text(...)`.
+fn set_rule(mut p: P) {
+    let m: u64 = marker(p)
+    eat(mut p)
+    let m2: u64 = marker(p)
+    expect(mut p, .Ident)
+    while eat_if(mut p, .Dot) {
+        expect(mut p, .Ident)
+        wrap(mut p, m2, .FieldAccess)
+    }
+    args(mut p)
+    if eat_if(mut p, .If) { code_expr(mut p) }
+    wrap(mut p, m, .SetRule)
+}
+
+/// Parses a show rule: `show heading: it => emph(it.body)`.
+fn show_rule(mut p: P) {
+    let m: u64 = marker(p)
+    eat(mut p)
+    let m2: u64 = before_trivia(p)
+    if !at_kind(p, .Colon) { code_expr(mut p) }
+    if eat_if(mut p, .Colon) { code_expr(mut p) } else { expected_at(mut p, m2, "colon") }
+    wrap(mut p, m, .ShowRule)
+}
+
+/// Parses an if-else conditional: `if x { y } else { z }`.
+fn conditional(mut p: P) {
+    let m: u64 = marker(p)
+    eat(mut p)
+    code_expr(mut p)
+    block(mut p)
+    if eat_if(mut p, .Else) {
+        if at_kind(p, .If) { conditional(mut p) } else { block(mut p) }
+    }
+    wrap(mut p, m, .Conditional)
+}
+
+/// Parses a for loop: `for x in y { z }`.
+fn for_loop(mut p: P) {
+    let m: u64 = marker(p)
+    eat(mut p)
+    let seen: Scope = scope_begin(mut p)
+    pattern(mut p, false, seen, false)
+    if at_kind(p, .Comma) {
+        let c: u64 = marker(p)
+        eat(mut p)
+        node_unexpected(mut p, c)
+        let id: u64 = p.stack[c].first.to_u64()
+        p.diags[id].hints.push("destructuring patterns must be wrapped in parentheses")
+        if at_set(p, PATTERN) { pattern(mut p, false, seen, false) }
+    }
+    scope_end(mut p, seen)
+    expect(mut p, .In)
+    code_expr(mut p)
+    block(mut p)
+    wrap(mut p, m, .ForLoop)
+}
+
+/// Parses a module import: `import "utils.typ": a, b, c`.
+fn module_import(mut p: P) {
+    let m: u64 = marker(p)
+    eat(mut p)
+    code_expr(mut p)
+    // Allow renaming a full module import. If items are included, both the full module and the
+    // items are imported at the same time.
+    if eat_if(mut p, .As) { expect(mut p, .Ident) }
+
+    if eat_if(mut p, .Colon) {
+        if at_kind(p, .LeftParen) {
+            let previous: Nl = nl_begin(mut p, .Continue)
+            let m2: u64 = marker(p)
+            eat(mut p)
+            parse_import_items(mut p)
+            expect_closing(mut p, m2, .RightParen)
+            nl_end(mut p, .Continue, previous)
+        } else if !eat_if(mut p, .Star) {
+            parse_import_items(mut p)
+        }
+    }
+    wrap(mut p, m, .ModuleImport)
+}
+
+/// Parses items to import from a module: `a, b, c`.
+fn parse_import_items(mut p: P) {
+    let m: u64 = marker(p)
+    while !p.tok.kind.is_terminator() {
+        let m2: u64 = marker(p)
+        if !eat_if(mut p, .Ident) { unexpected(mut p) }
+
+        // Nested import path: `a.b.c`
+        while eat_if(mut p, .Dot) { expect(mut p, .Ident) }
+        wrap(mut p, m2, .ImportItemPath)
+
+        // Rename imported item.
+        if eat_if(mut p, .As) {
+            expect(mut p, .Ident)
+            wrap(mut p, m2, .RenamedImportItem)
+        }
+        if !p.tok.kind.is_terminator() { expect(mut p, .Comma) }
+    }
+    wrap(mut p, m, .ImportItems)
+}
+
+/// An expression that starts with a parenthesis.
+fn expr_with_paren(mut p: P, atomic: bool) {
+    if atomic {
+        // Atomic expressions aren't modified by operators that follow them, so our first guess
+        // of array/dict will be correct.
+        parenthesized_or_array_or_dict(mut p)
+        return
+    }
+
+    // If we've seen this position before and have a memoized result, use it.
+    let key: u64 = p.tok.start.to_u64()
+    if restore_memo(mut p) { return }
+    let c: Checkpoint = checkpoint(p)
+
+    // We can't be sure what a '(' starts. First, we attempt to parse a simple parenthesized
+    // expression, array, or dictionary. If '=>' or '=' follows, we must backtrack and reparse
+    // as either a parameter list or a destructuring. To prevent exponential running time in
+    // nested scenarios, the result of the correct parse is memoized, so that no parenthesized
+    // expression is parsed more than twice.
+    let kind: Kind = parenthesized_or_array_or_dict(mut p)
+    if at_kind(p, .Arrow) {
+        restore(mut p, c)
+        let m: u64 = marker(p)
+        params(mut p)
+        if !expect(mut p, .Arrow) { return }
+        code_expr(mut p)
+        wrap(mut p, m, .Closure)
+    } else if at_kind(p, .Eq) && kind != .Parenthesized {
+        restore(mut p, c)
+        let m: u64 = marker(p)
+        let seen: Scope = scope_begin(mut p)
+        destructuring_or_parenthesized(mut p, true, seen)
+        scope_end(mut p, seen)
+        if !expect(mut p, .Eq) { return }
+        code_expr(mut p)
+        wrap(mut p, m, .DestructAssignment)
+    } else {
+        return
+    }
+    memoize(mut p, key, c.node_len)
+}
+
+/// State for array/dictionary parsing.
+@derive(Copy) priv struct GroupState {
+    /// Whether this is just a single expression in parens.
+    just_parens: bool
+    /// The kind to wrap as; `End` until we've figured it out.
+    kind: Kind
+}
+
+/// Parses either a parenthesized expression, an array, or a dictionary.
+fn parenthesized_or_array_or_dict(mut p: P) -> Kind {
+    let state: GroupState = GroupState { just_parens: true, kind: .End }
+    let count: u64 = 0
+    let m: u64 = marker(p)
+    let seen: Scope = scope_begin(mut p)
+    let previous: Nl = nl_begin(mut p, .Continue)
+    eat(mut p)
+    // A leading colon forces the parenthesized value into a dict: `(: ..dict1, ..dict2)`.
+    if eat_if(mut p, .Colon) { state.kind = .Dict }
+
+    while !p.tok.kind.is_terminator() {
+        if !at_set(p, ARG) {
+            unexpected(mut p)
+            continue
+        }
+        array_or_dict_item(mut p, mut state, seen)
+        count += 1
+        if !p.tok.kind.is_terminator() && expect(mut p, .Comma) { state.just_parens = false }
+    }
+    expect_closing(mut p, m, .RightParen)
+    nl_end(mut p, .Continue, previous)
+    scope_end(mut p, seen)
+
+    let kind: Kind = if state.just_parens && count == 1 { .Parenthesized } else if state.kind is .End { .Array } else { state.kind }
+    wrap(mut p, m, kind)
+    kind
+}
+
+/// Parses a single item in an array or dictionary.
+fn array_or_dict_item(mut p: P, mut state: GroupState, seen: Scope) {
+    let m: u64 = marker(p)
+    if eat_if(mut p, .Dots) {
+        // Parses a spread item: `..item`.
+        code_expr(mut p)
+        wrap(mut p, m, .Spread)
+        state.just_parens = false
+        return
+    }
+
+    code_expr(mut p)
+
+    if eat_if(mut p, .Colon) {
+        // Parses a named/keyed pair: `name: item` or `"key": item`.
+        code_expr(mut p)
+        let nd: Node = p.stack[m]
+        let pair: Kind = if nd.kind is .Ident { .Named } else { .Keyed }
+        if (nd.kind is .Ident) || (nd.kind is .Str) { check_duplicate_key(mut p, m, nd, seen) }
+        wrap(mut p, m, pair)
+        state.just_parens = false
+        if state.kind is .Array { node_expected(mut p, m, "expression") } else { state.kind = .Dict }
+    } else if state.kind is .Dict {
+        node_expected(mut p, m, "named or keyed pair")
+    } else {
+        // Parses a positional item.
+        state.kind = .Array
+    }
+}
+
+/// Converts a dictionary key to an error if it was seen before.
+fn check_duplicate_key(mut p: P, m: u64, nd: Node, seen: Scope) {
+    let from: u64 = nd.off.to_u64()
+    let to: u64 = from + nd.len.to_u64()
+    let extra: bool = false
+    if nd.kind is .Str {
+        from += 1
+        to -= 1
+        let escaped: bool = false
+        for i in from..to { if p.b[i] == '\\' { escaped = true } }
+        if escaped {
+            let key: str = unescape_str(p.s[from..to])
+            from = p.extra.len()
+            p.extra.push_bytes(key)
+            to = p.extra.len()
+            extra = true
+        }
+    }
+    if !seen_insert(mut p, seen, from, to - from, extra) {
+        let key: str = std.text.from_utf8_lossy(if extra { p.extra.view_of()[from..to] } else { p.b[from..to] })
+        convert_to_error(mut p, m, "duplicate key: $key")
+    }
+}
+
+/// Parses a function call's argument list: `(12pt, y)`.
+fn args(mut p: P) {
+    if !directly_at(p, .LeftParen) && !directly_at(p, .LeftBracket) {
+        expected(mut p, "argument list")
+        if at_kind(p, .LeftParen) || at_kind(p, .LeftBracket) {
+            hint(mut p, "there may not be any spaces before the argument list")
+        }
+    }
+
+    let m: u64 = marker(p)
+    if at_kind(p, .LeftParen) {
+        let previous: Nl = nl_begin(mut p, .Continue)
+        eat(mut p)
+        let seen: Scope = scope_begin(mut p)
+        while !p.tok.kind.is_terminator() {
+            if !at_set(p, ARG) {
+                unexpected(mut p)
+                continue
+            }
+            arg(mut p, seen)
+            if !p.tok.kind.is_terminator() { expect(mut p, .Comma) }
+        }
+        scope_end(mut p, seen)
+        expect_closing(mut p, m, .RightParen)
+        nl_end(mut p, .Continue, previous)
+    }
+    while directly_at(p, .LeftBracket) { content_block(mut p) }
+    wrap(mut p, m, .Args)
+}
+
+/// Parses a single argument in an argument list.
+fn arg(mut p: P, seen: Scope) {
+    let m: u64 = marker(p)
+
+    // Parses a spread argument: `..args`.
+    if eat_if(mut p, .Dots) {
+        code_expr(mut p)
+        wrap(mut p, m, .Spread)
+        return
+    }
+
+    // Parses a normal positional argument or an argument name.
+    let was_at_expr: bool = at_set(p, CODE_EXPR)
+    let start: u64 = p.tok.start.to_u64()
+    let end: u64 = p.at
+    code_expr(mut p)
+
+    // Parses a named argument: `thickness: 12pt`.
+    if eat_if(mut p, .Colon) {
+        // Recover from bad argument name.
+        if was_at_expr {
+            if p.stack[m].kind != .Ident {
+                node_expected(mut p, m, "identifier")
+            } else if !seen_insert(mut p, seen, start, end - start, false) {
+                let text: str = p.s[start..end]
+                convert_to_error(mut p, m, "duplicate argument: $text")
+            }
+        }
+        code_expr(mut p)
+        wrap(mut p, m, .Named)
+    }
+}
+
+/// Parses a closure's parameters: `(x, y)`.
+fn params(mut p: P) {
+    let m: u64 = marker(p)
+    let previous: Nl = nl_begin(mut p, .Continue)
+    eat(mut p)
+    let seen: Scope = scope_begin(mut p)
+    let sink: bool = false
+    while !p.tok.kind.is_terminator() {
+        if !at_set(p, PARAM) {
+            unexpected(mut p)
+            continue
+        }
+        param(mut p, seen, mut sink)
+        if !p.tok.kind.is_terminator() { expect(mut p, .Comma) }
+    }
+    scope_end(mut p, seen)
+    expect_closing(mut p, m, .RightParen)
+    nl_end(mut p, .Continue, previous)
+    wrap(mut p, m, .Params)
+}
+
+/// Parses a single parameter in a parameter list.
+fn param(mut p: P, seen: Scope, mut sink: bool) {
+    let m: u64 = marker(p)
+
+    // Parses argument sink: `..sink`.
+    if eat_if(mut p, .Dots) {
+        if at_set(p, ATOMIC_CODE_EXPR) { pattern_leaf(mut p, false, seen, true) }
+        wrap(mut p, m, .Spread)
+        if sink { convert_to_error(mut p, m, "only one argument sink is allowed") }
+        sink = true
+        return
+    }
+
+    // Parses a normal positional parameter or a parameter name.
+    let was_at_pat: bool = at_set(p, PATTERN)
+    pattern(mut p, false, seen, true)
+
+    // Parses a named parameter: `thickness: 12pt`.
+    if eat_if(mut p, .Colon) {
+        // Recover from bad parameter name.
+        if was_at_pat && p.stack[m].kind != .Ident { node_expected(mut p, m, "identifier") }
+        code_expr(mut p)
+        wrap(mut p, m, .Named)
+    }
+}
+
+/// Parses a binding or reassignment pattern. Duplicates are reported as parameters if
+/// `parameter` is set and as bindings otherwise.
+fn pattern(mut p: P, reassignment: bool, seen: Scope, parameter: bool) {
+    if p.depth >= MAX_DEPTH { depth_error(mut p, .None); return }
+    p.depth += 1
+    match p.tok.kind {
+        .Underscore => { eat(mut p) }
+        .LeftParen => { destructuring_or_parenthesized(mut p, reassignment, seen) }
+        _ => { pattern_leaf(mut p, reassignment, seen, parameter) }
+    }
+    p.depth -= 1
+}
+
+/// Parses a destructuring pattern or just a parenthesized pattern.
+fn destructuring_or_parenthesized(mut p: P, reassignment: bool, seen: Scope) {
+    let sink: bool = false
+    let count: u64 = 0
+    let just_parens: bool = true
+    let m: u64 = marker(p)
+    let previous: Nl = nl_begin(mut p, .Continue)
+    eat(mut p)
+    while !p.tok.kind.is_terminator() {
+        if !at_set(p, PARAM) {
+            unexpected(mut p)
+            continue
+        }
+        destructuring_item(mut p, reassignment, seen, mut just_parens, mut sink)
+        count += 1
+        if !p.tok.kind.is_terminator() && expect(mut p, .Comma) { just_parens = false }
+    }
+    expect_closing(mut p, m, .RightParen)
+    nl_end(mut p, .Continue, previous)
+    wrap(mut p, m, if just_parens && count == 1 && !sink { .Parenthesized } else { .Destructuring })
+}
+
+/// Parses an item in a destructuring pattern.
+fn destructuring_item(mut p: P, reassignment: bool, seen: Scope, mut just_parens: bool, mut sink: bool) {
+    let m: u64 = marker(p)
+
+    // Parse destructuring sink: `..rest`.
+    if eat_if(mut p, .Dots) {
+        if at_set(p, ATOMIC_CODE_EXPR) { pattern_leaf(mut p, reassignment, seen, false) }
+        wrap(mut p, m, .Spread)
+        if sink { convert_to_error(mut p, m, "only one destructuring sink is allowed") }
+        sink = true
+        return
+    }
+
+    // Parse a normal positional pattern or a destructuring key. There may be trivia between the
+    // identifier and the colon we need to skip.
+    let was_at_pat: bool = at_set(p, PATTERN)
+    let c: Checkpoint = checkpoint(p)
+    if !(eat_if(mut p, .Ident) && at_kind(p, .Colon)) {
+        restore(mut p, c)
+        pattern(mut p, reassignment, seen, false)
+    }
+
+    // Parse named destructuring item.
+    if eat_if(mut p, .Colon) {
+        // Recover from bad named destructuring.
+        if was_at_pat && p.stack[m].kind != .Ident { node_expected(mut p, m, "identifier") }
+        pattern(mut p, reassignment, seen, false)
+        wrap(mut p, m, .Named)
+        just_parens = false
+    }
+}
+
+/// Parses a leaf in a pattern: either an identifier or an expression depending on whether it's a
+/// binding or reassignment pattern.
+fn pattern_leaf(mut p: P, reassignment: bool, seen: Scope, parameter: bool) {
+    let m: u64 = marker(p)
+    if p.tok.kind.is_keyword() {
+        eat(mut p)
+        node_expected(mut p, m, "pattern")
+        return
+    }
+    if !at_set(p, ATOMIC_CODE_EXPR) {
+        expected(mut p, "pattern")
+        return
+    }
+
+    let start: u64 = p.tok.start.to_u64()
+    let end: u64 = p.at
+
+    // We parse an atomic expression even though we only want an identifier for better error
+    // recovery.
+    code_expr_prec(mut p, true, 0)
+    if reassignment { return }
+    if p.stack[m].kind != .Ident {
+        node_expected(mut p, m, "pattern")
+    } else if !seen_insert(mut p, seen, start, end - start, false) {
+        let text: str = p.s[start..end]
+        convert_to_error(mut p, m, if parameter { "duplicate parameter: $text" } else { "duplicate binding: $text" })
+    }
+}

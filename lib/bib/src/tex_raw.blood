@@ -1,0 +1,285 @@
+// Port of biblatex 0.12.0: src/raw.rs (low-level representation of a bibliography file).
+// Raw chunks, keys and kinds are byte spans into the source instead of string slices.
+namespace bib
+
+/// A byte range in the source.
+@derive(Copy, Eq)
+pub struct Span { start: u64, end: u64 }
+
+pub enum TokenKind { Identifier, OpeningBrace, ClosingBrace, Comma, QuotationMark, Equals, DecimalPoint }
+
+pub enum ParseErrorKind {
+    UnexpectedEof,
+    Unexpected(TokenKind),
+    Expected(TokenKind),
+    UnknownAbbreviation(str),
+    MalformedCommand,
+    DuplicateKey(str),
+    /// A type error occurred while trying to resolve cross-references.
+    ResolutionError(TypeErrorKind),
+    /// Entries or abbreviations refer to each other in a cycle. The original overflows its stack.
+    Cycle
+}
+
+/// An error that might occur during initial parsing of the bibliography.
+pub struct ParseError { span: Span, kind: ParseErrorKind }
+
+priv fn token_name(t: TokenKind) -> str {
+    match t {
+        .Identifier => "identifier"
+        .OpeningBrace => "opening brace"
+        .ClosingBrace => "closing brace"
+        .Comma => "comma"
+        .QuotationMark => "double quote"
+        .Equals => "equals"
+        .DecimalPoint => "decimal point"
+    }
+}
+
+pub fn ParseErrorKind.message(k: ParseErrorKind) -> str {
+    match k {
+        .UnexpectedEof => "unexpected end of file"
+        .Expected(t) => "expected ${token_name(t)}"
+        .Unexpected(t) => "unexpected ${token_name(t)}"
+        .UnknownAbbreviation(s) => "unknown abbreviation ${debug_str(s)}"
+        .MalformedCommand => "malformed command"
+        .DuplicateKey(s) => "duplicate key ${debug_str(s)}"
+        .ResolutionError(t) => "type error occurred during crossref resolution: ${t.message()}"
+        .Cycle => "cyclic reference"
+    }
+}
+
+/// `{:?}` of a string.
+priv fn debug_str(s: str) -> str {
+    let out = "\""
+    for ch: u32 in s.chars() {
+        let c = ch
+        if c == 34u32 { out.push("\\\"") }
+        else if c == 92u32 { out.push("\\\\") }
+        else if c == 10u32 { out.push("\\n") }
+        else if c == 13u32 { out.push("\\r") }
+        else if c == 9u32 { out.push("\\t") }
+        else if c == 0u32 { out.push("\\0") }
+        else if is_control(c) || (c >= 0x80u32 && in_ranges(DEBUG_RANGES, c)) {
+            out.push("\\u{")
+            out.push(std.text.fmt_hex_u64(c.to_u64(), 1))
+            out.push("}")
+        } else { push_c(mut out, c) }
+    }
+    out.push("\"")
+    out
+}
+
+/// A part of a field value: literal text or the name of an abbreviation.
+@derive(Copy)
+priv struct RawChunk { abbreviation: bool, span: Span }
+
+priv struct RawPair { key: Span, value: Vec<RawChunk> }
+
+priv struct RawEntry { span: Span, key: Span, kind: Span, fields: Vec<RawPair> }
+
+priv struct RawBibliography { entries: Vec<RawEntry>, abbreviations: Vec<RawPair> }
+
+priv fn at_point(p: u64) -> Span { Span { start: p, end: p } }
+
+priv fn expected(p: u64, move t: TokenKind) -> ParseError { ParseError { span: at_point(p), kind: .Expected(t) } }
+
+priv fn eof(p: u64) -> ParseError { ParseError { span: at_point(p), kind: .UnexpectedEof } }
+
+priv fn parse_raw(s: str) -> RawBibliography fails { ParseError } {
+    let res = RawBibliography { entries: [], abbreviations: [] }
+    let p: u64 = 0
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == 64u8 {
+            raw_entry(s, mut p, mut res)?
+        } else if b == 37u8 {
+            raw_comment(s, mut p)
+        } else {
+            // Text outside of entries is skipped.
+            p += 1
+        }
+    }
+    res
+}
+
+/// Eat an inline comment.
+priv fn raw_comment(s: str, mut p: u64) {
+    if p >= s.len() || s.byte(p) != 37u8 { return }
+    while p < s.len() && s.byte(p) != 10u8 { p += 1 }
+}
+
+/// Eat a delimiter; a double quote is accepted as well.
+priv fn raw_brace(s: str, mut p: u64, open: bool) fails { ParseError } {
+    let c = peek(s, p)
+    if c != 34u32 && c != (if open { 123u32 } else { 125u32 }) {
+        fail expected(p, if open { .OpeningBrace } else { .ClosingBrace })
+    }
+    p += 1
+}
+
+priv fn raw_string(s: str, mut p: u64) -> Span fails { ParseError } {
+    if !eat_if(s, mut p, 34u32) { fail expected(p, .QuotationMark) }
+    let start = p
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == 34u8 {
+            p += 1
+            return Span { start, end: p - 1 }
+        }
+        p += 1
+        if b == 92u8 { let _ = eat(s, mut p) }
+    }
+    fail eof(p)
+}
+
+priv fn raw_number(s: str, mut p: u64) fails { ParseError } {
+    let has_dot = false
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == 46u8 {
+            if has_dot { fail ParseError { span: at_point(p), kind: .Unexpected(.DecimalPoint) } }
+            has_dot = true
+        } else if b < 48u8 || b > 57u8 {
+            return
+        }
+        p += 1
+    }
+    fail eof(p)
+}
+
+priv fn raw_braced(s: str, mut p: u64) -> Span fails { ParseError } {
+    raw_brace(s, mut p, true)?
+    let start = p
+    let braces: u64 = 0
+    while p < s.len() {
+        let b = s.byte(p)
+        p += 1
+        if b == 123u8 {
+            braces += 1
+        } else if b == 125u8 {
+            if braces == 0 { return Span { start, end: p - 1 } }
+            braces -= 1
+        } else if b == 92u8 {
+            let _ = eat(s, mut p)
+        }
+    }
+    fail eof(p)
+}
+
+/// Eat an element of an abbreviation.
+priv fn raw_element(s: str, mut p: u64) -> RawChunk fails { ParseError } {
+    let start = p
+    let c = peek(s, p)
+    if c >= 48u32 && c <= 57u32 {
+        raw_number(s, mut p)?
+        return RawChunk { abbreviation: false, span: Span { start, end: p } }
+    }
+    if is_id_start(c) { return RawChunk { abbreviation: true, span: raw_ident(s, mut p)? } }
+    if c == 123u32 { return RawChunk { abbreviation: false, span: raw_braced(s, mut p)? } }
+    if c == 34u32 { return RawChunk { abbreviation: false, span: raw_string(s, mut p)? } }
+    fail eof(p)
+}
+
+priv fn raw_field(s: str, mut p: u64) -> RawPair fails { ParseError } {
+    let key = raw_ident(s, mut p)?
+    eat_ws(s, mut p)
+    if !eat_if(s, mut p, 61u32) { fail expected(p, .Equals) }
+    eat_ws(s, mut p)
+    let value: Vec<RawChunk> = []
+    loop {
+        value.push(raw_element(s, mut p)?)
+        eat_ws(s, mut p)
+        if !eat_if(s, mut p, 35u32) { break }
+        eat_ws(s, mut p)
+    }
+    // Inline comments before the closing brace at the end of an entry.
+    eat_ws(s, mut p)
+    raw_comment(s, mut p)
+    RawPair { key, value }
+}
+
+priv fn raw_fields(s: str, mut p: u64) -> Vec<RawPair> fails { ParseError } {
+    let fields: Vec<RawPair> = []
+    while p < s.len() {
+        eat_ws(s, mut p)
+        if peek(s, p) == 125u32 { return fields }
+        fields.push(raw_field(s, mut p)?)
+        eat_ws(s, mut p)
+        let c = peek(s, p)
+        if c == 125u32 { return fields }
+        if c != 44u32 { fail expected(p, .Comma) }
+        p += 1
+        // Inline comments after the comma at the end of a field.
+        eat_ws(s, mut p)
+        raw_comment(s, mut p)
+    }
+    fail eof(p)
+}
+
+priv fn raw_ident(s: str, mut p: u64) -> Span fails { ParseError } {
+    let start = p
+    if !is_id_start(peek(s, p)) { fail expected(p, .Identifier) }
+    eat_id(s, mut p)
+    Span { start, end: p }
+}
+
+/// Eats characters that can continue an identifier.
+priv fn eat_id(s: str, mut p: u64) {
+    loop {
+        let c = peek(s, p)
+        if !is_id_continue(c) { break }
+        p += char_len(c)
+    }
+}
+
+/// Eat an entry, starting at an `@`.
+priv fn raw_entry(s: str, mut p: u64, mut res: RawBibliography) fails { ParseError } {
+    let start = p
+    p += 1
+    let kind = raw_ident(s, mut p)?
+    eat_ws(s, mut p)
+    raw_brace(s, mut p, true)?
+    eat_ws(s, mut p)
+    let name: view str = s[kind.start..kind.end]
+    if name.eq_ignore_ascii_case("string") {
+        res.abbreviations.append_move(raw_fields(s, mut p)?)
+    } else if name.eq_ignore_ascii_case("preamble") {
+        let _ = raw_string(s, mut p)?
+    } else if name.eq_ignore_ascii_case("comment") {
+        while p < s.len() && s.byte(p) != 125u8 { p += 1 }
+    } else {
+        let key_start = p
+        loop {
+            let c = peek(s, p)
+            if c == END || c == 44u32 || c == 125u32 || is_control(c) || is_ws(c) { break }
+            p += char_len(c)
+        }
+        let key = Span { start: key_start, end: p }
+        eat_ws(s, mut p)
+        if !eat_if(s, mut p, 44u32) { fail expected(p, .Comma) }
+        // Inline comments after the entry key.
+        eat_ws(s, mut p)
+        raw_comment(s, mut p)
+        eat_ws(s, mut p)
+        let fields = raw_fields(s, mut p)?
+        res.entries.push(RawEntry { span: Span { start, end: p }, key, kind, fields })
+    }
+    eat_ws(s, mut p)
+    raw_brace(s, mut p, false)?
+}
+
+/// Whether a character can start an identifier.
+priv fn is_id_start(c: u32) -> bool {
+    c != 58u32 && c != 60u32 && c != 45u32 && c != 62u32 && is_id_continue(c)
+}
+
+/// Whether a character can continue an identifier.
+priv fn is_id_continue(c: u32) -> bool {
+    if c == END { return false }
+    match c {
+        // @ { } " # ' ( ) , = % \ ~
+        64 | 123 | 125 | 34 | 35 | 39 | 40 | 41 | 44 | 61 | 37 | 92 | 126 => false
+        _ => !is_control(c) && !is_ws(c)
+    }
+}

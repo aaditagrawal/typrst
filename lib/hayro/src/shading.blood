@@ -1,0 +1,360 @@
+namespace hayro
+
+// hayro-interpret/src/shading.rs and encode.rs.
+
+struct Vertex { flag: u32 = 0, p: raster.kurbo.Point, c: Vec<f32> }
+struct Triangle { a: Vertex, b: Vertex, c: Vertex }
+enum ShadeKind {
+    Function { domain: [f32; 4], matrix: Affine }
+    Line { coords: [f32; 6], domain: [f32; 2], extend: [bool; 2], axial: bool }
+    Mesh { triangles: Vec<Triangle> }
+    Dummy
+}
+struct Shading {
+    key: str, kind: ShadeKind, space: u32
+    // One function, or one for each component; none for meshes with colors.
+    funcs: Vec<u32>, single: bool
+    clip: Option<raster.kurbo.Rect>, background: Option<Vec<f32>>
+}
+
+// Shading::new
+fn Run.shading(mut r: Run, o: PdfObj) -> Option<u32> {
+    let d = r.f.resolve(o)
+    if !(d is .Dict { .. } || d is .Stream { .. }) { return .None }
+    let key = ""
+    r.f.key_of(d, mut key)
+    if r.shading_of.lookup(key) is .Some(i) { return if i >= 0 { .Some(i.to_u32()) } else { .None } }
+    let made: i32 = -1
+    if r.make_shading(d, key) is .Some(s) { r.shadings.push(move s); made = r.shadings.len().to_i32() - 1 }
+    let _ = r.shading_of.insert(key, made)
+    if made >= 0 { .Some(made.to_u32()) } else { .None }
+}
+priv fn four(v: Vec<f32>) -> [f32; 6] { let a: [f32; 6] = [0.0; 6]; for i in 0..6 { if i < v.len() { a[i] = v[i] } }; a }
+priv fn Run.make_shading(mut r: Run, d: PdfObj, key: str) -> Option<Shading> {
+    let .Some(number) = r.f.look_int(d, "ShadingType") else { return .None }
+    let .Some(space) = r.space(r.f.look(d, "ColorSpace")) else { return .None }
+    let s = Shading { key: key.clone(), kind: .Dummy, space, funcs: [], single: true, clip: .None, background: r.f.look_nums(d, "Background") }
+    if r.f.look_rect(d, "BBox") is .Some(b) { s.clip = .Some(raster.kurbo.Rect { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 }) }
+    // read_function
+    let f = r.f.look(d, "Function")
+    let has_func = false
+    if f is .Arr { .. } {
+        s.single = false
+        let ok = true
+        for x in r.f.list(f) { if r.func(x) is .Some(i) { s.funcs.push(i) } else { ok = false } }
+        has_func = ok && s.funcs.len() == r.space_size(space).to_u64()
+    } else if r.func(f) is .Some(i) { s.funcs.push(i); has_func = true }
+    if !has_func { s.funcs.clear() }
+    if number <= 3 && !has_func { return .None }
+    if number == 1 {
+        let domain = r.f.look_nums(d, "Domain") ?? []
+        if domain.len() < 4 { domain = [0.0, 1.0, 0.0, 1.0] }
+        s.kind = .Function { domain: [domain[0], domain[1], domain[2], domain[3]], matrix: r.f.look_matrix(d, "Matrix") }
+        return .Some(s)
+    }
+    if number == 2 || number == 3 {
+        let domain = r.f.look_nums(d, "Domain") ?? []
+        if domain.len() < 2 { domain = [0.0, 1.0] }
+        let extend: [bool; 2] = [false, false]
+        let e = r.f.list(r.f.look(d, "Extend"))
+        if e.len() >= 2 { if e[0] is .Bool(a) { if e[1] is .Bool(b) { extend = [a, b] } } }
+        let c = r.f.look_nums(d, "Coords") ?? []
+        if c.len() < (if number == 2 { 4 } else { 6 }) { return .None }
+        let invalid = if number == 2 { near(c[0], c[2]) && near(c[1], c[3]) } else { near(c[0], c[3]) && near(c[1], c[4]) && near(c[2], c[5]) }
+        if number == 2 { c.truncate(4) }
+        if !invalid { s.kind = .Line { coords: four(c), domain: [domain[0], domain[1]], extend, axial: number == 2 } }
+        return .Some(s)
+    }
+    if number > 7 || number < 4 { return .None }
+    let .Some(data) = r.f.decoded(d) else { return .None }
+    let .Some(coord) = r.f.look_int(d, "BitsPerCoordinate") else { return .None }
+    let .Some(comp) = r.f.look_int(d, "BitsPerComponent") else { return .None }
+    let flag = r.f.look_int(d, "BitsPerFlag") ?? 0
+    if coord < 1 || coord > 32 || comp < 1 || comp > 32 || flag > 32 || (number != 5 && flag < 1) { return .None }
+    let .Some(decode) = r.f.look_nums(d, "Decode") else { return .None }
+    if decode.len() < 6 { return .None }
+    let m = MeshReader { d: move data, coord: coord.to_u64(), comp: comp.to_u64(), flag: flag.to_u64(), decode: move decode, one: has_func }
+    let out: Vec<Triangle> = []
+    let ok = match number {
+        4 => m.free_form(mut out),
+        5 => m.lattice((r.f.look_int(d, "VerticesPerRow") ?? 0), mut out),
+        6 => m.patches(12, mut out),
+        _ => m.patches(16, mut out),
+    }
+    if !ok { return .None }
+    s.kind = .Mesh { triangles: move out }
+    .Some(s)
+}
+
+priv struct MeshReader { d: Vec<u8>, at: u64 = 0, coord: u64, comp: u64, flag: u64, decode: Vec<f32>, one: bool }
+priv fn MeshReader.bits(mut m: MeshReader, n: u64) -> Option<u32> {
+    if m.at + n > m.d.len() * 8 { return .None }
+    let v = read_bits(m.d, m.at, n)
+    m.at += n
+    .Some(v)
+}
+priv fn top(n: u64) -> f32 { ((1u64 << n.to_u32()) - 1).to_f32() }
+priv fn MeshReader.point(mut m: MeshReader) -> Option<raster.kurbo.Point> {
+    let .Some(x) = m.bits(m.coord) else { return .None }
+    let .Some(y) = m.bits(m.coord) else { return .None }
+    let max = top(m.coord)
+    .Some(raster.kurbo.Point.new(interpolate(x.to_f32(), 0.0, max, m.decode[0], m.decode[1]).to_f64(), interpolate(y.to_f32(), 0.0, max, m.decode[2], m.decode[3]).to_f64()))
+}
+priv fn MeshReader.color(mut m: MeshReader) -> Option<Vec<f32>> {
+    let out: Vec<f32> = []
+    let n = if m.one { 1 } else { m.decode.len() / 2 - 2 }
+    for i in 0..n {
+        let .Some(x) = m.bits(m.comp) else { return .None }
+        out.push(interpolate(x.to_f32(), 0.0, top(m.comp), m.decode[4 + i * 2], m.decode[5 + i * 2]))
+    }
+    .Some(out)
+}
+priv fn MeshReader.vertex(mut m: MeshReader, with_flag: bool) -> Option<Vertex> {
+    let flag: u32 = 0
+    if with_flag { let .Some(f) = m.bits(m.flag) else { return .None }; flag = f }
+    let .Some(p) = m.point() else { return .None }
+    let .Some(c) = m.color() else { return .None }
+    m.at = (m.at + 7) / 8 * 8
+    .Some(Vertex { flag, p, c: move c })
+}
+priv fn close_to(a: raster.kurbo.Point, b: raster.kurbo.Point) -> bool { near(a.x.to_f32(), b.x.to_f32()) && near(a.y.to_f32(), b.y.to_f32()) }
+priv fn MeshReader.free_form(mut m: MeshReader, mut out: Vec<Triangle>) -> bool {
+    let last: Vec<Vertex> = []
+    while m.vertex(true) is .Some(v) {
+        if v.flag == 0 {
+            let .Some(b) = m.vertex(true) else { return false }
+            let .Some(c) = m.vertex(true) else { return false }
+            last = [v.clone(), b.clone(), c.clone()]
+        } else {
+            if last.len() < 3 { return false }
+            if v.flag == 1 { last = [last[1].clone(), last[2].clone(), v.clone()] } else if v.flag == 2 { last = [last[0].clone(), last[2].clone(), v.clone()] }
+        }
+        if close_to(last[0].p, last[1].p) || close_to(last[1].p, last[2].p) { continue }
+        out.push(Triangle { a: last[0].clone(), b: last[1].clone(), c: last[2].clone() })
+    }
+    true
+}
+priv fn MeshReader.lattice(mut m: MeshReader, per_row: i64, mut out: Vec<Triangle>) -> bool {
+    if per_row < 1 { return false }
+    let all: Vec<Vertex> = []
+    while m.vertex(false) is .Some(v) { all.push(v.clone()) }
+    let w = per_row.to_u64()
+    let rows = all.len() / w
+    for i in 1..rows {
+        for j in 1..w {
+            let k = (i - 1) * w + j - 1
+            out.push(Triangle { a: all[k].clone(), b: all[k + w].clone(), c: all[k + 1].clone() })
+            out.push(Triangle { a: all[k + w + 1].clone(), b: all[k + w].clone(), c: all[k + 1].clone() })
+        }
+    }
+    true
+}
+priv fn MeshReader.patches(mut m: MeshReader, n: u64, mut out: Vec<Triangle>) -> bool {
+    let zero = raster.kurbo.Point.new(0.0, 0.0)
+    let before: [raster.kurbo.Point; 16] = [zero; 16]
+    let colors: Vec<Vec<f32>> = []
+    while m.bits(m.flag) is .Some(flag) {
+        if flag > 3 { break }
+        let p: [raster.kurbo.Point; 16] = [zero; 16]
+        let c: Vec<Vec<f32>> = []
+        let first: u64 = 0
+        if flag > 0 {
+            if colors.len() < 4 { return false }
+            for i in 0..4 { p[i] = before[(flag.to_u64() * 3 + i) % 12] }
+            c.push(colors[flag.to_u64()].clone())
+            c.push(colors[(flag.to_u64() + 1) % 4].clone())
+            first = 4
+        }
+        for i in first..n { let .Some(q) = m.point() else { return false }; p[i] = q }
+        while c.len() < 4 { let .Some(q) = m.color() else { return false }; c.push(move q) }
+        before = p
+        colors = c.clone()
+        patch_triangles(p, c, n == 16, mut out)
+    }
+    true
+}
+priv fn cubic(a: raster.kurbo.Point, b: raster.kurbo.Point, c: raster.kurbo.Point, d: raster.kurbo.Point, t: f64) -> raster.kurbo.Point {
+    let mt = 1.0 - t
+    let e = raster.kurbo.Point.new(b.x * (mt * mt * 3.0) + (c.x * (mt * 3.0) + d.x * t) * t, b.y * (mt * mt * 3.0) + (c.y * (mt * 3.0) + d.y * t) * t)
+    raster.kurbo.Point.new(a.x * (mt * mt * mt) + e.x * t, a.y * (mt * mt * mt) + e.y * t)
+}
+priv const TENSOR: [u64; 16] = [0, 1, 2, 3, 11, 12, 13, 4, 10, 15, 14, 5, 9, 8, 7, 6]
+priv fn bernstein(i: u64, t: f64) -> f64 {
+    let m = 1.0 - t
+    match i { 0 => m * m * m, 1 => 3.0 * t * (m * m), 2 => 3.0 * (t * t) * m, _ => t * t * t }
+}
+priv fn patch_point(p: [raster.kurbo.Point; 16], tensor: bool, u: f64, v: f64) -> raster.kurbo.Point {
+    if tensor {
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        for i in 0..4 { for j in 0..4 { let k = TENSOR[i * 4 + j]; let b = bernstein(i, u) * bernstein(j, v); x += p[k].x * b; y += p[k].y * b } }
+        return raster.kurbo.Point.new(x, y)
+    }
+    let c1 = cubic(p[0], p[11], p[10], p[9], u)
+    let c2 = cubic(p[3], p[4], p[5], p[6], u)
+    let d1 = cubic(p[0], p[1], p[2], p[3], v)
+    let d2 = cubic(p[9], p[8], p[7], p[6], v)
+    let (mu, mv) = (1.0 - u, 1.0 - v)
+    let bx = mv * (mu * p[0].x + u * p[9].x) + v * (mu * p[3].x + u * p[6].x)
+    let by = mv * (mu * p[0].y + u * p[9].y) + v * (mu * p[3].y + u * p[6].y)
+    raster.kurbo.Point.new(mv * c1.x + v * c2.x + (mu * d1.x + u * d2.x) - bx, mv * c1.y + v * c2.y + (mu * d1.y + u * d2.y) - by)
+}
+// generate_patch_triangles
+priv fn patch_triangles(p: [raster.kurbo.Point; 16], c: Vec<Vec<f32>>, tensor: bool, mut out: Vec<Triangle>) {
+    let grid: Vec<Vertex> = []
+    for i in 0..20 {
+        for j in 0..20 {
+            let u = i.to_f64() / 19.0
+            let v = j.to_f64() / 19.0
+            let color: Vec<f32> = []
+            for k in 0..c[0].len() {
+                color.push(((1.0 - u) * (1.0 - v) * c[0][k].to_f64() + u * (1.0 - v) * c[3][k].to_f64() + u * v * c[2][k].to_f64() + (1.0 - u) * v * c[1][k].to_f64()).to_f32())
+            }
+            grid.push(Vertex { p: patch_point(p, tensor, u, v), c: move color })
+        }
+    }
+    for i in 0..19 {
+        for j in 0..19 {
+            let k = i * 20 + j
+            for t in [[k, k + 20, k + 1], [k + 20, k + 21, k + 1]] {
+                let mx = 1.0 / 3.0 * (grid[t[0]].p.x + grid[t[1]].p.x + grid[t[2]].p.x)
+                let my = 1.0 / 3.0 * (grid[t[0]].p.y + grid[t[1]].p.y + grid[t[2]].p.y)
+                let q = Triangle { a: grid[t[0]].clone(), b: grid[t[1]].clone(), c: grid[t[2]].clone() }
+                q.a.p = raster.kurbo.Point.new(mx + (q.a.p.x - mx) * 1.025, my + (q.a.p.y - my) * 1.025)
+                q.b.p = raster.kurbo.Point.new(mx + (q.b.p.x - mx) * 1.025, my + (q.b.p.y - my) * 1.025)
+                q.c.p = raster.kurbo.Point.new(mx + (q.c.p.x - mx) * 1.025, my + (q.c.p.y - my) * 1.025)
+                out.push(move q)
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------- sampling
+struct Encoded { base: Affine, samples: Map<u32, Vec<f32>>, background: [f32; 4], radial: [f32; 4] }
+priv fn to_u16(v: f64) -> u32 { if !(v > 0.0) { 0 } else if v >= 65535.0 { 65535 } else { v.to_u32() } }
+priv fn unit_to_line(x0: f64, y0: f64, x1: f64, y1: f64) -> Affine { Affine { a: y1 - y0, b: x0 - x1, c: x1 - x0, d: y1 - y0, e: x0, f: y0 } }
+fn Run.encode(r: Run, pat: u32, matrix: Affine) -> Encoded {
+    let s = r.shadings[r.pats[pat.to_u64()].shading.to_u64()]
+    let e = Encoded { base: Affine {}, samples: Map.new(), background: [0.0; 4], radial: [0.0; 4] }
+    if s.background is .Some(b) { e.background = r.rgba(s.space, b, 1.0) }
+    match s.kind {
+        .Function { matrix: m, .. } => e.base = matrix.mul(m).inverse(),
+        .Line { coords: c, axial, .. } => {
+            let first = if axial { unit_to_line(0.0, 0.0, 1.0, 0.0).mul(unit_to_line(c[0].to_f64(), c[1].to_f64(), c[2].to_f64(), c[3].to_f64()).inverse()) } else { Affine.translate((-c[0]).to_f64(), (-c[1]).to_f64()) }
+            e.base = first.mul(matrix.inverse())
+            e.radial = [c[3] - c[0], c[4] - c[1], c[2], c[5]]
+        },
+        .Mesh { triangles } => for t in triangles { sample_triangle(t, matrix, mut e.samples) },
+        .Dummy => {},
+    }
+    e
+}
+priv fn cross(ax: f64, ay: f64, bx: f64, by: f64) -> f64 { ax * by - ay * bx }
+priv fn sample_triangle(t: Triangle, m: Affine, mut out: Map<u32, Vec<f32>>) {
+    let a = m.apply(t.a.p)
+    let b = m.apply(t.b.p)
+    let c = m.apply(t.c.p)
+    let (v0x, v0y, v1x, v1y) = (b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y)
+    let d00 = v0x * v0x + v0y * v0y
+    let d01 = v0x * v1x + v0y * v1y
+    let d11 = v1x * v1x + v1y * v1y
+    let denom = d00 * d11 - d01 * d01
+    let x_lo = to_u16(fmin(a.x, fmin(b.x, c.x)).floor())
+    let x_hi = to_u16(fmax(a.x, fmax(b.x, c.x)).ceil())
+    let y_lo = to_u16(fmin(a.y, fmin(b.y, c.y)).floor())
+    let y_hi = to_u16(fmax(a.y, fmax(b.y, c.y)).ceil())
+    for y in y_lo..y_hi {
+        for x in x_lo..x_hi {
+            let (px, py) = (x.to_f64(), y.to_f64())
+            let s0 = std.f64.copysign(1.0, cross(b.x - a.x, b.y - a.y, px - a.x, py - a.y))
+            let s1 = std.f64.copysign(1.0, cross(c.x - b.x, c.y - b.y, px - b.x, py - b.y))
+            let s2 = std.f64.copysign(1.0, cross(a.x - c.x, a.y - c.y, px - c.x, py - c.y))
+            if s0 != s1 || s1 != s2 { continue }
+            let d20 = (px - a.x) * v0x + (py - a.y) * v0y
+            let d21 = (px - a.x) * v1x + (py - a.y) * v1y
+            let v = (d11 * d20 - d01 * d21) / denom
+            let w = (d00 * d21 - d01 * d20) / denom
+            let u = (1.0 - v - w).to_f32()
+            let color: Vec<f32> = []
+            for i in 0..t.a.c.len() { color.push(u * t.a.c[i] + v.to_f32() * t.b.c[i] + w.to_f32() * t.c.c[i]) }
+            let _ = out.insert(x << 16 | y, move color)
+        }
+    }
+}
+// radial_pos
+priv fn radial(g: [f32; 4], px: f32, py: f32, extend: [bool; 2]) -> Option<f32> {
+    let r0 = g[2]
+    let dr = g[3] - r0
+    let a = g[0] * g[0] + g[1] * g[1] - dr * dr
+    let b = -2.0 * (px * g[0] + py * g[1] + r0 * dr)
+    let c = px * px + py * py - r0 * r0
+    let det = b * b - 4.0 * a * c
+    if det < 0.0 { return .None }
+    if a.abs() < 0.000001 {
+        if b.abs() < 0.000001 { return .None }
+        let t = -c / b
+        if (!extend[0] && t < 0.0) || (!extend[1] && t > 1.0) || r0 + dr * t < 0.0 { return .None }
+        return .Some(t)
+    }
+    let q = det.sqrt()
+    let t1 = (-b - q) / (2.0 * a)
+    let t2 = (-b + q) / (2.0 * a)
+    let hi = if t1 > t2 { t1 } else { t2 }
+    let lo = if t1 > t2 { t2 } else { t1 }
+    if !((!extend[1] && hi > 1.0) || r0 + dr * hi < 0.0) { return .Some(hi) }
+    if !((!extend[0] && lo < 0.0) || r0 + dr * lo < 0.0) { return .Some(lo) }
+    .None
+}
+priv fn Run.shade_color(r: Run, s: Shading, input: Vec<f32>) -> Option<[f32; 4]> {
+    if s.funcs.is_empty() { return .Some(r.rgba(s.space, input, 1.0)) }
+    if s.single { let .Some(v) = r.eval(s.funcs[0], input) else { return .None }; return .Some(r.rgba(s.space, v, 1.0)) }
+    let v: Vec<f32> = []
+    for i in s.funcs { let .Some(o) = r.eval(i, input) else { return .None }; if o.is_empty() { return .None }; v.push(o[0]) }
+    .Some(r.rgba(s.space, v, 1.0))
+}
+fn Run.finish(r: Run, c: [f32; 4], opacity: f32, tf: Vec<u32>) -> [u8; 4] {
+    let v = r.transfer([c[0], c[1], c[2], c[3] * opacity], tf)
+    if r.t.on { rgba8([v[0] * v[3], v[1] * v[3], v[2] * v[3], v[3]]) } else { rgba8(v) }
+}
+// EncodedShadingPattern::sample for the pixels from `from_at` on, as RGBA bytes.
+fn Run.shade_pixels(r: Run, pat: u32, matrix: Affine, tf: Vec<u32>, from_at: raster.kurbo.Point, w: u32, h: u32) -> Vec<u8> {
+    let e = r.encode(pat, matrix)
+    let s = r.shadings[r.pats[pat.to_u64()].shading.to_u64()]
+    let opacity = r.pats[pat.to_u64()].opacity
+    let out: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    let start = e.base.apply(raster.kurbo.Point.new(from_at.x + 0.5, from_at.y + 0.5))
+    let background = r.finish(e.background, opacity, tf)
+    let known_at: f32 = std.f32.NAN
+    let known: [u8; 4] = [0; 4]
+    for _ in 0..h {
+        let p = start
+        for _ in 0..w {
+            let c: [u8; 4] = background
+            match s.kind {
+                .Function { domain, .. } => {
+                    if p.x >= domain[0].to_f64() && p.x < domain[1].to_f64() && p.y >= domain[2].to_f64() && p.y < domain[3].to_f64() {
+                        c = if r.shade_color(s, [p.x.to_f32(), p.y.to_f32()]) is .Some(v) { r.finish(v, opacity, tf) } else { [0, 0, 0, 0] }
+                    }
+                },
+                .Line { domain, extend, axial, .. } => {
+                    let t = p.x.to_f32()
+                    let inside = true
+                    if !axial { if radial(e.radial, t, p.y.to_f32(), extend) is .Some(x) { t = x } else { inside = false } }
+                    if t < 0.0 { if extend[0] { t = 0.0 } else { inside = false } } else if t > 1.0 { if extend[1] { t = 1.0 } else { inside = false } }
+                    if inside {
+                        if t != known_at { known = if r.shade_color(s, [domain[0] + (domain[1] - domain[0]) * t]) is .Some(v) { r.finish(v, opacity, tf) } else { [0, 0, 0, 0] }; known_at = t }
+                        c = known
+                    }
+                },
+                .Mesh { .. } => { if e.samples.get_view(to_u16(p.x) << 16 | to_u16(p.y)) is .Some(v) { c = if r.shade_color(s, v) is .Some(q) { r.finish(q, opacity, tf) } else { [0, 0, 0, 0] } } },
+                .Dummy => c = r.finish([0.0, 0.0, 0.0, 0.0], opacity, tf),
+            }
+            for x in c { out.push(x) }
+            p.x += e.base.a
+            p.y += e.base.b
+        }
+        start.x += e.base.c
+        start.y += e.base.d
+    }
+    out
+}

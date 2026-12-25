@@ -1,0 +1,702 @@
+// Ports kurbo 0.13: stroke.rs, offset.rs and the arc subdivision of arc.rs.
+namespace raster.kurbo
+
+@derive(Copy, Eq, Show)
+pub enum Join { Bevel, Miter, Round }
+@derive(Copy, Eq, Show)
+pub enum Cap { Butt, Square, Round }
+
+pub struct Stroke {
+    width: f64,
+    join: Join = Join.Round,
+    miter_limit: f64 = 4.0,
+    start_cap: Cap = Cap.Round,
+    end_cap: Cap = Cap.Round,
+    dashes: Vec<f64> = Vec.new(),
+    dash_offset: f64 = 0.0,
+}
+
+pub fn Stroke.new(width: f64) -> Stroke { Stroke { width } }
+
+@derive(Copy)
+struct StrokeStyle { width: f64, join: Join, miter_limit: f64, start_cap: Cap, end_cap: Cap }
+
+struct StrokeCtx {
+    output: BezPath, forward: BezPath, backward: BezPath,
+    start_pt: Point, start_norm: Point, start_tan: Point, last_pt: Point, last_tan: Point, join_thresh: f64,
+}
+
+const ZERO: Point = Point { x: 0.0, y: 0.0 }
+
+/// The outline of `path` stroked with `style`, to be filled with the non-zero rule.
+pub fn BezPath.stroke(path: BezPath, style: Stroke, tolerance: f64) -> BezPath {
+    if style.dashes.is_empty() { return stroke_undashed(path.els, style, tolerance) }
+    let dashed = dash(path.els, style.dash_offset, style.dashes)
+    stroke_undashed(dashed, style, tolerance)
+}
+
+fn stroke_undashed(els: [PathEl], from: Stroke, tolerance: f64) -> BezPath {
+    let style = StrokeStyle { width: from.width, join: from.join, miter_limit: from.miter_limit, start_cap: from.start_cap, end_cap: from.end_cap }
+    let c = StrokeCtx {
+        output: BezPath.new(), forward: BezPath.new(), backward: BezPath.new(),
+        start_pt: ZERO, start_norm: ZERO, start_tan: ZERO, last_pt: ZERO, last_tan: ZERO,
+        join_thresh: 2.0 * tolerance / from.width,
+    }
+    for el in els {
+        let p0 = c.last_pt
+        match el {
+            .MoveTo(p) => {
+                c.finish(style)
+                c.start_pt = p
+                c.last_pt = p
+            }
+            .LineTo(p1) => {
+                if p1 != p0 {
+                    let tangent = p1.sub(p0)
+                    c.do_join(style, tangent)
+                    c.last_tan = tangent
+                    c.do_line(style, tangent, p1)
+                }
+            }
+            .QuadTo(p1, p2) => {
+                if p1 != p0 || p2 != p0 {
+                    let q = QuadBez { p0, p1, p2 }
+                    let (tan0, tan1) = PathSeg.Quad(q).tangents()
+                    c.do_join(style, tan0)
+                    c.do_cubic(style, q.raise(), tolerance)
+                    c.last_tan = tan1
+                }
+            }
+            .CurveTo(p1, p2, p3) => {
+                if p1 != p0 || p2 != p0 || p3 != p0 {
+                    let q = CubicBez { p0, p1, p2, p3 }
+                    let (tan0, tan1) = PathSeg.Cubic(q).tangents()
+                    c.do_join(style, tan0)
+                    c.do_cubic(style, q, tolerance)
+                    c.last_tan = tan1
+                }
+            }
+            .ClosePath => {
+                let to = c.start_pt
+                if p0 != to {
+                    let tangent = to.sub(p0)
+                    c.do_join(style, tangent)
+                    c.last_tan = tangent
+                    c.do_line(style, tangent, to)
+                }
+                c.finish_closed(style)
+            }
+        }
+    }
+    c.finish(style)
+    move c.output
+}
+
+fn ellipse_at(radius_x: f64, radius_y: f64, angle: f64) -> Point {
+    // The rotation by zero adds `- y * 0` and `+ x * 0`.
+    let u = radius_x * std.f64.cos(angle)
+    let v = radius_y * std.f64.sin(angle)
+    Point { x: u - v * 0.0, y: u * 0.0 + v }
+}
+
+// The unit arc ending at PI, mapped by the matrix [norm.x, norm.y, cx, cy].
+fn push_arc(mut out: BezPath, tolerance: f64, center: Point, norm: Point, cx: f64, cy: f64, sweep: f64) {
+    let pi = std.f64.PI
+    let sign = 1.0f64.copysign(sweep)
+    let n_err = std.f64.pow(1.1163 * (1.0 / tolerance), 1.0 / 6.0).max(3.999999)
+    let n = (n_err * sweep.abs() * (1.0 / (2.0 * pi))).ceil()
+    let step = sweep / n
+    let arm = (4.0 / 3.0) * std.f64.tan((0.25 * step).abs()) * sign
+    let angle = pi - sweep
+    let p0 = ellipse_at(1.0, 1.0, angle)
+    for _k in 0..n.to_u64() {
+        let next = angle + step
+        let p1 = p0.add(ellipse_at(1.0, 1.0, angle + pi / 2.0).mul(arm))
+        let p3 = ellipse_at(1.0, 1.0, next)
+        let p2 = p3.sub(ellipse_at(1.0, 1.0, next + pi / 2.0).mul(arm))
+        out.curve_to(map_arc(p1, center, norm, cx, cy), map_arc(p2, center, norm, cx, cy), map_arc(p3, center, norm, cx, cy))
+        angle = next
+        p0 = p3
+    }
+}
+fn map_arc(p: Point, center: Point, norm: Point, cx: f64, cy: f64) -> Point {
+    Point { x: norm.x * p.x + cx * p.y + center.x, y: norm.y * p.x + cy * p.y + center.y }
+}
+fn round_join(mut out: BezPath, tolerance: f64, center: Point, norm: Point, angle: f64) {
+    push_arc(mut out, tolerance, center, norm, -norm.y, norm.x, angle)
+}
+fn round_join_rev(mut out: BezPath, tolerance: f64, center: Point, norm: Point, angle: f64) {
+    push_arc(mut out, tolerance, center, norm, norm.y, -norm.x, angle)
+}
+fn square_cap(mut out: BezPath, is_closing: bool, center: Point, norm: Point) {
+    out.line_to(map_arc(Point.new(1.0, 1.0), center, norm, -norm.y, norm.x))
+    out.line_to(map_arc(Point.new(-1.0, 1.0), center, norm, -norm.y, norm.x))
+    if is_closing { out.close_path() } else { out.line_to(map_arc(Point.new(-1.0, 0.0), center, norm, -norm.y, norm.x)) }
+}
+
+fn end_of(els: [PathEl], i: u64) -> Point { els[i].end_point().unwrap_or(ZERO) }
+
+fn extend_reversed(mut out: BezPath, els: [PathEl]) {
+    let i = els.len() - 1
+    while i > 0 {
+        let end = end_of(els, i - 1)
+        match els[i] {
+            .LineTo(_) => { out.line_to(end) }
+            .QuadTo(p1, _) => { out.quad_to(p1, end) }
+            .CurveTo(p1, p2, _) => { out.curve_to(p2, p1, end) }
+            _ => { assert(false) }
+        }
+        i -= 1
+    }
+}
+
+fn StrokeCtx.finish(mut c: StrokeCtx, style: StrokeStyle) {
+    let tolerance: f64 = 1e-3
+    if c.forward.is_empty() { return }
+    for e in c.forward.els { c.output.els.push(e) }
+    let ret = end_of(c.backward.els, c.backward.els.len() - 1)
+    let d = c.last_pt.sub(ret)
+    match style.end_cap {
+        .Butt => { c.output.line_to(ret) }
+        .Round => { round_join(mut c.output, tolerance, c.last_pt, d, std.f64.PI) }
+        .Square => { square_cap(mut c.output, false, c.last_pt, d) }
+    }
+    extend_reversed(mut c.output, c.backward.els)
+    match style.start_cap {
+        .Butt => { c.output.close_path() }
+        .Round => { round_join(mut c.output, tolerance, c.start_pt, c.start_norm, std.f64.PI) }
+        .Square => { square_cap(mut c.output, true, c.start_pt, c.start_norm) }
+    }
+    c.forward.els.clear()
+    c.backward.els.clear()
+}
+
+fn StrokeCtx.finish_closed(mut c: StrokeCtx, style: StrokeStyle) {
+    if c.forward.is_empty() { return }
+    let tan = c.start_tan
+    c.do_join(style, tan)
+    for e in c.forward.els { c.output.els.push(e) }
+    c.output.close_path()
+    let last = end_of(c.backward.els, c.backward.els.len() - 1)
+    c.output.move_to(last)
+    extend_reversed(mut c.output, c.backward.els)
+    c.output.close_path()
+    c.forward.els.clear()
+    c.backward.els.clear()
+}
+
+fn StrokeCtx.do_join(mut c: StrokeCtx, style: StrokeStyle, tan0: Point) {
+    let tolerance: f64 = 1e-3
+    let norm = tan0.turn_90().mul(0.5 * style.width / tan0.hypot())
+    let p0 = c.last_pt
+    if c.forward.is_empty() {
+        c.forward.move_to(p0.sub(norm))
+        c.backward.move_to(p0.add(norm))
+        c.start_tan = tan0
+        c.start_norm = norm
+        return
+    }
+    let ab = c.last_tan
+    let cross = ab.cross(tan0)
+    let dot = ab.dot(tan0)
+    let hypot = std.f64.hypot(cross, dot)
+    if !(dot <= 0.0 || cross.abs() >= hypot * c.join_thresh) { return }
+    match style.join {
+        .Bevel => {
+            c.forward.line_to(p0.sub(norm))
+            c.backward.line_to(p0.add(norm))
+        }
+        .Miter => {
+            if 2.0 * hypot < (hypot + dot) * (style.miter_limit * style.miter_limit) {
+                let last_norm = ab.turn_90().mul(0.5 * style.width / ab.hypot())
+                if cross > 0.0 {
+                    let this = p0.sub(norm)
+                    let h = ab.cross(this.sub(p0.sub(last_norm))) / cross
+                    c.forward.line_to(this.sub(tan0.mul(h)))
+                    c.backward.line_to(p0)
+                } else if cross < 0.0 {
+                    let this = p0.add(norm)
+                    let h = ab.cross(this.sub(p0.add(last_norm))) / cross
+                    c.backward.line_to(this.sub(tan0.mul(h)))
+                    c.forward.line_to(p0)
+                }
+            }
+            c.forward.line_to(p0.sub(norm))
+            c.backward.line_to(p0.add(norm))
+        }
+        .Round => {
+            let angle = std.f64.atan2(cross, dot)
+            if angle > 0.0 {
+                c.backward.line_to(p0.add(norm))
+                round_join(mut c.forward, tolerance, p0, norm, angle)
+            } else {
+                c.forward.line_to(p0.sub(norm))
+                round_join_rev(mut c.backward, tolerance, p0, norm.neg(), -angle)
+            }
+        }
+    }
+}
+
+fn StrokeCtx.do_line(mut c: StrokeCtx, style: StrokeStyle, tangent: Point, p1: Point) {
+    let norm = tangent.turn_90().mul(0.5 * style.width / tangent.hypot())
+    c.forward.line_to(p1.sub(norm))
+    c.backward.line_to(p1.add(norm))
+    c.last_pt = p1
+}
+
+fn StrokeCtx.do_cubic(mut c: StrokeCtx, style: StrokeStyle, q: CubicBez, tolerance: f64) {
+    let chord = q.p3.sub(q.p0)
+    let along = chord
+    let d01 = q.p1.sub(q.p0)
+    if d01.hypot2() > along.hypot2() { along = d01 }
+    let d23 = q.p3.sub(q.p2)
+    if d23.hypot2() > along.hypot2() { along = d23 }
+    let p0 = q.p0.dot(along)
+    let p1 = q.p1.dot(along)
+    let p2 = q.p2.dot(along)
+    let p3 = q.p3.dot(along)
+    if p3 <= p0 || p1 > p2 || p1 < p0 + 0.01 * (p3 - p0) || p2 > p3 - 0.01 * (p3 - p0) {
+        let x01 = d01.cross(along)
+        let x23 = d23.cross(along)
+        let x03 = chord.cross(along)
+        let thresh = (tolerance * tolerance) * along.hypot2()
+        if x01 * x01 < thresh && x23 * x23 < thresh && x03 * x03 < thresh {
+            let ref_vec = along.mul(1.0 / along.hypot2())
+            let ref_pt = q.p0.midpoint(q.p3).sub(ref_vec.mul(0.5 * (p0 + p3)))
+            c.do_linear(style, q, [p0, p1, p2, p3], ref_pt, ref_vec)
+            return
+        }
+    }
+    offset_cubic(q, -0.5 * style.width, tolerance, mut c.forward)
+    offset_cubic(q, 0.5 * style.width, tolerance, mut c.backward)
+    c.last_pt = q.p3
+}
+
+// A curve that is nearly a line, possibly folding back on itself.
+fn StrokeCtx.do_linear(mut c: StrokeCtx, base: StrokeStyle, q: CubicBez, p: [f64; 4], ref_pt: Point, ref_vec: Point) {
+    let style = StrokeStyle { join: Join.Round, ..base }
+    let (tan0, tan1) = PathSeg.Cubic(q).tangents()
+    c.last_tan = tan0
+    let roots = solve_quadratic(p[1] - p[0], 2.0 * p[2] - 4.0 * p[1] + 2.0 * p[0], p[3] - 3.0 * p[2] + 3.0 * p[1] - p[0])
+    for i in 0..roots.n {
+        let t = roots.at[i]
+        if !(t > 1e-6 && t < 1.0 - 1e-6) { continue }
+        let mt = 1.0 - t
+        let z = mt * (mt * mt * p[0] + 3.0 * t * (mt * p[1] + t * p[2])) + t * t * t * p[3]
+        let to = ref_pt.add(ref_vec.mul(z))
+        let tan = to.sub(c.last_pt)
+        c.do_join(style, tan)
+        c.do_line(style, tan, to)
+        c.last_tan = tan
+    }
+    let tan = q.p3.sub(c.last_pt)
+    c.do_join(style, tan)
+    c.do_line(style, tan, q.p3)
+    c.last_tan = tan
+    c.do_join(style, tan1)
+}
+
+struct CubicOffset { c: CubicBez, q: QuadBez, d: f64, c0: f64, c1: f64, c2: f64, tolerance: f64 }
+
+@derive(Copy)
+struct OffsetRec { t0: f64, t1: f64, utan0: Point, utan1: Point, cusp0: f64, cusp1: f64, depth: u32 }
+
+@derive(Copy)
+struct ErrEval { err2: f64, unorms: [Point; 8], errs: [Point; 8] }
+
+fn regularize_cusp(q: CubicBez, dimension: f64) -> CubicBez {
+    let c = q
+    let d01 = c.p1.sub(c.p0)
+    let d02 = c.p2.sub(c.p0)
+    let d03 = c.p3.sub(c.p0)
+    let d12 = c.p2.sub(c.p1)
+    let d23 = c.p3.sub(c.p2)
+    let det_012 = d01.cross(d02)
+    let det_123 = d12.cross(d23)
+    let det_013 = d01.cross(d03)
+    let det_023 = d02.cross(d03)
+    if !(det_012 * det_123 > 0.0 && det_012 * det_013 < 0.0 && det_012 * det_023 < 0.0) { return c }
+    let deriv = c.deriv()
+    let (dist2, t) = deriv.nearest(ZERO)
+    let cross = deriv.eval(t).cross(deriv.deriv().eval(t))
+    let k = cross * dimension
+    if !(dist2 * (dist2 * dist2) <= k * k) { return c }
+    let a = 3.0 * det_012 + det_023 - 2.0 * det_013
+    let b = -3.0 * det_012 + det_013
+    let d01h = d01.hypot()
+    let d23h = d23.hypot()
+    if b * b - 4.0 * a * det_012 > 0.0 {
+        if d01h > 2.0 * dimension { c.p1 = c.p1.sub(d01.mul(dimension / d01h)) }
+        if d23h > 2.0 * dimension { c.p2 = c.p2.add(d23.mul(dimension / d23h)) }
+    } else {
+        c.p1 = c.p1.add(d01.mul(dimension / d01h))
+        c.p2 = c.p2.sub(d23.mul(dimension / d23h))
+    }
+    c
+}
+
+fn endpoint_cusp(tan: Point, y: f64) -> f64 {
+    let r = 1.0 / tan.hypot().max(1e-12)
+    y * (r * r * r) + 1.0
+}
+
+// Appends the curves of the offset path; its start point is left to the caller.
+fn offset_cubic(c: CubicBez, d: f64, tolerance: f64, mut out: BezPath) {
+    let reg = regularize_cusp(c, tolerance * 0.25)
+    let q = reg.deriv()
+    let d2 = 2.0 * d
+    let p1xp0 = q.p1.cross(q.p0)
+    let p2xp0 = q.p2.cross(q.p0)
+    let p2xp1 = q.p2.cross(q.p1)
+    let co = CubicOffset {
+        c: reg, q, d, c0: d2 * p1xp0, c1: d2 * (p2xp0 - 2.0 * p1xp0), c2: d2 * (p2xp1 - p2xp0 + p1xp0), tolerance,
+    }
+    let (tan0, tan1) = PathSeg.Cubic(c).tangents()
+    let rec = OffsetRec {
+        t0: 0.0, t1: 1.0, utan0: tan0.normalize(), utan1: tan1.normalize(),
+        cusp0: endpoint_cusp(q.p0, co.c0), cusp1: endpoint_cusp(q.p2, co.c0 + co.c1 + co.c2), depth: 0,
+    }
+    co.offset_rec(rec, mut out)
+}
+
+fn CubicOffset.cusp_sign(o: CubicOffset, t: f64) -> f64 {
+    let ds2 = o.q.eval(t).hypot2()
+    ((o.c2 * t + o.c1) * t + o.c0) / (ds2 * ds2.sqrt()) + 1.0
+}
+
+fn CubicOffset.offset_rec(o: CubicOffset, rec: OffsetRec, mut out: BezPath) {
+    if rec.cusp0 * rec.cusp1 < 0.0 {
+        let s = 1.0f64.copysign(rec.cusp1)
+        let it = Itp.new(rec.t0, rec.t1, 1e-12, 0.2 / (rec.t1 - rec.t0), s * rec.cusp0, s * rec.cusp1)
+        while it.is_open() {
+            let x = it.next()
+            it.update(x, s * o.cusp_sign(x))
+        }
+        let t = it.middle()
+        let utan = o.q.eval(t).normalize()
+        o.subdivide(rec, mut out, t, utan, 1e-12f64.copysign(rec.cusp0), 1e-12f64.copysign(rec.cusp1))
+        return
+    }
+    let th = std.f64.atan2(rec.utan1.cross(rec.utan0), rec.utan1.dot(rec.utan0))
+    let a = (2.0 / 3.0) / (1.0 + std.f64.cos(0.5 * th)) * 2.0 * std.f64.sin(0.5 * th)
+    let b = -a
+    let dt = (rec.t1 - rec.t0) * (1.0 / 9.0)
+    let ts = [0.0f64; 8]
+    for i in 0..8 { ts[i] = rec.t0 + (i + 1).to_f64() * dt }
+    let approx = o.apply(rec, a, b)
+    let err = o.eval_err(rec, approx, mut ts)
+    for _k in 0..2 {
+        if err.err2 <= o.tolerance * o.tolerance { break }
+        let (a2, b2) = o.refine_least_squares(rec, a, b, err)
+        let approx2 = o.apply(rec, a2, b2)
+        let err2 = o.eval_err(rec, approx2, mut ts)
+        if err2.err2 >= err.err2 { break }
+        err = err2
+        a = a2
+        b = b2
+        approx = approx2
+    }
+    if rec.depth < 8 && err.err2 > o.tolerance * o.tolerance {
+        let (t, utan) = o.find_subdivision_point(rec)
+        let cusp = o.cusp_sign(t)
+        o.subdivide(rec, mut out, t, utan, cusp, cusp)
+    } else {
+        out.curve_to(approx.p1, approx.p2, approx.p3)
+    }
+}
+
+fn CubicOffset.subdivide(o: CubicOffset, rec: OffsetRec, mut out: BezPath, t: f64, utan: Point, minus: f64, plus: f64) {
+    o.offset_rec(OffsetRec { t0: rec.t0, t1: t, utan0: rec.utan0, utan1: utan, cusp0: rec.cusp0, cusp1: minus, depth: rec.depth + 1 }, mut out)
+    o.offset_rec(OffsetRec { t0: t, t1: rec.t1, utan0: utan, utan1: rec.utan1, cusp0: plus, cusp1: rec.cusp1, depth: rec.depth + 1 }, mut out)
+}
+
+fn CubicOffset.apply(o: CubicOffset, rec: OffsetRec, a: f64, b: f64) -> CubicBez {
+    let s = (1.0 / 3.0) * (rec.t1 - rec.t0)
+    let p0 = o.c.eval(rec.t0).add(rec.utan0.turn_90().mul(o.d))
+    let l0 = s * o.q.eval(rec.t0).hypot() + a * o.d
+    let p1 = p0
+    if l0 * rec.cusp0 > 0.0 { p1 = p1.add(rec.utan0.mul(l0)) }
+    let p3 = o.c.eval(rec.t1).add(rec.utan1.turn_90().mul(o.d))
+    let p2 = p3
+    let l1 = s * o.q.eval(rec.t1).hypot() - b * o.d
+    if l1 * rec.cusp1 > 0.0 { p2 = p2.sub(rec.utan1.mul(l1)) }
+    CubicBez { p0, p1, p2, p3 }
+}
+
+fn CubicOffset.eval_err(o: CubicOffset, rec: OffsetRec, approx: CubicBez, mut ts: [f64; 8]) -> ErrEval {
+    let qa = approx.deriv()
+    let out = ErrEval { err2: 0.0, unorms: [ZERO; 8], errs: [ZERO; 8] }
+    let sign = 1.0f64.copysign(rec.cusp0)
+    for i in 0..8 {
+        let ta = (i + 1).to_f64() * (1.0 / 9.0)
+        let t = ts[i]
+        let p = o.c.eval(t)
+        let pa = approx.eval(ta)
+        let tana = qa.eval(ta)
+        t += tana.dot(pa.sub(p)) / tana.dot(o.q.eval(t))
+        t = t.max(rec.t0).min(rec.t1)
+        ts[i] = t
+        let unorm = tana.normalize().turn_90().mul(sign)
+        out.unorms[i] = unorm
+        let err = pa.sub(o.c.eval(t).add(unorm.mul(o.d)))
+        out.errs[i] = err
+        let dist2 = err.hypot2()
+        if !dist2.is_finite() { dist2 = 1e12 }
+        out.err2 = dist2.max(out.err2)
+    }
+    out
+}
+
+fn CubicOffset.refine_least_squares(o: CubicOffset, rec: OffsetRec, a: f64, b: f64, err: ErrEval) -> (f64, f64) {
+    let aa: f64 = 0.0
+    let ab: f64 = 0.0
+    let ac: f64 = 0.0
+    let bb: f64 = 0.0
+    let bc: f64 = 0.0
+    let blend: f64 = 1e-3
+    for i in 0..8 {
+        let n = err.unorms[i]
+        let e = err.errs[i]
+        let c_n = e.dot(n)
+        let c_t = e.cross(n)
+        let wa = weight(i)
+        let wb = weight(7 - i)
+        let a_n = wa * rec.utan0.dot(n)
+        let a_t = wa * rec.utan0.cross(n)
+        let b_n = wb * rec.utan1.dot(n)
+        let b_t = wb * rec.utan1.cross(n)
+        aa += a_n * a_n + blend * (a_t * a_t)
+        ab += a_n * b_n + blend * a_t * b_t
+        ac += a_n * c_n + blend * a_t * c_t
+        bb += b_n * b_n + blend * (b_t * b_t)
+        bc += b_n * c_n + blend * b_t * c_t
+    }
+    let idet = 1.0 / (o.d * (aa * bb - ab * ab))
+    (a - idet * (ac * bb - ab * bc), b - idet * (aa * bc - ac * ab))
+}
+fn weight(i: u64) -> f64 {
+    let t = (i + 1).to_f64() / 9.0
+    let mt = 1.0 - t
+    3.0 * mt * t * mt
+}
+
+fn CubicOffset.find_subdivision_point(o: CubicOffset, rec: OffsetRec) -> (f64, Point) {
+    let t = 0.5 * (rec.t0 + rec.t1)
+    let q_t = o.q.eval(t)
+    let x0 = rec.utan0.cross(q_t).abs()
+    let x1 = rec.utan1.cross(q_t).abs()
+    if x0 > 0.1 * x1 && x1 > 0.1 * x0 { return (t, q_t.normalize()) }
+    let chord = o.c.eval(rec.t1).sub(o.c.eval(rec.t0))
+    if chord.cross(rec.utan0) * chord.cross(rec.utan1) < 0.0 {
+        if o.subdivide_for_tangent(rec.utan0, rec.t0, rec.t1, rec.utan0.add(rec.utan1), false) is .Some(s) { return s }
+    }
+    let tangents = [ZERO; 4]
+    let ts = [0.0f64; 4]
+    tangents[0] = rec.utan0
+    ts[0] = rec.t0
+    let n: u64 = 1
+    let inf = o.c.inflections()
+    for i in 0..inf.n {
+        let u = inf.at[i]
+        if u > rec.t0 && u < rec.t1 {
+            tangents[n] = o.q.eval(u)
+            ts[n] = u
+            n += 1
+        }
+    }
+    tangents[n] = rec.utan1
+    ts[n] = rec.t1
+    let angles = [0.0f64; 3]
+    let sum: f64 = 0.0
+    for i in 0..n {
+        angles[i] = std.f64.atan2(tangents[i].cross(tangents[i + 1]), tangents[i].dot(tangents[i + 1]))
+        sum += angles[i].abs()
+    }
+    let target = sum * 0.5
+    let i: u64 = 0
+    while angles[i].abs() < target {
+        target -= angles[i].abs()
+        i += 1
+    }
+    let turn = target.copysign(angles[i])
+    let base = tangents[i]
+    let cos = std.f64.cos(turn)
+    let sin = std.f64.sin(turn)
+    let tan = Point { x: base.x * cos - base.y * sin, y: base.x * sin + base.y * cos }
+    let utan0 = if i == 0 { rec.utan0 } else { base.normalize() }
+    o.subdivide_for_tangent(utan0, ts[i], ts[i + 1], tan, true).unwrap_or((t, q_t.normalize()))
+}
+
+fn CubicOffset.subdivide_for_tangent(o: CubicOffset, utan0: Point, t0: f64, t1: f64, tan: Point, is_forced: bool) -> Option<(f64, Point)> {
+    let t: f64 = 0.0
+    let count: u64 = 0
+    let z0 = tan.cross(o.q.p0)
+    let z1 = tan.cross(o.q.p1)
+    let z2 = tan.cross(o.q.p2)
+    let roots = solve_quadratic(z0, 2.0 * (z1 - z0), (z2 - z1) - (z1 - z0))
+    for i in 0..roots.n {
+        if roots.at[i] >= t0 && roots.at[i] <= t1 {
+            t = roots.at[i]
+            count += 1
+        }
+    }
+    if count != 1 {
+        if !is_forced { return .None }
+        t = if o.q.eval(t0).hypot2() > o.q.eval(t1).hypot2() { t1 } else { t0 }
+    }
+    let q = o.q.eval(t)
+    let utan = if count == 1 && q.hypot2() >= 1e-12 { q.normalize() } else if tan.hypot2() >= 1e-12 { tan.normalize() } else { utan0.turn_90() }
+    .Some((t, utan))
+}
+
+@derive(Copy, Eq)
+enum DashState { NeedInput, ToStash, Working, FromStash }
+
+struct Dasher {
+    at: u64, is_done: bool, is_closing: bool, ix: u64, init_ix: u64, init_remaining: f64, init_active: bool, is_active: bool,
+    state: DashState, seg: PathSeg, t: f64, remaining: f64, seg_remaining: f64, start_pt: Point, last_pt: Point,
+    stash: Vec<PathEl>, stash_ix: u64, needs_moveto: bool,
+}
+
+/// Splits a path into dashes; `dashes` must not be empty.
+pub fn dash(els: [PathEl], offset: f64, dashes: [f64]) -> Vec<PathEl> {
+    let period: f64 = -0.0
+    for v in dashes { period += v }
+    if dashes.len() % 2 == 1 { period = 2.0 * period }
+    let ix: u64 = 0
+    let remaining = dashes[0] - std.f64.rem_euclid(offset, period)
+    let is_active = true
+    while remaining < 0.0 {
+        ix = (ix + 1) % dashes.len()
+        remaining += dashes[ix]
+        is_active = !is_active
+    }
+    let d = Dasher {
+        at: 0, is_done: false, is_closing: false, ix, init_ix: ix, init_remaining: remaining, init_active: is_active, is_active,
+        state: DashState.NeedInput, seg: PathSeg.Line(Line { p0: ZERO, p1: ZERO }), t: 0.0, remaining, seg_remaining: 0.0,
+        start_pt: ZERO, last_pt: ZERO, stash: Vec.new(), stash_ix: 0, needs_moveto: true,
+    }
+    let out: Vec<PathEl> = Vec.new()
+    while true {
+        match d.state {
+            .NeedInput => {
+                if d.is_done { return out }
+                d.get_input(els)
+                if d.is_done { return out }
+                d.state = DashState.ToStash
+            }
+            .ToStash => { if d.step(els, dashes) is .Some(e) { d.stash.push(e) } }
+            .Working => { if d.step(els, dashes) is .Some(e) { out.push(e) } }
+            .FromStash => {
+                while d.stash_ix < d.stash.len() {
+                    out.push(d.stash[d.stash_ix])
+                    d.stash_ix += 1
+                }
+                d.stash.clear()
+                d.stash_ix = 0
+                if d.is_done { return out }
+                if d.is_closing {
+                    d.is_closing = false
+                    d.state = DashState.NeedInput
+                } else {
+                    d.state = DashState.ToStash
+                }
+            }
+        }
+    }
+    out
+}
+
+fn Dasher.set_segment(mut d: Dasher, s: PathSeg) {
+    d.seg_remaining = s.arclen(1e-6)
+    d.seg = s
+    d.last_pt = s.end()
+}
+
+fn Dasher.get_input(mut d: Dasher, els: [PathEl]) {
+    while true {
+        if d.is_closing {
+            d.handle_closepath()
+            break
+        }
+        if d.at == els.len() {
+            d.is_done = true
+            d.state = DashState.FromStash
+            return
+        }
+        let e = els[d.at]
+        d.at += 1
+        let p0 = d.last_pt
+        match e {
+            .MoveTo(p) => {
+                if !d.stash.is_empty() { d.state = DashState.FromStash }
+                d.start_pt = p
+                d.last_pt = p
+                d.reset_phase()
+                continue
+            }
+            .LineTo(p1) => { d.set_segment(PathSeg.Line(Line { p0, p1 })) }
+            .QuadTo(p1, p2) => { d.set_segment(PathSeg.Quad(QuadBez { p0, p1, p2 })) }
+            .CurveTo(p1, p2, p3) => { d.set_segment(PathSeg.Cubic(CubicBez { p0, p1, p2, p3 })) }
+            .ClosePath => {
+                d.is_closing = true
+                if p0 != d.start_pt {
+                    let to = d.start_pt
+                    d.set_segment(PathSeg.Line(Line { p0, p1: to }))
+                } else {
+                    d.handle_closepath()
+                }
+            }
+        }
+        break
+    }
+    d.t = 0.0
+}
+
+fn seg_to_el(s: PathSeg) -> PathEl {
+    match s { .Line(l) => PathEl.LineTo(l.p1), .Quad(q) => PathEl.QuadTo(q.p1, q.p2), .Cubic(c) => PathEl.CurveTo(c.p1, c.p2, c.p3) }
+}
+
+fn Dasher.step(mut d: Dasher, els: [PathEl], dashes: [f64]) -> Option<PathEl> {
+    let out: Option<PathEl> = .None
+    if d.state == DashState.ToStash && d.needs_moveto {
+        d.needs_moveto = false
+        if d.is_active { out = .Some(PathEl.MoveTo(d.seg.start())) } else { d.state = DashState.Working }
+    } else if d.remaining < d.seg_remaining {
+        let seg = d.seg.subsegment(d.t, 1.0)
+        let t1 = seg.inv_arclen(d.remaining, 1e-6)
+        if d.is_active {
+            out = .Some(seg_to_el(seg.subsegment(0.0, t1)))
+            d.state = DashState.Working
+        } else {
+            out = .Some(PathEl.MoveTo(seg.eval(t1)))
+        }
+        d.is_active = !d.is_active
+        d.t += t1 * (1.0 - d.t)
+        d.seg_remaining -= d.remaining
+        d.ix += 1
+        if d.ix == dashes.len() { d.ix = 0 }
+        d.remaining = dashes[d.ix]
+    } else {
+        if d.is_active { out = .Some(seg_to_el(d.seg.subsegment(d.t, 1.0))) }
+        d.remaining -= d.seg_remaining
+        d.get_input(els)
+    }
+    out
+}
+
+fn Dasher.handle_closepath(mut d: Dasher) {
+    if d.state == DashState.ToStash {
+        d.stash.push(PathEl.ClosePath)
+    } else if d.is_active {
+        d.stash_ix = 1
+    }
+    d.state = DashState.FromStash
+    d.reset_phase()
+}
+fn Dasher.reset_phase(mut d: Dasher) {
+    d.ix = d.init_ix
+    d.remaining = d.init_remaining
+    d.is_active = d.init_active
+    d.needs_moveto = true
+}

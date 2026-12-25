@@ -1,0 +1,273 @@
+namespace ty
+
+// Imports, includes and module evaluation (typst-eval/src/{import,lib}.rs).
+
+pub enum SyntaxMode { Markup, Math, Code }
+
+fn World.ev_import(mut w: World, f: u32, n: u32) needs { Io } fails { Err } {
+    let e = syn.import_source(w.sources[f.to_u64()].tree, n)
+    let at = w.ev_span(f, e)
+    let v = w.ev(f, e)?
+    let whole = w.ev_span(f, n)
+    let loaded = false
+    match v {
+        .Func(x) => if w.func_scope(x) is .None { return w.bail(at, "cannot import from user-defined functions")? },
+        .Type(_) | .Module(_) => (),
+        .Str(_) | .Path(_) => { v = .Module(w.ev_import_from(v, at, whole, "importing")?); loaded = true },
+        _ => return w.bail(at, "expected path, module, function, or type, found ${w.ty_long(v)}")?,
+    }
+    let is_ident = w.tk(f, e) is .Ident
+    let new_name = syn.import_new_name(w.sources[f.to_u64()].tree, n)
+    if new_name is .Some(id) {
+        if is_ident && w.ev_sym(f, e) == w.ev_sym(f, id) { let s = w.ev_span(f, id); w.warn(s, "unnecessary import rename to same name") }
+        w.ev_define(f, id, v)
+    }
+    let scope = w.ev_scope_of(v)
+    match syn.import_kind(w.sources[f.to_u64()].tree, n) {
+        .Bare => {
+            if new_name is .Some(_) { return }
+            let bad: u8 = 0
+            let name = syn.import_bare_name(w.sources[f.to_u64()].tree, n) catch { syn.BareImportError.PathInvalid => { bad = 2; "" }, _ => { bad = 1; "" } }
+            if bad == 2 { return w.hinted(at, "module name would not be a valid identifier", "you can rename the import with `as`")? }
+            if bad == 1 || (loaded && !(w.tk(f, e) is .Str)) { return w.hinted(at, "dynamic import requires an explicit name", "you can name the import with `as`")? }
+            if is_ident { w.warn(at, "this import has no effect") }
+            let s = w.sym(name)
+            w.ev_bind(s, v, at, 0)
+        },
+        .Wildcard => match scope {
+            .Scope(k) => if k != NO_SCOPE {
+                w.ev_init()
+                let d = SCOPES[k.to_u64()]
+                for i in d.lo.to_u32()..d.lo.to_u32() + d.n.to_u32() {
+                    let x = w.item_value(i)
+                    w.ev_bind(Sym { i: SCOPE_ITEMS[i.to_u64()].name }, x, NO_SPAN, SCOPE_ITEMS[i.to_u64()].deprecated.to_u32())
+                }
+            },
+            .Module(m) => for i in 0..w.modules[m.i.to_u64()].names.len() {
+                let name = w.modules[m.i.to_u64()].names[i]
+                let b = w.modules[m.i.to_u64()].binds[i]
+                w.ev_bind(name, b.val, b.span, b.deprecated)
+            },
+            .None => (),
+        },
+        .Items(items) => {
+            let mark = w.errs.len()
+            let list = syn.import_items(w.sources[f.to_u64()].tree, items)
+            for it in list { w.ev_import_item(f, it, scope) }
+            if w.errs.len() > mark { fail Err { } }
+        },
+    }
+}
+fn World.ev_import_item(mut w: World, f: u32, item: u32, from: Source_) {
+    let scope = from
+    let path = syn.import_item_path(w.sources[f.to_u64()].tree, item)
+    for i in 0..path.len() {
+        let name = w.ev_sym(f, path[i])
+        let at = w.ev_span(f, path[i])
+        let .Some(b) = w.ev_source_get(scope, name) else { w.ev_push_err(at, "unresolved import"); return }
+        if i + 1 < path.len() {
+            scope = w.ev_scope_of(b.val)
+            if scope is .None {
+                let msg = if b.val is .Func(_) { "cannot import from user-defined functions" } else { "expected module, function, or type, found ${w.ty_long(b.val)}" }
+                w.ev_push_err(at, move msg)
+                return
+            }
+            continue
+        }
+        let bound = syn.import_item_bound(w.sources[f.to_u64()].tree, item)
+        let s = w.ev_sym(f, bound)
+        let span = w.ev_span(f, bound)
+        if w.tk(f, item) is .RenamedImportItem && s == name { w.warn(span, "unnecessary import rename to same name") }
+        w.ev_check_is(s, span)
+        w.ev_bind(s, b.val, b.span, b.deprecated)
+    }
+}
+fn World.ev_push_err(mut w: World, span: Span, move msg: str) { w.errs.push(Diag { severity: .Error, span, msg, hints: [], trace: [] }) }
+
+fn World.ev_include(mut w: World, f: u32, n: u32) -> Content needs { Io } fails { Err } {
+    let e = syn.first_expr(w.sources[f.to_u64()].tree, n)
+    let at = w.ev_span(f, e)
+    let v = w.ev(f, e)?
+    let m: ModId = match v {
+        .Module(m) => m,
+        .Str(_) | .Path(_) => { let whole = w.ev_span(f, n); w.ev_import_from(v, at, whole, "including")? },
+        _ => return w.bail(at, "expected path or module, found ${w.ty_long(v)}")?,
+    }
+    w.module_content(m)
+}
+
+// import() and import_file(): `v` is a string or a path, `at` its span, `whole` that of the statement.
+fn World.ev_import_from(mut w: World, v: Value, at: Span, whole: Span, doing: str) -> ModId needs { Io } fails { Err } {
+    let mark = w.errs.len()
+    let shown = ""
+    try {
+        if v is .Path(p) {
+            let path = w.x.paths[p.to_u64()].path.clone()
+            let pkg = w.x.paths[p.to_u64()].pkg
+            shown = if path.starts_with("/") { path.clone() } else { "/${path}" }
+            let file = w.load_source(path, pkg)?
+            w.ev_import_file(file, at)?
+        } else {
+            if v is .Str(s) { shown = w.owned(s) }
+            let file = w.resolve_import(at, shown)?
+            let m = w.ev_import_file(file, at)?
+            if shown.starts_with("@") { w.ev_package_module(m, file, shown) } else { m }
+        }
+    } catch { Err { .. } => {
+        for i in mark..w.errs.len() { if w.errs[i].span.v == 0 { w.errs[i].span = at } }
+        w.trace_point(mark, "while ${doing} `${shown}`", whole)
+        fail Err { }
+    } }
+}
+// module.with_name(name)
+fn World.ev_package_module(mut w: World, m: ModId, file: u32, spec: str) -> ModId {
+    if w.x.eval.pkg_mods.lookup(file) is .Some(i) { return ModId { i } }
+    let lo = spec.find("/") catch { std.NotFound { .. } => 0 }
+    let hi = spec.find(":") catch { std.NotFound { .. } => spec.len() }
+    let name = w.sym(spec[lo + 1..hi])
+    let c = w.module_content(m)
+    let out = w.module_new(name, c, file)
+    for i in 0..w.modules[m.i.to_u64()].names.len() {
+        let s = w.modules[m.i.to_u64()].names[i]
+        let b = w.modules[m.i.to_u64()].binds[i]
+        w.module_bind(out, s, b)
+    }
+    w.x.eval.pkg_mods.insert(file, out.i)
+    out
+}
+fn World.ev_import_file(mut w: World, file: u32, span: Span) -> ModId needs { Io } fails { Err } {
+    for x in w.x.eval.importing { if x == file { return w.bail(span, "cyclic import")? } }
+    w.import_module(file)?
+}
+
+// eval(): evaluates a loaded source file once.
+pub fn World.import_module(mut w: World, file: u32) -> ModId needs { Io } fails { Err } {
+    if w.x.eval.file_mods.lookup(file) is .Some(i) { w.touch(.Module, i); return ModId { i } }
+    if w.x.keep.on && w.module_again(file) is .Some(m) { w.x.eval.file_mods.insert(file, m.i); w.touch(.Module, m.i); return m }
+    let from = w.x.keep.touches.len().to_u32()
+    let quiet = (w.x.memo.noise, w.x.memo.blind)
+    w.ev_init()
+    let save = w.ev_save()
+    let depth = w.x.eval.importing.len()
+    w.x.eval.importing.push(file)
+    let m = try { w.ev_module(file)? } catch { Err { .. } => {
+        w.ev_restore(save)
+        w.x.eval.importing.truncate(depth)
+        fail Err { }
+    } }
+    w.ev_restore(save)
+    w.x.eval.importing.truncate(depth)
+    w.x.eval.file_mods.insert(file, m.i)
+    // Kept if it came without warnings and all files that it needed are known.
+    if w.x.keep.on && quiet == (w.x.memo.noise, w.x.memo.blind) { w.x.keep.modules.insert(file, KeptModule { module: m.i, lo: from, hi: w.x.keep.touches.len().to_u32() }) }
+    m
+}
+fn World.ev_module(mut w: World, file: u32) -> ModId needs { Io } fails { Err } {
+    w.ev_prepare(file, Span { v: NO_OVER })
+    w.ev_syntax_diags(file)?
+    w.route.calls += 1
+    w.ev_fresh(file, 0, Ctx { })
+    let root = w.sources[file.to_u64()].tree.root
+    let c = w.ev_markup(file, root)?
+    let flow = w.x.eval.flow
+    if flow.kind != .None { w.ev_forbidden<()>(flow)? }
+    let name = w.sym(file_stem(w.sources[file.to_u64()].path))
+    let m = w.module_new(name, c, file)
+    for i in w.x.eval.frame.to_u64()..w.x.eval.vars.len() {
+        let x = w.x.eval.vars[i]
+        w.ev_release(x.val)
+        w.module_bind(m, Sym { i: x.sym }, Binding { val: x.val, span: x.span, deprecated: x.dep })
+    }
+    m
+}
+fn file_stem(path: str) -> str {
+    let lo = 0u64
+    let hi = path.len()
+    let b: [u8] = path
+    for i in 0..b.len() { if b[i] == '/' { lo = i + 1 } }
+    let i = hi
+    while i > lo + 1 { i -= 1; if b[i] == '.' { hi = i; break } }
+    path[lo..hi]
+}
+// Errors and warnings of the syntax tree.
+fn World.ev_syntax_diags(mut w: World, file: u32) fails { Err } {
+    let k = file.to_u64()
+    for i in 0..w.sources[k].tree.warnings.len() {
+        let d = w.ev_syntax_diag(file, w.sources[k].tree.warnings[i].clone(), .Warning)
+        w.x.memo.noise += 1
+        // Texts that are evaluated several times at one place report the same warning again.
+        let known = false
+        for x in w.warnings { if x.span == d.span && x.msg == d.msg { known = true; break } }
+        if !known { w.warnings.push(move d) }
+    }
+    if w.sources[k].tree.errors.is_empty() { return }
+    for i in 0..w.sources[k].tree.errors.len() {
+        let d = w.ev_syntax_diag(file, w.sources[k].tree.errors[i].clone(), .Error)
+        w.errs.push(move d)
+    }
+    fail Err { }
+}
+fn World.ev_syntax_diag(w: World, file: u32, e: syn.SynError, severity: Severity) -> Diag {
+    let over = w.x.eval.over[file.to_u64()]
+    let own = over.v == NO_OVER
+    let hints: Vec<Hint> = []
+    for i in 0..e.hints.len() {
+        let span = NO_SPAN
+        if i < e.hint_at.len() { let (off, len) = e.hint_at[i]; if len != 0 { if own { span = w.src_span(file, off, len) } } }
+        hints.push(Hint { msg: e.hints[i].clone(), span })
+    }
+    Diag { severity, span: if own { w.src_span(file, e.off, e.len) } else { over }, msg: e.msg.clone(), hints: move hints, trace: [] }
+}
+
+// The content of the main file.
+pub fn World.compile_main(mut w: World, file: u32) -> Content needs { Io } fails { Err } {
+    let m = w.import_module(file)?
+    w.module_content(m)
+}
+
+// eval_string with uniform spans in the current context. All nodes get `span`; the variables of `scope` are visible.
+pub fn World.eval_text(mut w: World, text: str, span: Span, mode: SyntaxMode, scope: Dict) -> Value needs { Io } fails { Err } {
+    let cx = w.x.eval.cx
+    w.eval_text_in(text, span, mode, scope, cx)?
+}
+pub fn World.eval_text_in(mut w: World, text: str, span: Span, mode: SyntaxMode, scope: Dict, cx: Ctx) -> Value needs { Io } fails { Err } {
+    w.ev_init()
+    let file = w.ev_text_source(text, span, mode)
+    w.ev_syntax_diags(file)?
+    let save = w.ev_save()
+    let v = try { w.ev_text_run(file, span, mode, scope, cx)? } catch { Err { .. } => { w.ev_restore(save); fail Err { } } }
+    w.ev_restore(save)
+    v
+}
+fn World.ev_text_run(mut w: World, file: u32, span: Span, mode: SyntaxMode, scope: Dict, cx: Ctx) -> Value needs { Io } fails { Err } {
+    w.route = Route { }
+    w.ev_fresh(file, 0, cx)
+    for i in 0..w.dlen(scope) { let e = w.dent(scope, i); w.ev_release(e.val); w.ev_push_var(e.key, e.val, NO_SPAN, 0, 0) }
+    w.ev_enter()
+    let root = w.sources[file.to_u64()].tree.root
+    let v: Value = match mode {
+        .Code => w.ev_code(file, root)?,
+        .Markup => .Content(w.ev_markup(file, root)?),
+        .Math => { let c = w.ev_math(file, root)?; .Content(w.elem(E_EQUATION, span, [fv(EQUATION_BLOCK, .Bool(false)), fv(EQUATION_BODY, .Content(c))])) },
+    }
+    let flow = w.x.eval.flow
+    if flow.kind != .None { w.ev_forbidden<()>(flow)? }
+    w.ev_release(v)
+    v
+}
+// Parsed eval() texts are kept: loops and context evaluate the same text repeatedly.
+fn World.ev_text_source(mut w: World, text: str, span: Span, mode: SyntaxMode) -> u32 {
+    let h: u64 = 14695981039346656037
+    let tag: u64 = match mode { .Code => 1, .Markup => 2, .Math => 3 }
+    let b: [u8] = text
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    h = (h ^ span.v).wrapping_mul(1099511628211)
+    h = (h ^ tag).wrapping_mul(1099511628211)
+    if w.x.eval.texts.lookup(h) is .Some(i) { if w.sources[i.to_u64()].tree.src == text { return i } }
+    let tree = match mode { .Code => syn.parse_code(text.clone()), .Markup => syn.parse(text.clone()), .Math => syn.parse_math(text.clone()) }
+    let i = w.sources.len().to_u32()
+    w.sources.push(Source { path: "", pkg: 0, tree: move tree, syms: [] })
+    w.ev_prepare(i, span)
+    w.x.eval.texts.insert(h, i)
+    i
+}

@@ -1,0 +1,378 @@
+/// YAML as `serde_yaml::from_slice::<Value>` reads it (serde_yaml 0.9.34 `loader.rs`, `de.rs`,
+/// `path.rs`, `error.rs`): one document, implicit types of YAML 1.2, aliases by replay, and no
+/// special treatment of `<<`, which stays a key.
+namespace data.yaml
+
+/// A document's events. `aliases[id]` is the event an anchor stands on.
+struct Loaded { events: Vec<Event>, aliases: Vec<u64>, error: Option<data.DataError> }
+
+struct Builder { doc: Loaded, tree: data.Tree, pos: u64 = 0, jumps: u64 = 0, path: Vec<Step> = [] }
+
+@derive(Copy)
+enum Step { Index(u64), Key(Span), Unknown }
+
+const LIMIT: u64 = 128
+const CORE: str = "tag:yaml.org,2002:"
+const PREFIXES: str = "!!!tag:yaml.org,2002:"
+
+pub fn decode(bytes: [u8]) -> data.Tree fails { data.DataError } {
+    let p: Parser = Parser {
+        b: bytes.to_vec(), text: std.bytes.Bytes.new(), leading: std.bytes.Bytes.new(), trailing: std.bytes.Bytes.new(),
+        spaces: std.bytes.Bytes.new(),
+    }
+    p.text.push_str(PREFIXES)
+    let doc: Loaded = p.load()
+    // The values' text is the parser's.
+    let tree: data.Tree = data.Tree { nodes: [], kids: [], text: p.text.clone(), root: 0 }
+    let b: Builder = Builder { doc, tree }
+    b.tree.root = b.value(LIMIT)?
+    if b.doc.error is .Some(e) { fail e }
+    if p.state != .End && p.has_more() {
+        fail data.DataError { msg: "deserializing from YAML containing more than one document is not supported" }
+    }
+    move b.tree
+}
+
+/// Reads one document's events, or as many as there are before an error.
+fn Parser.load(mut p: Parser) -> Loaded {
+    let doc: Loaded = Loaded { events: [], aliases: [], error: .None }
+    let anchors: Map<str, u32> = Map.new()
+    loop {
+        let r: Result<Event, data.DataError> = try { p.next()? }
+        let e: Event = match r {
+            .Ok(e) => e,
+            .Err(e) => {
+                doc.error = .Some(e)
+                break
+            }
+        }
+        match e.kind {
+            .StreamStart | .DocStart => continue,
+            .DocEnd => break,
+            .StreamEnd => {
+                if doc.events.len() == 0 { doc.events.push(Event { kind: .Void, mark: e.mark }) }
+                break
+            }
+            .Alias => {
+                let id: u32 = anchors.get(p.string(e.text)) ?? 0xffff_ffff
+                if id == 0xffff_ffff {
+                    doc.error = .Some(marked("unknown anchor", e.mark))
+                    break
+                }
+                e.target = id
+            }
+            _ => {}
+        }
+        if e.has_anchor {
+            // The id is the number of names known, so a repeated name can share its id with the next.
+            let id: u64 = anchors.len()
+            anchors.insert(p.string(e.anchor), id.to_u32())
+            if id < doc.aliases.len() { doc.aliases[id] = doc.events.len() } else {
+                while doc.aliases.len() < id { doc.aliases.push(0) }
+                doc.aliases.push(doc.events.len())
+            }
+        }
+        doc.events.push(e)
+    }
+    move doc
+}
+
+fn Parser.string(p: Parser, s: Span) -> str {
+    std.text.from_utf8_lossy(p.text.view_range(s.at.to_u64(), s.at.to_u64() + s.len.to_u64()))
+}
+
+/// Whether anything but the end follows a document.
+fn Parser.has_more(mut p: Parser) -> bool {
+    let r: Result<Event, data.DataError> = try { p.next()? }
+    match r {
+        .Ok(e) => e.kind != .StreamEnd,
+        .Err(_) => true,
+    }
+}
+
+fn marked(msg: str, m: Mark) -> data.DataError {
+    let text: str = if m.line != 0 || m.column != 0 { "${msg}${place(m)}" } else { msg.clone() }
+    data.DataError { msg: text, line: m.line + 1, column: m.column + 1, has_offset: true, offset: m.index, end: m.index }
+}
+
+/// An error about the event at `m`, prefixed with the path to it.
+fn Builder.wrong(b: Builder, msg: str, m: Mark) -> data.DataError {
+    let o: str = ""
+    for i in 0..b.path.len() {
+        match b.path[i] {
+            .Index(n) => {
+                if i == 0 { o.push(".") }
+                o.push("[${n}]")
+            }
+            .Key(s) => {
+                if i > 0 { o.push(".") }
+                o.push(std.text.from_utf8_lossy(b.view(s)))
+            }
+            .Unknown => {
+                if i > 0 { o.push(".") }
+                o.push("?")
+            }
+        }
+    }
+    if o.len() == 0 || o == "." { marked(msg, m) } else { marked("${o}: ${msg}", m) }
+}
+
+fn Builder.view(b: Builder, s: Span) -> [u8] { b.tree.text.view_range(s.at.to_u64(), s.at.to_u64() + s.len.to_u64()) }
+
+fn Builder.next(mut b: Builder) -> Event fails { data.DataError } {
+    let e: Event = b.peek()?
+    b.pos += 1
+    e
+}
+
+fn Builder.peek(b: Builder) -> Event fails { data.DataError } {
+    if b.pos < b.doc.events.len() { return b.doc.events[b.pos] }
+    if b.doc.error is .Some(e) { fail e.clone() }
+    fail data.DataError { msg: "EOF while parsing a value" }
+}
+
+/// Goes to an anchor's event; the caller returns to where it was.
+fn Builder.jump(mut b: Builder, e: Event) -> () fails { data.DataError } {
+    b.jumps += 1
+    if b.jumps > b.doc.events.len() * 100 { fail data.DataError { msg: "repetition limit exceeded" } }
+    b.pos = b.doc.aliases[e.target.to_u64()]
+}
+
+fn Builder.value(mut b: Builder, depth: u64) -> u32 fails { data.DataError } {
+    let e: Event = b.next()?
+    if e.kind == .Alias {
+        let back: u64 = b.pos
+        b.jump(e)?
+        let id: u32 = b.value(depth)?
+        b.pos = back
+        return id
+    }
+    if e.kind == .Void { return b.tree.add(.None) }
+    if e.has_tag && e.tag.len > 0 && b.tree.text.byte(e.tag.at.to_u64()) == '!' {
+        let rest: Span = if e.tag.len > 1 { Span { at: e.tag.at + 1, len: e.tag.len - 1 } } else { e.tag }
+        if std.bytes.is_valid_utf8(b.view(rest)) { fail b.wrong("invalid type: enum, expected a Typst value", e.mark) }
+    }
+    if e.kind == .Scalar { return b.scalar(e)? }
+    if depth == 0 { fail marked("recursion limit exceeded", e.mark) }
+    let ids: Vec<u32> = []
+    let seq: bool = e.kind == .SeqStart
+    loop {
+        let n: Event = b.peek()?
+        if n.kind == .SeqEnd || n.kind == .MapEnd || n.kind == .Void { break }
+        if seq { b.path.push(.Index(ids.len())) } else {
+            ids.push(b.key()?)
+            b.path.push(if n.kind == .Scalar { .Key(n.text) } else { .Unknown })
+        }
+        ids.push(b.value(depth - 1)?)
+        b.path.truncate(b.path.len() - 1)
+    }
+    let _ = b.next()?
+    if seq { b.tree.add_array(ids) } else { b.tree.finish_map(ids) }
+}
+
+fn Builder.key(mut b: Builder) -> u32 fails { data.DataError } {
+    let e: Event = b.next()?
+    match e.kind {
+        .Scalar => b.tree.add(.Str { at: e.text.at, len: e.text.len }),
+        .Alias => {
+            let back: u64 = b.pos
+            b.jump(e)?
+            let id: u32 = b.key()?
+            b.pos = back
+            id
+        }
+        .SeqStart => fail b.wrong("invalid type: sequence, expected a string", e.mark),
+        .MapStart => fail b.wrong("invalid type: map, expected a string", e.mark),
+        _ => fail data.DataError { msg: "EOF while parsing a value" },
+    }
+}
+
+fn Builder.scalar(mut b: Builder, e: Event) -> u32 fails { data.DataError } {
+    let text: data.Node = .Str { at: e.text.at, len: e.text.len }
+    if e.has_tag {
+        let tag: str = std.text.from_utf8_lossy(b.view(e.tag))
+        if tag.starts_with(CORE) {
+            let kind: str = tag[CORE.len()..].clone()
+            let v: Vec<u8> = b.view(e.text).to_vec()
+            let want: str = ""
+            let n: data.Node = .None
+            if kind == "bool" {
+                n = parse_bool(v)
+                want = "a boolean"
+            } else if kind == "int" {
+                n = parse_int(v)
+                want = "an integer"
+            } else if kind == "float" {
+                n = parse_float(v)
+                want = "a float"
+            } else if kind == "null" {
+                want = "null"
+                if is_null(v) { return b.tree.add(.None) }
+            }
+            if want != "" {
+                if n is .None {
+                    let shown: str = debug_str(std.text.from_utf8_lossy(v))
+                    fail b.wrong("invalid value: string ${shown}, expected ${want}", e.mark)
+                }
+                return b.tree.add(n)
+            }
+        }
+        if !(tag.starts_with("!") && e.plain) { return b.tree.add(text) }
+    } else if !e.plain { return b.tree.add(text) }
+    let v: Vec<u8> = b.view(e.text).to_vec()
+    b.tree.add(if implicit(v) is .Some(n) { n } else { text })
+}
+
+/// What a plain scalar without a tag stands for if not for its text.
+fn implicit(v: [u8]) -> Option<data.Node> {
+    if v.len() == 0 { return .Some(.None) }
+    // Only these can begin a null, boolean or number.
+    let first: u8 = v[0]
+    let candidate: bool = first >= '0' && first <= '9' || match first {
+        '+' | '-' | '.' | '~' | 'n' | 'N' | 't' | 'T' | 'f' | 'F' => true,
+        _ => false,
+    }
+    if !candidate { return .None }
+    if is_null(v) { return .Some(.None) }
+    let n: data.Node = parse_bool(v)
+    if n is .None { n = parse_int(v) }
+    if n is .None && !zero_led(v) { n = parse_float(v) }
+    if n is .None { .None } else { .Some(n) }
+}
+
+fn one_of(v: [u8], a: str, b: str, c: str) -> bool {
+    let s: str = std.text.from_utf8_lossy(v)
+    s == a || s == b || s == c
+}
+
+fn is_null(v: [u8]) -> bool { v.len() == 4 && one_of(v, "null", "Null", "NULL") || v.len() == 1 && v[0] == '~' }
+
+/// These give `None` if `v` is no such value.
+fn parse_bool(v: [u8]) -> data.Node {
+    if v.len() == 4 && one_of(v, "true", "True", "TRUE") { return .Bool(true) }
+    if v.len() == 5 && one_of(v, "false", "False", "FALSE") { return .Bool(false) }
+    .None
+}
+
+/// Zeros before other digits make a string.
+fn zero_led(v: [u8]) -> bool {
+    let i: u64 = if v.len() > 0 && (v[0] == '-' || v[0] == '+') { 1 } else { 0 }
+    if v.len() - i <= 1 || v[i] != '0' { return false }
+    while i < v.len() {
+        if v[i] < '0' || v[i] > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+/// Integers up to 128 bits, floats when beyond 64.
+fn parse_int(v: [u8]) -> data.Node {
+    let neg: bool = v.len() > 0 && v[0] == '-'
+    let i: u64 = if v.len() > 0 && (neg || v[0] == '+') { 1 } else { 0 }
+    if i < v.len() && (v[i] == '+' || v[i] == '-') { return .None }
+    let radix: u64 = 10
+    if i + 1 < v.len() && v[i] == '0' {
+        radix = if v[i + 1] == 'x' { 16 } else if v[i + 1] == 'o' { 8 } else if v[i + 1] == 'b' { 2 } else { 10 }
+    }
+    if radix != 10 {
+        i += 2
+        if i < v.len() && (v[i] == '+' || v[i] == '-') { return .None }
+    } else if zero_led(v) { return .None }
+    if i == v.len() { return .None }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    while i < v.len() {
+        let d: u32 = hex(v[i])
+        if d.to_u64() >= radix { return .None }
+        // (hi, lo) * radix + d, in halves of 32 bits.
+        let a: u64 = (lo & 0xffff_ffff) * radix + d.to_u64()
+        let b: u64 = (lo >> 32) * radix + (a >> 32)
+        if hi > (0xffff_ffff_ffff_ffff - (b >> 32)) / radix { return .None }
+        hi = hi * radix + (b >> 32)
+        lo = (b & 0xffff_ffff) << 32 | (a & 0xffff_ffff)
+        i += 1
+    }
+    let top: u64 = 0x8000_0000_0000_0000
+    if neg {
+        if hi > top || hi == top && lo > 0 { return .None }
+        if hi == 0 && lo < top { return .Int(0 - lo.to_i64()) }
+        if hi == 0 && lo == top { return .Int(std.i64.MIN) }
+        return .Float(-wide(hi, lo))
+    }
+    if hi == 0 && lo < top { .Int(lo.to_i64()) } else { .Float(wide(hi, lo)) }
+}
+
+/// `hi * 2^64 + lo` to the nearest float.
+fn wide(hi: u64, lo: u64) -> f64 {
+    if hi == 0 { return lo.to_f64() }
+    let h: u64 = hi
+    let l: u64 = lo
+    let scale: f64 = 18446744073709551616.0
+    while h < 0x8000_0000_0000_0000 {
+        h = h << 1 | l >> 63
+        l = (l & 0x7fff_ffff_ffff_ffff) << 1
+        scale = scale / 2.0
+    }
+    if l != 0 { h = h | 1 }
+    h.to_f64() * scale
+}
+
+fn parse_float(v: [u8]) -> data.Node {
+    let neg: bool = v.len() > 0 && v[0] == '-'
+    let i: u64 = if v.len() > 0 && (neg || v[0] == '+') { 1 } else { 0 }
+    if i < v.len() && (v[i] == '+' || v[i] == '-') { return .None }
+    let rest: [u8] = v[i..]
+    if one_of(rest, ".inf", ".Inf", ".INF") { return .Float(if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }) }
+    if i == 0 && one_of(rest, ".nan", ".NaN", ".NAN") { return .Float(std.f64.NAN) }
+    // Rust's grammar: digits with an optional point and exponent.
+    let digits: bool = false
+    let k: u64 = 0
+    while k < rest.len() && rest[k] >= '0' && rest[k] <= '9' {
+        digits = true
+        k += 1
+    }
+    if k < rest.len() && rest[k] == '.' {
+        k += 1
+        while k < rest.len() && rest[k] >= '0' && rest[k] <= '9' {
+            digits = true
+            k += 1
+        }
+    }
+    if !digits { return .None }
+    if k < rest.len() {
+        if rest[k] != 'e' && rest[k] != 'E' { return .None }
+        k += 1
+        if k < rest.len() && (rest[k] == '+' || rest[k] == '-') { k += 1 }
+        if k == rest.len() { return .None }
+        while k < rest.len() {
+            if rest[k] < '0' || rest[k] > '9' { return .None }
+            k += 1
+        }
+    }
+    let f: f64 = std.num.parse_f64(std.text.from_utf8_lossy(v)) ?? std.f64.INFINITY
+    if f - f != 0.0 { return .None }
+    .Float(f)
+}
+
+/// Rust's `{:?}` of a string, but for rare unprintable characters.
+fn debug_str(s: str) -> str {
+    let o: str = "\""
+    let b: Vec<u8> = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() {
+        let c: data.Scalar = data.scalar_at(b, i)
+        i += c.n
+        let n: u32 = c.c
+        if n == 0 { o.push("\\0") } else if n == 9 { o.push("\\t") } else if n == 10 { o.push("\\n") } else if n == 13 { o.push("\\r") } else if n == 34 { o.push("\\\"") } else if n == 92 { o.push("\\\\") } else if n < 32 || n >= 0x7f && n <= 0xa0 || n == 0xad || n == 0x1680 || n >= 0x2000 && n < 0x200b || n == 0x202f || n == 0x205f || n == 0x3000 || n >= 0x300 && n < 0x370 || n >= 0x200b && n <= 0x200f || n >= 0x2028 && n <= 0x202e || n >= 0x2060 && n <= 0x206f || n == 0xfeff || n >= 0xe000 && n < 0xf900 {
+            o.push("\\u{")
+            let k: u32 = 24
+            while k > 0 {
+                k -= 4
+                if n >> k > 0 { let _ = o.push_scalar(std.text.byte("0123456789abcdef", (n >> k & 15).to_u64()).to_u32()) }
+            }
+            o.push("}")
+        } else { let _ = o.push_scalar(n) }
+    }
+    o.push("\"")
+    o
+}

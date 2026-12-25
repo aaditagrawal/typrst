@@ -1,0 +1,452 @@
+// Ports usvg 0.47 parser/paint_server.rs: update_paint_servers. Paint servers in object bounding
+// box units are converted to user space per use, `use` contexts are resolved.
+// `rc` fields stand in for Arc reference counts: a resource with one user is edited in place and
+// keeps its id, a shared one is copied under a generated id.
+namespace usvg
+
+struct Up {
+    gen: Gen
+    // Reference counts are valid. False while converting, when everything is still cached.
+    live: bool
+}
+
+fn Tree.ref_paint(mut t: Tree, p: Paint) {
+    match p {
+        .Color(_) => {}
+        .Linear(i) => { t.linear[i.to_u64()].rc += 1 }
+        .Radial(i) => { t.radial[i.to_u64()].rc += 1 }
+        .Pattern(i) => {
+            let k = i.to_u64()
+            t.patterns[k].rc += 1
+            if t.patterns[k].rc == 1 { t.ref_group(t.patterns[k].root) }
+        }
+    }
+}
+
+fn Tree.ref_clip(mut t: Tree, i: u32) {
+    if i == NIL { return }
+    let k = i.to_u64()
+    t.clip_paths[k].rc += 1
+    if t.clip_paths[k].rc > 1 { return }
+    t.ref_clip(t.clip_paths[k].clip_path)
+    t.ref_group(t.clip_paths[k].root)
+}
+
+fn Tree.ref_mask(mut t: Tree, i: u32) {
+    if i == NIL { return }
+    let k = i.to_u64()
+    t.masks[k].rc += 1
+    if t.masks[k].rc > 1 { return }
+    t.ref_mask(t.masks[k].mask)
+    t.ref_group(t.masks[k].root)
+}
+
+fn Tree.ref_filter(mut t: Tree, i: u32) {
+    let k = i.to_u64()
+    t.filters[k].rc += 1
+    if t.filters[k].rc > 1 { return }
+    for j in t.filters[k].prim_a.to_u64()..t.filters[k].prim_b.to_u64() {
+        let r = NIL
+        if t.prims[j].kind is .Image(g) { r = g }
+        if r != NIL { t.ref_group(r) }
+    }
+}
+
+fn Tree.ref_paints(mut t: Tree, f: Option<Fill>, s: Option<Stroke>, drop: bool) {
+    if f is .Some(x) { if drop { t.drop_paint(x.paint) } else { t.ref_paint(x.paint) } }
+    if s is .Some(x) { if drop { t.drop_paint(x.paint) } else { t.ref_paint(x.paint) } }
+}
+
+fn Tree.ref_text(mut t: Tree, x: TextNode, drop: bool) {
+    for i in x.paint_a.to_u64()..x.paint_b.to_u64() { t.ref_paints(t.span_paints[i].fill, t.span_paints[i].stroke, drop) }
+    for i in x.span_a.to_u64()..x.span_b.to_u64() {
+        let s = t.spans[i]
+        t.ref_paints(s.fill, s.stroke, drop)
+        for p in [s.overline, s.underline, s.line_through] {
+            if p != NIL { t.ref_paints(t.paths[p.to_u64()].fill, t.paths[p.to_u64()].stroke, drop) }
+        }
+    }
+    if drop { t.drop_group(x.flattened) } else { t.ref_group(x.flattened) }
+}
+
+fn Tree.clone_path(mut t: Tree, i: u32) -> u32 {
+    if i == NIL { return NIL }
+    t.paths.push(t.paths[i.to_u64()])
+    (t.paths.len() - 1).to_u32()
+}
+
+fn Tree.clone_text(mut t: Tree, src: TextNode, live: bool) -> TextNode {
+    let x = src
+    let a = t.span_paints.len().to_u32()
+    for i in x.paint_a.to_u64()..x.paint_b.to_u64() { t.span_paints.push(t.span_paints[i]) }
+    x.paint_a = a
+    x.paint_b = t.span_paints.len().to_u32()
+    let b = t.spans.len().to_u32()
+    for i in x.span_a.to_u64()..x.span_b.to_u64() {
+        let s = t.spans[i]
+        s.overline = t.clone_path(s.overline)
+        s.underline = t.clone_path(s.underline)
+        s.line_through = t.clone_path(s.line_through)
+        t.spans.push(s)
+    }
+    x.span_a = b
+    x.span_b = t.spans.len().to_u32()
+    let f = x.flattened
+    if live {
+        // Everything but the group, which `clone_group` counts itself.
+        let y = x
+        y.flattened = t.new_group(Group {})
+        t.ref_text(y, false)
+    }
+    x.flattened = t.clone_group(f, live)
+    x
+}
+
+fn Tree.ref_group(mut t: Tree, g: u32) {
+    let k = g.to_u64()
+    t.ref_clip(t.groups[k].clip_path)
+    t.ref_mask(t.groups[k].mask)
+    for i in 0..t.groups[k].filters.len() { t.ref_filter(t.groups[k].filters[i]) }
+    for i in 0..t.groups[k].children.len() {
+        let n = t.groups[k].children[i]
+        if n.kind == .Group { t.ref_group(n.idx) }
+        if n.kind == .Text { t.ref_text(t.texts[n.idx.to_u64()], false) }
+        if n.kind == .Path {
+            let p = t.paths[n.idx.to_u64()]
+            if p.fill is .Some(f) { t.ref_paint(f.paint) }
+            if p.stroke is .Some(s) { t.ref_paint(s.paint) }
+        }
+    }
+}
+
+fn Tree.drop_paint(mut t: Tree, p: Paint) {
+    match p {
+        .Color(_) => {}
+        .Linear(i) => { t.linear[i.to_u64()].rc -= 1 }
+        .Radial(i) => { t.radial[i.to_u64()].rc -= 1 }
+        .Pattern(i) => {
+            let k = i.to_u64()
+            t.patterns[k].rc -= 1
+            if t.patterns[k].rc == 0 { t.drop_group(t.patterns[k].root) }
+        }
+    }
+}
+
+fn Tree.drop_clip(mut t: Tree, i: u32) {
+    if i == NIL { return }
+    let k = i.to_u64()
+    t.clip_paths[k].rc -= 1
+    if t.clip_paths[k].rc > 0 { return }
+    t.drop_clip(t.clip_paths[k].clip_path)
+    t.drop_group(t.clip_paths[k].root)
+}
+
+fn Tree.drop_mask(mut t: Tree, i: u32) {
+    if i == NIL { return }
+    let k = i.to_u64()
+    t.masks[k].rc -= 1
+    if t.masks[k].rc > 0 { return }
+    t.drop_mask(t.masks[k].mask)
+    t.drop_group(t.masks[k].root)
+}
+
+fn Tree.drop_filter(mut t: Tree, i: u32) {
+    let k = i.to_u64()
+    t.filters[k].rc -= 1
+    if t.filters[k].rc > 0 { return }
+    for j in t.filters[k].prim_a.to_u64()..t.filters[k].prim_b.to_u64() {
+        let r = NIL
+        if t.prims[j].kind is .Image(g) { r = g }
+        if r != NIL { t.drop_group(r) }
+    }
+}
+
+fn Tree.drop_group(mut t: Tree, g: u32) {
+    let k = g.to_u64()
+    t.drop_clip(t.groups[k].clip_path)
+    t.drop_mask(t.groups[k].mask)
+    for i in 0..t.groups[k].filters.len() { t.drop_filter(t.groups[k].filters[i]) }
+    for i in 0..t.groups[k].children.len() {
+        let n = t.groups[k].children[i]
+        if n.kind == .Group { t.drop_group(n.idx) }
+        if n.kind == .Text { t.ref_text(t.texts[n.idx.to_u64()], true) }
+        if n.kind == .Path {
+            let p = t.paths[n.idx.to_u64()]
+            if p.fill is .Some(f) { t.drop_paint(f.paint) }
+            if p.stroke is .Some(s) { t.drop_paint(s.paint) }
+        }
+    }
+}
+
+fn Tree.count_refs(mut t: Tree) { t.ref_group(t.root) }
+
+// Deep copy of a group; resources stay shared.
+fn Tree.clone_group(mut t: Tree, g: u32, live: bool) -> u32 {
+    let n = t.groups[g.to_u64()].clone()
+    if live {
+        t.ref_clip(n.clip_path)
+        t.ref_mask(n.mask)
+        for f in n.filters { t.ref_filter(f) }
+    }
+    for i in 0..n.children.len() {
+        let c = n.children[i]
+        match c.kind {
+            .Group => { n.children[i].idx = t.clone_group(c.idx, live) }
+            .Path => {
+                let p = t.paths[c.idx.to_u64()]
+                if live {
+                    if p.fill is .Some(f) { t.ref_paint(f.paint) }
+                    if p.stroke is .Some(s) { t.ref_paint(s.paint) }
+                }
+                n.children[i].idx = t.paths.len().to_u32()
+                t.paths.push(p)
+            }
+            .Image => {
+                let m = t.images[c.idx.to_u64()]
+                if m.kind == .Svg {
+                    let s = t.svgs[m.data.to_u64()].clone()
+                    m.data = t.svgs.len().to_u32()
+                    t.svgs.push(s)
+                }
+                n.children[i].idx = t.images.len().to_u32()
+                t.images.push(m)
+            }
+            .Text => {
+                let x = t.clone_text(t.texts[c.idx.to_u64()], live)
+                n.children[i].idx = t.texts.len().to_u32()
+                t.texts.push(x)
+            }
+        }
+    }
+    t.new_group(n)
+}
+
+fn Up.group(mut u: Up, mut t: Tree, g: u32, cts: Transform, cbox: Option<Rect>, tbox: Option<Rect>) {
+    let k = g.to_u64()
+    let ts = cts
+    let bx = cbox
+    if t.groups[k].is_context {
+        ts = t.groups[k].abs_transform
+        bx = .Some(t.groups[k].bbox)
+    }
+    for i in 0..t.groups[k].children.len() {
+        let n = t.groups[k].children[i]
+        match n.kind {
+            .Group => u.group_node(mut t, n.idx, ts, bx, tbox)
+            .Path => {
+                let j = n.idx.to_u64()
+                let p = t.paths[j]
+                let b = tbox ?? p.bbox
+                if p.fill is .Some(f) { t.paths[j].fill = u.fill(mut t, f, p.abs_transform, ts, bx, b) }
+                if p.stroke is .Some(s) { t.paths[j].stroke = u.stroke(mut t, s, p.abs_transform, ts, bx, b) }
+            }
+            .Image => {
+                let m = t.images[n.idx.to_u64()]
+                if m.kind == .Svg {
+                    // The nested tree still holds all its resources, so nothing is unique.
+                    let was = u.live
+                    u.live = false
+                    let d = m.data.to_u64()
+                    let r = t.svgs[d].root
+                    u.group(mut t.svgs[d], r, ts, bx, .None)
+                    u.live = was
+                }
+            }
+            .Text => {
+                let x = t.texts[n.idx.to_u64()]
+                u.text(mut t, x, ts, bx)
+                u.group(mut t, x.flattened, ts, bx, .Some(x.bbox))
+            }
+        }
+    }
+}
+
+fn Up.text(mut u: Up, mut t: Tree, x: TextNode, ts: Transform, bx: Option<Rect>) {
+    let id = Transform {}
+    for i in x.paint_a.to_u64()..x.paint_b.to_u64() {
+        let s = t.span_paints[i]
+        let pts = if s.decoration { id } else { x.abs_transform }
+        let cts = if s.decoration { id } else { ts }
+        let cb: Option<Rect> = if s.decoration { .None } else { bx }
+        if s.fill is .Some(f) { t.span_paints[i].fill = u.fill(mut t, f, pts, cts, cb, x.bbox) }
+        if s.stroke is .Some(f) { t.span_paints[i].stroke = u.stroke(mut t, f, pts, cts, cb, x.bbox) }
+    }
+    for i in x.span_a.to_u64()..x.span_b.to_u64() {
+        let s = t.spans[i]
+        if s.fill is .Some(f) { t.spans[i].fill = u.fill(mut t, f, x.abs_transform, ts, bx, x.bbox) }
+        if s.stroke is .Some(f) { t.spans[i].stroke = u.stroke(mut t, f, x.abs_transform, ts, bx, x.bbox) }
+        for p in [s.overline, s.underline, s.line_through] {
+            if p == NIL { continue }
+            let j = p.to_u64()
+            let q = t.paths[j]
+            if q.fill is .Some(f) { t.paths[j].fill = u.fill(mut t, f, x.abs_transform, ts, bx, x.bbox) }
+            if q.stroke is .Some(f) { t.paths[j].stroke = u.stroke(mut t, f, x.abs_transform, ts, bx, x.bbox) }
+        }
+    }
+}
+
+fn Up.group_node(mut u: Up, mut t: Tree, g: u32, ts: Transform, bx: Option<Rect>, tbox: Option<Rect>) {
+    let k = g.to_u64()
+    let m = t.groups[k].mask
+    if m != NIL && u.live && t.masks[m.to_u64()].rc == 1 {
+        u.group(mut t, t.masks[m.to_u64()].root, ts, bx, .None)
+        let s = t.masks[m.to_u64()].mask
+        if s != NIL && t.masks[s.to_u64()].rc == 1 { u.group(mut t, t.masks[s.to_u64()].root, ts, bx, .None) }
+    }
+    for i in 0..t.groups[k].filters.len() {
+        let f = t.filters[t.groups[k].filters[i].to_u64()]
+        if !u.live || f.rc != 1 { continue }
+        for j in f.prim_a.to_u64()..f.prim_b.to_u64() {
+            let r = NIL
+            if t.prims[j].kind is .Image(x) { r = x }
+            if r != NIL { u.group(mut t, r, ts, bx, .None) }
+        }
+    }
+    u.group(mut t, g, ts, bx, tbox)
+}
+
+fn Up.fill(mut u: Up, mut t: Tree, f: Fill, pts: Transform, cts: Transform, cbox: Option<Rect>, bbox: Rect) -> Option<Fill> {
+    let x = f
+    if u.process_paint(mut t, mut x.paint, f.use_ctx, cts, cbox, pts, bbox) { return .Some(x) }
+    if u.live { t.drop_paint(x.paint) }
+    .None
+}
+
+fn Up.stroke(mut u: Up, mut t: Tree, s: Stroke, pts: Transform, cts: Transform, cbox: Option<Rect>, bbox: Rect) -> Option<Stroke> {
+    let x = s
+    if u.process_paint(mut t, mut x.paint, s.use_ctx, cts, cbox, pts, bbox) { return .Some(x) }
+    if u.live { t.drop_paint(x.paint) }
+    .None
+}
+
+fn Tree.is_obb(t: Tree, p: Paint) -> bool {
+    match p {
+        .Color(_) => false
+        .Linear(i) => t.linear[i.to_u64()].units == .ObjectBoundingBox
+        .Radial(i) => t.radial[i.to_u64()].units == .ObjectBoundingBox
+        .Pattern(i) => t.patterns[i.to_u64()].units == .ObjectBoundingBox || t.patterns[i.to_u64()].content_units == .ObjectBoundingBox
+    }
+}
+
+fn Up.process_paint(mut u: Up, mut t: Tree, mut p: Paint, has_ctx: bool, cts: Transform, cbox: Option<Rect>, pts: Transform, own: Rect) -> bool {
+    if p is .Color(_) { return true }
+    let fresh = false
+    if t.is_obb(p) {
+        let b = own
+        if has_ctx {
+            let .Some(x) = cbox else { return false }
+            b = x
+        }
+        let .Some(nz) = b.to_nz() else { return false }
+        let q = u.to_user(mut t, p, nz)
+        fresh = q != p
+        p = q
+    }
+    if p is .Pattern(i) {
+        if fresh || u.live && t.patterns[i.to_u64()].rc == 1 { u.group(mut t, t.patterns[i.to_u64()].root, Transform {}, .None, .None) }
+    }
+    if has_ctx { p = u.to_context(mut t, p, cts, pts) }
+    true
+}
+
+fn Up.to_context(mut u: Up, mut t: Tree, p: Paint, cts: Transform, pts: Transform) -> Paint {
+    let .Some(inv) = cts.invert() else { return p }
+    let .Some(rev) = inv.pre_concat(pts).invert() else { return p }
+    let q = p
+    match p {
+        .Color(_) => return p
+        .Linear(i) => {
+            let g = t.linear[i.to_u64()]
+            g.transform = g.transform.post_concat(rev)
+            g.id = u.gen.make(mut t, GEN_LINEAR)
+            g.rc = 1
+            q = .Linear(t.linear.len().to_u32())
+            t.linear.push(g)
+        }
+        .Radial(i) => {
+            let g = t.radial[i.to_u64()]
+            g.transform = g.transform.post_concat(rev)
+            g.id = u.gen.make(mut t, GEN_RADIAL)
+            g.rc = 1
+            q = .Radial(t.radial.len().to_u32())
+            t.radial.push(g)
+        }
+        .Pattern(i) => {
+            let g = t.patterns[i.to_u64()]
+            g.transform = g.transform.post_concat(rev)
+            g.id = u.gen.make(mut t, GEN_PATTERN)
+            g.root = t.clone_group(g.root, u.live)
+            g.rc = 1
+            q = .Pattern(t.patterns.len().to_u32())
+            t.patterns.push(g)
+        }
+    }
+    if u.live { t.drop_paint(p) }
+    q
+}
+
+fn push_pattern_transform(mut t: Tree, root: u32, ts: Transform) -> u32 {
+    let k = root.to_u64()
+    t.groups[k].transform = ts
+    t.groups[k].abs_transform = ts
+    let r = t.new_group(Group {})
+    t.push_child(r, .Group, root)
+    t.calc_boxes(r)
+    r
+}
+
+fn Up.to_user(mut u: Up, mut t: Tree, p: Paint, bbox: Rect) -> Paint {
+    let ts = Transform.from_bbox(bbox)
+    match p {
+        .Color(_) => p
+        .Linear(i) => {
+            let g = t.linear[i.to_u64()]
+            g.transform = g.transform.post_concat(ts)
+            g.units = .UserSpaceOnUse
+            if u.live && g.rc == 1 {
+                t.linear[i.to_u64()] = g
+                return p
+            }
+            g.id = u.gen.make(mut t, GEN_LINEAR)
+            g.rc = 1
+            t.linear.push(g)
+            if u.live { t.drop_paint(p) }
+            .Linear((t.linear.len() - 1).to_u32())
+        }
+        .Radial(i) => {
+            let g = t.radial[i.to_u64()]
+            g.transform = g.transform.post_concat(ts)
+            g.units = .UserSpaceOnUse
+            if u.live && g.rc == 1 {
+                t.radial[i.to_u64()] = g
+                return p
+            }
+            g.id = u.gen.make(mut t, GEN_RADIAL)
+            g.rc = 1
+            t.radial.push(g)
+            if u.live { t.drop_paint(p) }
+            .Radial((t.radial.len() - 1).to_u32())
+        }
+        .Pattern(i) => {
+            let g = t.patterns[i.to_u64()]
+            let unique = u.live && g.rc == 1
+            if g.units == .ObjectBoundingBox { g.rect = g.rect.bbox_transform(bbox) }
+            if !unique { g.root = t.clone_group(g.root, u.live) }
+            if g.content_units == .ObjectBoundingBox && g.view_box is .None {
+                g.root = push_pattern_transform(mut t, g.root, Transform.from_scale(bbox.width(), bbox.height()))
+            }
+            if g.view_box is .Some(v) { g.root = push_pattern_transform(mut t, g.root, v.to_transform(g.rect.size())) }
+            g.units = .UserSpaceOnUse
+            g.content_units = .UserSpaceOnUse
+            if unique {
+                t.patterns[i.to_u64()] = g
+                return p
+            }
+            g.id = u.gen.make(mut t, GEN_PATTERN)
+            g.rc = 1
+            t.patterns.push(g)
+            if u.live { t.drop_paint(p) }
+            .Pattern((t.patterns.len() - 1).to_u32())
+        }
+    }
+}

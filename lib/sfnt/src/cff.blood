@@ -1,0 +1,284 @@
+namespace sfnt
+
+// CFF version 1 outlines and glyph names. Ports ttf-parser 0.25 src/tables/cff/cff1.rs.
+
+const SUBR_DEPTH: u32 = 10u32
+
+/// A parsed CFF table; offsets are relative to `table`.
+@derive(Copy)
+struct Cff {
+    table: Span
+    strings: CffIndex
+    global: CffIndex
+    chars: CffIndex
+    charset: Charset
+    cid: bool
+    /// Local subroutines of a name-keyed font.
+    local: CffIndex
+    fd_array: CffIndex
+    /// Offset of FDSelect and its format.
+    fd_select: u64
+    fd_format: u8
+    glyphs: u64
+}
+
+fn Cff.parse(data: [u8], table: Span) -> Cff fails { Bad } {
+    let d = table.of(data)
+    let major = u8_at(d, 0)?
+    let header = u8_at(d, 2)?.to_u64()
+    if major != 1 { fail Bad {} }
+    let p: u64 = if header > 4 { header } else { 4 }
+    let names = CffIndex {}
+    names = read_index(d, mut p, 2)?
+    let tops = read_index(d, mut p, 2)?
+    let top = tops.get(d, 0)?
+    let charset_at = NONE
+    let encoding_at = NONE
+    let chars_at: u64 = 0
+    let private: Option<Span> = .None
+    let ros = false
+    let fd_array_at = NONE
+    let fd_select_at = NONE
+    let r = DictReader {}
+    loop {
+        let op = r.next(top)
+        if op == 0xffff { break }
+        match op {
+            15 => { charset_at = r.offset(top) },
+            16 => { encoding_at = r.offset(top) },
+            17 => {
+                chars_at = r.offset(top)
+                if chars_at == NONE { fail Bad {} }
+            },
+            18 => { private = r.range(top) },
+            1207 => { let _ = r.numbers(top, 48)? },
+            1230 => { ros = true },
+            1236 => { fd_array_at = r.offset(top) },
+            1237 => { fd_select_at = r.offset(top) },
+            _ => {},
+        }
+    }
+    if chars_at == 0 { fail Bad {} }
+    let strings = read_index(d, mut p, 2)?
+    let global = read_index(d, mut p, 2)?
+    let q = chars_at
+    let chars = read_index(d, mut q, 2)?
+    if chars.count == 0 || chars.count > 0xffffu32 { fail Bad {} }
+    let glyphs = chars.count.to_u64()
+    let charset = Charset {}
+    if charset_at != NONE {
+        charset = if charset_at <= 2 { Charset { format: charset_at.to_u32() + 3 } } else { read_charset(d, charset_at, glyphs)? }
+    }
+    let c = Cff {
+        table: table
+        strings: strings
+        global: global
+        chars: chars
+        charset: charset
+        cid: ros
+        local: CffIndex {}
+        fd_array: CffIndex {}
+        fd_select: 0
+        fd_format: 0u8
+        glyphs: glyphs
+    }
+    if ros {
+        if charset_at == NONE || fd_array_at == NONE || fd_select_at == NONE || charset_at <= 2 { fail Bad {} }
+        let a = fd_array_at
+        c.fd_array = read_index(d, mut a, 2)?
+        c.fd_format = u8_at(d, fd_select_at)?
+        c.fd_select = fd_select_at + 1
+        if c.fd_format == 0 {
+            need(d, c.fd_select, glyphs)?
+        } else if c.fd_format != 3 {
+            fail Bad {}
+        }
+        return c
+    }
+    if encoding_at != NONE && encoding_at > 1 { check_encoding(d, encoding_at)? }
+    if private is .Some(range) {
+        let subrs = local_subrs_offset(cut(d, range.off, range.off + range.len)?)
+        if subrs != NONE {
+            let s = range.off + subrs
+            c.local = read_index(d, mut s, 2)?
+        }
+    }
+    c
+}
+
+/// The `Subrs` operand of a Private DICT.
+fn local_subrs_offset(d: [u8]) -> u64 {
+    let r = DictReader {}
+    let at = NONE
+    loop {
+        let op = r.next(d)
+        if op == 0xffff { return at }
+        if op == 19 { at = r.offset(d) }
+    }
+}
+
+/// The font DICT of a glyph in a CID-keyed font.
+fn Cff.font_dict_index(c: Cff, d: [u8], glyph: u16) -> u8 fails { Bad } {
+    if c.fd_format == 0 {
+        if glyph.to_u64() >= c.glyphs { fail Bad {} }
+        return u8_at(d, c.fd_select + glyph.to_u64())?
+    }
+    let count = off16_at(d, c.fd_select)?
+    if count == 0 || count == 0xffff { fail Bad {} }
+    let p = c.fd_select + 2
+    for i in 0..count {
+        let first = u16_at(d, p + i * 3)?
+        let fd = u8_at(d, p + i * 3 + 2)?
+        let next = u16_at(d, p + i * 3 + 3)?
+        if first <= glyph && glyph < next { return fd }
+    }
+    fail Bad {}
+}
+
+fn Cff.cid_local_subrs(c: Cff, d: [u8], glyph: u16) -> CffIndex fails { Bad } {
+    let fd = c.font_dict_index(d, glyph)?
+    let dict = c.fd_array.get(d, fd.to_u32())?
+    let r = DictReader {}
+    loop {
+        let op = r.next(dict)
+        if op == 0xffff { fail Bad {} }
+        if op == 18 { break }
+    }
+    let .Some(range) = r.range(dict) else { fail Bad {} }
+    let subrs = local_subrs_offset(cut(d, range.off, range.off + range.len)?)
+    if subrs == NONE { fail Bad {} }
+    let p = range.off + subrs
+    read_index(d, mut p, 2)?
+}
+
+fn Cff.outline(c: Cff, data: [u8], glyph: u16, mut o: Outliner) -> Rect fails { Bad } {
+    let d = c.table.of(data)
+    let code = c.chars.get(d, glyph.to_u32())?
+    let s = o.charstring(48)
+    s.glyph = glyph
+    s.local = c.local
+    s.has_local = !c.cid
+    let ok = true
+    c.run(d, code, 0, mut s, mut o) catch { _ => { ok = false } }
+    let done = s.has_endchar
+    o.recycle(move s)
+    if !ok || !done || o.bbox.is_default() { fail Bad {} }
+    o.bbox.to_rect()?
+}
+
+fn Cff.run(c: Cff, d: [u8], code: [u8], depth: u32, mut s: Charstring, mut o: Outliner) fails { Bad } {
+    let p: u64 = 0
+    while p < code.len() {
+        let op = code[p]
+        p += 1
+        if op >= 32 || op == 28 {
+            s.number(op, code, mut p)?
+            continue
+        }
+        match op {
+            1 | 3 | 18 | 23 => {
+                if s.len % 2 != 0 && !s.has_width { s.has_width = true }
+                s.stems += s.len / 2
+                s.len = 0
+            },
+            4 | 22 => {
+                let at: u64 = if s.len == 2 { 1 } else { 0 }
+                if at == 1 { s.has_width = true }
+                if op == 4 { s.vmove_to(at, mut o)? } else { s.hmove_to(at, mut o)? }
+            },
+            21 => {
+                let at: u64 = if s.len == 3 { 1 } else { 0 }
+                if at == 1 { s.has_width = true }
+                s.move_to(at, mut o)?
+            },
+            5 | 6 | 7 | 8 | 24 | 25 | 26 | 27 | 30 | 31 => s.path_op(op.to_u32(), mut o)?,
+            10 | 29 => {
+                if s.len == 0 || depth == SUBR_DEPTH { fail Bad {} }
+                let subrs = c.global
+                if op == 10 {
+                    if !s.has_local {
+                        s.local = c.cid_local_subrs(d, s.glyph)?
+                        s.has_local = true
+                    }
+                    subrs = s.local
+                }
+                let i = s.subr_index(subrs.count)?
+                c.run(d, subrs.get(d, i)?, depth + 1, mut s, mut o)?
+                if s.has_endchar && !s.has_seac {
+                    if p < code.len() { fail Bad {} }
+                    break
+                }
+            },
+            11 => break,
+            12 => {
+                let op2 = rd_u8(code, mut p)?
+                s.flex_op(op2, mut o)?
+            },
+            14 => {
+                if s.len == 4 || (!s.has_width && s.len == 5) {
+                    c.seac(d, depth, mut s, mut o)?
+                } else if s.len == 1 && !s.has_width {
+                    s.has_width = true
+                    s.len = 0
+                }
+                if !s.first_move {
+                    s.first_move = true
+                    o.close()
+                }
+                if p < code.len() { fail Bad {} }
+                s.has_endchar = true
+                break
+            },
+            19 | 20 => {
+                if s.len % 2 != 0 { s.has_width = true }
+                s.stems += s.len / 2
+                s.len = 0
+                p += (s.stems + 7) / 8
+            },
+            _ => fail Bad {},
+        }
+    }
+}
+
+/// An `endchar` that composes an accented character from two others.
+fn Cff.seac(c: Cff, d: [u8], depth: u32, mut s: Charstring, mut o: Outliner) fails { Bad } {
+    let accent = c.seac_glyph(d, s.pop()?)?
+    let base = c.seac_glyph(d, s.pop()?)?
+    let dy = s.pop()?
+    let dx = s.pop()?
+    if !s.has_width && s.len > 0 {
+        s.has_width = true
+        s.len -= 1
+    }
+    s.has_seac = true
+    if depth == SUBR_DEPTH { fail Bad {} }
+    c.run(d, c.chars.get(d, base.to_u32())?, depth + 1, mut s, mut o)?
+    s.x = dx
+    s.y = dy
+    c.run(d, c.chars.get(d, accent.to_u32())?, depth + 1, mut s, mut o)?
+}
+
+fn Cff.seac_glyph(c: Cff, d: [u8], v: f32) -> u16 fails { Bad } {
+    let code = f32_to_u8(v)?
+    let sid = STANDARD_ENCODING[code.to_u64()].to_u16()
+    if c.charset.format == 3 {
+        if code > 228 { fail Bad {} }
+        return sid
+    }
+    if c.charset.format > 3 { fail Bad {} }
+    c.charset.sid_to_gid(d, sid)?
+}
+
+/// Takes the interpreter's stack from the outliner so that it is allocated once.
+fn Outliner.charstring(mut o: Outliner, max: u64) -> Charstring {
+    let stack = std.mem.take(mut o.stack)
+    while stack.len() < max { stack.push(0.0f32) }
+    let scalars = std.mem.take(mut o.scalars)
+    scalars.clear()
+    Charstring { stack: move stack, max: max, scalars: move scalars }
+}
+
+fn Outliner.recycle(mut o: Outliner, move s: Charstring) {
+    o.stack = std.mem.take(mut s.stack)
+    o.scalars = std.mem.take(mut s.scalars)
+}

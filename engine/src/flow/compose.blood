@@ -1,0 +1,612 @@
+namespace ty
+
+// typst-layout/src/flow/compose.rs
+//
+// Composes the contents of a single page/region. A region can have multiple
+// columns/subregions. The composer is primarily concerned with layout of
+// out-of-flow insertions (floats and footnotes). It does this in per-page and
+// per-column loops that rerun when a new float is added (since it affects the
+// regions available to the distributor).
+
+struct Composer {
+    column: u32, page_base: Point,
+    page_ins: Insertions, column_ins: Insertions,
+    // These are here because they have to survive relayout (we could lose the
+    // footnotes otherwise).
+    note_spill: Vec<FrameId>, note_queue: Vec<Content>,
+}
+@derive(Copy) struct PlacedFloat { place: u32, frame: FrameId }
+// An additive list of insertions.
+struct Insertions {
+    top: Vec<PlacedFloat>, bottom: Vec<PlacedFloat>, notes: Vec<FrameId>, separator: Option<FrameId> = Option.None,
+    top_size: f64 = 0.0, bottom_size: f64 = 0.0, width: f64 = 0.0, skips: Vec<Loc>,
+}
+fn Insertions.new() -> Insertions { Insertions { top: [], bottom: [], notes: [], skips: [] } }
+@derive(Copy) struct FoundElem { y: f64, elem: Content }
+
+fn flow_compose(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, loc: Locator, regions: Regions) -> FrameId needs { Io } fails { Err } {
+    let c = Composer { column: 0, page_base: regions.base(), page_ins: Insertions.new(), column_ins: Insertions.new(), note_spill: [], note_queue: [] }
+    // This loop can restart region layout when requested to do so by a
+    // `Stop`. This happens when there is a parent-scoped float.
+    let checkpoint = k.clone()
+    let output: Option<FrameId> = .None
+    while output.is_none() {
+        // Shrink the available space by the space used by page insertions.
+        let pod = regions
+        pod.size.y = flow_nz(pod.size.y - c.page_ins.height())
+        output = try { Option.Some(page_contents(mut w, fl, mut k, mut sk, mut c, loc, pod)?) } catch {
+            FlowStop.Relayout { .. } | FlowStop.Finish { .. } => {
+                k = checkpoint.clone()
+                sk.restore(k.skips)
+                Option.None
+            },
+            _ => ?
+        }
+    }
+    let ins = std.mem.replace(mut c.page_ins, Insertions.new())
+    ins_finalize(mut w, fl, mut k, mut sk, ins, output ?? FrameId { i: 0 })
+}
+
+// Lay out the inner contents of a container/page.
+fn page_contents(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, mut c: Composer, loc: Locator, regions: Regions) -> FrameId needs { Io } fails { Err, FlowStop } {
+    // No point in create column regions, if there's just one!
+    if fl.count == 1 { return flow_column(mut w, fl, mut k, mut sk, mut c, loc, regions)? }
+
+    // Create a backlog for multi-column layout.
+    let column_height = regions.size.y
+    let backlog: Vec<f64> = []
+    for _ in 1..fl.count { backlog.push(column_height) }
+    for i in 0..regions.backlog_n {
+        let h = w.x.lengths[(regions.backlog_lo + i).to_u64()]
+        for _ in 0..fl.count { backlog.push(h) }
+    }
+
+    // Subregions for column layout.
+    let inner = w.set_backlog(regions, backlog)
+    inner.size = Point { x: fl.width, y: column_height }
+    inner.expand.x = true
+
+    // The size of the merged frame hosting multiple columns.
+    let size = Point { x: regions.size.x, y: if regions.expand.y { regions.size.y } else { 0.0 } }
+    let output = w.hard(size)
+    let offset = 0.0
+    let split = loc.split()
+
+    // Lay out the columns and stitch them together.
+    for i in 0..fl.count {
+        c.column = i
+        let frame = flow_column(mut w, fl, mut k, mut sk, mut c, split.next(0), inner)?
+        let fs = w.fsize(frame)
+        if !regions.expand.y && fs.y > size.y { size.y = fs.y; w.set_fsize(output, size) }
+
+        let x = if fl.dir == .Ltr { offset } else { regions.size.x - offset - fs.x }
+        offset = abs_add(offset, abs_add(fs.x, fl.gutter))
+
+        // During distribution, the baseline of the region is set to the
+        // baseline of the first frame - e.g., the first paragraph line.
+        // However, this does not propagate outwards unless we also update
+        // the baseline of the column that region is in.
+        if i == 0 && w.fhas_baseline(frame) { w.set_baseline(output, w.fbaseline(frame)) }
+
+        w.push_frame(output, Point { x, y: 0.0 }, frame)
+        inner = w.next_region(inner)
+    }
+    output
+}
+
+// Lay out a column, including column insertions.
+fn flow_column(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, mut c: Composer, loc: Locator, regions: Regions) -> FrameId needs { Io } fails { Err, FlowStop } {
+    // Reset column insertion when starting a new column.
+    c.column_ins = Insertions.new()
+
+    // Process footnote spill.
+    if !k.note_spill.is_empty() {
+        let spill = std.mem.take(mut k.note_spill)
+        compose_note_spill(mut w, fl, mut c, spill, regions.base())?
+    }
+
+    // This loop can restart column layout when requested to do so by a
+    // `Stop`. This happens when there is a column-scoped float.
+    let checkpoint = k.clone()
+    let done: Option<FrameId> = .None
+    while done.is_none() {
+        // Shrink the available space by the space used by column insertions.
+        let pod = regions
+        pod.size.y = flow_nz(pod.size.y - c.column_ins.height())
+        done = try { Option.Some(column_contents(mut w, fl, mut k, mut sk, mut c, pod)?) } catch {
+            FlowStop.Relayout { parent } => {
+                if parent { fail FlowStop.Relayout { parent: true } }
+                k = checkpoint.clone()
+                sk.restore(k.skips)
+                Option.None
+            },
+            _ => ?
+        }
+    }
+
+    for n in c.note_queue { k.notes.push(n) }
+    c.note_queue.clear()
+    if !c.note_spill.is_empty() { k.note_spill = std.mem.take(mut c.note_spill) }
+
+    let ins = std.mem.replace(mut c.column_ins, Insertions.new())
+    let output = ins_finalize(mut w, fl, mut k, mut sk, ins, done ?? FrameId { i: 0 })
+
+    // Lay out per-column line numbers.
+    if fl.has_lines { layout_line_numbers(mut w, fl, loc, c.column, output)? }
+    output
+}
+
+// Lay out the inner contents of a column.
+//
+// Pending floats and footnotes are also laid out at this step. For those,
+// however, we forbid footnote migration (moving the frame containing the
+// footnote reference if the corresponding entry doesn't fit), allowing
+// the footnote invariant to be broken, as it would require handling a
+// `Finish` at this point, but that is exclusively handled by the distributor.
+fn column_contents(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, mut c: Composer, regions: Regions) -> FrameId needs { Io } fails { Err, FlowStop } {
+    // Process pending footnotes.
+    if !k.notes.is_empty() {
+        let notes = std.mem.take(mut k.notes)
+        for note in notes { let r = regions; compose_note(mut w, fl, mut k, mut sk, mut c, note, mut r, 0.0, false)? }
+    }
+    // Process pending floats.
+    if !k.floats.is_empty() {
+        let floats = std.mem.take(mut k.floats)
+        for placed in floats { compose_float(mut w, fl, mut k, mut sk, mut c, placed, regions, false, false)? }
+    }
+    flow_distribute(mut w, fl, mut k, mut sk, mut c, regions)?
+}
+
+// Lays out an item with floating placement.
+//
+// This is called from within distribution. When the float fits, this
+// fails with `Relayout`, which bubbles all the way through
+// distribution and is handled in `flow_compose` or `flow_column`
+// (depending on the scope).
+//
+// When the float does not fit, it is queued into `k.floats`. The
+// value of `clearance` indicates that between the float and flow content
+// is needed --- it is set if there are already distributed items.
+//
+// The value of `migratable` determines whether footnotes within the float
+// should be allowed to prompt its migration if they don't fit in order to
+// respect the footnote invariant, triggering `Finish`.
+fn compose_float(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, mut c: Composer, place: u32, regions: Regions, clearance: bool, migratable: bool) needs { Io } fails { Err, FlowStop } {
+    let placed = fl.places[place.to_u64()]
+    // If the float is already processed, skip it.
+    let loc = placed.id
+    if c.skipped(sk, loc) { return }
+
+    // If there is already a queued float, queue this one as well. We
+    // don't want to disrupt the order.
+    if !k.floats.is_empty() { k.floats.push(place); return }
+
+    // Determine the base size of the chosen scope.
+    let base = if placed.parent { c.page_base } else { regions.base() }
+
+    // Lay out the placed element.
+    let frame = placed_layout(mut w, placed, base)?
+
+    // Determine the remaining space in the scope. This is exact for column
+    // placement, but only an approximation for page placement.
+    let remaining = if placed.parent {
+        let sum = 0.0
+        let r = regions
+        let n = fl.count - c.column
+        for i in 0..n {
+            sum += r.size.y
+            if r.backlog_n == 0 && !r.has_last { break }
+            if i + 1 < n { r = w.next_region(r) }
+        }
+        sum / fl.count.to_f64()
+    } else { regions.size.y }
+
+    // We only require clearance if there is other content.
+    let height = w.fsize(frame).y
+    let need = height + (if clearance { placed.clearance } else { 0.0 })
+
+    // If the float doesn't fit, queue it for the next region.
+    if !fits(remaining, need) && regions.may_progress() { k.floats.push(place); return }
+
+    // Handle footnotes in the float.
+    compose_notes(mut w, fl, mut k, mut sk, mut c, regions, frame, need, false, migratable)?
+
+    // Determine the float's vertical alignment.
+    let align_y = placed.align_y
+    if placed.auto_y {
+        // When the float's vertical midpoint would be above the middle of
+        // the page if it were layouted in-flow, we use top alignment.
+        // Otherwise, we use bottom alignment.
+        let used = flow_nz(base.y - remaining)
+        let half = need / 2.0
+        let ratio = (used + half) / base.y
+        align_y = if ratio <= 0.5 { .Start } else { .End }
+    }
+
+    // Put the float into the insertion area and trigger relayout.
+    let width = w.fsize(frame).x
+    if placed.parent { c.page_ins.push_float(PlacedFloat { place, frame }, width, height + placed.clearance, align_y, loc) }
+    else { c.column_ins.push_float(PlacedFloat { place, frame }, width, height + placed.clearance, align_y, loc) }
+    fail FlowStop.Relayout { parent: placed.parent }
+}
+
+// Lays out footnotes in the `frame` if this is the root flow and there are
+// any. The value of `breakable` indicates whether the element that
+// produced the frame is breakable. If not, the frame is treated as atomic.
+//
+// The value of `migratable` indicates whether footnote migration should be
+// possible (at least for the first footnote found in the frame, as it is
+// forbidden for the second footnote onwards).
+fn compose_notes(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, mut c: Composer, regions: Regions, frame: FrameId, flow_need: f64, breakable: bool, migratable: bool) needs { Io } fails { Err, FlowStop } {
+    // Footnotes are only supported at the root level.
+    if fl.mode != .Root { return }
+
+    // Search for footnotes.
+    let notes: Vec<FoundElem> = []
+    for t in k.tags { if t.start && w.is(t.content, E_FOOTNOTE) { notes.push(FoundElem { y: 0.0, elem: t.content }) } }
+    find_in_frame(w, mut notes, frame, 0.0, E_FOOTNOTE)
+    if notes.is_empty() { return }
+
+    let relayout = false
+    let r = regions
+    // The first footnote's origin frame should be migratable if the region
+    // may progress (already checked by the footnote function) and if the
+    // origin frame isn't breakable (checked here).
+    let migrate = migratable && !breakable
+
+    for n in notes {
+        // The amount of space used by the in-flow content that contains the
+        // footnote marker. For a breakable frame, it's the y position of
+        // the marker. For an unbreakable frame, it's the full height.
+        let need = if breakable { n.y } else { flow_need }
+        // Process the footnote. First handle more footnotes before relayouting.
+        try { compose_note(mut w, fl, mut k, mut sk, mut c, n.elem, mut r, need, migrate)? } catch {
+            FlowStop.Relayout { .. } => relayout = true,
+            _ => ?
+        }
+        // We only migrate the origin frame if the first footnote's first
+        // line didn't fit.
+        migrate = false
+    }
+
+    // If this is set, we laid out at least one footnote, so we need a relayout.
+    if relayout { fail FlowStop.Relayout { parent: false } }
+}
+
+// Handles a single footnote.
+fn compose_note(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, mut c: Composer, elem: Content, mut regions: Regions, flow_need: f64, migratable: bool) needs { Io } fails { Err, FlowStop } {
+    // Ignore reference footnotes and already processed ones.
+    let loc = w.node(elem).loc
+    if w.get(elem, FOOTNOTE_BODY) is .Label(_) || c.skipped(sk, loc) { return }
+
+    // If there is already a queued spill or footnote, queue this one as
+    // well. We don't want to disrupt the order.
+    if !c.note_spill.is_empty() || !c.note_queue.is_empty() { c.note_queue.push(elem); return }
+
+    // If there weren't any footnotes so far, account for the footnote separator.
+    let separator: Option<FrameId> = .None
+    let separator_need = 0.0
+    if c.column_ins.notes.is_empty() {
+        let frame = layout_note_separator(mut w, fl, regions.base())?
+        separator_need += fl.note_clearance + w.fsize(frame).y
+        separator = .Some(frame)
+    }
+
+    // Prepare regions for the footnote.
+    let pod = regions
+    pod.expand.y = false
+    pod.size.y = flow_nz(pod.size.y - (flow_need + separator_need + fl.note_gap))
+
+    // Layout the footnote entry.
+    let frames = layout_note(mut w, fl, elem, pod)?
+
+    // Find nested footnotes in the entry.
+    let nested: Vec<FoundElem> = []
+    for f in frames { find_in_frame(w, mut nested, f, 0.0, E_FOOTNOTE) }
+
+    // Extract the first frame.
+    let first = frames[0]
+    let note_need = fl.note_gap + w.fsize(first).y
+
+    // If the first frame is empty, then none of its content fit. If
+    // possible, we then migrate the origin frame to the next region to
+    // uphold the footnote invariant (that marker and entry are on the same
+    // page). If not, we just queue the footnote for the next page, but
+    // only if that would actually make a difference (that is, if the
+    // footnote isn't alone in the page after not fitting in any previous
+    // pages, as it probably won't ever fit then).
+    //
+    // A non-zero flow need also indicates that queueing would make a difference,
+    // because the flow need is subtracted from the available height in the entry's
+    // pod even if what caused that need wasn't considered for the input `regions`.
+    // Migration does take into account the original region, before inserting what
+    // prompted the flow need, so `regions.may_progress()` is checked separately.
+    if w.fempty(first) {
+        let exist_non_empty_frame = false
+        for f in frames { if !w.fempty(f) { exist_non_empty_frame = true; break } }
+        if exist_non_empty_frame {
+            if migratable && regions.may_progress() { fail FlowStop.Finish { forced: false } }
+            else if regions.may_progress() || flow_need != 0.0 { c.note_queue.push(elem); return }
+        }
+    }
+
+    // Save the separator.
+    if separator is .Some(frame) {
+        c.column_ins.push_separator(frame, w.fsize(frame), fl)
+        regions.size.y = flow_nz(regions.size.y - separator_need)
+    }
+
+    // Save the footnote's frame.
+    c.column_ins.push_note(first, w.fsize(first), fl)
+    c.column_ins.skips.push(loc)
+    regions.size.y = flow_nz(regions.size.y - note_need)
+
+    // Save the spill.
+    if frames.len() > 1 { c.note_spill = frames.view_of()[1..frames.len()].to_vec() }
+
+    // Lay out nested footnotes.
+    for n in nested {
+        // Footnotes always request a relayout when processed for the
+        // first time, so we ignore a relayout request since we're
+        // about to do so afterwards. Without this check, the first
+        // inner footnote interrupts processing of the following ones.
+        try { compose_note(mut w, fl, mut k, mut sk, mut c, n.elem, mut regions, flow_need, migratable)? } catch {
+            FlowStop.Relayout { .. } => (),
+            _ => ?
+        }
+    }
+
+    // Since we laid out a footnote, we need a relayout.
+    fail FlowStop.Relayout { parent: false }
+}
+
+// Handles spillover from a footnote.
+fn compose_note_spill(mut w: World, fl: FlowCfg, mut c: Composer, frames: [FrameId], base: Point) needs { Io } fails { Err } {
+    // Create and save the separator.
+    let separator = layout_note_separator(mut w, fl, base)?
+    c.column_ins.push_separator(separator, w.fsize(separator), fl)
+    // Save the footnote's frame.
+    c.column_ins.push_note(frames[0], w.fsize(frames[0]), fl)
+    // Save the spill.
+    if frames.len() > 1 { c.note_spill = frames[1..frames.len()].to_vec() }
+}
+
+// Checks whether an insertion was already processed and doesn't need to be
+// handled again.
+fn Composer.skipped(c: Composer, sk: FlowSkips, loc: Loc) -> bool {
+    if sk.set.contains(loc.v) { return true }
+    for l in c.page_ins.skips { if l == loc { return true } }
+    for l in c.column_ins.skips { if l == loc { return true } }
+    false
+}
+// The amount of width needed by insertions.
+fn Composer.insertion_width(c: Composer) -> f64 { fmax(c.column_ins.width, c.page_ins.width) }
+
+// Lay out the footnote separator, typically a line.
+fn layout_note_separator(mut w: World, fl: FlowCfg, base: Point) -> FrameId needs { Io } fails { Err } {
+    layout_frame(mut w, fl.separator, Locator.root(), fl.shared, Region { size: base, expand: Expand { x: fl.note_expand, y: false } })?
+}
+// Lay out a footnote.
+fn layout_note(mut w: World, fl: FlowCfg, elem: Content, pod: Regions) -> Vec<FrameId> needs { Io } fails { Err } {
+    let n = w.node(elem)
+    let entry = w.elem(E_FOOTNOTE_ENTRY, n.span, [fv(FOOTNOTE_ENTRY_NOTE, .Content(elem))])
+    // We attach a well-known derived location to the entry so that the
+    // note can link to this entry without first querying for it.
+    let located = w.located(entry, n.loc.variant(1))
+    let frames = layout_fragment(mut w, located, Locator.synthesize(n.loc), fl.shared, pod)?
+    for f in frames { w.fparent(f, n.loc, false) }
+    frames
+}
+
+// Add a float to the top or bottom area.
+fn Insertions.push_float(mut s: Insertions, f: PlacedFloat, width: f64, amount: f64, align_y: Fixed, loc: Loc) {
+    s.width = fmax(s.width, width)
+    if align_y == .Start { s.top_size += amount; s.top.push(f) } else { s.bottom_size += amount; s.bottom.push(f) }
+    s.skips.push(loc)
+}
+// Add a footnote to the bottom area.
+fn Insertions.push_note(mut s: Insertions, frame: FrameId, size: Point, fl: FlowCfg) {
+    s.width = fmax(s.width, size.x)
+    s.bottom_size += fl.note_gap + size.y
+    s.notes.push(frame)
+}
+// Add a footnote separator to the bottom area.
+fn Insertions.push_separator(mut s: Insertions, frame: FrameId, size: Point, fl: FlowCfg) {
+    s.width = fmax(s.width, size.x)
+    s.bottom_size += fl.note_clearance + size.y
+    s.separator = .Some(frame)
+}
+// The combined height of the top and bottom area (including clearances).
+fn Insertions.height(s: Insertions) -> f64 { s.top_size + s.bottom_size }
+
+// Produce a frame for the full region based on the `inner` frame produced
+// by distribution or column layout.
+fn ins_finalize(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, s: Insertions, inner: FrameId) -> FrameId {
+    sk.add(mut k, s.skips)
+    if s.top.is_empty() && s.bottom.is_empty() && s.separator.is_none() && s.notes.is_empty() { return inner }
+
+    let is = w.fsize(inner)
+    let size = Point { x: is.x, y: is.y + s.height() }
+    let output = w.soft(size)
+    let offset_top = 0.0
+    let offset_bottom = size.y - s.bottom_size
+
+    for f in s.top {
+        let p = fl.places[f.place.to_u64()]
+        let fs = w.fsize(f.frame)
+        let x = p.align_x.position(size.x - fs.x)
+        let y = offset_top
+        offset_top += fs.y + p.clearance
+        w.push_frame(output, Point { x: x + rel_to(p.dx, size.x), y: y + rel_to(p.dy, size.y) }, f.frame)
+    }
+
+    if w.fhas_baseline(inner) { w.set_baseline(output, s.top_size + w.fbaseline(inner)) }
+    w.push_frame(output, Point { x: 0.0, y: s.top_size }, inner)
+
+    // We put floats first and then footnotes. This differs from what LaTeX
+    // does and is a little inconsistent w.r.t column vs page floats (page
+    // floats are below footnotes because footnotes are per column), but
+    // it's what most people seem to intuitively expect.
+    for f in s.bottom {
+        let p = fl.places[f.place.to_u64()]
+        let fs = w.fsize(f.frame)
+        offset_bottom += p.clearance
+        let x = p.align_x.position(size.x - fs.x)
+        let y = offset_bottom
+        offset_bottom += fs.y
+        w.push_frame(output, Point { x: x + rel_to(p.dx, size.x), y: y + rel_to(p.dy, size.y) }, f.frame)
+    }
+
+    if s.separator is .Some(frame) {
+        offset_bottom += fl.note_clearance
+        let y = offset_bottom
+        offset_bottom += w.fsize(frame).y
+        w.push_frame(output, Point { x: 0.0, y }, frame)
+    }
+
+    for frame in s.notes {
+        offset_bottom += fl.note_gap
+        let y = offset_bottom
+        offset_bottom += w.fsize(frame).y
+        w.push_frame(output, Point { x: 0.0, y }, frame)
+    }
+    output
+}
+
+@derive(Copy) struct LineNumber { y: f64, marker: Content, frame: FrameId }
+
+// Lay out the given collected lines' line numbers to an output frame.
+//
+// The numbers are placed either on the left margin (left border of the frame)
+// or on the right margin (right border). Before they are placed, a line number
+// counter reset is inserted if we're in the first column of the page being
+// currently laid out and the user requested for line numbers to be reset at
+// the start of every page.
+fn layout_line_numbers(mut w: World, fl: FlowCfg, loc: Locator, column: u32, output: FrameId) needs { Io } fails { Err } {
+    let split = loc.split()
+
+    // Reset page-scoped line numbers if currently at the first column.
+    if column == 0 && fl.lines_per_page {
+        let reset = layout_line_number_reset(mut w, fl, mut split)?
+        w.push_frame(output, Point { }, reset)
+    }
+
+    // Find all line markers.
+    let lines: Vec<FoundElem> = []
+    find_in_frame(w, mut lines, output, 0.0, E_PAR_LINE_MARKER)
+    if lines.is_empty() { return }
+
+    // Assume the line numbers aren't sorted by height. They must be sorted so
+    // we can deduplicate line numbers below based on vertical proximity.
+    flow_sort_found(mut lines)
+
+    // Used for horizontal alignment.
+    let max_number_width = 0.0
+    // This is used to skip lines that are too close together.
+    let prev_bottom = -INF
+    // Buffer line number frames so we can align them horizontally later before
+    // placing, based on the width of the largest line number.
+    let numbers: Vec<LineNumber> = []
+
+    for l in lines {
+        // Lines are too close together. Display as the same line number.
+        if l.y < prev_bottom { continue }
+        // Layout the number and record its width in search of the maximum.
+        let frame = layout_line_number(mut w, fl, mut split, w.get(l.elem, PAR_LINE_MARKER_NUMBERING))?
+        // We enforce a minimum spacing of 1pt between consecutive line numbers in
+        // case a zero-height frame is used.
+        let s = w.fsize(frame)
+        prev_bottom = l.y + fmax(s.y, 1.0)
+        max_number_width = fmax(max_number_width, s.x)
+        numbers.push(LineNumber { y: l.y, marker: l.elem, frame })
+    }
+
+    let width = w.fsize(output).x
+    for n in numbers {
+        // The last column will always place line numbers at the end
+        // margin. This should become configurable in the future.
+        let opposite = fl.count >= 2 && column + 1 == fl.count
+        let m = if opposite { Value.Alignment(Alignment { x: .End, has_x: true }) } else { w.get(n.marker, PAR_LINE_MARKER_NUMBER_MARGIN) }
+        let margin = w.resolve_align(m, fl.shared).x
+
+        // Determine how much space to leave between the column and the number.
+        let cl = w.get(n.marker, PAR_LINE_MARKER_NUMBER_CLEARANCE)
+        let clearance = if cl is .Length(_) { w.res_len(cl, fl.shared) } else { fl.line_clearance }
+
+        // Compute the base X position: move the number to the left of the left edge (at 0pt)
+        // by the maximum width and the clearance, or to the right edge and add clearance.
+        let x = if margin == .Start { -max_number_width - clearance } else { width + clearance }
+
+        // Determine how much to shift the number due to its alignment.
+        let al = w.get(n.marker, PAR_LINE_MARKER_NUMBER_ALIGN)
+        let align = if al is .Alignment(_) { w.resolve_align(al, fl.shared).x } else { margin.inv() }
+        let shift = align.position(max_number_width - w.fsize(n.frame).x)
+
+        // Compute the final position of the number and add it to the output.
+        w.push_frame(output, Point { x: x + shift, y: n.y }, n.frame)
+    }
+}
+// Stable sort by height; the markers usually are sorted already.
+fn flow_sort_found(mut v: Vec<FoundElem>) {
+    let sorted = true
+    for i in 1..v.len() { if v[i].y < v[i - 1].y { sorted = false; break } }
+    if sorted { return }
+    v.sort_by({ (a: FoundElem, b: FoundElem) -> Ordering => if a.y < b.y { Ordering.Less } else if a.y > b.y { Ordering.Greater } else { Ordering.Equal } })
+}
+
+// Counter::of(ParLineMarker::ELEM), created once.
+fn line_counter(mut w: World) -> u32 { w.counter_of(E_PAR_LINE_MARKER) }
+// counter.update(CounterState::init(false))
+fn line_counter_reset(mut w: World) -> Content {
+    let c = line_counter(mut w)
+    let zero = w.arr([.Int(0)])
+    w.counter_update_elem(c, zero, NO_SPAN)
+}
+fn line_counter_step(mut w: World, numbering: Value) -> Content {
+    let c = line_counter(mut w)
+    let step = w.counter_update_elem(c, .Int(1), NO_SPAN)
+    let show = w.elem(E_COUNTER_DISPLAY, NO_SPAN, [fv(COUNTER_DISPLAY_COUNTER, .Counter(c)), fv(COUNTER_DISPLAY_NUMBERING, numbering), fv(COUNTER_DISPLAY_BOTH, .Bool(false))])
+    w.sequence([.Content(step), .Content(show)])
+}
+
+// Creates a frame that resets the line number counter.
+fn layout_line_number_reset(mut w: World, fl: FlowCfg, mut split: SplitLocator) -> FrameId needs { Io } fails { Err } {
+    let content = line_counter_reset(mut w)
+    layout_frame(mut w, content, split.next(0), fl.shared, Region { size: Point { }, expand: Expand { x: false, y: false } })?
+}
+
+// Layout the line number associated with the given line marker.
+//
+// Produces a counter update and counter display with counter key
+// `ParLineMarker`. We use `ParLineMarker` as it is an element which is not
+// exposed to the user and we don't want to expose the line number counter at
+// the moment, given that its semantics are inconsistent with that of normal
+// counters (the counter is updated based on height and not on frame order /
+// layer).
+fn layout_line_number(mut w: World, fl: FlowCfg, mut split: SplitLocator, numbering: Value) -> FrameId needs { Io } fails { Err } {
+    // Combine counter update and display into the content we'll layout.
+    let content = line_counter_step(mut w, numbering)
+    let marked = w.flow_artifact(content, "line-number")
+    // Layout the number.
+    let frame = layout_frame(mut w, marked, split.next(0), fl.shared, Region { size: Point { x: INF, y: INF }, expand: Expand { x: false, y: false } })?
+    // Ensure the baseline of the line number aligns with the line's baseline.
+    w.ftranslate(frame, Point { x: 0.0, y: -w.fbaseline(frame) })
+    frame
+}
+
+// Collect all matching elements and their vertical positions in the frame.
+//
+// On each subframe we encounter, we add that subframe's position to the offset,
+// until we reach a tag, at which point we add the tag's position and finish.
+// That gives us the absolute height of the tag from the start of the root
+// frame.
+fn find_in_frame(w: World, mut output: Vec<FoundElem>, frame: FrameId, y_offset: f64, elem: u16) {
+    for p in w.frames[frame.i.to_u64()].items {
+        let y = y_offset + p.pos.y
+        match p.item {
+            .Group(g) => find_in_frame(w, mut output, g.frame, y, elem),
+            .Tag(t) => if t.start && w.is(t.content, elem) { output.push(FoundElem { y, elem: t.content }) },
+            _ => (),
+        }
+    }
+}

@@ -1,0 +1,819 @@
+// Port of hayagriva 0.10.1: the `Deserialize` impls of src/lib.rs, src/util.rs and src/types/*.rs,
+// and `from_yaml_str` of src/io.rs. serde's visitors are spelled out as functions that read a node.
+namespace bib
+
+priv const ENTRY_FIELDS: [str; 29] = [
+    "type", "parent", "title", "author", "date", "editor", "affiliated", "publisher", "location", "organization",
+    "issue", "chapter", "volume", "volume-total", "edition", "page-range", "page-total", "time-range", "runtime",
+    "url", "serial-number", "language", "archive", "archive-location", "call-number", "note", "abstract", "genre",
+    // An alias, not a field of its own.
+    "serial"
+]
+priv const ENTRY_FIELD_COUNT: u64 = 28
+priv const SERIAL_NUMBER_FIELD: u64 = 20
+
+priv const ROLE_NAMES: [str; 20] = [
+    "translator", "afterword", "foreword", "introduction", "annotator", "commentator", "holder", "compiler",
+    "founder", "collaborator", "organizer", "cast-member", "composer", "producer", "executive-producer", "writer",
+    "cinematography", "director", "illustrator", "narrator"
+]
+
+priv const PERSON_FIELDS: [str; 6] = ["name", "given-name", "prefix", "suffix", "comma-suffix", "alias"]
+priv const PERSON: str = "a name string or a dictionary with a \"name\" key"
+priv const DATE_FIELDS: [str; 5] = ["year", "month", "day", "approximate", "season"]
+priv const ROLES_FIELDS: [str; 2] = ["names", "role"]
+priv const VERBATIM_FIELDS: [str; 2] = ["value", "verbatim"]
+priv const SHORT_FIELDS: [str; 2] = ["value", "short"]
+priv const PUBLISHER_FIELDS: [str; 2] = ["name", "location"]
+priv const URL_FIELDS: [str; 2] = ["value", "date"]
+priv const RANGE_FIELDS: [str; 2] = ["start", "end"]
+
+/// Key of an entry without a type of its own until `finish_entry` sets the real key.
+priv const UNTYPED: str = "?"
+
+/// Parses a Hayagriva library like `serde_yaml::from_str`.
+pub fn parse_yaml(src: str) -> Library fails { YamlError } {
+    let p = YamlParser { scan: new_scanner(src) }
+    let d = Decoder { doc: load_document(mut p, src) }
+    let entries = library(mut d)?
+    if d.doc.error is .Some(e) { fail copy_error(e) }
+    // Only one document is allowed; an error after the first one counts as another document.
+    let r = try next_event(mut p, src)
+    let done = false
+    if r is .Ok(e) { done = e.kind == .StreamEnd }
+    if !done { fail bare_error("deserializing from YAML containing more than one document is not supported") }
+    Library { entries }
+}
+
+priv fn library(mut d: Decoder) -> Vec<Entry> fails { YamlError } {
+    let entries: Vec<Entry> = []
+    let keys = std.Map.new<str, bool>()
+    let root = follow(mut d, 0)?
+    let w = enter_map(mut d, root, "a map between cite keys and entries")?
+    while more(d, w)? {
+        let k = w.at
+        let key = string_value(mut d, k)?
+        if keys.contains_str(key) { fail level_error(d, "duplicate key ${key}") }
+        keys.insert(key.clone(), true)
+        let v = after(d, k)?
+        push_key(mut d, k)
+        let i = follow(mut d, v)?
+        let ew = enter_map(mut d, i, "a map representing a bibliography entry")?
+        let n = naked_entry(mut d, ew)?
+        if n.key == UNTYPED { fail level_error(d, "no entry type for `${key}`") }
+        leave(mut d, ew)
+        pop_path(mut d)
+        finish_entry(mut n, key, .Misc)
+        entries.push(n)
+        w.at = after(d, v)?
+    }
+    leave(mut d, w)
+    entries
+}
+
+/// `NakedEntry::into_entry`; `fallback` is the type of an entry without one.
+priv fn finish_entry(mut e: Entry, key: str, fallback: EntryType) {
+    if e.key == UNTYPED { e.entry_type = fallback }
+    e.key = key.clone()
+    let t = e.entry_type.default_parent()
+    for i in 0..e.parents.len() { finish_entry(mut e.parents[i], key, t) }
+}
+
+/// Reads the fields of an entered map.
+priv fn naked_entry(mut d: Decoder, start: Walk) -> Entry fails { YamlError } {
+    let n = Entry { key: UNTYPED.clone(), entry_type: .Misc }
+    let seen: u64 = 0
+    let w = start
+    while more(d, w)? {
+        let k = w.at
+        let f = field(mut d, k, ENTRY_FIELDS)?
+        // The alias has no number.
+        if f == ENTRY_FIELD_COUNT { f = if d.doc.events[follow(mut d, k)?].text == "serial" { SERIAL_NUMBER_FIELD } else { OTHER_FIELD } }
+        let v = after(d, k)?
+        if f != OTHER_FIELD {
+            claim(d, mut seen, f, ENTRY_FIELDS)?
+            push_key(mut d, k)
+            entry_field(mut d, mut n, f, v)?
+            pop_path(mut d)
+        }
+        w.at = after(d, v)?
+    }
+    n
+}
+
+priv fn entry_field(mut d: Decoder, mut n: Entry, f: u64, at: u64) fails { YamlError } {
+    if f == 1 {
+        n.parents = parents(mut d, at)?
+        return
+    }
+    let .Some(i) = optional(mut d, at)? else { return }
+    match f {
+        0 => {
+            n.entry_type = ENTRY_TYPES[variant(mut d, i, true)?]
+            n.key = ""
+        }
+        2 => n.title = .Some(format_string(mut d, i)?)
+        3 => n.authors = .Some(persons(mut d, i)?)
+        4 => n.date = .Some(date_value(mut d, i)?)
+        5 => n.editors = .Some(persons(mut d, i)?)
+        6 => n.affiliated = .Some(affiliated(mut d, i)?)
+        7 => n.publisher = .Some(publisher(mut d, i)?)
+        8 => n.location = .Some(format_string(mut d, i)?)
+        9 => n.organization = .Some(format_string(mut d, i)?)
+        10 => n.issue = .Some(maybe_numeric_value(mut d, i)?)
+        11 => n.chapter = .Some(maybe_numeric_value(mut d, i)?)
+        12 => n.volume = .Some(maybe_numeric_value(mut d, i)?)
+        13 => n.volume_total = .Some(numeric_value(mut d, i)?)
+        14 => n.edition = .Some(maybe_numeric_value(mut d, i)?)
+        15 => {
+            buffer(mut d, i)?
+            let mode = set_content(mut d)
+            let r = try page_ranges(mut d, i)
+            d.content = mode
+            match r {
+                .Ok(p) => n.page_range = .Some(.Typed(p.clone()))
+                .Err(_e) => n.page_range = .Some(.String(plain_text(d, i)?))
+            }
+        }
+        16 => n.page_total = .Some(numeric_value(mut d, i)?)
+        17 => {
+            buffer(mut d, i)?
+            let mode = set_content(mut d)
+            let r = try duration_range(mut d, i)
+            d.content = mode
+            match r {
+                .Ok(p) => n.time_range = .Some(.Typed(p))
+                .Err(_e) => n.time_range = .Some(.String(plain_text(d, i)?))
+            }
+        }
+        18 => {
+            buffer(mut d, i)?
+            let mode = set_content(mut d)
+            let r = try duration(mut d, i)
+            d.content = mode
+            match r {
+                .Ok(p) => n.runtime = .Some(.Typed(p))
+                .Err(_e) => n.runtime = .Some(.String(plain_text(d, i)?))
+            }
+        }
+        19 => n.url = .Some(qualified_url(mut d, i)?)
+        20 => n.serial_number = .Some(serial_number(mut d, i)?)
+        21 => {
+            let k = text_node(mut d, i, "A valid Unicode Language Identifier")?
+            let r = try parse_language_identifier(d.doc.events[k].text)
+            match r {
+                .Ok(l) => n.language = .Some(l.clone())
+                .Err(e) => fail node_error(d, k, e.message)
+            }
+        }
+        22 => n.archive = .Some(format_string(mut d, i)?)
+        23 => n.archive_location = .Some(format_string(mut d, i)?)
+        24 => n.call_number = .Some(format_string(mut d, i)?)
+        25 => n.note = .Some(format_string(mut d, i)?)
+        26 => n.abstract_ = .Some(format_string(mut d, i)?)
+        _ => n.genre = .Some(format_string(mut d, i)?)
+    }
+}
+
+/// Switches to the rules for buffered content and returns the previous mode.
+priv fn set_content(mut d: Decoder) -> bool {
+    let mode = d.content
+    d.content = true
+    mode
+}
+
+/// The string variant of `MaybeTyped`.
+priv fn plain_text(d: Decoder, i: u64) -> str fails { YamlError } {
+    if shape(d, i)? is .Text { return d.doc.events[i].text.clone() }
+    fail untagged_error(d, "MaybeTyped")
+}
+
+/// The untagged enum `OneOrMany<NakedEntry>`: an entry first, then a list.
+priv fn parents(mut d: Decoder, at: u64) -> Vec<Entry> fails { YamlError } {
+    buffer(mut d, at)?
+    let mode = set_content(mut d)
+    let r = try parents_content(mut d, at)
+    d.content = mode
+    if r is .Err(_e) { fail untagged_error(d, "OneOrMany") }
+    r?
+}
+
+priv fn parents_content(mut d: Decoder, at: u64) -> Vec<Entry> fails { YamlError } {
+    let i = follow(mut d, at)?
+    let out: Vec<Entry> = []
+    let one = try entry_content(mut d, i)
+    if one is .Ok(_e) {
+        out.push(one?)
+        return out
+    }
+    if !(shape(d, i)? is .Seq) { fail no_match() }
+    let w = enter(mut d, i)?
+    while more(d, w)? {
+        let k = follow(mut d, w.at)?
+        out.push(entry_content(mut d, k)?)
+        w.at = after(d, w.at)?
+    }
+    out
+}
+
+/// An entry in buffered content: a map, or a list of the fields in their order.
+priv fn entry_content(mut d: Decoder, i: u64) -> Entry fails { YamlError } {
+    match shape(d, i)? {
+        .Map => {
+            let w = enter(mut d, i)?
+            return naked_entry(mut d, w)?
+        }
+        .Seq => {}
+        _ => fail no_match()
+    }
+    let n = Entry { key: UNTYPED.clone(), entry_type: .Misc }
+    let w = enter(mut d, i)?
+    let f: u64 = 0
+    while more(d, w)? {
+        if f >= ENTRY_FIELD_COUNT { fail no_match() }
+        entry_field(mut d, mut n, f, w.at)?
+        f += 1
+        w.at = after(d, w.at)?
+    }
+    if f == 0 { fail no_match() }
+    n
+}
+
+priv fn variant_index(name: str, entry_type: bool) -> Option<u64> {
+    if entry_type {
+        let .Some(t) = EntryType.parse(name) else { return .None }
+        for k in 0..30u64 {
+            if ENTRY_TYPES[k] == t { return .Some(k) }
+        }
+        return .None
+    }
+    for k in 0..20u64 {
+        if ROLE_NAMES[k] == name { return .Some(k) }
+    }
+    .None
+}
+
+priv fn unknown_variant(name: str, entry_type: bool) -> str {
+    let m = "unknown variant `${name}`, expected one of "
+    if entry_type {
+        for k in 0..30u64 {
+            if k > 0 { m.push(", ") }
+            let n: view str = ENTRY_TYPE_NAMES[k]
+            m.push("`${to_uppercase(n[0..1])}${n[1..n.len()]}`, `${n}`")
+        }
+    } else {
+        for k in 0..20u64 {
+            if k > 0 { m.push(", ") }
+            m.push("`${ROLE_NAMES[k]}`")
+        }
+    }
+    m
+}
+
+/// `deserialize_enum` for `EntryType` or `PersonRole`: the index of the variant.
+priv fn variant(mut d: Decoder, at: u64, entry_type: bool) -> u64 fails { YamlError } {
+    let i = follow(mut d, at)?
+    if d.content {
+        let k = i
+        let v = shape(d, i)?
+        if v is .Map {
+            // A map with the variant as its only key and no content.
+            let w = enter(mut d, i)?
+            if !more(d, w)? { fail no_match() }
+            k = follow(mut d, w.at)?
+            let value = after(d, w.at)?
+            w.at = after(d, value)?
+            if more(d, w)? { fail no_match() }
+            let c = follow(mut d, value)?
+            if !(shape(d, c)? is .Unit) { fail no_match() }
+            if shape(d, k)? is .Unsigned(n) {
+                if n < (if entry_type { 30 } else { 20 }) { return n }
+                fail no_match()
+            }
+        }
+        if !(shape(d, k)? is .Text) { fail no_match() }
+        return variant_index(d.doc.events[k].text, entry_type) ?? fail no_match()
+    }
+    let kind = d.doc.events[i].kind
+    if has_enum_tag(d.doc.events[i]) {
+        let tag = d.doc.events[i].tag ?? ""
+        let name: view str = if tag.len() > 1 { tag[1..tag.len()] } else { tag[0..tag.len()] }
+        let .Some(n) = variant_index(name, entry_type) else { fail level_error(d, unknown_variant(name, entry_type)) }
+        if kind == .SeqStart { fail node_error(d, i, "invalid type: sequence, expected unit") }
+        if kind == .MapStart { fail node_error(d, i, "invalid type: map, expected unit") }
+        let text: view str = d.doc.events[i].text
+        if d.doc.events[i].style != .Plain || (text.len() > 0 && !is_null_text(text)) {
+            fail node_error(d, i, "invalid value: string ${debug_str(text)}, expected null")
+        }
+        return n
+    }
+    if kind == .SeqStart { fail node_error(d, i, "invalid type: sequence, expected a YAML tag starting with '!'") }
+    if kind == .MapStart { fail node_error(d, i, "invalid type: map, expected a YAML tag starting with '!'") }
+    let .Some(n) = variant_index(d.doc.events[i].text, entry_type) else {
+        fail node_error(d, i, unknown_variant(d.doc.events[i].text, entry_type))
+    }
+    n
+}
+
+priv fn role_of(index: u64) -> PersonRole {
+    match index {
+        0 => .Translator
+        1 => .Afterword
+        2 => .Foreword
+        3 => .Introduction
+        4 => .Annotator
+        5 => .Commentator
+        6 => .Holder
+        7 => .Compiler
+        8 => .Founder
+        9 => .Collaborator
+        10 => .Organizer
+        11 => .CastMember
+        12 => .Composer
+        13 => .Producer
+        14 => .ExecutiveProducer
+        15 => .Writer
+        16 => .Cinematography
+        17 => .Director
+        18 => .Illustrator
+        _ => .Narrator
+    }
+}
+
+priv fn format_string(mut d: Decoder, at: u64) -> FormatString fails { YamlError } {
+    let i = follow(mut d, at)?
+    let v = shape(d, i)?
+    match v {
+        .Text => {
+            try { FormatString.parse(d.doc.events[i].text)? } catch { ChunkedStrError { at: p } => fail node_error(d, i, ChunkedStrError { at: p }.message()) }
+        }
+        .Map => {
+            let w = enter(mut d, i)?
+            buffer_items(mut d, w)?
+            let mode = set_content(mut d)
+            let r = try format_content(mut d, i)
+            d.content = mode
+            if r is .Err(_e) { fail untagged_error(d, "Inner") }
+            leave(mut d, w)
+            r?
+        }
+        _ => fail wrong_shape(d, i, v, "a formattable string or a dictionary with an optional short version")
+    }
+}
+
+/// The untagged variants `{ value, short }` and a chunked string.
+priv fn format_content(mut d: Decoder, i: u64) -> FormatString fails { YamlError } {
+    let full = try format_with_short(mut d, i)
+    if full is .Ok(_f) { return full? }
+    FormatString { value: chunked_string(mut d, i)?, short: .None }
+}
+
+priv fn format_with_short(mut d: Decoder, i: u64) -> FormatString fails { YamlError } {
+    let value: Option<ChunkedString> = .None
+    let short: Option<ChunkedString> = .None
+    let seen: u64 = 0
+    let w = enter(mut d, i)?
+    while more(d, w)? {
+        let f = field(mut d, w.at, SHORT_FIELDS)?
+        let v = after(d, w.at)?
+        if f != OTHER_FIELD {
+            claim(d, mut seen, f, SHORT_FIELDS)?
+            if f == 0 {
+                value = .Some(chunked_string(mut d, v)?)
+            } else if optional(mut d, v)? is .Some(k) {
+                short = .Some(chunked_string(mut d, k)?)
+            }
+        }
+        w.at = after(d, v)?
+    }
+    let .Some(text) = value else { fail no_match() }
+    FormatString { value: text, short }
+}
+
+/// A chunked string in buffered content.
+priv fn chunked_string(mut d: Decoder, at: u64) -> ChunkedString fails { YamlError } {
+    let i = follow(mut d, at)?
+    let v = shape(d, i)?
+    if v is .Text { return parse_chunked(d.doc.events[i].text)? }
+    if !(v is .Map) { fail no_match() }
+    let value: Option<str> = .None
+    let verbatim = false
+    let seen: u64 = 0
+    let w = enter(mut d, i)?
+    while more(d, w)? {
+        let f = field(mut d, w.at, VERBATIM_FIELDS)?
+        let v = after(d, w.at)?
+        if f != OTHER_FIELD {
+            claim(d, mut seen, f, VERBATIM_FIELDS)?
+            if f == 0 { value = .Some(string_value(mut d, v)?) } else { verbatim = bool_value(mut d, v)? }
+        }
+        w.at = after(d, v)?
+    }
+    let .Some(text) = value else { fail no_match() }
+    if verbatim { ChunkedString.verbatim(text) } else { parse_chunked(text)? }
+}
+
+priv fn parse_chunked(s: str) -> ChunkedString fails { YamlError } {
+    try { ChunkedString.parse(s)? } catch { ChunkedStrError { .. } => fail no_match() }
+}
+
+/// `MapOneOrMany<Person>`
+priv fn persons(mut d: Decoder, at: u64) -> Vec<Person> fails { YamlError } {
+    let i = follow(mut d, at)?
+    let v = shape(d, i)?
+    let out: Vec<Person> = []
+    match v {
+        .Text => out.push(person_text(d, i)?)
+        .Unsigned(_n) => fail wrong_shape(d, i, v, PERSON)
+        .Signed(_n) => fail wrong_shape(d, i, v, PERSON)
+        .Map => out.push(person_map(mut d, i)?)
+        .Seq => {
+            let w = enter(mut d, i)?
+            while more(d, w)? {
+                push_index(mut d, w.index)
+                out.push(person(mut d, w.at)?)
+                pop_path(mut d)
+                w.index += 1
+                w.at = after(d, w.at)?
+            }
+            leave(mut d, w)
+        }
+        _ => fail wrong_shape(d, i, v, "a map, a string, or a list")
+    }
+    out
+}
+
+priv fn person(mut d: Decoder, at: u64) -> Person fails { YamlError } {
+    let i = follow(mut d, at)?
+    let v = shape(d, i)?
+    match v {
+        .Text => person_text(d, i)?
+        .Map => person_map(mut d, i)?
+        _ => fail wrong_shape(d, i, v, PERSON)
+    }
+}
+
+priv fn person_text(d: Decoder, i: u64) -> Person fails { YamlError } {
+    let r = try Person.parse(d.doc.events[i].text)
+    match r {
+        .Ok(p) => p.clone()
+        .Err(e) => fail node_error(d, i, e.message())
+    }
+}
+
+priv fn optional_string(mut d: Decoder, at: u64) -> Option<str> fails { YamlError } {
+    let .Some(i) = optional(mut d, at)? else { return .None }
+    .Some(string_value(mut d, i)?)
+}
+
+priv fn person_map(mut d: Decoder, i: u64) -> Person fails { YamlError } {
+    let p = Person { name: "" }
+    let seen: u64 = 0
+    let w = enter(mut d, i)?
+    while more(d, w)? {
+        let k = w.at
+        let f = field(mut d, k, PERSON_FIELDS)?
+        let v = after(d, k)?
+        if f != OTHER_FIELD {
+            claim(d, mut seen, f, PERSON_FIELDS)?
+            push_key(mut d, k)
+            match f {
+                0 => p.name = string_value(mut d, v)?
+                1 => p.given_name = optional_string(mut d, v)?
+                2 => p.prefix = optional_string(mut d, v)?
+                3 => p.suffix = optional_string(mut d, v)?
+                4 => p.comma_suffix = bool_value(mut d, v)?
+                _ => p.alias = optional_string(mut d, v)?
+            }
+            pop_path(mut d)
+        }
+        w.at = after(d, v)?
+    }
+    if (seen & 1) == 0 { fail level_error(d, "missing field `name`") }
+    leave(mut d, w)
+    p
+}
+
+/// `MapOneOrMany<PersonsWithRoles>`
+priv fn affiliated(mut d: Decoder, at: u64) -> Vec<PersonsWithRoles> fails { YamlError } {
+    let i = follow(mut d, at)?
+    let v = shape(d, i)?
+    let out: Vec<PersonsWithRoles> = []
+    match v {
+        .Map => {
+            let w = enter(mut d, i)?
+            out.push(persons_with_roles(mut d, w)?)
+            leave(mut d, w)
+        }
+        .Seq => {
+            let w = enter(mut d, i)?
+            while more(d, w)? {
+                push_index(mut d, w.index)
+                let k = follow(mut d, w.at)?
+                if d.content && shape(d, k)? is .Seq {
+                    out.push(persons_with_roles_list(mut d, k)?)
+                } else {
+                    let e = enter_map(mut d, k, "struct PersonsWithRoles")?
+                    out.push(persons_with_roles(mut d, e)?)
+                    leave(mut d, e)
+                }
+                pop_path(mut d)
+                w.index += 1
+                w.at = after(d, w.at)?
+            }
+            leave(mut d, w)
+        }
+        .Text => fail wrong_shape(d, i, v, "struct PersonsWithRoles")
+        .Unsigned(_n) => fail wrong_shape(d, i, v, "struct PersonsWithRoles")
+        .Signed(_n) => fail wrong_shape(d, i, v, "struct PersonsWithRoles")
+        _ => fail wrong_shape(d, i, v, "a map, a string, or a list")
+    }
+    out
+}
+
+priv fn persons_with_roles(mut d: Decoder, start: Walk) -> PersonsWithRoles fails { YamlError } {
+    let names: Vec<Person> = []
+    let role: u64 = 0
+    let seen: u64 = 0
+    let w = start
+    while more(d, w)? {
+        let k = w.at
+        let f = field(mut d, k, ROLES_FIELDS)?
+        let v = after(d, k)?
+        if f != OTHER_FIELD {
+            claim(d, mut seen, f, ROLES_FIELDS)?
+            push_key(mut d, k)
+            if f == 0 { names = persons(mut d, v)? } else { role = variant(mut d, v, false)? }
+            pop_path(mut d)
+        }
+        w.at = after(d, v)?
+    }
+    if (seen & 1) == 0 { fail level_error(d, "missing field `names`") }
+    if (seen & 2) == 0 { fail level_error(d, "missing field `role`") }
+    PersonsWithRoles { names, role: role_of(role) }
+}
+
+/// In buffered content a struct can be a list of its fields.
+priv fn persons_with_roles_list(mut d: Decoder, i: u64) -> PersonsWithRoles fails { YamlError } {
+    let w = enter(mut d, i)?
+    if !more(d, w)? { fail no_match() }
+    let names = persons(mut d, w.at)?
+    w.at = after(d, w.at)?
+    if !more(d, w)? { fail no_match() }
+    let role = variant(mut d, w.at, false)?
+    w.at = after(d, w.at)?
+    if more(d, w)? { fail no_match() }
+    PersonsWithRoles { names, role: role_of(role) }
+}
+
+priv fn date_value(mut d: Decoder, at: u64) -> Date fails { YamlError } {
+    let i = follow(mut d, at)?
+    let v = shape(d, i)?
+    match v {
+        .Text => {
+            let r = try Date.parse(d.doc.events[i].text)
+            match r {
+                .Ok(x) => x
+                .Err(e) => fail node_error(d, i, e.message())
+            }
+        }
+        .Unsigned(n) => {
+            if n > 2147483647 { fail node_error(d, i, "year out of bounds") }
+            Date.from_year(n.to_i32())
+        }
+        .Signed(n) => {
+            if n < -2147483648i64 { fail node_error(d, i, "year out of bounds") }
+            Date.from_year(n.to_i32())
+        }
+        .Map => date_map(mut d, i)?
+        _ => fail wrong_shape(d, i, v, "a date in the format YYYY-MM-DD")
+    }
+}
+
+priv fn optional_u8(mut d: Decoder, at: u64) -> Option<u8> fails { YamlError } {
+    let .Some(i) = optional(mut d, at)? else { return .None }
+    .Some(int_value(mut d, i, true)?.to_u8())
+}
+
+priv fn date_map(mut d: Decoder, i: u64) -> Date fails { YamlError } {
+    let x = Date.from_year(0i32)
+    let seen: u64 = 0
+    let w = enter(mut d, i)?
+    while more(d, w)? {
+        let k = w.at
+        let f = field(mut d, k, DATE_FIELDS)?
+        let v = after(d, k)?
+        if f != OTHER_FIELD {
+            claim(d, mut seen, f, DATE_FIELDS)?
+            push_key(mut d, k)
+            match f {
+                0 => x.year = int_value(mut d, v, false)?.to_i32()
+                1 => x.month = optional_u8(mut d, v)?
+                2 => x.day = optional_u8(mut d, v)?
+                3 => x.approximate = bool_value(mut d, v)?
+                _ => {
+                    if optional_u8(mut d, v)? is .Some(s) { x.season = Season.from_csl_number(s) }
+                }
+            }
+            pop_path(mut d)
+        }
+        w.at = after(d, v)?
+    }
+    if (seen & 1) == 0 { fail level_error(d, "missing field `year`") }
+    leave(mut d, w)
+    x
+}
+
+priv fn numeric_value(mut d: Decoder, at: u64) -> Numeric fails { YamlError } {
+    let i = follow(mut d, at)?
+    let v = shape(d, i)?
+    match v {
+        .Text => {
+            let r = try Numeric.parse(d.doc.events[i].text)
+            match r {
+                .Ok(x) => x.clone()
+                .Err(e) => fail node_error(d, i, e.message())
+            }
+        }
+        .Unsigned(n) => {
+            if n > 2147483647 { fail node_error(d, i, "value too large") }
+            Numeric.new(n.to_i32())
+        }
+        .Signed(n) => {
+            if n < -2147483648i64 { fail node_error(d, i, "value out of bounds") }
+            Numeric.new(n.to_i32())
+        }
+        _ => fail wrong_shape(d, i, v, "a numeric value with optional prefix and suffix")
+    }
+}
+
+priv fn maybe_numeric_value(mut d: Decoder, i: u64) -> MaybeTyped<Numeric> fails { YamlError } {
+    buffer(mut d, i)?
+    let mode = set_content(mut d)
+    let r = try numeric_value(mut d, i)
+    d.content = mode
+    if r is .Ok(_n) { return .Typed(r?) }
+    .String(plain_text(d, i)?)
+}
+
+/// Page ranges in buffered content.
+priv fn page_ranges(mut d: Decoder, i: u64) -> PageRanges fails { YamlError } {
+    match shape(d, i)? {
+        .Text => {
+            let r = try PageRanges.parse(d.doc.events[i].text)
+            match r {
+                .Ok(p) => p.clone()
+                .Err(_e) => fail no_match()
+            }
+        }
+        .Unsigned(n) => {
+            if n > 2147483647 { fail no_match() }
+            PageRanges.from_i32(n.to_i32())
+        }
+        .Signed(n) => {
+            if n < -2147483648i64 { fail no_match() }
+            PageRanges.from_i32(n.to_i32())
+        }
+        _ => fail no_match()
+    }
+}
+
+/// A duration in buffered content. The original only takes strings that are part of the source.
+priv fn duration(mut d: Decoder, at: u64) -> Duration fails { YamlError } {
+    let i = follow(mut d, at)?
+    if !(shape(d, i)? is .Text) || !d.doc.events[i].borrowed { fail no_match() }
+    let r = try Duration.parse(d.doc.events[i].text)
+    match r {
+        .Ok(x) => x
+        .Err(_e) => fail no_match()
+    }
+}
+
+priv fn duration_range(mut d: Decoder, i: u64) -> DurationRange fails { YamlError } {
+    match shape(d, i)? {
+        .Text => {
+            let r = try DurationRange.parse(d.doc.events[i].text)
+            match r {
+                .Ok(x) => return x
+                .Err(_e) => fail no_match()
+            }
+        }
+        .Map => {}
+        _ => fail no_match()
+    }
+    let start = Duration {}
+    let end = Duration {}
+    let seen: u64 = 0
+    let w = enter(mut d, i)?
+    while more(d, w)? {
+        let f = field(mut d, w.at, RANGE_FIELDS)?
+        let v = after(d, w.at)?
+        if f != OTHER_FIELD {
+            claim(d, mut seen, f, RANGE_FIELDS)?
+            if f == 0 { start = duration(mut d, v)? } else { end = duration(mut d, v)? }
+        }
+        w.at = after(d, v)?
+    }
+    if seen != 3 { fail no_match() }
+    DurationRange { start, end }
+}
+
+priv fn publisher(mut d: Decoder, at: u64) -> Publisher fails { YamlError } {
+    let i = follow(mut d, at)?
+    let v = shape(d, i)?
+    if v is .Text { return Publisher { name: .Some(format_string(mut d, i)?), location: .None } }
+    if !(v is .Map) { fail wrong_shape(d, i, v, "FormatString string or dictionary with \"name\" and \"location\"") }
+    let out = Publisher { name: .None, location: .None }
+    let seen: u64 = 0
+    let w = enter(mut d, i)?
+    while more(d, w)? {
+        let k = w.at
+        let f = field(mut d, k, PUBLISHER_FIELDS)?
+        let v = after(d, k)?
+        if f != OTHER_FIELD {
+            claim(d, mut seen, f, PUBLISHER_FIELDS)?
+            push_key(mut d, k)
+            if optional(mut d, v)? is .Some(x) {
+                if f == 0 { out.name = .Some(format_string(mut d, x)?) } else { out.location = .Some(format_string(mut d, x)?) }
+            }
+            pop_path(mut d)
+        }
+        w.at = after(d, v)?
+    }
+    leave(mut d, w)
+    out
+}
+
+priv fn qualified_url(mut d: Decoder, at: u64) -> QualifiedUrl fails { YamlError } {
+    let i = follow(mut d, at)?
+    let v = shape(d, i)?
+    if v is .Text {
+        let .Some(u) = Url.parse(d.doc.events[i].text) else { fail node_error(d, i, url_error(d.doc.events[i].text)) }
+        return QualifiedUrl { value: u, visit_date: .None }
+    }
+    if !(v is .Map) { fail wrong_shape(d, i, v, "URL string or dictionary with keys \"url\" and \"date\"") }
+    let value: Option<Url> = .None
+    let date: Option<Date> = .None
+    let seen: u64 = 0
+    let w = enter(mut d, i)?
+    while more(d, w)? {
+        let k = w.at
+        let f = field(mut d, k, URL_FIELDS)?
+        let v = after(d, k)?
+        if f != OTHER_FIELD {
+            claim(d, mut seen, f, URL_FIELDS)?
+            push_key(mut d, k)
+            if f == 0 {
+                let t = text_node(mut d, v, "a string representing an URL")?
+                let .Some(u) = Url.parse(d.doc.events[t].text) else {
+                    fail node_error(d, t, "${url_error(d.doc.events[t].text)}: ${debug_str(d.doc.events[t].text)}")
+                }
+                value = .Some(u)
+            } else if optional(mut d, v)? is .Some(x) {
+                date = .Some(date_value(mut d, x)?)
+            }
+            pop_path(mut d)
+        }
+        w.at = after(d, v)?
+    }
+    let .Some(u) = value else { fail level_error(d, "missing field `value`") }
+    leave(mut d, w)
+    QualifiedUrl { value: u, visit_date: date }
+}
+
+/// The untagged enum `Choice`: a map of strings or numbers, or a single one.
+priv fn serial_number(mut d: Decoder, i: u64) -> SerialNumber fails { YamlError } {
+    buffer(mut d, i)?
+    let mode = set_content(mut d)
+    let r = try serial_content(mut d, i)
+    d.content = mode
+    if r is .Err(_e) { fail untagged_error(d, "Choice") }
+    r?
+}
+
+priv fn serial_content(mut d: Decoder, i: u64) -> SerialNumber fails { YamlError } {
+    let out = SerialNumber { entries: [] }
+    if !(shape(d, i)? is .Map) {
+        out.set("serial", serial_text(mut d, i)?)
+        return out
+    }
+    let w = enter(mut d, i)?
+    while more(d, w)? {
+        let key = string_value(mut d, w.at)?
+        let v = after(d, w.at)?
+        out.set(key, serial_text(mut d, v)?)
+        w.at = after(d, v)?
+    }
+    out
+}
+
+priv fn serial_text(mut d: Decoder, at: u64) -> str fails { YamlError } {
+    let i = follow(mut d, at)?
+    match shape(d, i)? {
+        .Text => d.doc.events[i].text.clone()
+        .Unsigned(n) => "${n}"
+        .Signed(n) => "${n}"
+        .Float(f) => float_text(f)
+        _ => fail no_match()
+    }
+}

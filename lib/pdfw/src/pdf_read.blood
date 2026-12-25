@@ -1,0 +1,884 @@
+// Minimal PDF reader for embedded pages: lexer, cross-reference tables and streams, object streams, page tree.
+// Covers what krilla uses of hayro-syntax. Values stay in place and are addressed by position.
+namespace pdfw
+
+/// Position of a value: buffer 0 is the file, n the decoded object stream n - 1.
+@derive(Copy)
+struct At { buf: u32, pos: u64 }
+
+@derive(Copy)
+enum XEnt {
+    Free,
+    Offset(u64),
+    /// Object stream number, index in it.
+    Packed(u32, u32),
+}
+
+@derive(Copy)
+struct PageInfo {
+    dict: At
+    media: Rect
+    crop: Rect
+    /// 0, 90, 180 or 270.
+    rotate: u32
+    /// Range in `PdfFile.res`: resource dictionaries from the root of the tree to the page.
+    res0: u32
+    res1: u32
+}
+
+/// An opened PDF file. The bytes are passed to every call.
+pub struct PdfFile {
+    version: Version
+    xref: Vec<XEnt>
+    bufs: Vec<Vec<u8>>
+    /// Offsets of the objects in the decoded object streams: stream object number -> (buffer, offsets).
+    packs: Map<u32, (u32, Vec<u64>)>
+    root: Option<At>
+    encrypted: bool
+    pages: Vec<PageInfo>
+    res: Vec<At>
+}
+
+fn is_ws(b: u8) -> bool { b == 32 || b == 10 || b == 13 || b == 9 || b == 12 || b == 0 }
+fn is_delim(b: u8) -> bool {
+    b == 40 || b == 41 || b == 60 || b == 62 || b == 91 || b == 93 || b == 123 || b == 125 || b == 47 || b == 37
+}
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+fn skip_ws(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() {
+        if is_ws(d[i]) {
+            i += 1
+        } else if d[i] == 37 {
+            while i < d.len() && d[i] != 10 && d[i] != 13 { i += 1 }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+fn has_at(d: [u8], i: u64, s: str) -> bool {
+    let b: [u8] = s
+    if i + b.len() > d.len() { return false }
+    for k in 0..b.len() {
+        if d[i + k] != b[k] { return false }
+    }
+    true
+}
+
+fn find_from(d: [u8], from: u64, s: str) -> Option<u64> {
+    let i = from
+    while i < d.len() {
+        if has_at(d, i, s) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn token_end(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && !is_ws(d[i]) && !is_delim(d[i]) { i += 1 }
+    i
+}
+
+/// Unsigned integer at `i` (no leading space) and the position after it.
+fn uint_at(d: [u8], from: u64) -> Option<(u64, u64)> {
+    let i = from
+    let v: u64 = 0
+    while i < d.len() && is_digit(d[i]) {
+        if v > 100000000000 { return .None }
+        v = v * 10 + (d[i] - 48).to_u64()
+        i += 1
+    }
+    if i == from { .None } else { .Some((v, i)) }
+}
+
+/// Object number of a reference at `i` and the position after it.
+fn ref_at(d: [u8], i: u64) -> Option<(u64, u64)> {
+    let .Some(a) = uint_at(d, i) else { return .None }
+    let j = skip_ws(d, a.1)
+    if j == a.1 { return .None }
+    let .Some(b) = uint_at(d, j) else { return .None }
+    let k = skip_ws(d, b.1)
+    if k == b.1 || k >= d.len() || d[k] != 82 { return .None }
+    if k + 1 < d.len() && !is_ws(d[k + 1]) && !is_delim(d[k + 1]) { return .None }
+    .Some((a.0, k + 1))
+}
+
+fn string_end(d: [u8], from: u64) -> u64 {
+    let i = from + 1
+    let depth: u64 = 1
+    while i < d.len() {
+        let c = d[i]
+        i += 1
+        if c == 92 {
+            i += 1
+        } else if c == 40 {
+            depth += 1
+        } else if c == 41 {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    d.len()
+}
+
+/// Position after the value at `i`.
+fn skip_value(d: [u8], from: u64) -> u64 {
+    let i = skip_ws(d, from)
+    let depth: u64 = 0
+    loop {
+        i = skip_ws(d, i)
+        if i >= d.len() { return d.len() }
+        let c = d[i]
+        if c == 91 {
+            depth += 1
+            i += 1
+        } else if c == 60 {
+            if i + 1 < d.len() && d[i + 1] == 60 {
+                depth += 1
+                i += 2
+            } else {
+                while i < d.len() && d[i] != 62 { i += 1 }
+                i += 1
+            }
+        } else if c == 93 || c == 62 {
+            if depth == 0 { return i }
+            depth -= 1
+            i += if c == 62 { 2 } else { 1 }
+        } else if c == 40 {
+            i = string_end(d, i)
+        } else if c == 47 {
+            i = token_end(d, i + 1)
+        } else if ref_at(d, i) is .Some(r) {
+            i = r.1
+        } else {
+            let e = token_end(d, i)
+            i = if e == i { i + 1 } else { e }
+        }
+        if depth == 0 { return if i > d.len() { d.len() } else { i } }
+    }
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    if is_digit(c) { return .Some(c - 48) }
+    if c >= 65 && c <= 70 { return .Some(c - 55) }
+    if c >= 97 && c <= 102 { return .Some(c - 87) }
+    .None
+}
+
+/// Decoded name at a slash.
+fn name_at(d: [u8], i: u64) -> Vec<u8> {
+    let e = token_end(d, i + 1)
+    let out: Vec<u8> = []
+    let k = i + 1
+    while k < e {
+        if d[k] == 35 && k + 2 < e {
+            if hex_val(d[k + 1]) is .Some(a) {
+                if hex_val(d[k + 2]) is .Some(b) {
+                    out.push(a * 16 + b)
+                    k += 3
+                    continue
+                }
+            }
+        }
+        out.push(d[k])
+        k += 1
+    }
+    out
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Decoded string at `(` or `<`.
+fn string_at(d: [u8], i: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if d[i] == 60 {
+        let half: Option<u8> = .None
+        let k = i + 1
+        while k < d.len() && d[k] != 62 {
+            if hex_val(d[k]) is .Some(v) {
+                if half is .Some(h) {
+                    out.push(h * 16 + v)
+                    half = .None
+                } else {
+                    half = .Some(v)
+                }
+            }
+            k += 1
+        }
+        if half is .Some(h) { out.push(h * 16) }
+        return out
+    }
+    let e = string_end(d, i) - 1
+    let k = i + 1
+    while k < e {
+        let c = d[k]
+        k += 1
+        if c == 13 {
+            if k < e && d[k] == 10 { k += 1 }
+            out.push(10)
+            continue
+        }
+        if c != 92 {
+            out.push(c)
+            continue
+        }
+        if k >= e { break }
+        let x = d[k]
+        k += 1
+        match x {
+            110 => { out.push(10) }
+            114 => { out.push(13) }
+            116 => { out.push(9) }
+            98 => { out.push(8) }
+            102 => { out.push(12) }
+            10 => {}
+            13 => { if k < e && d[k] == 10 { k += 1 } }
+            _ => {
+                if x >= 48 && x <= 55 {
+                    let v = (x - 48).to_u32()
+                    for _ in 0..2 {
+                        if k < e && d[k] >= 48 && d[k] <= 55 {
+                            v = v * 8 + (d[k] - 48).to_u32()
+                            k += 1
+                        }
+                    }
+                    out.push((v & 255).to_u8())
+                } else {
+                    out.push(x)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Number at `i`; `None` for anything else.
+fn number_at(d: [u8], from: u64) -> Option<f64> {
+    let i = from
+    let neg = false
+    while i < d.len() && (d[i] == 45 || d[i] == 43) {
+        if d[i] == 45 { neg = true }
+        i += 1
+    }
+    let v: f64 = 0.0
+    let any = false
+    while i < d.len() && is_digit(d[i]) {
+        v = v * 10.0 + (d[i] - 48).to_f64()
+        any = true
+        i += 1
+    }
+    if i < d.len() && d[i] == 46 {
+        i += 1
+        let num: f64 = 0.0
+        let den: f64 = 1.0
+        while i < d.len() && is_digit(d[i]) {
+            if den < 1.0e15 {
+                num = num * 10.0 + (d[i] - 48).to_f64()
+                den = den * 10.0
+            }
+            any = true
+            i += 1
+        }
+        v += num / den
+    }
+    if !any { return .None }
+    .Some(if neg { 0.0f64 - v } else { v })
+}
+
+// ---- stream filters ----
+
+fn predictor(move data: Vec<u8>, kind: u64, colors: u64, bits: u64, columns: u64) -> Vec<u8> {
+    if kind < 2 { return data }
+    let bpp = (colors * bits + 7) / 8
+    let stride = (colors * bits * columns + 7) / 8
+    if stride == 0 { return data }
+    if kind == 2 {
+        if bits != 8 { return data }
+        let rows = data.len() / stride
+        for r in 0..rows {
+            for i in bpp..stride { data[r * stride + i] = add8(data[r * stride + i], data[r * stride + i - bpp]) }
+        }
+        return data
+    }
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let i: u64 = 0
+    let row: u64 = 0
+    // Pad a truncated last row.
+    while data.len() % (stride + 1) != 0 { data.push(0) }
+    while i + stride + 1 <= data.len() {
+        unfilter(mut data, i + 1, stride, bpp, data[i], row > 0)
+        for k in 0..stride { out.push(data[i + 1 + k]) }
+        i += stride + 1
+        row += 1
+    }
+    out
+}
+
+@overflow(wrap)
+fn add8(a: u8, b: u8) -> u8 { a + b }
+
+fn lzw(d: [u8], early: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // Entry n is out[start..start + len].
+    let start: Vec<u64> = []
+    let len: Vec<u64> = []
+    let width: u32 = 9
+    let acc: u32 = 0
+    let have: u32 = 0
+    let prev: Option<(u64, u64)> = .None
+    let off: u64 = if early { 1 } else { 0 }
+    for b in d {
+        acc = ((acc << 8) | b.to_u32()) & 0xffffff
+        have += 8
+        if have < width { continue }
+        have -= width
+        let code = ((acc >> have) & ((1u32 << width) - 1)).to_u64()
+        if code == 256 {
+            start.clear()
+            len.clear()
+            width = 9
+            prev = .None
+            continue
+        }
+        if code == 257 { break }
+        let at = out.len()
+        if code < 256 {
+            out.push(code.to_u8())
+        } else if code - 258 < start.len() {
+            for i in 0..len[code - 258] { out.push(out[start[code - 258] + i]) }
+        } else if prev is .Some(p) {
+            for i in 0..p.1 { out.push(out[p.0 + i]) }
+            out.push(out[p.0])
+        } else {
+            break
+        }
+        if prev is .Some(p) {
+            if start.len() < 3838 {
+                start.push(p.0)
+                len.push(p.1 + 1)
+            }
+        }
+        prev = .Some((at, out.len() - at))
+        let n = start.len() + 258 + off + 1
+        width = if n > 2048 { 12 } else if n > 1024 { 11 } else if n > 512 { 10 } else { 9 }
+    }
+    out
+}
+
+fn ascii_hex(d: [u8]) -> Vec<u8> {
+    let s: Vec<u8> = [60]
+    for b in d { s.push(b) }
+    s.push(62)
+    string_at(s, 0)
+}
+
+fn ascii85(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let v: u64 = 0
+    let n: u64 = 0
+    for c in d {
+        if c == 126 { break }
+        if c == 122 && n == 0 {
+            for _ in 0..4 { out.push(0) }
+            continue
+        }
+        if c < 33 || c > 117 { continue }
+        v = v * 85 + (c - 33).to_u64()
+        n += 1
+        if n == 5 {
+            for k in 0u32..4u32 { out.push(((v >> (24 - 8 * k)) & 255).to_u8()) }
+            v = 0
+            n = 0
+        }
+    }
+    if n > 1 {
+        for _ in n..5 { v = v * 85 + 84 }
+        for k in 0..n - 1 { out.push(((v >> (24 - 8 * k.to_u32())) & 255).to_u8()) }
+    }
+    out
+}
+
+fn run_length(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let n = d[i].to_u64()
+        i += 1
+        if n == 128 { break }
+        if n < 128 {
+            for _ in 0..n + 1 {
+                if i < d.len() { out.push(d[i]) }
+                i += 1
+            }
+        } else if i < d.len() {
+            for _ in 0..257 - n { out.push(d[i]) }
+            i += 1
+        }
+    }
+    out
+}
+
+// ---- file structure ----
+
+@inline
+fn PdfFile.buf(f: PdfFile, data: [u8], a: At) -> [u8] { if a.buf == 0 { data } else { f.bufs[a.buf.to_u64() - 1] } }
+
+/// Follows references until a direct value.
+fn PdfFile.resolve(f: PdfFile, data: [u8], at: At) -> Option<At> {
+    let a = at
+    for _ in 0..32 {
+        let d = f.buf(data, a)
+        a.pos = skip_ws(d, a.pos)
+        if a.pos >= d.len() { return .None }
+        let .Some(r) = ref_at(d, a.pos) else { return .Some(a) }
+        let .Some(o) = f.object(data, r.0) else { return .None }
+        a = o
+    }
+    .None
+}
+
+/// The value of object `n`.
+fn PdfFile.object(f: PdfFile, data: [u8], n: u64) -> Option<At> {
+    if n >= f.xref.len() { return .None }
+    match f.xref[n] {
+        .Free => .None
+        .Offset(o) => {
+            let .Some(p) = object_header(data, o, n) else { return .None }
+            .Some(At { buf: 0, pos: p })
+        }
+        .Packed(s, i) => {
+            let .Some(p) = f.packs.get_view(s) else { return .None }
+            if i.to_u64() >= p.1.len() { return .None }
+            .Some(At { buf: p.0, pos: p.1[i.to_u64()] })
+        }
+    }
+}
+
+/// Position after "n g obj" at `o`.
+fn object_header(d: [u8], o: u64, n: u64) -> Option<u64> {
+    let i = skip_ws(d, o)
+    let .Some(a) = uint_at(d, i) else { return .None }
+    if a.0 != n { return .None }
+    let .Some(b) = uint_at(d, skip_ws(d, a.1)) else { return .None }
+    let k = skip_ws(d, b.1)
+    if !has_at(d, k, "obj") { return .None }
+    .Some(skip_ws(d, k + 3))
+}
+
+/// Position of the (unresolved) value of a key in the dictionary at `a`.
+fn dict_find(d: [u8], pos: u64, key: str) -> Option<u64> {
+    if !has_at(d, pos, "<<") { return .None }
+    let i = pos + 2
+    while i < d.len() {
+        i = skip_ws(d, i)
+        if i >= d.len() || d[i] != 47 { return .None }
+        let e = token_end(d, i + 1)
+        let same = bytes_eq(d[i + 1..e], key)
+        let v = skip_ws(d, e)
+        if same { return .Some(v) }
+        i = skip_value(d, v)
+    }
+    .None
+}
+
+fn PdfFile.get(f: PdfFile, data: [u8], dict: At, key: str) -> Option<At> {
+    let .Some(p) = dict_find(f.buf(data, dict), dict.pos, key) else { return .None }
+    f.resolve(data, At { buf: dict.buf, pos: p })
+}
+
+fn PdfFile.get_num(f: PdfFile, data: [u8], dict: At, key: str) -> Option<f64> {
+    let .Some(a) = f.get(data, dict, key) else { return .None }
+    number_at(f.buf(data, a), a.pos)
+}
+
+/// Elements of the array at `a`, unresolved.
+fn PdfFile.items(f: PdfFile, data: [u8], a: At) -> Vec<At> {
+    let d = f.buf(data, a)
+    let out: Vec<At> = []
+    if a.pos >= d.len() || d[a.pos] != 91 { return out }
+    let i = skip_ws(d, a.pos + 1)
+    while i < d.len() && d[i] != 93 {
+        out.push(At { buf: a.buf, pos: i })
+        let n = skip_ws(d, skip_value(d, i))
+        if n <= i { break }
+        i = n
+    }
+    out
+}
+
+fn PdfFile.get_rect(f: PdfFile, data: [u8], dict: At, key: str) -> Option<Rect> {
+    let .Some(a) = f.get(data, dict, key) else { return .None }
+    let v = f.items(data, a)
+    if v.len() < 4 { return .None }
+    let c: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 {
+        let .Some(e) = f.resolve(data, v[i]) else { return .None }
+        let .Some(x) = number_at(f.buf(data, e), e.pos) else { return .None }
+        c[i] = x.to_f32()
+    }
+    .Some(Rect.ltrb(std.f32.min(c[0], c[2]), std.f32.min(c[1], c[3]), std.f32.max(c[0], c[2]), std.f32.max(c[1], c[3])))
+}
+
+/// Raw bytes of the stream whose dictionary is at `a`: (start, end) in the file. Streams are never packed.
+fn PdfFile.stream_range(f: PdfFile, data: [u8], a: At) -> Option<(u64, u64)> {
+    if a.buf != 0 || !has_at(data, a.pos, "<<") { return .None }
+    let i = skip_ws(data, skip_value(data, a.pos))
+    if !has_at(data, i, "stream") { return .None }
+    i += 6
+    if i < data.len() && data[i] == 13 { i += 1 }
+    if i < data.len() && data[i] == 10 { i += 1 }
+    if f.get_num(data, a, "Length") is .Some(n) {
+        if n >= 0.0 {
+            let e = i + n.to_u64()
+            if e <= data.len() && has_at(data, skip_ws(data, e), "endstream") { return .Some((i, e)) }
+        }
+    }
+    let .Some(e) = find_from(data, i, "endstream") else { return .None }
+    if e > i && data[e - 1] == 10 { e -= 1 }
+    if e > i && data[e - 1] == 13 { e -= 1 }
+    .Some((i, e))
+}
+
+fn PdfFile.name_is(f: PdfFile, data: [u8], a: At, s: str) -> bool {
+    let d = f.buf(data, a)
+    d[a.pos] == 47 && bytes_eq(d[a.pos + 1..token_end(d, a.pos + 1)], s)
+}
+
+/// Fully decoded stream; `None` for image filters and broken data.
+fn PdfFile.decoded(f: PdfFile, data: [u8], a: At) -> Option<Vec<u8>> {
+    let .Some(r) = f.stream_range(data, a) else { return .None }
+    let out = data[r.0..r.1].to_vec()
+    let filters: Vec<At> = []
+    let parms: Vec<At> = []
+    if f.get(data, a, "Filter") is .Some(x) { filters = if f.buf(data, x)[x.pos] == 91 { f.items(data, x) } else { [x] } }
+    if f.get(data, a, "DecodeParms") is .Some(x) { parms = if f.buf(data, x)[x.pos] == 91 { f.items(data, x) } else { [x] } }
+    for i in 0..filters.len() {
+        let .Some(n) = f.resolve(data, filters[i]) else { return .None }
+        let p: Option<At> = .None
+        if i < parms.len() { p = f.resolve(data, parms[i]) }
+        let flate = f.name_is(data, n, "FlateDecode") || f.name_is(data, n, "Fl")
+        let is_lzw = f.name_is(data, n, "LZWDecode") || f.name_is(data, n, "LZW")
+        if flate {
+            let res: Vec<u8> = []
+            let _ = std.compress.deflate.inflate_zlib_into(out, std.compress.deflate.Options.default(), mut res) catch {
+                _ => return .None
+            }
+            out = move res
+        } else if is_lzw {
+            let early = true
+            if p is .Some(q) { early = (f.get_num(data, q, "EarlyChange") ?? 1.0) != 0.0 }
+            out = lzw(out, early)
+        } else if f.name_is(data, n, "ASCIIHexDecode") || f.name_is(data, n, "AHx") {
+            out = ascii_hex(out)
+        } else if f.name_is(data, n, "ASCII85Decode") || f.name_is(data, n, "A85") {
+            out = ascii85(out)
+        } else if f.name_is(data, n, "RunLengthDecode") || f.name_is(data, n, "RL") {
+            out = run_length(out)
+        } else {
+            return .None
+        }
+        if flate || is_lzw {
+            if p is .Some(q) {
+                let kind = (f.get_num(data, q, "Predictor") ?? 1.0).to_u64()
+                let colors = (f.get_num(data, q, "Colors") ?? 1.0).to_u64()
+                let bits = (f.get_num(data, q, "BitsPerComponent") ?? 8.0).to_u64()
+                let columns = (f.get_num(data, q, "Columns") ?? 1.0).to_u64()
+                out = predictor(move out, kind, colors, bits, columns)
+            }
+        }
+    }
+    .Some(out)
+}
+
+fn PdfFile.set(mut f: PdfFile, n: u64, e: XEnt, over: bool) {
+    if n > 20000000 { return }
+    while f.xref.len() <= n { f.xref.push(.Free) }
+    if over {
+        f.xref[n] = e
+        return
+    }
+    if f.xref[n] is .Free { f.xref[n] = e }
+}
+
+fn PdfFile.take_trailer(mut f: PdfFile, data: [u8], pos: u64) {
+    if f.root.is_none() {
+        if dict_find(data, pos, "Root") is .Some(r) { f.root = .Some(At { buf: 0, pos: r }) }
+    }
+    if dict_find(data, pos, "Encrypt").is_some() { f.encrypted = true }
+}
+
+/// One section of the cross-reference chain; returns the previous one's offset.
+fn PdfFile.xref_section(mut f: PdfFile, data: [u8], at: u64, mut ok: bool) -> Option<u64> {
+    let i = skip_ws(data, at)
+    if has_at(data, i, "xref") {
+        i = skip_ws(data, i + 4)
+        while i < data.len() && is_digit(data[i]) {
+            let .Some(a) = uint_at(data, i) else { return .None }
+            let .Some(b) = uint_at(data, skip_ws(data, a.1)) else { return .None }
+            i = skip_ws(data, b.1)
+            for k in 0..b.0 {
+                let .Some(o) = uint_at(data, i) else { return .None }
+                let .Some(g) = uint_at(data, skip_ws(data, o.1)) else { return .None }
+                let t = skip_ws(data, g.1)
+                if t >= data.len() { return .None }
+                if data[t] == 110 { f.set(a.0 + k, .Offset(o.0), false) }
+                i = skip_ws(data, t + 1)
+            }
+        }
+        if !has_at(data, i, "trailer") { return .None }
+        i = skip_ws(data, i + 7)
+        ok = true
+        f.take_trailer(data, i)
+        if dict_find(data, i, "XRefStm") is .Some(p) {
+            if uint_at(data, p) is .Some(o) {
+                let same = true
+                let _ = f.xref_section(data, o.0, mut same)
+            }
+        }
+        if dict_find(data, i, "Prev") is .Some(p) {
+            if uint_at(data, p) is .Some(o) { return .Some(o.0) }
+        }
+        return .None
+    }
+    let .Some(n) = uint_at(data, i) else { return .None }
+    let .Some(p) = object_header(data, i, n.0) else { return .None }
+    let a = At { buf: 0, pos: p }
+    let .Some(s) = f.decoded(data, a) else { return .None }
+    let w: [u64; 3] = [0, 0, 0]
+    let .Some(wa) = f.get(data, a, "W") else { return .None }
+    let ws = f.items(data, wa)
+    if ws.len() < 3 { return .None }
+    for k in 0..3 { w[k] = (number_at(data, ws[k].pos) ?? 0.0).to_u64() }
+    let index: Vec<u64> = []
+    if f.get(data, a, "Index") is .Some(x) {
+        for e in f.items(data, x) { index.push((number_at(data, e.pos) ?? 0.0).to_u64()) }
+    } else {
+        index = [0, (f.get_num(data, a, "Size") ?? 0.0).to_u64()]
+    }
+    let k: u64 = 0
+    let row = w[0] + w[1] + w[2]
+    if row == 0 { return .None }
+    for j in 0..index.len() / 2 {
+        for o in 0..index[2 * j + 1] {
+            if k + row > s.len() { break }
+            let v: [u64; 3] = [1, 0, 0]
+            let c = k
+            for q in 0..3 {
+                if w[q] > 0 { v[q] = 0 }
+                for _ in 0..w[q] {
+                    v[q] = ((v[q] & 0xffffffffffffff) << 8) | s[c].to_u64()
+                    c += 1
+                }
+            }
+            k += row
+            let num = index[2 * j] + o
+            if v[0] == 1 { f.set(num, .Offset(v[1]), false) }
+            if v[0] == 2 && v[1] < 0xffffffff && v[2] < 0xffffffff { f.set(num, .Packed(v[1].to_u32(), v[2].to_u32()), false) }
+        }
+    }
+    ok = true
+    f.take_trailer(data, p)
+    if dict_find(data, p, "Prev") is .Some(q) {
+        if uint_at(data, q) is .Some(o) { return .Some(o.0) }
+    }
+    .None
+}
+
+/// Rebuilds the table by looking for "n g obj" in the whole file.
+fn PdfFile.repair(mut f: PdfFile, data: [u8]) {
+    f.xref = []
+    f.root = .None
+    let packs: Vec<u64> = []
+    let i: u64 = 0
+    while i < data.len() {
+        if is_digit(data[i]) && (i == 0 || !is_digit(data[i - 1])) {
+            if uint_at(data, i) is .Some(a) {
+                if object_header(data, i, a.0) is .Some(p) {
+                    f.set(a.0, .Offset(i), true)
+                    if dict_find(data, p, "Type") is .Some(t) {
+                        if has_at(data, t, "/Catalog") { f.root = .Some(At { buf: 0, pos: p }) }
+                        if has_at(data, t, "/ObjStm") { packs.push(a.0) }
+                    }
+                    i = p
+                    continue
+                }
+                i = a.1
+                continue
+            }
+        }
+        if data[i] == 116 && has_at(data, i, "trailer") {
+            if dict_find(data, skip_ws(data, i + 7), "Encrypt").is_some() { f.encrypted = true }
+        }
+        i += 1
+    }
+    // The objects inside object streams.
+    for s in packs {
+        if s >= 0xffffffff { continue }
+        let .Some(a) = f.object(data, s) else { continue }
+        let .Some(b) = f.decoded(data, a) else { continue }
+        let n = (f.get_num(data, a, "N") ?? 0.0).to_u64()
+        let at: u64 = 0
+        for k in 0..n {
+            let .Some(x) = uint_at(b, skip_ws(b, at)) else { break }
+            let .Some(y) = uint_at(b, skip_ws(b, x.1)) else { break }
+            f.set(x.0, .Packed(s.to_u32(), k.to_u32()), false)
+            at = y.1
+        }
+    }
+}
+
+fn PdfFile.load_packs(mut f: PdfFile, data: [u8]) {
+    let want: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    for e in f.xref {
+        if e is .Packed(s, _) {
+            if !seen.contains(s) {
+                seen.insert(s)
+                want.push(s)
+            }
+        }
+    }
+    for s in want {
+        let .Some(a) = f.object(data, s.to_u64()) else { continue }
+        let .Some(b) = f.decoded(data, a) else { continue }
+        let n = (f.get_num(data, a, "N") ?? 0.0).to_u64()
+        let first = (f.get_num(data, a, "First") ?? 0.0).to_u64()
+        let offs: Vec<u64> = []
+        let i: u64 = 0
+        for _ in 0..n {
+            let .Some(x) = uint_at(b, skip_ws(b, i)) else { break }
+            let .Some(y) = uint_at(b, skip_ws(b, x.1)) else { break }
+            offs.push(first + y.0)
+            i = y.1
+        }
+        f.bufs.push(move b)
+        f.packs.insert(s, (f.bufs.len().to_u32(), move offs))
+    }
+}
+
+fn version_of(s: [u8]) -> Option<Version> {
+    if bytes_eq(s, "2.0") { return .Some(.V20) }
+    if s.len() != 3 || s[0] != 49 { return .None }
+    match s[2] {
+        53 => .Some(.V15)
+        54 => .Some(.V16)
+        55 => .Some(.V17)
+        _ => .Some(.V14)
+    }
+}
+
+/// Opens a PDF. The error text says what is wrong with it.
+pub fn PdfFile.open(data: [u8]) -> PdfFile fails { PdfError } {
+    let f = PdfFile {
+        version: .V14, xref: [], bufs: [], packs: Map.new(), root: .None, encrypted: false, pages: [], res: [],
+    }
+    let ok = false
+    let i = data.len()
+    while i > 0 {
+        i -= 1
+        if data[i] == 115 && has_at(data, i, "startxref") {
+            let next: Option<u64> = .None
+            if uint_at(data, skip_ws(data, i + 9)) is .Some(o) { next = .Some(o.0) }
+            for _ in 0..1000 {
+                let .Some(o) = next else { break }
+                let good = false
+                next = f.xref_section(data, o, mut good)
+                ok = good
+                if !good { break }
+            }
+            break
+        }
+    }
+    if ok {
+        f.load_packs(data)
+        ok = f.load_pages(data)
+    }
+    if !ok {
+        f.repair(data)
+        f.load_packs(data)
+        if !f.load_pages(data) { fail .Usage { message: "failed to load PDF" } }
+    }
+    if f.encrypted { fail .Usage { message: "encrypted PDFs are not supported" } }
+    if find_from(data, 0, "%PDF-") is .Some(p) {
+        if p + 8 <= data.len() { f.version = version_of(data[p + 5..p + 8]) ?? .V14 }
+    }
+    if f.root is .Some(r) {
+        if f.resolve(data, r) is .Some(c) {
+            if f.get(data, c, "Version") is .Some(v) {
+                let d = f.buf(data, v)
+                if d[v.pos] == 47 { f.version = version_of(d[v.pos + 1..token_end(d, v.pos + 1)]) ?? f.version }
+            }
+        }
+    }
+    f
+}
+
+@derive(Copy)
+struct Inherit { media: Option<Rect> = .None, crop: Option<Rect> = .None, rotate: Option<f64> = .None }
+
+fn PdfFile.load_pages(mut f: PdfFile, data: [u8]) -> bool {
+    f.pages.clear()
+    let .Some(r) = f.root else { return false }
+    let .Some(cat) = f.resolve(data, r) else { return false }
+    let .Some(top) = f.get(data, cat, "Pages") else { return false }
+    let seen: Set<(u32, u64)> = Set.new()
+    let chain: Vec<At> = []
+    f.walk_pages(data, top, Inherit {}, mut seen, mut chain)
+    f.pages.len() > 0
+}
+
+fn PdfFile.walk_pages(mut f: PdfFile, data: [u8], node: At, up: Inherit, mut seen: Set<(u32, u64)>, mut chain: Vec<At>) {
+    if seen.contains((node.buf, node.pos)) || chain.len() > 200 { return }
+    seen.insert((node.buf, node.pos))
+    let h = up
+    if f.get_rect(data, node, "MediaBox") is .Some(b) { h.media = .Some(b) }
+    if f.get_rect(data, node, "CropBox") is .Some(b) { h.crop = .Some(b) }
+    if f.get_num(data, node, "Rotate") is .Some(v) { h.rotate = .Some(v) }
+    let depth = chain.len()
+    if f.get(data, node, "Resources") is .Some(r) { chain.push(r) }
+    if f.get(data, node, "Kids") is .Some(k) {
+        for c in f.items(data, k) {
+            if f.resolve(data, c) is .Some(n) { f.walk_pages(data, n, h, mut seen, mut chain) }
+        }
+    } else {
+        let media = h.media ?? Rect.ltrb(0.0, 0.0, 595.27563, 841.8898)
+        let v = h.rotate ?? 0.0
+        let q = v - 360.0 * std.f64.floor(v / 360.0)
+        let a = f.res.len().to_u32()
+        for r in chain { f.res.push(r) }
+        f.pages.push(PageInfo {
+            dict: node, media: media, crop: h.crop ?? media, rotate: if q == 90.0 || q == 180.0 || q == 270.0 { q.to_u32() } else { 0 }, res0: a, res1: f.res.len().to_u32(),
+        })
+    }
+    chain.truncate(depth)
+}
+
+pub fn PdfFile.page_count(f: PdfFile) -> u64 { f.pages.len() }
+
+fn PageInfo.visible(p: PageInfo) -> Rect {
+    let l = std.f32.max(p.crop.l, p.media.l)
+    let t = std.f32.max(p.crop.t, p.media.t)
+    Rect.ltrb(l, t, std.f32.max(l, std.f32.min(p.crop.r, p.media.r)), std.f32.max(t, std.f32.min(p.crop.b, p.media.b)))
+}
+
+fn PageInfo.base(p: PageInfo) -> (f32, f32) {
+    let v = p.visible()
+    if v.width() <= 0.00024414063 || v.height() <= 0.00024414063 { return (595.27563, 841.8898) }
+    (std.f32.max(v.width(), 1.0), std.f32.max(v.height(), 1.0))
+}
+
+/// Width and height of a page as displayed, in points.
+pub fn PdfFile.page_size(f: PdfFile, page: u64) -> (f32, f32) {
+    let b = f.pages[page].base()
+    if f.pages[page].rotate % 180 == 90 { (b.1, b.0) } else { b }
+}

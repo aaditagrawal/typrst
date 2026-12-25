@@ -1,0 +1,408 @@
+namespace ty
+
+// Queries over the elements of a finished document (introspection/introspector.rs, typst-layout/src/introspect.rs).
+
+// ------------------------------------------------------------------ building
+
+@derive(Copy) struct IntroItem { start: bool, c: Content = Content { i: 0 }, loc: Loc, page: u32 = 0, at: Point = Point { } }
+// ElementIntrospectorBuilder. HTML documents use it too, with page 0.
+pub struct IntroBuilder {
+    stack: Vec<Vec<IntroItem>>, sink: Vec<IntroItem>, seen: Map<u64, bool>,
+    inserts: Map<u64, u32>, inserted: Vec<Vec<IntroItem>>,
+    ends: Vec<IntroKey>, targets: Map<u64, bool>,
+}
+pub fn IntroBuilder.new() -> IntroBuilder {
+    IntroBuilder { stack: [], sink: [], seen: Map.new(), inserts: Map.new(), inserted: [], ends: [], targets: Map.new() }
+}
+// discover_tag
+pub fn IntroBuilder.add_tag(mut b: IntroBuilder, t: Tag, page: u32, at: Point) {
+    if !t.introspectable { return }
+    if t.start {
+        if !b.seen.contains(t.loc.v) {
+            b.seen.insert(t.loc.v, true)
+            b.sink.push(IntroItem { start: true, c: t.content, loc: t.loc, page, at })
+        }
+    } else {
+        b.ends.push(IntroKey { key: t.key, loc: t.loc })
+        b.sink.push(IntroItem { start: false, loc: t.loc })
+    }
+}
+pub fn IntroBuilder.start_insertion(mut b: IntroBuilder) {
+    let outer = std.mem.take(mut b.sink)
+    b.stack.push(move outer)
+}
+pub fn IntroBuilder.end_insertion(mut b: IntroBuilder, parent: Loc) {
+    let items = std.mem.take(mut b.sink)
+    if b.stack.try_pop() is .Some(outer) { b.sink = move outer }
+    if b.inserts.lookup(parent.v) is .Some(k) {
+        for x in items { b.inserted[k.to_u64()].push(x) }
+    } else {
+        b.inserts.insert(parent.v, b.inserted.len().to_u32())
+        b.inserted.push(move items)
+    }
+}
+pub fn IntroBuilder.add_target(mut b: IntroBuilder, loc: Loc) { b.targets.insert(loc.v, true) }
+
+// discover_frame
+pub fn intro_discover_frame(w: World, mut b: IntroBuilder, f: FrameId, ts: Transform, page: u32) {
+    for p in w.fr(f).items {
+        match p.item {
+            .Tag(t) => b.add_tag(t, page, ts.apply(p.pos)),
+            .Group(g) => {
+                let inner = ts.pre_concat(Transform.translate(p.pos.x, p.pos.y)).pre_concat(g.transform)
+                if g.parent.is_none() { intro_discover_frame(w, mut b, g.frame, inner, page) } else {
+                    b.start_insertion()
+                    intro_discover_frame(w, mut b, g.frame, inner, page)
+                    b.end_insertion(g.parent)
+                }
+            },
+            .Link { dest, .. } => if dest is .Loc(l) { b.add_target(l) },
+            _ => (),
+        }
+    }
+}
+
+fn intro_visit(mut s: Introspector, b: IntroBuilder, it: IntroItem) {
+    if it.start {
+        let i = s.elems.len().to_u32()
+        s.index.insert(it.loc.v, i)
+        s.elems.push(IntroElem { c: it.c, loc: it.loc, page: it.page, at: it.at, end: i + 1 })
+        if b.inserts.lookup(it.loc.v) is .Some(k) { for x in b.inserted[k.to_u64()] { intro_visit(mut s, b, x) } }
+    } else if s.index.lookup(it.loc.v) is .Some(i) { s.elems[i.to_u64()].end = s.elems.len().to_u32() }
+}
+
+// discover_elements: what a document of a bundle contains, with its insertions resolved. Elements that an earlier document
+// has as well are left out.
+pub fn IntroBuilder.add_document(mut b: IntroBuilder, doc: IntroBuilder) {
+    let s = Introspector.new()
+    for it in doc.sink { intro_visit(mut s, doc, it) }
+    let ends: Vec<Vec<Loc>> = []
+    for _ in 0..s.elems.len() + 1 { ends.push([]) }
+    for i in 0..s.elems.len() {
+        let e = s.elems[i]
+        if !b.seen.contains(e.loc.v) {
+            b.seen.insert(e.loc.v, true)
+            b.sink.push(IntroItem { start: true, c: e.c, loc: e.loc, page: e.page, at: e.at })
+            ends[e.end.to_u64()].push(e.loc)
+        }
+        let n = ends[i + 1].len()
+        for k in 0..n { b.sink.push(IntroItem { start: false, loc: ends[i + 1][n - 1 - k] }) }
+    }
+    for k in doc.ends { b.ends.push(k) }
+    for v in doc.targets.keys_view() { b.targets.insert(v, true) }
+}
+
+@derive(Copy) struct IntroLabel { label: u32, i: u32 }
+
+// finalize: append the introspector to the history. Returns its index; it is not made current.
+pub fn World.intro_finish(mut w: World, b: IntroBuilder, pages: u32) -> u32 {
+    let s = Introspector.new()
+    for it in b.sink { intro_visit(mut s, b, it) }
+    s.ends = b.ends.clone()
+    s.targets = b.targets.clone()
+    s.pages = pages
+    // Group by element kind and by label.
+    let kinds = ELEMS.len()
+    let counts: Vec<IntroList> = []
+    for _ in 0..kinds { counts.push(IntroList { }) }
+    let labels: Vec<IntroLabel> = []
+    for i in 0..s.elems.len() {
+        let n = w.node(s.elems[i].c)
+        counts[n.elem.to_u64()].n += 1
+        if !n.label.is_none() { labels.push(IntroLabel { label: n.label.i, i: i.to_u32() }) }
+    }
+    let at = w.x.intro.items.len().to_u32()
+    for k in 0..kinds { counts[k].lo = at; at += counts[k].n; counts[k].n = 0 }
+    for _ in 0..s.elems.len() { w.x.intro.items.push(0) }
+    for i in 0..s.elems.len() {
+        let k = w.node(s.elems[i].c).elem.to_u64()
+        w.x.intro.items[(counts[k].lo + counts[k].n).to_u64()] = i.to_u32()
+        counts[k].n += 1
+    }
+    s.kinds = move counts
+    labels.sort_by({ (a: IntroLabel, b: IntroLabel) -> Ordering => if a.label == b.label { a.i.cmp(b.i) } else { a.label.cmp(b.label) } })
+    let i: u64 = 0
+    while i < labels.len() {
+        let l = labels[i].label
+        let lo = w.x.intro.items.len().to_u32()
+        while i < labels.len() && labels[i].label == l { w.x.intro.items.push(labels[i].i); i += 1 }
+        s.labels.insert(l, IntroList { lo, n: w.x.intro.items.len().to_u32() - lo })
+    }
+    w.x.intro.specs.push(move s)
+    (w.x.intro.specs.len() - 1).to_u32()
+}
+
+// PagedIntrospector::new for w.doc.
+pub fn World.intro_paged(mut w: World) -> u32 {
+    let b = IntroBuilder.new()
+    for i in 0..w.doc.pages.len() { intro_discover_frame(w, mut b, w.doc.pages[i].frame, Transform { }, (i + 1).to_u32()) }
+    let n = w.doc.pages.len().to_u32()
+    let k = w.intro_finish(b, if n == 0 { 1 } else { n }).to_u64()
+    for i in 0..w.doc.pages.len() {
+        let p = w.doc.pages[i]
+        w.x.intro.specs[k].numberings.push(p.numbering)
+        w.x.intro.specs[k].supplements.push(p.supplement)
+    }
+    k.to_u32()
+}
+
+// ------------------------------------------------------------------ queries on the current introspector
+
+fn World.intro_at(w: World, i: u32) -> IntroElem { w.x.intro.specs[w.x.intro.cur.to_u64()].elems[i.to_u64()] }
+fn World.intro_index(w: World, loc: Loc) -> Option<u32> { w.x.intro.specs[w.x.intro.cur.to_u64()].index.lookup(loc.v) }
+fn World.intro_slice(w: World, l: IntroList) -> [u32] { w.x.intro.items.view_of()[l.lo.to_u64()..(l.lo + l.n).to_u64()] }
+
+// (position, found) of the element index in the list.
+fn World.intro_search(w: World, l: IntroList, i: u32) -> (u32, bool) {
+    let xs = w.intro_slice(l)
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid] < i { lo = mid + 1 } else { hi = mid }
+    }
+    (lo.to_u32(), lo < xs.len() && xs[lo] == i)
+}
+fn World.intro_put(mut w: World, xs: [u32]) -> IntroList {
+    let lo = w.x.intro.items.len().to_u32()
+    for x in xs { w.x.intro.items.push(x) }
+    IntroList { lo, n: xs.len().to_u32() }
+}
+// Union of two ascending lists.
+pub fn World.intro_merge(mut w: World, a: IntroList, b: IntroList) -> IntroList {
+    if a.n == 0 { return b }
+    if b.n == 0 { return a }
+    let out = Vec.with_capacity<u32>((a.n + b.n).to_u64())
+    {
+        let xs = w.intro_slice(a)
+        let ys = w.intro_slice(b)
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < xs.len() || j < ys.len() {
+            if j == ys.len() || (i < xs.len() && xs[i] <= ys[j]) {
+                if j < ys.len() && xs[i] == ys[j] { j += 1 }
+                out.push(xs[i]); i += 1
+            } else { out.push(ys[j]); j += 1 }
+        }
+    }
+    w.intro_put(out)
+}
+
+// ElementIntrospector::query as element indices.
+pub fn World.intro_query(mut w: World, sel: u32) -> IntroList {
+    let cur = w.x.intro.cur.to_u64()
+    if w.x.intro.specs[cur].elems.is_empty() { return IntroList { } }
+    let k = sel.to_u64()
+    let kind = w.x.selectors[k].kind
+    let inclusive = w.x.selectors[k].inclusive
+    if kind == .Elem && w.x.selectors[k].fields.is_empty() { return w.x.intro.specs[cur].kinds[w.x.selectors[k].elem.to_u64()] }
+    if kind == .Label { return w.x.intro.specs[cur].labels.lookup(w.x.selectors[k].label.i) ?? IntroList { } }
+    let h = w.value_key(.Selector(sel))
+    if w.x.intro.specs[cur].queries.lookup(h) is .Some(l) { return l }
+    let out = match kind {
+        .Elem => {
+            let all = w.x.intro.specs[cur].kinds[w.x.selectors[k].elem.to_u64()]
+            let hits: Vec<u32> = []
+            for j in all.lo..all.lo + all.n {
+                let i = w.x.intro.items[j.to_u64()]
+                let c = w.intro_at(i).c
+                if w.matches(sel, c, Chain { }) { hits.push(i) }
+            }
+            w.intro_put(hits)
+        },
+        .Location => if w.intro_index(w.x.selectors[k].loc) is .Some(i) { w.intro_put([i]) } else { IntroList { } },
+        .Or => {
+            let acc = IntroList { }
+            for j in 0..w.x.selectors[k].subs.len() { let s = w.x.selectors[k].subs[j]; let l = w.intro_query(s); acc = w.intro_merge(acc, l) }
+            acc
+        },
+        .And => {
+            let lists: Vec<IntroList> = []
+            for j in 0..w.x.selectors[k].subs.len() { let s = w.x.selectors[k].subs[j]; let l = w.intro_query(s); lists.push(l) }
+            if lists.is_empty() { IntroList { } } else {
+                let best: u64 = 0
+                for j in 1..lists.len() { if lists[j].n < lists[best].n { best = j } }
+                let hits: Vec<u32> = []
+                for i in w.intro_slice(lists[best]) {
+                    let all = true
+                    for j in 0..lists.len() { if j != best && !w.intro_search(lists[j], i).1 { all = false } }
+                    if all { hits.push(i) }
+                }
+                w.intro_put(hits)
+            }
+        },
+        .Before | .After => {
+            let inner = w.x.selectors[k].subs[0]
+            let pivot = w.x.selectors[k].subs[1]
+            let l = w.intro_query(inner)
+            if w.intro_first(pivot) is .Some(e) {
+                let (at, found) = w.intro_search(l, e)
+                if kind == .Before { IntroList { lo: l.lo, n: if found && inclusive { at + 1 } else { at } } } else {
+                    let from = if found && !inclusive { at + 1 } else { at }
+                    IntroList { lo: l.lo + from, n: l.n - from }
+                }
+            } else { l }
+        },
+        .Within => {
+            let inner = w.x.selectors[k].subs[0]
+            let outer = w.x.selectors[k].subs[1]
+            let l = w.intro_query(inner)
+            let up = w.intro_query(outer)
+            w.intro_within(l, up)
+        },
+        _ => IntroList { },
+    }
+    w.x.intro.specs[cur].queries.insert(h, out)
+    out
+}
+fn World.intro_within(mut w: World, l: IntroList, up: IntroList) -> IntroList {
+    let hits: Vec<u32> = []
+    let visited: u32 = 0
+    for a in w.intro_slice(up) {
+        let (i, same) = w.intro_search(l, a)
+        let from = if same { i + 1 } else { i }
+        // The ends need not be sorted, so this is exactly the binary search of Rust's std.
+        let end = w.intro_at(a).end
+        let xs = w.intro_slice(l)
+        let to: u32 = 0
+        if !xs.is_empty() {
+            let base: u64 = 0
+            let size = xs.len()
+            while size > 1 {
+                let half = size / 2
+                if w.intro_at(xs[base + half]).end <= end { base += half }
+                size -= half
+            }
+            to = base.to_u32() + (if w.intro_at(xs[base]).end <= end { 1 } else { 0 })
+        }
+        if to < from { continue }
+        let first = if from > visited { from } else { visited }
+        let last = if to > visited { to } else { visited }
+        for j in first..last { hits.push(xs[j.to_u64()]) }
+        visited = last
+    }
+    w.intro_put(hits)
+}
+fn World.intro_first(mut w: World, sel: u32) -> Option<u32> {
+    if w.x.selectors[sel.to_u64()].kind == .Location { return w.intro_index(w.x.selectors[sel.to_u64()].loc) }
+    let l = w.intro_query(sel)
+    if l.n == 0 { .None } else { .Some(w.x.intro.items[l.lo.to_u64()]) }
+}
+// query_count_before
+fn World.intro_count_before(w: World, l: IntroList, end: Loc) -> u32 {
+    if w.intro_index(end) is .Some(e) { let (i, found) = w.intro_search(l, e); if found { i + 1 } else { i } } else { l.n }
+}
+pub fn World.intro_contents(w: World, l: IntroList) -> Vec<Content> {
+    let out = Vec.with_capacity<Content>(l.n.to_u64())
+    for i in w.intro_slice(l) { out.push(w.intro_at(i).c) }
+    out
+}
+
+// The following are for exporters and diagnostics: nothing is recorded.
+pub fn World.query(mut w: World, sel: u32) -> Vec<Content> { let l = w.intro_query(sel); w.intro_contents(l) }
+// All elements of a kind, in order.
+pub fn World.query_elem(w: World, e: u16) -> Vec<Content> {
+    let s = w.x.intro.cur.to_u64()
+    if w.x.intro.specs[s].kinds.is_empty() { return [] }
+    w.intro_contents(w.x.intro.specs[s].kinds[e.to_u64()])
+}
+pub fn World.query_first(mut w: World, sel: u32) -> Option<Content> { if w.intro_first(sel) is .Some(i) { .Some(w.intro_at(i).c) } else { .None } }
+pub fn World.query_loc(w: World, loc: Loc) -> Option<Content> { if w.intro_index(loc) is .Some(i) { .Some(w.intro_at(i).c) } else { .None } }
+pub fn World.query_labelled(w: World) -> Vec<Content> {
+    let out: Vec<Content> = []
+    for e in w.x.intro.specs[w.x.intro.cur.to_u64()].elems { if !w.node(e.c).label.is_none() { out.push(e.c) } }
+    out
+}
+pub fn World.query_label(mut w: World, label: Sym) -> Content fails { Err } {
+    let l = w.x.intro.specs[w.x.intro.cur.to_u64()].labels.lookup(label.i) ?? IntroList { }
+    if l.n == 1 { return w.intro_at(w.x.intro.items[l.lo.to_u64()]).c }
+    let r = w.repr(.Label(label))
+    if l.n == 0 { w.err("label `${r}` does not exist in the document")? } else { w.err("label `${r}` occurs multiple times in the document")? }
+}
+fn World.intro_unique(mut w: World, sel: u32) -> Content fails { Err } {
+    let k = sel.to_u64()
+    match w.x.selectors[k].kind {
+        .Location => { let l = w.x.selectors[k].loc; if w.query_loc(l) is .Some(c) { c } else { w.err("element does not exist in the document")? } },
+        .Label => { let l = w.x.selectors[k].label; w.query_label(l)? },
+        _ => {
+            let l = w.intro_query(sel)
+            if l.n > 1 { return w.err("selector matches multiple elements")? }
+            if l.n == 0 { return w.err("selector does not match any element")? }
+            w.intro_at(w.x.intro.items[l.lo.to_u64()]).c
+        },
+    }
+}
+pub fn World.label_count(w: World, label: Sym) -> u32 { (w.x.intro.specs[w.x.intro.cur.to_u64()].labels.lookup(label.i) ?? IntroList { }).n }
+pub fn World.is_link_target(w: World, loc: Loc) -> bool { w.x.intro.specs[w.x.intro.cur.to_u64()].targets.contains(loc.v) }
+pub fn World.link_targets(w: World) -> Vec<Loc> {
+    let out: Vec<Loc> = []
+    for v in w.x.intro.specs[w.x.intro.cur.to_u64()].targets.keys_view() { out.push(Loc { v }) }
+    out
+}
+// Number of pages, 0 if the document is not paged.
+pub fn World.page_count(w: World) -> u32 { w.x.intro.specs[w.x.intro.cur.to_u64()].pages }
+// Page of an element, 0 if unknown.
+pub fn World.page_of(w: World, loc: Loc) -> u32 { if w.intro_index(loc) is .Some(i) { w.intro_at(i).page } else { 0 } }
+// Page (0 if unknown) and position of an element.
+pub fn World.position(w: World, loc: Loc) -> (u32, Point) {
+    if w.intro_index(loc) is .Some(i) { let e = w.intro_at(i); (e.page, e.at) } else { (0, Point { }) }
+}
+// The page of an element among all pages of the introspector (a bundle can have several paged documents), 0 if unknown.
+fn World.page_slot(w: World, loc: Loc) -> u64 {
+    let p = w.page_of(loc)
+    if p == 0 { return 0 }
+    if w.bundle_pages_of(loc) is .Some(b) { p += b.lo }
+    p.to_u64()
+}
+pub fn World.page_numbering_of(w: World, loc: Loc) -> Value {
+    let s = w.x.intro.cur.to_u64()
+    let p = w.page_slot(loc)
+    if p == 0 || p > w.x.intro.specs[s].numberings.len() { .None } else { w.x.intro.specs[s].numberings[p - 1] }
+}
+pub fn World.page_supplement_of(w: World, loc: Loc) -> Content {
+    let s = w.x.intro.cur.to_u64()
+    let p = w.page_slot(loc)
+    if p == 0 || p > w.x.intro.specs[s].supplements.len() { EMPTY } else { w.x.intro.specs[s].supplements[p - 1] }
+}
+pub fn World.anchor_of(w: World, loc: Loc) -> Option<Str> { w.x.intro.specs[w.x.intro.cur.to_u64()].anchors.lookup(loc.v) }
+// HtmlIntrospector::set_anchors, for the newest document.
+pub fn World.set_anchor(mut w: World, loc: Loc, id: Str) { let k = w.x.intro.specs.len() - 1; w.x.intro.specs[k].anchors.insert(loc.v, id) }
+
+// Introspector::locator: the element with this key closest after `base`.
+@overflow(wrap)
+fn World.intro_locator(mut w: World, key: u64, base: Loc) -> Option<Loc> {
+    let s = w.x.intro.cur.to_u64()
+    if !w.x.intro.specs[s].keyed {
+        w.x.intro.specs[s].keyed = true
+        // Group the end tags by key.
+        let heads: Map<u64, u32> = Map.new()
+        let next: Vec<u32> = []
+        let tails: Vec<u32> = []
+        let order: Vec<u32> = []
+        for i in 0..w.x.intro.specs[s].ends.len() {
+            let k = w.x.intro.specs[s].ends[i].key
+            next.push(4294967295)
+            if heads.lookup(k) is .Some(g) { next[tails[g.to_u64()].to_u64()] = i.to_u32(); tails[g.to_u64()] = i.to_u32() }
+            else { heads.insert(k, tails.len().to_u32()); tails.push(i.to_u32()); order.push(i.to_u32()) }
+        }
+        for first in order {
+            let lo = w.x.intro.items.len().to_u32()
+            let i = first
+            while i != 4294967295 { w.x.intro.items.push(i); i = next[i.to_u64()] }
+            let k = w.x.intro.specs[s].ends[first.to_u64()].key
+            w.x.intro.specs[s].keys.insert(k, IntroList { lo, n: w.x.intro.items.len().to_u32() - lo })
+        }
+    }
+    let l = w.x.intro.specs[s].keys.lookup(key) ?? IntroList { }
+    let far: u64 = 18446744073709551615
+    let from = if w.intro_index(base) is .Some(i) { i.to_u64() } else { far }
+    let best: Option<Loc> = .None
+    let least = far
+    for i in w.intro_slice(l) {
+        let loc = w.x.intro.specs[s].ends[i.to_u64()].loc
+        let at = if w.intro_index(loc) is .Some(k) { k.to_u64() } else { far }
+        let d = at - from
+        if best is .None || d < least { best = .Some(loc); least = d }
+    }
+    best
+}

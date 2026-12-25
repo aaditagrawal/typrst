@@ -1,0 +1,98 @@
+namespace ty
+
+// Compilation state owned by engine/src/pdf (World.x.pdf), the options of PDF export and the contexts of
+// typst-pdf/src/{lib,convert,link}.rs. Drawing goes through lib/pdfw (krilla).
+//
+// Entry points: `export_pdf(mut w, opts)`, `export_pdf_in_bundle(mut w, opts, anchors, cross)` (convert.blood)
+// and `pdf_standards(mut w, list)` (options.blood).
+//
+// The tags directory is ported in tag_*.blood (its state is `PdfTags`). convert, text, shape, image, paint and link call:
+//   pdf_tags_init(mut w, opts: PdfOpts) -> PdfTags needs { Io } fails { Err }                          tags::init
+//   pdf_tag_start(mut w, mut g, fc), pdf_tag_end(mut w, mut g, fc)                                     handle_start, handle_end
+//   pdf_tag_group(mut w, mut g, fc, parent: Loc) -> bool     tags::group; true: call pdf_tag_group_end(mut w, mut g) afterwards
+//   pdf_tag_page(mut w, mut g), pdf_tag_page_end(mut w, mut g)                                         tags::page
+//   pdf_tag_tiling(mut w, mut g, size: Point) -> PdfTagTiling, pdf_tag_tiling_end(mut w, mut g, t)     tags::tiling (Copy guard)
+//   pdf_tag_text(mut w, mut g, fc, text: u32) -> bool        }
+//   pdf_tag_image(mut w, mut g, fc, image: u32, size: Point) -> bool        } true: a tag was started, the caller ends it
+//   pdf_tag_shape(mut w, mut g, fc, shape: Shape, kind: pdfw.ArtifactKind) -> bool  } with g.d.end_tagged()
+//   pdf_tags_disabled(g) -> bool, pdf_tag_in_tiling(g) -> bool
+//   pdf_tag_link(w, g) -> Option<PdfTagLink>                 tree.parent_link() and tree.parent_artifact().is_some()
+//   pdf_tag_reserve_annotation(mut g, group: u32) -> u32     annotations.reserve() + groups.get_mut(group).push_annotation(id)
+//   pdf_tag_init_annotation(mut g, annot: u32, id: pdfw.Identifier)                                    annotations.init
+//   pdf_tags_resolve(mut w, mut g) -> PdfTagsDone needs { Io } fails { Err }                           tags::resolve
+// `g: PdfCx` below is GlobalContext plus the krilla document/surface (`g.d`); `fc: PdfFrame` is FrameContext.
+// All of these are free functions; those without `fails` never fail (they may add `fails { Err }`, callers use `?`).
+
+@derive(Copy, Eq) pub enum PdfStandard { V14, V15, V16, V17, V20, A1b, A1a, A2b, A2u, A2a, A3b, A3u, A3a, A4, A4f, A4e, Ua1 }
+
+// A timestamp with the offset from UTC. `utc` prints no offset difference to a local offset of 0.
+@derive(Copy) pub struct PdfTimestamp { at: Datetime, offset_hour: i8 = 0, offset_minute: u8 = 0 }
+// One-based and inclusive; 0 = open end.
+@derive(Copy, Eq) pub struct PageRange { start: u32 = 0, end: u32 = 0 }
+
+pub struct PdfOpts {
+    ident: Option<str> = Option.None,
+    // Smart<Option<String>>: `creator_auto` writes "Typst <version>".
+    creator_auto: bool = true, creator: Option<str> = Option.None,
+    timestamp: Option<PdfTimestamp> = Option.None,
+    page_ranges: Option<Vec<PageRange>> = Option.None,
+    validators: pdfw.Validators = pdfw.Validators { }, version: pdfw.Version = pdfw.Version.V17,
+    tagged: bool = true, pretty: bool = false,
+    level: u8 = 6,      // deflate level
+    jobs: u64 = 0,      // threads that may compress at once, 0: as many as useful
+}
+
+// convert.rs State
+@derive(Copy) pub struct PdfPlace {
+    ts: Transform = Transform { },              // current transform
+    container: Transform = Transform { },       // transform of the first hard frame in the hierarchy
+    size: Point = Point { },                    // its size
+}
+// FrameContext
+pub struct PdfFrame {
+    page_idx: Option<u32>,                      // index in the PDF; None while drawing a tiling
+    states: Vec<PdfPlace>,
+    links: Vec<Vec<PdfLinkAnnot>>, link_groups: Map<u32, u32>,      // by group id, in the order of first use
+}
+pub fn PdfFrame.new(page_idx: Option<u32>, size: Point) -> PdfFrame {
+    PdfFrame { page_idx, states: [PdfPlace { size }], links: [], link_groups: Map.new() }
+}
+pub fn PdfFrame.push(mut f: PdfFrame) { let s = f.states[f.states.len() - 1]; f.states.push(s) }
+pub fn PdfFrame.pop(mut f: PdfFrame) { f.states.truncate(f.states.len() - 1) }
+pub fn PdfFrame.state(f: PdfFrame) -> PdfPlace { f.states[f.states.len() - 1] }
+pub fn PdfFrame.pre_concat(mut f: PdfFrame, t: Transform) { let k = f.states.len() - 1; f.states[k].ts = f.states[k].ts.pre_concat(t) }
+pub fn PdfFrame.register_container(mut f: PdfFrame, size: Point) { let k = f.states.len() - 1; f.states[k].container = f.states[k].ts; f.states[k].size = size }
+pub fn PdfFrame.page_size(f: PdfFrame) -> Option<Point> { if f.page_idx is .Some(_) { .Some(f.states[0].size) } else { .None } }
+
+// link.rs LinkAnnotation. `annot`: the reserved AnnotationId if the link is tagged, None in an artifact.
+pub struct PdfLinkAnnot { annot: Option<u32>, alt: Option<str>, span: Span, rects: Vec<pdfw.Rect>, target: pdfw.Target }
+pub const PDF_NO_GROUP: u32 = 4294967295    // GroupId::INVALID
+// The innermost link ancestor in the logical tree.
+pub struct PdfTagLink { group: u32, alt: Option<str>, span: Span, in_artifact: bool }
+// The document language as RFC 3066 text (None: not known) and the finished tree.
+pub struct PdfTagsDone { lang: Sym, country: Sym, tree: pdfw.TagTree }
+
+// Where a font of the PDF comes from. `font`: an instance (World.x.text.fonts) with the family to show in errors, if any.
+@derive(Copy) pub struct PdfFontSrc { file: u32, font: u32 }
+// GlobalContext
+pub struct PdfCx {
+    d: pdfw.Doc, opts: PdfOpts, tags: PdfTags,
+    fonts: Map<u32, u32>, font_keys: Map<u64, u32>, font_src: Vec<PdfFontSrc>,     // instance -> font of `d`; its source
+    glyphs: Vec<pdfw.Glyph>, segs: Vec<pdfw.Seg>,           // reused buffers
+    images: Map<u64, u32>, pdfs: Map<u32, u32>, pdf_src: Vec<BytesId>,           // hash of an image, BytesId of a PDF -> id in `d`
+    stops: Map<u32, Vec<pdfw.Stop>>,                        // converted stops by gradient
+    blob_hashes: Map<u32, u64>,                             // BytesId -> hash of the contents
+    image_spans: Set<u64>,
+    names: Map<u64, str>,                                   // location -> named destination
+    pages: Vec<u32>, skipped: u32,                          // page index -> 1 + index in the PDF, 0 = not exported
+    cross: Map<u64, str>,                                   // location in another document of the bundle -> relative URI
+    page_at: u32 = 0,                                       // index of the current page in w.doc
+}
+// The page index in the PDF of a page index, if it is exported.
+pub fn PdfCx.pdf_page(g: PdfCx, page: u32) -> Option<u32> {
+    let k = page.to_u64()
+    if k < g.pages.len() && g.pages[k] != 0 { .Some(g.pages[k] - 1) } else { .None }
+}
+
+pub struct PdfState { flate: pdfw.FlateCache = pdfw.FlateCache { } }
+pub fn PdfState.new() -> PdfState { PdfState { } }

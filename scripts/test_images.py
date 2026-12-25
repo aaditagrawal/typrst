@@ -17,6 +17,8 @@ try:
 except ImportError:
     fitz = None
 
+from oracle import alone, assert_same_pdf
+
 BINARY = Path(os.environ.get("TYPRST_BIN", "./typrst")).resolve()
 TYPST = shutil.which(os.environ.get("TYPRST_TYPST", "typst"))
 MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -722,17 +724,16 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual(sum(len(page.get_images()) for page in doc), len(doc))
 
     @unittest.skipUnless(TYPST, "requires Typst")
-    def test_vector_skew_delegates_the_whole_document(self):
+    def test_vector_skew_needs_the_complete_engine(self):
         (self.root / "mark.svg").write_bytes(VECTOR.replace(b"<g ", b'<g transform="skewX(12)" '))
-        env = dict(self.env, SOURCE_DATE_EPOCH="1700000000", TYPST_IGNORE_SYSTEM_FONTS="true",
-                   TYPRST_TYPST=str(TYPST))
+        env = dict(self.env, SOURCE_DATE_EPOCH="1700000000", TYPST_IGNORE_SYSTEM_FONTS="true")
         self.render('Before\n\n#image("mark.svg")\n\nAfter', status=1)
         reference = subprocess.run([TYPST, "compile", self.src, "-"], env=env,
                                    check=True, timeout=20, capture_output=True)
-        auto = subprocess.run([BINARY, "compile", self.src, "-", "--timing"], env=env,
+        auto = subprocess.run([BINARY, "compile", self.src, "-", "--timing"], env=alone(env),
                               check=True, timeout=20, capture_output=True)
-        self.assertIn(b"engine=typst", auto.stderr)
-        self.assertEqual(auto.stdout, reference.stdout)
+        self.assertIn(b"engine=blood", auto.stderr)
+        assert_same_pdf(self, auto.stdout, reference.stdout)
 
     @unittest.skipUnless(TYPST and fitz, "requires Typst and PyMuPDF")
     def test_vector_layout_and_raster_match_typst(self):
@@ -1224,19 +1225,18 @@ class ImageTests(unittest.TestCase):
                         self.assertEqual(x.get_pixmap(dpi=144).samples, y.get_pixmap(dpi=144).samples)
 
     @unittest.skipUnless(TYPST, "requires Typst")
-    def test_jpeg_metadata_retries_the_entire_document(self):
+    def test_jpeg_metadata_needs_the_complete_engine(self):
         source = jpeg()
         annotated = source[:20] + segment(0xfe, b"comment") + source[20:]
         (self.root / "image.jpg").write_bytes(annotated)
         self.render('Before#image("image.jpg")after.', status=1)
-        env = dict(self.env, TYPRST_TYPST=str(Path(TYPST).resolve()),
-                   TYPST_IGNORE_SYSTEM_FONTS="true", SOURCE_DATE_EPOCH="1700000000")
+        env = dict(self.env, TYPST_IGNORE_SYSTEM_FONTS="true", SOURCE_DATE_EPOCH="1700000000")
         result = subprocess.run([BINARY, "build", self.src, "--engine", "auto", "--timing", "-o", self.pdf],
-                                env=env, timeout=20, check=True, capture_output=True)
-        self.assertIn(b"engine=typst", result.stderr)
+                                env=alone(env), timeout=20, check=True, capture_output=True)
+        self.assertIn(b"engine=blood", result.stderr)
         reference = self.root / "ref.pdf"
         subprocess.run([TYPST, "compile", self.src, reference], env=env, timeout=20, check=True, capture_output=True)
-        self.assertEqual(self.pdf.read_bytes(), reference.read_bytes())
+        assert_same_pdf(self, self.pdf.read_bytes(), reference.read_bytes())
 
     def test_repeated_paths_are_relative_to_their_own_source(self):
         child = self.root / "chapter"

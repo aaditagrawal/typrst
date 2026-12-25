@@ -1,0 +1,189 @@
+namespace ty
+
+// Port of krilla-svg on top of the drawing operations of lib/usvg: replays them on the PDF surface.
+
+fn pdf_svg_ctm(t: pdfw.Transform) -> usvg.Transform { usvg.Transform { sx: t.sx, ky: t.ky, kx: t.kx, sy: t.sy, tx: t.tx, ty: t.ty } }
+priv fn svg_ts(t: usvg.Transform) -> pdfw.Transform { pdfw.Transform.row(t.sx, t.ky, t.kx, t.sy, t.tx, t.ty) }
+
+priv fn svg_path(p: usvg.Path, mut out: Vec<pdfw.Seg>) {
+    out.clear()
+    let i: u64 = 0
+    for v in p.verbs {
+        match v {
+            0 => { out.push(.Move(p.points[i].x, p.points[i].y)); i += 1 },
+            1 => { out.push(.Line(p.points[i].x, p.points[i].y)); i += 1 },
+            2 => { out.push(.Quad(p.points[i].x, p.points[i].y, p.points[i + 1].x, p.points[i + 1].y)); i += 2 },
+            3 => {
+                out.push(.Cubic(p.points[i].x, p.points[i].y, p.points[i + 1].x, p.points[i + 1].y, p.points[i + 2].x, p.points[i + 2].y))
+                i += 3
+            },
+            _ => out.push(.Close),
+        }
+    }
+}
+
+// What drawing one tree needs: streams of masks and patterns by index in SvgOps.streams (1 + id, 0 = not recorded yet).
+priv struct SvgCx { streams: Vec<u32>, scope: u64 }
+
+// Draws `ops.streams[0]`. `scope` separates the images of different trees in the cache, 0 = do not cache.
+fn pdf_svg_ops(w: World, mut g: PdfCx, t: usvg.Tree, ops: usvg.SvgOps, scope: u64) fails { pdfw.PdfError } {
+    let c = SvgCx { streams: Vec.filled(ops.streams.len(), 0u32), scope }
+    svg_stream(w, mut g, t, ops, mut c, 0)?
+}
+priv fn svg_recorded(w: World, mut g: PdfCx, t: usvg.Tree, ops: usvg.SvgOps, mut c: SvgCx, stream: u32) -> u32 fails { pdfw.PdfError } {
+    let i = stream.to_u64()
+    if c.streams[i] == 0 {
+        g.d.begin_stream()
+        svg_stream(w, mut g, t, ops, mut c, i)?
+        c.streams[i] = g.d.end_stream() + 1
+    }
+    c.streams[i] - 1
+}
+
+priv fn svg_stream(w: World, mut g: PdfCx, t: usvg.Tree, ops: usvg.SvgOps, mut c: SvgCx, stream: u64) fails { pdfw.PdfError } {
+    for op in ops.streams[stream] {
+        match op {
+            .PushTransform(m) => g.d.push_transform(svg_ts(m)),
+            .PushClip { path, rule } => {
+                svg_path(ops.clips[path.to_u64()], mut g.segs)
+                g.d.push_clip(g.segs, rule == .EvenOdd)
+            },
+            .PushBlend(b) => g.d.push_blend(svg_blend(b)),
+            .PushOpacity(o) => g.d.push_opacity(o),
+            .PushIsolated => g.d.push_isolated(),
+            .PushMask { stream: s, luminance } => {
+                let id = svg_recorded(w, mut g, t, ops, mut c, s)?
+                let m = g.d.mask(id, luminance)
+                g.d.push_mask(m)
+            },
+            .Pop => g.d.pop(),
+            .Path { geom, fill, stroke } => {
+                let f = svg_fill(w, mut g, t, ops, mut c, fill)?
+                let s = svg_stroke(w, mut g, t, ops, mut c, stroke)?
+                svg_path(t.geoms[geom.to_u64()], mut g.segs)
+                g.d.draw_path(g.segs, f, s)
+            },
+            .Glyph { glyph, span, size, fill, stroke, outlined } => {
+                let gl = t.glyphs[glyph.to_u64()]
+                // Glyphs whose font cannot be loaded are left out.
+                let font = svg_font(w, mut g, t, span, gl.font) catch { _ => continue }
+                let f = svg_fill(w, mut g, t, ops, mut c, fill)?
+                let s = svg_stroke(w, mut g, t, ops, mut c, stroke)?
+                let text: view str = t.text[gl.text_a.to_u64()..gl.text_b.to_u64()]
+                let file = g.font_src[font.to_u64()].file.to_u64()
+                g.d.draw_glyphs(font, w.x.text.files[file].data, 0.0, 0.0, size, [pdfw.Glyph { id: gl.id.to_u16(), x_advance: 0.0, end: gl.text_b - gl.text_a }],
+                    text, f, s, outlined)?
+            },
+            .Image { blob, kind, size } => {
+                if svg_image(mut g, t, c, blob, kind) is .Some(id) { g.d.draw_image(id, size.w, size.h)? }
+            },
+            .Pixels { index, size } => {
+                let p: view usvg.RgbaImage = ops.pixels[index.to_u64()]
+                let color: Vec<u8> = []
+                let alpha: Vec<u8> = []
+                pdfw.split_alpha(p.data, 4, false, mut color, mut alpha)
+                let id = g.d.raster(p.width, p.height, .Rgb, false, move color, move alpha, [], false)
+                g.d.draw_image(id, size.w, size.h)?
+            },
+        }
+    }
+}
+
+priv fn svg_font(w: World, mut g: PdfCx, t: usvg.Tree, span: u32, face: u32) -> u32 fails { pdfw.PdfError } {
+    let book = w.x.image.books[face.to_u64()].to_u64()
+    let rec = w.x.text.faces[book]
+    let axes: Vec<u32> = []
+    for i in rec.axes..rec.axes + rec.axis_n { axes.push(w.x.text.axes[i.to_u64()].tag) }
+    let coords: Vec<sfnt.Variation> = []
+    for v in t.span_variations(t.spans[span.to_u64()], axes) { coords.push(sfnt.Variation { tag: v.tag, value: v.value }) }
+    pdf_face(w, mut g, rec.file, rec.index, coords, PDF_NO_FONT)?
+}
+
+// Images that cannot be decoded are left out.
+priv fn svg_image(mut g: PdfCx, t: usvg.Tree, c: SvgCx, blob: u32, kind: usvg.ImageKind) -> Option<u32> {
+    let data: [u8] = t.blobs[blob.to_u64()]
+    // Images with equal files are shared by all SVGs of the document.
+    let (hash, _) = pdfw.sip128(data)
+    let key = mix(hash, 0x5356_47)
+    if g.images.lookup(key) is .Some(id) { return .Some(id) }
+    let id: u32 = 0
+    match kind {
+        .Jpeg => {
+            let info = pdfw.jpeg_info(data) catch { _ => return .None }
+            id = g.d.jpeg(data.to_vec(), pdfw.jpeg_icc(data), info.space == .Cmyk, false) catch { _ => return .None }
+        },
+        .Png => {
+            let p = pdfw.png_decode(data) catch { _ => return .None }
+            let has_alpha = p.channels == 2 || p.channels == 4
+            let color: Vec<u8> = []
+            let alpha: Vec<u8> = []
+            if has_alpha { pdfw.split_alpha(p.data, p.channels, p.sixteen, mut color, mut alpha) } else { color = p.data.clone() }
+            id = g.d.raster(p.w, p.h, if p.channels > 2 { .Rgb } else { .Luma }, p.sixteen, move color, move alpha, p.icc.clone(), false)
+        },
+        .Gif | .Webp => {
+            let p = image.decode(data, IMAGE_CAPS) catch { _ => return .None }
+            let color: Vec<u8> = []
+            let alpha: Vec<u8> = []
+            pdfw.split_alpha(p.pixels, 4, false, mut color, mut alpha)
+            id = g.d.raster(p.w, p.h, .Rgb, false, move color, move alpha, [], false)
+        },
+        .Svg => return .None,
+    }
+    let _ = g.images.insert(key, id)
+    .Some(id)
+}
+
+priv fn svg_blend(b: usvg.BlendMode) -> pdfw.Blend {
+    match b {
+        .Normal => .Normal, .Multiply => .Multiply, .Screen => .Screen, .Overlay => .Overlay, .Darken => .Darken, .Lighten => .Lighten,
+        .ColorDodge => .ColorDodge, .ColorBurn => .ColorBurn, .HardLight => .HardLight, .SoftLight => .SoftLight, .Difference => .Difference,
+        .Exclusion => .Exclusion, .Hue => .Hue, .Saturation => .Saturation, .Color => .Color, .Luminosity => .Luminosity,
+    }
+}
+priv fn svg_spread(s: usvg.SpreadMethod) -> pdfw.Spread { match s { .Pad => .Pad, .Reflect => .Reflect, .Repeat => .Repeat } }
+priv fn svg_stops(t: usvg.Tree, a: u32, b: u32) -> Vec<pdfw.Stop> {
+    let out: Vec<pdfw.Stop> = []
+    for i in a..b {
+        let s = t.stops[i.to_u64()]
+        out.push(pdfw.Stop { offset: s.offset, color: .Rgb(s.color.r, s.color.g, s.color.b), opacity: s.opacity })
+    }
+    out
+}
+
+priv fn svg_paint(w: World, mut g: PdfCx, t: usvg.Tree, ops: usvg.SvgOps, mut c: SvgCx, p: usvg.OpPaint) -> pdfw.Paint fails { pdfw.PdfError } {
+    match p {
+        .Luma(l) => .Solid(.Luma(l)),
+        .Rgb(k) => .Solid(.Rgb(k.r, k.g, k.b)),
+        .Linear { index, transform } => {
+            let x = t.linear[index.to_u64()]
+            .Gradient(g.d.gradient(pdfw.Gradient {
+                kind: .Linear(x.x1, x.y1, x.x2, x.y2), ts: svg_ts(transform), spread: svg_spread(x.spread), stops: svg_stops(t, x.stop_a, x.stop_b),
+            }))
+        },
+        .Radial { index, transform } => {
+            let x = t.radial[index.to_u64()]
+            .Gradient(g.d.gradient(pdfw.Gradient {
+                kind: .Radial(x.fx, x.fy, 0.0, x.cx, x.cy, x.r), ts: svg_ts(transform), spread: svg_spread(x.spread), stops: svg_stops(t, x.stop_a, x.stop_b),
+            }))
+        },
+        .Pattern { stream, transform, width, height } => {
+            let id = svg_recorded(w, mut g, t, ops, mut c, stream)?
+            .Pattern(g.d.tiling(id, svg_ts(transform), width, height))
+        },
+    }
+}
+priv fn svg_fill(w: World, mut g: PdfCx, t: usvg.Tree, ops: usvg.SvgOps, mut c: SvgCx, f: Option<usvg.OpFill>) -> Option<pdfw.Fill> fails { pdfw.PdfError } {
+    let .Some(x) = f else { return .None }
+    let paint = svg_paint(w, mut g, t, ops, mut c, x.paint)?
+    .Some(pdfw.Fill { paint, opacity: x.opacity, even_odd: x.rule == .EvenOdd })
+}
+priv fn svg_stroke(w: World, mut g: PdfCx, t: usvg.Tree, ops: usvg.SvgOps, mut c: SvgCx, s: Option<usvg.OpStroke>) -> Option<pdfw.Stroke> fails { pdfw.PdfError } {
+    let .Some(x) = s else { return .None }
+    let paint = svg_paint(w, mut g, t, ops, mut c, x.paint)?
+    let dash = if x.dash_b > x.dash_a { g.d.dash(t.dashes.view_of()[x.dash_a.to_u64()..x.dash_b.to_u64()], x.dash_offset) } else { 0 }
+    .Some(pdfw.Stroke {
+        paint, width: x.width, miter_limit: x.miter_limit, opacity: x.opacity, dash,
+        cap: match x.cap { .Butt => .Butt, .Round => .Round, .Square => .Square },
+        join: match x.join { .Miter | .MiterClip => .Miter, .Round => .Round, .Bevel => .Bevel },
+    })
+}

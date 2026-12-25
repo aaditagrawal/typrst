@@ -1,0 +1,487 @@
+namespace ty
+
+// typst-layout/src/flow/distribute.rs
+
+struct Dist {
+    // Regions which are continuously shrunk as new items are added.
+    regions: Regions,
+    // Already laid out items, not yet aligned.
+    items: Vec<Item>,
+    // A snapshot which can be restored to migrate a suffix of sticky blocks to
+    // the next region.
+    sticky: Option<Snapshot> = Option.None,
+    // Whether the current group of consecutive sticky blocks are still sticky
+    // and may migrate with the attached frame. This is `None` while we aren't
+    // processing sticky blocks. On the first sticky block, this will become
+    // true if migrating sticky blocks as usual would make a
+    // difference - this is given by `regions.may_progress()`. Otherwise, it
+    // is false, which is usually the case when the first
+    // sticky block in the group is at the very top of the page (then,
+    // migrating it would just lead us back to the top of the page, leading
+    // to an infinite loop). In that case, all sticky blocks of the group are
+    // also disabled, until this is reset to `None` on the first non-sticky
+    // frame we find.
+    stickable: Option<bool> = Option.None,
+}
+struct Snapshot { work: Work, items: u64 }
+@derive(Copy) enum Item {
+    // An introspection tag.
+    Tag(Tag),
+    // Absolute spacing and its weakness level.
+    Abs { v: f64, weak: u8 },
+    // Fractional spacing.
+    Fr { fr: f64, weak: u8 },
+    // A fractional block: index into FlowCfg.blocks.
+    FrBlock { fr: f64, single: u32 },
+    // A frame for a laid out line or block.
+    Frame { f: FrameId, align: FixedAxes },
+    // A frame for an absolutely (not floatingly) placed child.
+    Placed { f: FrameId, place: u32 },
+}
+
+// Distributes as many children as fit from the work into the first
+// region and returns the resulting frame.
+fn flow_distribute(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, mut c: Composer, regions: Regions) -> FrameId needs { Io } fails { Err, FlowStop } {
+    let d = Dist { regions, items: [] }
+    let init = Snapshot { work: k.clone(), items: 0 }
+    let forced = try { dist_run(mut w, fl, mut k, mut sk, mut c, mut d)?; k.done(fl) } catch {
+        FlowStop.Finish { forced } => forced,
+        _ => ?
+    }
+    dist_finalize(mut w, fl, mut k, mut sk, c, mut d, Region { size: regions.size, expand: regions.expand }, init, forced)?
+}
+
+// Distributes content into the region.
+fn dist_run(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, mut c: Composer, mut d: Dist) needs { Io } fails { Err, FlowStop } {
+    // First, handle spill of a breakable block.
+    if k.spill.is_some() {
+        if std.mem.replace(mut k.spill, Option.None) is .Some(spill) { dist_multi_spill(mut w, fl, mut k, mut sk, mut c, mut d, move spill)? }
+    }
+    // If spill are taken care of, process children until no space is left
+    // or no children are left.
+    while k.next < fl.children.len() {
+        dist_child(mut w, fl, mut k, mut sk, mut c, mut d, fl.children[k.next])?
+        k.next += 1
+    }
+}
+
+// Processes a single child.
+fn dist_child(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, mut c: Composer, mut d: Dist, child: Child) needs { Io } fails { Err, FlowStop } {
+    match child {
+        .Tag(t) => k.tags.push(t),
+        .Rel { amount, weak } => {
+            // Processes relative spacing.
+            let v = rel_to(amount, d.regions.full)
+            if weak > 0 && !d.keep_weak_rel_spacing(v, weak) { return }
+            d.regions.size.y = abs_sub(d.regions.size.y, v)
+            d.items.push(Item.Abs { v, weak })
+        },
+        .Fr { fr, weak } => {
+            // Processes fractional spacing.
+            if weak > 0 && !d.keep_weak_fr_spacing(fr, weak) { return }
+            // If we decided to keep the fr spacing, it's safe to trim previous
+            // spacing as no stronger fr spacing can exist.
+            d.trim_spacing()
+            d.items.push(Item.Fr { fr, weak })
+        },
+        .Line { frame, align, need } => {
+            // If the line doesn't fit and a followup region may improve things,
+            // finish the region.
+            if !fits(d.regions.size.y, w.fsize(frame).y) && d.regions.may_progress() { fail FlowStop.Finish { forced: false } }
+            // If the line's need, which includes its own height and that of
+            // following lines grouped by widow/orphan prevention, does not fit into
+            // the current region, but does fit into the next region, finish the
+            // region.
+            if !fits(d.regions.size.y, need) && (d.regions.backlog_n > 0 || d.regions.has_last) && fits(w.next_region(d.regions).size.y, need) {
+                fail FlowStop.Finish { forced: false }
+            }
+            dist_frame(mut w, fl, mut k, mut sk, mut c, mut d, frame, align, false, false)?
+        },
+        .Single(i) => dist_single(mut w, fl, mut k, mut sk, mut c, mut d, i)?,
+        .Multi(i) => dist_multi(mut w, fl, mut k, mut sk, mut c, mut d, i)?,
+        .Placed(i) => dist_placed(mut w, fl, mut k, mut sk, mut c, mut d, i)?,
+        // Processes a float flush: If there are still pending floats, finish the region instead of
+        // adding more content to it.
+        .Flush => if !k.floats.is_empty() { fail FlowStop.Finish { forced: false } },
+        // Processes a column break: If there is a region to break into, break into it.
+        .Break { weak } => if (!weak || !d.items.is_empty()) && (d.regions.backlog_n > 0 || d.regions.has_last) {
+            k.next += 1
+            fail FlowStop.Finish { forced: true }
+        },
+    }
+}
+
+// Generate items for pending tags.
+fn dist_flush_tags(mut k: Work, mut d: Dist) {
+    if k.tags.is_empty() { return }
+    for t in k.tags { d.items.push(Item.Tag(t)) }
+    k.tags.clear()
+}
+
+// Decides whether to keep weak spacing based on previous items. If there
+// is a preceding weak spacing, it might be patched in place.
+fn Dist.keep_weak_rel_spacing(mut d: Dist, amount: f64, weakness: u8) -> bool {
+    let i = d.items.len()
+    while i > 0 {
+        i -= 1
+        let it = d.items[i]
+        match it {
+            // When previous weak relative spacing exists that's at most as
+            // weak, we reuse the old item, set it to the maximum of both,
+            // and discard the new item.
+            .Abs { v, weak } => if weak > 0 {
+                if weakness <= weak && (weakness < weak || amount > v) {
+                    d.regions.size.y = abs_sub(d.regions.size.y, amount - v)
+                    d.items[i] = Item.Abs { v: amount, weak: weakness }
+                }
+                return false
+            },
+            // These are "peeked beyond" for spacing collapsing purposes.
+            .Tag(_) | .Placed { .. } => (),
+            // Any kind of fractional spacing destructs weak relative
+            // spacing.
+            .Fr { .. } => return false,
+            // These naturally support the spacing.
+            .Frame { .. } | .FrBlock { .. } => return true,
+        }
+    }
+    false
+}
+
+// Decides whether to keep weak fractional spacing based on previous items.
+// If there is a preceding weak spacing, it might be patched in place.
+fn Dist.keep_weak_fr_spacing(mut d: Dist, amount: f64, weakness: u8) -> bool {
+    let i = d.items.len()
+    while i > 0 {
+        i -= 1
+        let it = d.items[i]
+        match it {
+            // When previous weak fr spacing exists that's at most as weak,
+            // we reuse the old item, set it to the maximum of both, and
+            // discard the new item. For weak + strong fr spacing, we keep both,
+            // same as for weak + strong rel spacing.
+            .Fr { fr, weak } => {
+                if weak == 0 { return true }
+                if weakness <= weak && (weakness < weak || amount > fr) { d.items[i] = Item.Fr { fr: amount, weak: weakness } }
+                return false
+            },
+            // These are "peeked beyond" for spacing collapsing purposes.
+            // Weak absolute spacing, in particular, will be trimmed once
+            // we push the fractional spacing.
+            .Tag(_) | .Abs { .. } | .Placed { .. } => (),
+            // These naturally support the spacing.
+            .Frame { .. } | .FrBlock { .. } => return true,
+        }
+    }
+    false
+}
+
+fn Dist.remove_item(mut d: Dist, at: u64) {
+    let last = d.items.len() - 1
+    for j in at..last { let x = d.items[j + 1]; d.items[j] = x }
+    d.items.truncate(last)
+}
+
+// Trims trailing weak spacing from the items.
+fn Dist.trim_spacing(mut d: Dist) {
+    let i = d.items.len()
+    while i > 0 {
+        i -= 1
+        let it = d.items[i]
+        match it {
+            .Abs { v, weak } => if weak > 0 { d.regions.size.y = abs_add(d.regions.size.y, v); d.remove_item(i); return },
+            .Fr { weak, .. } => { if weak > 0 { d.remove_item(i) }; return },
+            .Tag(_) | .Placed { .. } => (),
+            .Frame { .. } | .FrBlock { .. } => return,
+        }
+    }
+}
+
+// The amount of trailing weak spacing.
+fn Dist.weak_spacing(d: Dist) -> f64 {
+    let i = d.items.len()
+    while i > 0 {
+        i -= 1
+        let it = d.items[i]
+        match it {
+            .Abs { v, weak } => if weak > 0 { return v },
+            .Tag(_) | .Placed { .. } => (),
+            .Frame { .. } | .Fr { .. } | .FrBlock { .. } => return 0.0,
+        }
+    }
+    0.0
+}
+
+// Processes an unbreakable block.
+fn dist_single(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, mut c: Composer, mut d: Dist, i: u32) needs { Io } fails { Err, FlowStop } {
+    let single = fl.blocks[i.to_u64()]
+    // Lay out the block.
+    let frame = single_layout(mut w, single, Region { size: d.regions.base(), expand: d.regions.expand })?
+
+    // Handle fractionally sized blocks.
+    if single.has_fr {
+        compose_notes(mut w, fl, mut k, mut sk, mut c, d.regions, frame, 0.0, false, true)?
+        dist_flush_tags(mut k, mut d)
+        d.items.push(Item.FrBlock { fr: single.fr, single: i })
+        return
+    }
+
+    // If the block doesn't fit and a followup region may improve things,
+    // finish the region.
+    if !fits(d.regions.size.y, w.fsize(frame).y) && d.regions.may_progress() { fail FlowStop.Finish { forced: false } }
+    dist_frame(mut w, fl, mut k, mut sk, mut c, mut d, frame, single.align, single.sticky, false)?
+}
+
+// Processes a breakable block.
+fn dist_multi(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, mut c: Composer, mut d: Dist, i: u32) needs { Io } fails { Err, FlowStop } {
+    // Skip directly if the region is already (over)full. Lines and
+    // single blocks implicitly do this through their `fits` checks.
+    if d.regions.is_full() { fail FlowStop.Finish { forced: false } }
+
+    // Lay out the block.
+    let laid = multi_layout(mut w, fl, i, d.regions)?
+    let exist = if laid.spill is .Some(s) { s.exist_non_empty_frame } else { false }
+    if w.fempty(laid.frame) && exist && d.regions.may_progress() {
+        // If the first frame is empty, but there are non-empty frames in
+        // the spill, the whole child should be put in the next region to
+        // avoid any invisible orphans at the end of this region.
+        fail FlowStop.Finish { forced: false }
+    }
+
+    let b = fl.blocks[i.to_u64()]
+    dist_frame(mut w, fl, mut k, mut sk, mut c, mut d, laid.frame, b.align, b.sticky, true)?
+
+    // If the block didn't fully fit into the current region, save it into
+    // the `spill` and finish the region.
+    if laid.spill.is_some() {
+        k.spill = std.mem.replace(mut laid.spill, Option.None)
+        k.next += 1
+        fail FlowStop.Finish { forced: false }
+    }
+}
+
+// Processes spillover from a breakable block.
+fn dist_multi_spill(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, mut c: Composer, mut d: Dist, move spill: MultiSpill) needs { Io } fails { Err, FlowStop } {
+    // Skip directly if the region is already (over)full.
+    if d.regions.is_full() {
+        k.spill = .Some(move spill)
+        fail FlowStop.Finish { forced: false }
+    }
+
+    // Lay out the spilled remains.
+    let align = fl.blocks[spill.multi.to_u64()].align
+    let laid = spill_layout(mut w, fl, move spill, d.regions)?
+    dist_frame(mut w, fl, mut k, mut sk, mut c, mut d, laid.frame, align, false, true)?
+
+    // If there's still more, save it into the `spill` and finish the
+    // region.
+    if laid.spill.is_some() {
+        k.spill = std.mem.replace(mut laid.spill, Option.None)
+        fail FlowStop.Finish { forced: false }
+    }
+}
+
+// Processes an in-flow frame, generated from a line or block.
+fn dist_frame(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, mut c: Composer, mut d: Dist, frame: FrameId, align: FixedAxes, sticky: bool, breakable: bool) needs { Io } fails { Err, FlowStop } {
+    if sticky {
+        // If the frame is sticky and we haven't remembered a preceding
+        // sticky element, make a checkpoint which we can restore should we
+        // end on this sticky element.
+        //
+        // The first sticky block within consecutive sticky blocks
+        // determines whether this group of sticky blocks has stickiness
+        // disabled or not.
+        //
+        // The criteria used here is: if migrating this group of sticky
+        // blocks together with the "attached" block can't improve the lack
+        // of space, since we're at the start of the region, then we don't
+        // do so, and stickiness is disabled (at least, for this region).
+        // Otherwise, migration is allowed.
+        if d.sticky.is_none() {
+            let ok = d.stickable ?? d.regions.may_progress()
+            d.stickable = .Some(ok)
+            if ok { d.sticky = .Some(Snapshot { work: k.clone(), items: d.items.len() }) }
+        }
+    } else if !w.fempty(frame) {
+        // If the frame isn't sticky, we can forget a previous snapshot. We
+        // interrupt a group of sticky blocks, if there was one, so we reset
+        // the saved stickable check for the next group of sticky blocks.
+        d.sticky = .None
+        d.stickable = .None
+    }
+
+    // Handle footnotes.
+    let height = w.fsize(frame).y
+    if fl.mode == .Root { compose_notes(mut w, fl, mut k, mut sk, mut c, d.regions, frame, height, breakable, true)? }
+
+    // Push an item for the frame.
+    d.regions.size.y = abs_sub(d.regions.size.y, height)
+    dist_flush_tags(mut k, mut d)
+    d.items.push(Item.Frame { f: frame, align })
+}
+
+// Processes an absolutely or floatingly placed child.
+fn dist_placed(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, mut c: Composer, mut d: Dist, i: u32) needs { Io } fails { Err, FlowStop } {
+    if fl.places[i.to_u64()].float {
+        // If the element is floatingly placed, let the composer handle it.
+        // It might require relayout because the area available for
+        // distribution shrinks. We make the spacing occupied by weak
+        // spacing temporarily available again because it can collapse if it
+        // ends up at a break due to the float.
+        let weak_spacing = d.weak_spacing()
+        d.regions.size.y = abs_add(d.regions.size.y, weak_spacing)
+        let any_frame = false
+        for it in d.items { if it is .Frame { .. } { any_frame = true; break } }
+        compose_float(mut w, fl, mut k, mut sk, mut c, i, d.regions, any_frame, true)?
+        d.regions.size.y = abs_sub(d.regions.size.y, weak_spacing)
+    } else {
+        let frame = placed_layout(mut w, fl.places[i.to_u64()], d.regions.base())?
+        compose_notes(mut w, fl, mut k, mut sk, mut c, d.regions, frame, 0.0, true, true)?
+        dist_flush_tags(mut k, mut d)
+        d.items.push(Item.Placed { f: frame, place: i })
+    }
+}
+
+// Whether this item should be migrated to the next region if the region
+// consists solely of such items.
+fn dist_migratable(w: World, it: Item) -> bool {
+    match it {
+        .Tag(_) | .Placed { .. } => true,
+        .Frame { f, .. } => {
+            let s = w.fsize(f)
+            if s.x != 0.0 || s.y != 0.0 { return false }
+            for p in w.fr(f).items { if !(p.item is .Link { .. } || p.item is .Tag(_)) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+// Fr::share
+pub fn fr_share(fr: f64, total: f64, remaining: f64) -> f64 {
+    let ratio = fr / total
+    if is_finite(ratio) && is_finite(remaining) { fmax(abs_mul(remaining, ratio), 0.0) } else { 0.0 }
+}
+
+// Arranges the produced items into an output frame.
+//
+// This performs alignment and resolves fractional spacing and blocks.
+fn dist_finalize(mut w: World, fl: FlowCfg, mut k: Work, mut sk: FlowSkips, c: Composer, mut d: Dist, reg: Region, move init: Snapshot, forced: bool) -> FrameId needs { Io } fails { Err } {
+    if forced {
+        // If this is the very end of the flow, flush pending tags.
+        dist_flush_tags(mut k, mut d)
+    } else {
+        let all = !d.items.is_empty()
+        if all { for it in d.items { if !dist_migratable(w, it) { all = false; break } } }
+        if all {
+            // Restore the initial state of all items are migratable.
+            sk.restore(init.work.skips)
+            k = move init.work
+            d.items.truncate(init.items)
+        } else if std.mem.replace(mut d.sticky, Option.None) is .Some(snap) {
+            // If we ended on a sticky block, but are not yet at the end of
+            // the flow, restore the saved checkpoint to move the sticky
+            // suffix to the next region.
+            let Snapshot { work, items } = move snap
+            sk.restore(work.skips)
+            k = move work
+            d.items.truncate(items)
+        }
+    }
+
+    d.trim_spacing()
+
+    let frs = 0.0
+    let used = Point { }
+    let has_fr_child = false
+
+    // Determine the amount of used space and the sum of fractionals.
+    for it in d.items {
+        match it {
+            .Abs { v, .. } => used.y = abs_add(used.y, v),
+            .Fr { fr, .. } => frs += fr,
+            .FrBlock { fr, .. } => { frs += fr; has_fr_child = true },
+            .Frame { f, .. } => { let s = w.fsize(f); used.y = abs_add(used.y, s.y); used.x = fmax(used.x, s.x) },
+            _ => (),
+        }
+    }
+
+    // When we have fractional spacing, occupy the remaining space with it.
+    let fr_space = 0.0
+    if frs > 0.0 && is_finite(reg.size.y) {
+        fr_space = abs_sub(reg.size.y, used.y)
+        used.y = reg.size.y
+    }
+
+    // Lay out fractionally sized blocks.
+    let fr_frames: Vec<FrameId> = []
+    if has_fr_child {
+        for it in d.items {
+            if it is .FrBlock { fr, single } {
+                let length = fr_share(fr, frs, fr_space)
+                let frame = single_layout(mut w, fl.blocks[single.to_u64()], Region { size: Point { x: reg.size.x, y: length }, expand: reg.expand })?
+                used.x = fmax(used.x, w.fsize(frame).x)
+                fr_frames.push(frame)
+            }
+        }
+    }
+
+    // Also consider the width of insertions for alignment.
+    if !reg.expand.x { used.x = fmax(used.x, c.insertion_width()) }
+
+    // Determine the region's size.
+    let size = Point { x: if reg.expand.x { reg.size.x } else { fmin(used.x, reg.size.x) }, y: if reg.expand.y { reg.size.y } else { fmin(used.y, reg.size.y) } }
+    let free = flow_nz(abs_sub(size.y, used.y))
+
+    let output = w.soft(size)
+    let ruler: Fixed = .Start
+    let offset = 0.0
+    let next_fr: u64 = 0
+
+    // Position all items.
+    let baseline_set = false
+    for it in d.items {
+        match it {
+            .Tag(t) => w.fpush(output, Point { x: 0.0, y: abs_add(offset, ruler.position(free)) }, .Tag(t)),
+            .Abs { v, .. } => offset = abs_add(offset, v),
+            .Fr { fr, .. } => offset = abs_add(offset, fr_share(fr, frs, fr_space)),
+            .FrBlock { fr, single } => {
+                let frame = fr_frames[next_fr]
+                next_fr += 1
+                let x = fl.blocks[single.to_u64()].align.x.position(abs_sub(size.x, w.fsize(frame).x))
+                w.push_frame(output, Point { x, y: offset }, frame)
+                offset = abs_add(offset, fr_share(fr, frs, fr_space))
+            },
+            .Frame { f, align } => {
+                ruler = fixed_max(ruler, align.y)
+                let s = w.fsize(f)
+                let x = align.x.position(abs_sub(size.x, s.x))
+                let y = abs_add(offset, ruler.position(free))
+                offset = abs_add(offset, s.y)
+
+                // The baseline of the whole region will be the set to the
+                // baseline of the first in-flow frame. For example, of the
+                // first paragraph, if there is more than one. But also,
+                // inside the paragraph itself, this will be the first line
+                // (since each line is laid out as a separate frame).
+                if !baseline_set {
+                    if w.fhas_baseline(f) { w.set_baseline(output, abs_add(y, w.fbaseline(f))) }
+                    baseline_set = true
+                }
+                w.push_frame(output, Point { x, y }, f)
+            },
+            .Placed { f, place } => {
+                let p = fl.places[place.to_u64()]
+                let s = w.fsize(f)
+                let x = p.align_x.position(abs_sub(size.x, s.x))
+                let y = if !p.auto_y && p.has_y { p.align_y.position(abs_sub(size.y, s.y)) } else { abs_add(offset, ruler.position(free)) }
+                w.push_frame(output, Point { x: abs_add(x, rel_to(p.dx, size.x)), y: abs_add(y, rel_to(p.dy, size.y)) }, f)
+            },
+        }
+    }
+    output
+}
+
+fn fixed_rank(a: Fixed) -> u8 { match a { .Start => 0, .Center => 1, .End => 2 } }
+pub fn fixed_max(a: Fixed, b: Fixed) -> Fixed { if fixed_rank(b) > fixed_rank(a) { b } else { a } }
+pub fn fixed_min(a: Fixed, b: Fixed) -> Fixed { if fixed_rank(b) < fixed_rank(a) { b } else { a } }

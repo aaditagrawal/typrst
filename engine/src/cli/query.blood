@@ -1,0 +1,128 @@
+namespace ty
+
+// Port of typst-cli/src/eval.rs, query.rs and the serialization of main.rs.
+
+// serialize(): JSON without line breaks, indented JSON, or YAML. `println!` adds the last line break.
+fn World.cli_serialize(mut w: World, v: Value, format: str, pretty: bool) -> str {
+    let t = w.value_tree(v, true)
+    if format == "yaml" { return "${data.yaml.encode(t)}\n" }
+    let text = data.json.encode(t, pretty)
+    "${text}\n"
+}
+fn cli_out(text: str) needs { std.sys.Stdio } fails { CliErr } {
+    // A reader that has seen enough is no error; the program ends like others that write to a closed pipe.
+    std.sys.Stdio.write_out(text) catch { e => fail CliErr { msg: if e.kind == .BrokenPipe { "" } else { io_text(e) } } }
+}
+struct Loaded { w: World, workdir: str, ok: bool }
+// Runs `code` after the document; `what` is its value unless `ok` is false. Missing packages are downloaded.
+struct Asked { l: Loaded, what: Value, answered: bool }
+fn cli_ask(args: CliArgs, input: str, t: Term, code: str, span: Span, cx: Ctx) -> Asked needs { CliIo } fails { CliErr } {
+    let p = open_project(args, input, work_dir()) catch { CliGone { msg, .. } => fail CliErr { msg: msg }, e => fail e }
+    let fetches: Vec<CliFetch> = Vec.new()
+    let fonts = cli_fonts()
+    loop {
+        let l = cli_load(args, mut p, move fonts, move fetches)?
+        let what: Value = .None
+        let answered = false
+        if l.ok {
+            // Expressions are evaluated with the default styles, whose target is `paged`.
+            l.w.opts.target = .Paged
+            let none = l.w.dict_new()
+            answered = try { what = l.w.eval_text_in(code, span, .Code, none, cx)?; true } catch { Err { .. } => false }
+        }
+        fetches = std.mem.take(mut l.w.x.cli.fetches)
+        if !cli_download(mut fetches, t, args.cert) { return Asked { l: move l, what: what, answered: answered } }
+        fonts = std.mem.replace(mut l.w.x.text, TextState.new())
+    }
+}
+// Compiles the document whose introspector is asked.
+fn cli_load(args: CliArgs, mut p: Project, move fonts: TextState, move fetches: Vec<CliFetch>) -> Loaded needs { CliIo } fails { CliErr } {
+    let w = p.world(args, move fonts)
+    w.x.cli.fetches = move fetches
+    w.opts.target = match args.get("target") { "html" => .Html, "bundle" => .Bundle, _ => .Paged }
+    let main: u32 = 0
+    let found = try { main = w.load_source(p.main, 0)?; true } catch { Err { .. } => false }
+    if !found { fail w.as_cli_err() }
+    let ok = try { w.compile(main)?; true } catch { Err { .. } => false }
+    Loaded { w: move w, workdir: p.workdir.clone(), ok: ok }
+}
+
+// `typst eval`: false if the document or the expression failed.
+pub fn run_eval(args: CliArgs, t: Term) -> bool needs { CliIo } fails { CliErr } {
+    let short = args.get("diagnostic-format") == "short"
+    // Spans point into the expression, which diagnostics call `<input-expression>`.
+    let a = cli_ask(args, args.get("in"), t, args.get("expression"), Span { v: NO_OVER }, Ctx { known: true })?
+    let l = move a.l
+    if a.answered { cli_out(l.w.cli_serialize(a.what, args.get("format"), args.flag("pretty")))? }
+    l.ok = a.answered
+    l.w.print_diags(t, l.workdir, l.w.errs[0..(if l.ok { 0 } else { l.w.errs.len() })], l.w.warnings, short)
+    l.ok
+}
+
+// `typst query`
+pub fn run_query(args: CliArgs, t: Term) -> bool needs { CliIo } fails { CliErr } {
+    let short = args.get("diagnostic-format") == "short"
+    let one = args.flag("one")
+    let a = cli_ask(args, args.get("input"), t, args.get("selector"), NO_SPAN, Ctx { })?
+    let l = move a.l
+    let warnings = std.mem.take(mut l.w.warnings)
+    warnings.push(query_deprecation(args))
+    if !l.ok {
+        l.w.print_diags(t, l.workdir, l.w.errs, warnings, short)
+        return false
+    }
+    let what = a.what
+    if !a.answered {
+        let msg = "failed to evaluate selector"
+        for i in 0..l.w.errs.len() { msg.push(if i == 0 { ": " } else { ", " }); msg.push(l.w.errs[i].msg) }
+        fail CliErr { msg: msg }
+    }
+    let list: Vec<Content> = Vec.new()
+    let ok = try {
+        let s = l.w.cast(what, C_LOCATABLE_SELECTOR)?
+        if s is .Selector(id) { list = l.w.query(id) } else { l.w.err<()>("expected label, function, location, or selector")? }
+        true
+    } catch { Err { .. } => false }
+    if !ok { fail l.w.as_cli_err() }
+    if one && list.len() != 1 { fail CliErr { msg: "expected exactly one element, found ${list.len()}" } }
+    let found: Vec<Value> = Vec.new()
+    for c in list {
+        if !args.has("field") { found.push(.Content(c)); continue }
+        let key = l.w.sym(args.get("field"))
+        let mark = l.w.errs.len()
+        try { found.push(l.w.get_field(c, key)?) } catch { Err { .. } => l.w.errs.truncate(mark) }
+    }
+    let result: Value = .None
+    if one {
+        if found.is_empty() { fail CliErr { msg: "no such field found for element" } }
+        result = found[0]
+    } else { result = l.w.arr(found) }
+    cli_out(l.w.cli_serialize(result, args.get("format"), args.flag("pretty")))?
+    l.w.print_diags(t, l.workdir, [], warnings, short)
+    true
+}
+fn query_deprecation(args: CliArgs) -> Diag {
+    let q = "query(${args.get("selector")})"
+    let access = ""
+    if args.has("field") { let f = args.get("field"); access = if syn.is_ident(f) { ".${f}" } else { ".at(${str_repr(f)})" } }
+    if args.flag("one") { q.push(".first()${access}") } else if !access.is_empty() { q.push(".map(it => it${access})") }
+    let from = args.get("input")
+    let cmd = "typst eval ${shell_escape(q)}${if from == "-" { "" } else { " --in ${from}" }}"
+    plain_diag(false, "the `typst query` subcommand is deprecated", ["use `${cmd}` instead"])
+}
+// The shell-escape crate on Unix.
+pub fn shell_escape(s: str) -> str {
+    let plain = true
+    let b: [u8] = s
+    for c in b {
+        let ok = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '=' || c == '/' || c == ',' || c == '.' || c == '+'
+        if !ok { plain = false; break }
+    }
+    if plain { return s.clone() }
+    "'${s.replace("'", "'\\''").replace("!", "'\\!'")}'"
+}
+
+test "cli: shell words" {
+    assert shell_escape("a-b/c.typ") == "a-b/c.typ" && shell_escape("query(<a>)") == "'query(<a>)'"
+    assert shell_escape("it's!") == "'it'\\''s'\\!''"
+}

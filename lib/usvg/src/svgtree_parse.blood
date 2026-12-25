@@ -1,0 +1,402 @@
+// Ports usvg 0.47 parser/svgtree/parse.rs: attribute copying, the CSS cascade, `use`
+// expansion and recursion fixes.
+namespace usvg
+
+const MAX_DEPTH: u64 = 1024
+
+struct TreeBuilder {
+    x: XmlDoc
+    ids: Map<str, u32>
+    sheet: Sheet
+    d: Doc
+    decls: Vec<CssDecl> = []
+}
+
+fn limit_error() -> Error { Error { kind: .Xml, msg: "nodes limit reached" } }
+fn no_root() -> Error { Error { kind: .NoRoot, msg: "the document does not have a root node" } }
+
+fn XmlDoc.text_of(x: XmlDoc, n: u32) -> Option<view str> {
+    let q = x.nodes[n.to_u64()]
+    if q.kind == XML_TEXT { return .Some(x.s(q.name)) }
+    if q.kind == XML_ELEMENT && q.last_child != 0 {
+        let c = x.nodes[n.to_u64() + 1]
+        if c.kind == XML_TEXT { return .Some(x.s(c.name)) }
+    }
+    .None
+}
+
+// Past-the-end id of the subtree of n (nodes are stored in preorder).
+fn XmlDoc.subtree_end(x: XmlDoc, n: u32) -> u32 {
+    let e = x.nodes[n.to_u64()].next_subtree
+    if e != 0 { e } else { x.nodes.len().to_u32() }
+}
+
+fn build_doc(move xml: XmlDoc, css: str) -> Doc fails { Error } {
+    let ids: Map<str, u32> = Map.new()
+    let sheet = Sheet {}
+    if css.len() > 0 { sheet.parse_more(css) }
+    for i in 0..xml.nodes.len() {
+        if xml.nodes[i].kind != XML_ELEMENT { continue }
+        let id = i.to_u32()
+        if xml.attr_plain(id, "id") is .Some(v) {
+            if ids.get_view(v) is .None { ids.insert(v.to_owned(), id) }
+        }
+        if xml.s(xml.nodes[i].name) == "style" {
+            if xml.attr_plain(id, "type") is .Some(t) { if t != "text/css" { continue } }
+            if xml.text_of(id) is .Some(t) { sheet.parse_more(t) }
+        }
+    }
+    let text = std.text.with_capacity(xml.pool.len() + 64)
+    let d = Doc { text: move text, nodes: [DocNode { kind: DOC_ROOT }], attrs: Vec.with_capacity(xml.attrs.len() + 16), links: Map.new() }
+    let b = TreeBuilder { x: move xml, ids: move ids, sheet: move sheet, d: move d }
+    b.children(0, 0, 0, false, 0)?
+    let TreeBuilder { d: doc, .. } = move b
+    let r = doc.root_element()
+    if r == NIL || !doc.is(r, .Svg) { fail no_root() }
+    for i in 0..doc.nodes.len() {
+        let id = i.to_u32()
+        if doc.str_attr(id, .Id) is .Some(v) {
+            let k = v.to_owned()
+            doc.links.insert(move k, id)
+        }
+    }
+    doc.fix_patterns(.Fill)
+    doc.fix_patterns(.Stroke)
+    doc.fix_links(.ClipPath, .ClipPath)
+    doc.fix_links(.Mask, .Mask)
+    doc.fix_links(.Filter, .Filter)
+    doc.fix_fe_image()
+    doc
+}
+
+fn XmlDoc.tag(x: XmlDoc, n: u32) -> Option<EId> {
+    let q = x.nodes[n.to_u64()]
+    if q.kind != XML_ELEMENT || (q.ns != NS_NONE && q.ns != NS_SVG) { return .None }
+    EId.from_name(x.s(q.name))
+}
+
+fn TreeBuilder.children(mut b: TreeBuilder, parent: u32, origin: u32, to: u32, ignore_ids: bool, depth: u64) fails { Error } {
+    let c = b.x.first_child(parent)
+    while c != 0 {
+        b.node(c, origin, to, ignore_ids, depth)?
+        c = b.x.next_sibling(c)
+    }
+}
+
+fn TreeBuilder.node(mut b: TreeBuilder, n: u32, origin: u32, to: u32, ignore_ids: bool, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { fail limit_error() }
+    let .Some(t) = b.x.tag(n) else { return }
+    let tag = t
+    if tag == .Style { return }
+    if tag == .A { tag = .G }
+    let id = b.element(n, to, tag, ignore_ids)?
+    if tag == .Text { b.text_element(n, id)? }
+    else if tag == .Use { b.use_element(n, origin, id, depth + 1)? }
+    else { b.children(n, origin, id, ignore_ids, depth + 1)? }
+}
+
+fn TreeBuilder.element(mut b: TreeBuilder, n: u32, to: u32, tag: EId, ignore_ids: bool) -> u32 fails { Error } {
+    let start = b.d.attrs.len()
+    let r = b.x.nodes[n.to_u64()].attrs
+    let style: Option<Span> = .None
+    for i in r.a.to_u64()..r.b.to_u64() {
+        let a = b.x.attrs[i]
+        if a.ns == NS_OTHER { continue }
+        let name = b.x.s(a.name)
+        if a.ns == NS_NONE && name == "style" && style is .None { style = .Some(a.value) }
+        let .Some(aid) = AId.from_name(name) else { continue }
+        if ignore_ids && aid == .Id { continue }
+        let v = b.x.s(a.value)
+        match aid {
+            .MixBlendMode | .Isolation | .FontKerning => continue
+            .ImageRendering => match v {
+                "smooth" | "high-quality" | "crisp-edges" | "pixelated" => continue
+                _ => {}
+            }
+            _ => {}
+        }
+        let _ = b.d.add_attr(to, tag, aid, v, false)
+    }
+    for i in 0..b.sheet.rules.len() {
+        let rule = b.sheet.rules[i]
+        if !b.sheet.matches(rule, b.x, n) { continue }
+        for j in rule.decls.a.to_u64()..rule.decls.b.to_u64() {
+            let q = b.sheet.decls[j]
+            b.d.declaration(start, to, tag, b.sheet.s(q.name), b.sheet.s(q.value), q.important)
+        }
+    }
+    if style is .Some(sp) {
+        b.decls.clear()
+        let v = b.x.s(sp)
+        css_declarations(v, mut b.decls)
+        for i in 0..b.decls.len() {
+            let q = b.decls[i]
+            b.d.declaration(start, to, tag, v[q.name.a.to_u64()..q.name.b.to_u64()], v[q.value.a.to_u64()..q.value.b.to_u64()], q.important)
+        }
+    }
+    if b.d.nodes.len() > 1000000 { fail limit_error() }
+    b.d.append(to, DocNode { kind: DOC_ELEMENT, tag: tag, a: start.to_u32(), b: b.d.attrs.len().to_u32() })
+}
+
+fn Doc.insert_attr(mut d: Doc, start: u64, to: u32, tag: EId, aid: AId, v: view str, imp: bool) {
+    let idx = d.attrs.len()
+    let found = false
+    for i in start..d.attrs.len() {
+        if d.attrs[i].name == aid {
+            idx = i
+            found = true
+            break
+        }
+    }
+    if !d.add_attr(to, tag, aid, v, imp) || !found { return }
+    let last = d.attrs.len() - 1
+    if !d.attrs[idx].important { d.attrs[idx] = d.attrs[last] }
+    d.attrs.truncate(last)
+}
+
+fn Doc.declaration(mut d: Doc, start: u64, to: u32, tag: EId, name: view str, v: view str, imp: bool) {
+    if name == "marker" {
+        d.insert_attr(start, to, tag, .MarkerStart, v, imp)
+        d.insert_attr(start, to, tag, .MarkerMid, v, imp)
+        d.insert_attr(start, to, tag, .MarkerEnd, v, imp)
+        return
+    }
+    if name != "font" {
+        let .Some(aid) = AId.from_name(name) else { return }
+        if aid.is_presentation() { d.insert_attr(start, to, tag, aid, v, imp) }
+        return
+    }
+    let .Some(f) = parse_font_shorthand(v) else { return }
+    d.insert_attr(start, to, tag, .FontStyle, "normal", imp)
+    d.insert_attr(start, to, tag, .FontVariant, "normal", imp)
+    d.insert_attr(start, to, tag, .FontWeight, "normal", imp)
+    d.insert_attr(start, to, tag, .FontStretch, "normal", imp)
+    d.insert_attr(start, to, tag, .LineHeight, "normal", imp)
+    d.insert_attr(start, to, tag, .FontSizeAdjust, "none", imp)
+    d.insert_attr(start, to, tag, .FontKerning, "auto", imp)
+    d.insert_attr(start, to, tag, .FontVariantCaps, "normal", imp)
+    d.insert_attr(start, to, tag, .FontVariantLigatures, "normal", imp)
+    d.insert_attr(start, to, tag, .FontVariantNumeric, "normal", imp)
+    d.insert_attr(start, to, tag, .FontVariantEastAsian, "normal", imp)
+    d.insert_attr(start, to, tag, .FontVariantPosition, "normal", imp)
+    if f.stretch.b != 0 { d.insert_attr(start, to, tag, .FontStretch, v[f.stretch.a.to_u64()..f.stretch.b.to_u64()], imp) }
+    if f.weight.b != 0 { d.insert_attr(start, to, tag, .FontWeight, v[f.weight.a.to_u64()..f.weight.b.to_u64()], imp) }
+    if f.variant.b != 0 { d.insert_attr(start, to, tag, .FontVariant, v[f.variant.a.to_u64()..f.variant.b.to_u64()], imp) }
+    if f.style.b != 0 { d.insert_attr(start, to, tag, .FontStyle, v[f.style.a.to_u64()..f.style.b.to_u64()], imp) }
+    d.insert_attr(start, to, tag, .FontSize, v[f.size.a.to_u64()..f.size.b.to_u64()], imp)
+    d.insert_attr(start, to, tag, .FontFamily, v[f.family.a.to_u64()..f.family.b.to_u64()], imp)
+}
+
+// svgtypes FontShorthand; spans into the value, b == 0 when absent.
+@derive(Copy)
+struct FontShorthand {
+    style: Span = Span {}
+    variant: Span = Span {}
+    weight: Span = Span {}
+    stretch: Span = Span {}
+    size: Span = Span {}
+    family: Span = Span {}
+}
+
+fn parse_font_shorthand(v: view str) -> Option<FontShorthand> {
+    let f = FontShorthand {}
+    let s = Cur { t: v }
+    s.spaces()
+    for _ in 0..4 {
+        let a = s.p
+        let w = s.ascii_ident()
+        let sp = Span { a: a.to_u32(), b: s.p.to_u32() }
+        match w {
+            "normal" => {}
+            "small-caps" => { f.variant = sp }
+            "italic" | "oblique" => { f.style = sp }
+            "bold" | "bolder" | "lighter" | "100" | "200" | "300" | "400" | "500" | "600" | "700" | "800" | "900" => { f.weight = sp }
+            "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed" | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded" => { f.stretch = sp }
+            _ => {
+                s.p = a
+                break
+            }
+        }
+        s.spaces()
+    }
+    let a = s.p
+    if s.end() { return .None }
+    if is_digit(s.at()) {
+        let _ = (try s.length()).ok()?
+    } else {
+        match s.ascii_ident() {
+            "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "larger" | "smaller" => {}
+            _ => return .None
+        }
+    }
+    f.size = Span { a: a.to_u32(), b: s.p.to_u32() }
+    s.spaces()
+    if s.end() { return .None }
+    if s.is('/') {
+        s.p += 1
+        s.spaces()
+        let _ = (try s.length()).ok()?
+        s.spaces()
+    }
+    if s.end() { return .None }
+    f.family = Span { a: s.p.to_u32(), b: v.len().to_u32() }
+    .Some(f)
+}
+
+fn Doc.add_attr(mut d: Doc, to: u32, tag: EId, aid: AId, v: view str, imp: bool) -> bool {
+    if aid == .Style || aid == .Class { return false }
+    if tag == .Tspan && aid == .Href { return false }
+    if v == "inherit" && aid.allows_inherit_value() { return d.resolve_inherit(to, aid) }
+    let sp = d.intern(v)
+    d.attrs.push(DocAttr { name: aid, val: sp, important: imp })
+    true
+}
+
+fn Doc.resolve_inherit(mut d: Doc, to: u32, aid: AId) -> bool {
+    let n = to
+    if aid.is_inheritable() { while n != NIL && !d.has(n, aid) { n = d.n(n).parent } }
+    if n != NIL {
+        if d.attr_index(n, aid) is .Some(i) {
+            let a = d.attrs[i]
+            d.attrs.push(a)
+            return true
+        }
+    }
+    let v = match aid {
+        .ImageRendering | .ShapeRendering | .TextRendering => "auto"
+        .ClipPath | .Filter | .MarkerEnd | .MarkerMid | .MarkerStart | .Mask | .Stroke | .StrokeDasharray | .TextDecoration => "none"
+        .FontStretch | .FontStyle | .FontVariant | .FontWeight | .LetterSpacing | .WordSpacing => "normal"
+        .Fill | .FloodColor | .StopColor => "black"
+        .FillOpacity | .FloodOpacity | .Opacity | .StopOpacity | .StrokeOpacity => "1"
+        .ClipRule | .FillRule => "nonzero"
+        .BaselineShift => "baseline"
+        .ColorInterpolationFilters => "linearRGB"
+        .Direction => "ltr"
+        .Display => "inline"
+        .FontSize => "medium"
+        .Overflow => "visible"
+        .StrokeDashoffset => "0"
+        .StrokeLinecap => "butt"
+        .StrokeLinejoin => "miter"
+        .StrokeMiterlimit => "4"
+        .StrokeWidth => "1"
+        .TextAnchor => "start"
+        .Visibility => "visible"
+        .WritingMode => "lr-tb"
+        _ => return false
+    }
+    let sp = d.intern(v)
+    d.attrs.push(DocAttr { name: aid, val: sp })
+    true
+}
+
+fn TreeBuilder.resolve_href(b: TreeBuilder, n: u32) -> Option<u32> {
+    let v = b.x.href_of(n)?
+    let id = parse_iri(v)?
+    b.ids.lookup(id)
+}
+
+fn XmlDoc.href_of(x: XmlDoc, n: u32) -> Option<view str> {
+    let r = x.nodes[n.to_u64()].attrs
+    for i in r.a.to_u64()..r.b.to_u64() {
+        let a = x.attrs[i]
+        if a.ns == NS_XLINK && x.s(a.name) == "href" { return .Some(x.s(a.value)) }
+    }
+    x.attr_plain(n, "href")
+}
+
+fn TreeBuilder.use_element(mut b: TreeBuilder, n: u32, origin: u32, to: u32, depth: u64) fails { Error } {
+    let .Some(link) = b.resolve_href(n) else { return }
+    if link == n || link == origin { return }
+    if b.x.tag(link) is .None { return }
+    for k in link + 1..b.x.subtree_end(link) {
+        let q = b.x.nodes[k.to_u64()]
+        if q.kind != XML_ELEMENT || q.ns != NS_SVG || b.x.s(q.name) != "use" { continue }
+        if b.resolve_href(k) is .Some(l2) { if l2 == n || l2 == link { return } }
+    }
+    b.node(link, n, to, true, depth + 1)?
+}
+
+fn Doc.set_none(mut d: Doc, id: u32, aid: AId) {
+    let .Some(i) = d.attr_index(id, aid) else { return }
+    let sp = d.intern("none")
+    d.attrs[i].val = sp
+}
+
+fn Doc.paint_link(d: Doc, id: u32, aid: AId) -> Option<str> {
+    let v = parse_paint(d.str_attr(id, aid)?)?
+    if v is .Link { id: l, .. } { return .Some(l.clone()) }
+    .None
+}
+
+fn Doc.fix_patterns(mut d: Doc, aid: AId) {
+    while true {
+        let k = d.find_recursive_pattern(aid)
+        if k == NIL { return }
+        d.set_none(k, aid)
+    }
+}
+
+fn Doc.find_recursive_pattern(d: Doc, aid: AId) -> u32 {
+    for i in 0..d.nodes.len() {
+        let p = i.to_u32()
+        if !d.is(p, .Pattern) { continue }
+        let pid = d.element_id(p)
+        let n = p
+        while n != NIL {
+            if d.paint_link(n, aid) is .Some(l) {
+                if l == pid { return n }
+                if d.by_id(l) is .Some(q) {
+                    let m = q
+                    while m != NIL {
+                        if d.paint_link(m, aid) is .Some(l2) { if l2 == pid { return m } }
+                        m = d.next_in(q, m)
+                    }
+                }
+            }
+            n = d.next_in(p, n)
+        }
+    }
+    NIL
+}
+
+fn Doc.fix_links(mut d: Doc, eid: EId, aid: AId) {
+    while true {
+        let k = d.find_recursive_link(eid, aid)
+        if k == NIL { return }
+        d.set_none(k, aid)
+    }
+}
+
+fn Doc.find_recursive_link(d: Doc, eid: EId, aid: AId) -> u32 {
+    for i in 0..d.nodes.len() {
+        let p = i.to_u32()
+        if !d.is(p, eid) { continue }
+        let n = p
+        while n != NIL {
+            if d.node_attr(n, aid) is .Some(q) {
+                if q == p { return n }
+                let m = q
+                while m != NIL {
+                    if d.node_attr(m, aid) is .Some(l2) { if l2 == p { return m } }
+                    m = d.next_in(q, m)
+                }
+            }
+            n = d.next_in(p, n)
+        }
+    }
+    NIL
+}
+
+fn Doc.fix_fe_image(mut d: Doc) {
+    let ids: Vec<u32> = []
+    for i in 0..d.nodes.len() {
+        let n = i.to_u32()
+        if !d.is(n, .FeImage) { continue }
+        let .Some(link) = d.node_attr(n, .Href) else { continue }
+        let .Some(f) = d.str_attr(link, .Filter) else { continue }
+        let fid = d.element_id(d.n(n).parent)
+        for v in parse_filter_list(f) { if v is .Url(u) { if u == fid { ids.push(link) } } }
+    }
+    for id in ids { d.set_none(id, .Filter) }
+}

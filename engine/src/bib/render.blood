@@ -1,0 +1,327 @@
+namespace ty
+
+// Rendering with the CSL processor and turning its output into content (typst-library/src/model/bibliography.rs,
+// render and the show_* functions).
+
+// The next free citation number of a bibliography group: `auto` or a named one.
+struct GroupOffset { auto: bool, name: str, n: u32 }
+struct BibRendered {
+    tree: csl.Tree, citations: Vec<csl.RenderedCitation>, items: Vec<csl.BibItem>,
+    has_bibliography: bool = false, hanging_indent: bool = false,
+    // Not empty if the processor failed.
+    fault: str = "",
+}
+
+// The driver's handle of a style; the style moves to the driver until it is done.
+fn World.lend_style(mut w: World, mut d: csl.Driver, mut lent: Vec<u32>, style: u32) -> u32 {
+    for i in 0..lent.len() { if lent[i] == style { return i.to_u32() } }
+    lent.push(style)
+    d.add_style(std.mem.replace(mut w.x.bib.styles[style.to_u64()], csl.Style.empty()))
+}
+fn World.bib_locale(mut w: World, c: Content, lang: Fld, reg: Fld) -> str {
+    let out = if w.field(c, lang, NO_CHAIN) is .Str(s) { w.owned(s) } else { "en" }
+    if w.field(c, reg, NO_CHAIN) is .Str(s) { out.push("-"); out.push(w.s(s)) }
+    out
+}
+
+fn World.render_bib(mut w: World, p: BibPrep, k: u64, mut offsets: Vec<GroupOffset>) -> BibRendered {
+    let b = p.bibs[k]
+    let d = csl.Driver.new()
+    let slot: Option<u64> = .None
+    let group = w.field(b.elem, BIBLIOGRAPHY_GROUP, NO_CHAIN)
+    if !(group is .None) {
+        let auto = !(group is .Str(_))
+        let name = if group is .Str(s) { w.owned(s) } else { "" }
+        for i in 0..offsets.len() { if offsets[i].auto == auto && offsets[i].name == name { slot = .Some(i) } }
+        if slot is .None { slot = .Some(offsets.len()); offsets.push(GroupOffset { auto, name: move name, n: 0 }) }
+        if slot is .Some(i) { d.set_citation_number_offset(offsets[i].n) }
+    }
+    let lent: Vec<u32> = []
+    let out = try { w.run_driver(p, k, mut d, mut lent)? } catch {
+        csl.StyleError.Invalid { msg } => BibRendered { tree: csl.Tree.new(), citations: [], items: [], fault: move msg },
+    }
+    for i in 0..lent.len() {
+        let s = std.mem.replace(mut d.styles[i], csl.Style.empty())
+        // Pushed by `add_style`.
+        s.name_vars.try_pop()
+        w.x.bib.styles[lent[i].to_u64()] = move s
+    }
+    // Only if the bibliography or any citation displays citation numbers, the bibliography occupies a numbering
+    // range that subsequent bibliographies in the same group must skip.
+    if slot is .Some(i) { if out.has_bibliography && out.displays_citation_number() { offsets[i].n += out.items.len().to_u32() } }
+    out
+}
+fn World.run_driver(mut w: World, p: BibPrep, k: u64, mut d: csl.Driver, mut lent: Vec<u32>) -> BibRendered fails { csl.StyleError } {
+    let b = p.bibs[k]
+    let lib = b.lib.to_u64()
+    for s in p.by_bib[k] {
+        let g = p.subgroups[s.to_u64()]
+        let items: Vec<csl.CiteItem> = Vec.with_capacity(g.n.to_u64())
+        for j in g.lo..g.lo + g.n { items.push(w.citation_item(mut d, lib, p.cites[j.to_u64()])) }
+        let locale = w.bib_locale(p.cites[g.lo.to_u64()], CITE_LANG, CITE_REGION)
+        let style = w.lend_style(mut d, mut lent, g.style)
+        d.citation(style, locale, items, .None)?
+    }
+    let locale = w.bib_locale(b.elem, BIBLIOGRAPHY_LANG, BIBLIOGRAPHY_REGION)
+    let style = w.lend_style(mut d, mut lent, b.style)
+    // Add hidden items for everything if we should print the whole bibliography.
+    if w.bool_field(b.elem, BIBLIOGRAPHY_FULL, NO_CHAIN) {
+        for i in 0..w.x.bib.libs[lib].entries.len() {
+            let entry = d.add_entry(w.x.bib.libs[lib].entries[i])
+            d.citation(style, locale, [csl.CiteItem { entry, hidden: true }], .None)?
+        }
+    }
+    let csl.Rendered { tree, citations, bibliography } = d.finish(style, locale)?
+    match move bibliography {
+        .Some(r) => {
+            let csl.RenderedBibliography { hanging_indent, items, .. } = move r
+            BibRendered { tree, citations, items, has_bibliography: true, hanging_indent }
+        },
+        .None => BibRendered { tree, citations, items: [] },
+    }
+}
+fn BibRendered.displays_citation_number(r: BibRendered) -> bool {
+    for i in 0..r.items.len() {
+        if r.tree.find_meta(r.items[i].content, .CitationNumber) is .Some(_) { return true }
+        // For styles with `second-field-align` (like IEEE), the number resides in the first field.
+        if r.items[i].first_field is .Some(f) {
+            let e = r.tree.get(f)
+            if e.kind == .Elem && (e.meta == .CitationNumber || r.tree.find_meta(e.kids, .CitationNumber) is .Some(_)) { return true }
+        }
+    }
+    for i in 0..r.citations.len() { if r.tree.find_meta(r.citations[i].content, .CitationNumber) is .Some(_) { return true } }
+    false
+}
+
+// CitationForm; an absent form is `.None`.
+fn World.cite_form(mut w: World, c: Content) -> Sym { let v = w.field(c, CITE_FORM, NO_CHAIN); if v is .None { NO_SYM } else { w.kw(v) } }
+
+// TransparentLocator: equal contents, wherever they are written, have the same key.
+fn World.supplement_key(mut w: World, c: Content) -> u64 {
+    let h = hash_long(w.plain_text(c))
+    let k = w.x.bib.supplement_index.lookup(h) ?? w.x.bib.supplements.len().to_u32()
+    if k.to_u64() == w.x.bib.supplements.len() { w.x.bib.supplements.push([]); w.x.bib.supplement_index.insert(h, k) }
+    let n = w.x.bib.supplements[k.to_u64()].len()
+    for i in 0..n { if w.content_eq(w.x.bib.supplements[k.to_u64()][i], c) { return mix(k.to_u64(), i) } }
+    w.x.bib.supplements[k.to_u64()].push(c)
+    mix(k.to_u64(), n)
+}
+fn World.citation_item(mut w: World, mut d: csl.Driver, lib: u64, cite: Content) -> csl.CiteItem {
+    let key = if w.get(cite, CITE_KEY) is .Label(l) { l } else { NO_SYM }
+    let at = w.x.bib.libs[lib].index.lookup(key.i) ?? 0
+    let item = csl.CiteItem { entry: d.add_entry(w.x.bib.libs[lib].entries[at.to_u64()]) }
+    if w.field(cite, CITE_SUPPLEMENT, NO_CHAIN) is .Content(s) { item.locator = d.add_custom_locator(.Custom, w.supplement_key(s)) }
+    let form = w.cite_form(cite)
+    if form == NO_SYM { item.hidden = true }
+    else if form == K_PROSE { item.purpose = .Some(.Prose) }
+    else if form == K_FULL { item.purpose = .Some(.Full) }
+    else if form == K_AUTHOR { item.purpose = .Some(.Author) }
+    else if form == K_YEAR { item.purpose = .Some(.Year) }
+    item
+}
+
+// ---------------------------------------------------------------- output
+
+// The errors since `mark`, those without a span at `span`.
+fn World.errors_at(mut w: World, mark: u64, span: Span) -> Vec<Diag> {
+    let out = w.take_errors(mark)
+    for i in 0..out.len() { if out[i].span.is_detached() { out[i].span = span } }
+    out
+}
+
+fn World.show_bibliography_entries(mut w: World, p: BibPrep, k: u64, r: BibRendered) -> BibResult needs { Io } {
+    let elem = p.bibs[k].elem
+    let n = w.node(elem)
+    if !r.fault.is_empty() { return BibResult { entries: [], errors: [bib_diag(n.span, "failed to load CSL style (${r.fault})")] } }
+    if !r.has_bibliography {
+        let msg = if p.bibs[k].archived is .Some(i) { "CSL style \"${csl.archive_display_name(i)}\" is not suitable for bibliographies" } else { "CSL style is not suitable for bibliographies" }
+        return BibResult { entries: [], errors: [bib_diag(n.span, msg)] }
+    }
+    // links_to_citations: the first citation group that references the key.
+    let to_citations: Map<u32, Loc> = Map.new()
+    for s in p.by_bib[k] {
+        let g = p.subgroups[s.to_u64()]
+        let loc = w.node(g.elem).loc
+        for j in g.lo..g.lo + g.n {
+            if w.get(p.cites[j.to_u64()], CITE_KEY) is .Label(key) { if !to_citations.contains(key.i) { to_citations.insert(key.i, loc) } }
+        }
+    }
+    let links: Map<u32, Loc> = Map.new()
+    let cx = CslShow { span: n.span }
+    let entries: Vec<RenderedEntry> = Vec.with_capacity(r.items.len())
+    let mark = w.errs.len()
+    try {
+        for i in 0..r.items.len() {
+            let prefix = CslPrefix { active: true }
+            // Render the first field.
+            if r.items[i].first_field is .Some(f) {
+                let none = CslPrefix { }
+                prefix.c = w.show_csl_child(p, links, r.tree, f, cx, mut none, false)?
+                prefix.some = true
+            }
+            // Render the main reference content.
+            let body = w.show_csl_list(p, links, r.tree, r.items[i].content, cx, mut prefix, false)?
+            // Attach link to citation to the prefix.
+            if prefix.some {
+                let key = w.sym(r.items[i].key)
+                if to_citations.lookup(key.i) is .Some(loc) {
+                    let c = w.spanned(prefix.c, n.span)
+                    prefix.c = w.bib_direct_link(loc, c)
+                }
+            }
+            entries.push(RenderedEntry { prefix: if prefix.some { .Some(prefix.c) } else { .None }, body, backlink: n.loc.variant(i + 1) })
+        }
+    } catch { Err { .. } => return BibResult { entries: [], errors: w.errors_at(mark, n.span) } }
+    BibResult { entries, hanging_indent: r.hanging_indent, errors: [] }
+}
+// DirectLinkElem::new(loc, body, Some(body.plain_text()))
+fn World.bib_direct_link(mut w: World, loc: Loc, body: Content) -> Content {
+    let alt = w.sv(w.plain_text(body))
+    w.elem(E_DIRECT_LINK, NO_SPAN, [fv(DIRECT_LINK_LOC, .Location(loc)), fv(DIRECT_LINK_BODY, .Content(body)), fv(DIRECT_LINK_ALT, alt)])
+}
+
+fn World.show_cite_group_parts(mut w: World, p: BibPrep, i: u64, place: [u32], rendered: [BibRendered], links: [Map<u32, Loc>]) -> CiteResult needs { Io } {
+    if !p.groups[i].errors.is_empty() { return CiteResult { body: EMPTY, errors: p.groups[i].errors.clone() } }
+    let seq: Vec<Value> = []
+    let lo = p.groups[i].lo.to_u64()
+    for j in lo..lo + p.groups[i].n.to_u64() {
+        match p.parts[j] {
+            .Content(c) => seq.push(.Content(c)),
+            .Subgroup(s) => {
+                let g = p.subgroups[s.to_u64()]
+                let mark = w.errs.len()
+                let span = NO_SPAN
+                for x in g.lo..g.lo + g.n { span = span.or(w.span_of(p.cites[x.to_u64()])) }
+                let k = g.bib.to_u64()
+                if !rendered[k].fault.is_empty() { return CiteResult { body: EMPTY, errors: [bib_diag(span, "failed to load CSL style (${rendered[k].fault})")] } }
+                let c = try { w.show_subgroup(p, g, span, place[s.to_u64()].to_u64(), rendered[k], links[k])? } catch {
+                    Err { .. } => return CiteResult { body: EMPTY, errors: w.errors_at(mark, span) },
+                }
+                seq.push(.Content(c))
+            },
+        }
+    }
+    CiteResult { body: w.sequence(seq), errors: [] }
+}
+fn World.show_subgroup(mut w: World, p: BibPrep, g: Subgroup, span: Span, at: u64, r: BibRendered, links: Map<u32, Loc>) -> Content needs { Io } fails { Err } {
+    let shown = false
+    let regular = true
+    for x in g.lo..g.lo + g.n {
+        let form = w.cite_form(p.cites[x.to_u64()])
+        if form != NO_SYM { shown = true; if form != K_NORMAL { regular = false } }
+    }
+    if !shown { return EMPTY }
+    let none = CslPrefix { }
+    let body = w.show_csl_list(p, links, r.tree, r.citations[at].content, CslShow { span, lo: g.lo, n: g.n }, mut none, true)?
+    if regular && w.x.bib.styles[g.style.to_u64()].is_note() { return w.elem(E_FOOTNOTE, NO_SPAN, [fv(FOOTNOTE_BODY, .Content(body))]) }
+    body
+}
+
+// ShowCtx: the span of the content and the citations BibPrep.cites[lo .. lo + n] that the output refers to.
+@derive(Copy) struct CslShow { span: Span, lo: u32 = 0, n: u32 = 0 }
+// Storage where `left-margin` elements are accumulated, unless inactive.
+@derive(Copy) struct CslPrefix { active: bool = false, some: bool = false, c: Content = EMPTY }
+
+// show_elem_children. `trim`: whitespace at the start is eliminated.
+fn World.show_csl_list(mut w: World, p: BibPrep, links: Map<u32, Loc>, t: csl.Tree, r: csl.Range, cx: CslShow, mut prefix: CslPrefix, trim: bool) -> Content needs { Io } fails { Err } {
+    let ids = t.list(r)
+    let seq: Vec<Value> = Vec.with_capacity(ids.len)
+    for i in 0..ids.len { seq.push(.Content(w.show_csl_child(p, links, t, ids[i], cx, mut prefix, trim && i == 0)?)) }
+    w.sequence(seq)
+}
+fn World.show_csl_child(mut w: World, p: BibPrep, links: Map<u32, Loc>, t: csl.Tree, id: u32, cx: CslShow, mut prefix: CslPrefix, trim: bool) -> Content needs { Io } fails { Err } {
+    let e = t.get(id)
+    match e.kind {
+        .Text => w.show_csl_text(t.text(e), e.fmt, cx.span, trim),
+        .Elem => w.show_csl_elem(p, links, t, e, cx, mut prefix)?,
+        .Markup => w.show_csl_math(t.text(e).clone(), cx.span),
+        .Link => {
+            let url = t.url(e)
+            if url.len() > 8000 { return w.err("URL is too long")? }
+            if url.is_empty() { return w.err("URL must not be empty")? }
+            let dest = w.sv(url)
+            let body = w.show_csl_text(t.text(e), e.fmt, cx.span, false)
+            w.elem(E_LINK, cx.span, [fv(LINK_DEST, dest), fv(LINK_BODY, .Content(body))])
+        },
+        // Transparent pass-through content.
+        .Transparent => {
+            let c = EMPTY
+            if e.idx < cx.n { if w.field(p.cites[(cx.lo + e.idx).to_u64()], CITE_SUPPLEMENT, NO_CHAIN) is .Content(s) { c = s } }
+            w.show_csl_format(c, e.fmt)
+        },
+    }
+}
+fn World.show_csl_elem(mut w: World, p: BibPrep, links: Map<u32, Loc>, t: csl.Tree, e: csl.Elem, cx: CslShow, mut prefix: CslPrefix) -> Content needs { Io } fails { Err } {
+    let content = EMPTY
+    let block_level = false
+    if e.display is .Some(d) { block_level = d == .Block || d == .Indent }
+    if block_level {
+        let none = CslPrefix { }
+        content = w.show_csl_list(p, links, t, e.kids, cx, mut none, false)?
+    } else { content = w.show_csl_list(p, links, t, e.kids, cx, mut prefix, false)? }
+    if e.display is .Some(d) {
+        match d {
+            .Block => { content = w.elem(E_BLOCK, cx.span, [fv(BLOCK_BODY, .Content(content))]) },
+            .Indent => { content = w.elem(E_CSL_INDENT, cx.span, [fv(CSL_INDENT_BODY, .Content(content))]) },
+            // Only supported at the top level. Within a block-level container, it is ignored.
+            .LeftMargin => if prefix.active {
+                prefix.c = if prefix.some { w.add_content(prefix.c, content) } else { content }
+                prefix.some = true
+                return EMPTY
+            },
+            .RightInline => (),
+        }
+    }
+    content = w.spanned(content, cx.span)
+    if e.meta is .Entry { ix } {
+        if ix < cx.n {
+            if w.get(p.cites[(cx.lo + ix).to_u64()], CITE_KEY) is .Label(key) {
+                if links.lookup(key.i) is .Some(loc) { content = w.bib_direct_link(loc, content) }
+            }
+        }
+    }
+    content
+}
+fn World.show_csl_math(mut w: World, math: str, span: Span) -> Content needs { Io } {
+    let mark = w.errs.len()
+    let warned = w.warnings.len()
+    let scope = w.dict_new()
+    let v: Option<Value> = try { .Some(w.eval_text(math, span, .Math, scope)?) } catch { Err { .. } => .None }
+    w.errs.truncate(mark)
+    w.warnings.truncate(warned)
+    if v is .Some(x) { return w.display(x) }
+    let s = w.sv(math)
+    w.elem(E_TEXT, span, [fv(TEXT_TEXT, s)])
+}
+fn World.show_csl_text(mut w: World, text: str, fmt: csl.Formatting, span: Span, trim: bool) -> Content {
+    let from: u64 = 0
+    if trim {
+        while from < text.len() {
+            let d = std.text.decode_char(text, from)
+            if !std.text.is_whitespace(d.c) { break }
+            from += d.len
+        }
+    }
+    let s = w.sv(text[from..text.len()])
+    let c = w.elem(E_TEXT, span, [fv(TEXT_TEXT, s)])
+    w.show_csl_format(c, fmt)
+}
+// show_with_formatting
+fn World.show_csl_format(mut w: World, c: Content, fmt: csl.Formatting) -> Content {
+    let content = c
+    if fmt.font_style == .Italic { content = w.emph(content) }
+    if fmt.font_variant == .SmallCaps { content = w.elem(E_SMALLCAPS, NO_SPAN, [fv(SMALLCAPS_BODY, .Content(content))]) }
+    if fmt.font_weight == .Bold { content = w.strong(content) }
+    // There is no semantic element for "light".
+    if fmt.font_weight == .Light { content = w.elem(E_CSL_LIGHT, NO_SPAN, [fv(CSL_LIGHT_BODY, .Content(content))]) }
+    if fmt.text_decoration == .Underline { content = w.underlined(content) }
+    if fmt.vertical_align == .Sup || fmt.vertical_align == .Sub {
+        let sup = fmt.vertical_align == .Sup
+        let span = w.span_of(content)
+        let x = if sup { w.elem(E_SUPER, span, [fv(SUPER_BODY, .Content(content))]) } else { w.elem(E_SUB, span, [fv(SUB_BODY, .Content(content))]) }
+        // Zero-width weak spacing makes the superscript "sticky".
+        let hole = w.md_hole()
+        content = w.add_content(hole, x)
+    }
+    content
+}

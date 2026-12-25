@@ -1,0 +1,364 @@
+/// CBOR as ciborium 0.2.2 reads it (`de/mod.rs`, ciborium-ll `dec.rs`, `seg.rs`) and writes it.
+namespace data.cbor
+
+@derive(Copy, Eq)
+enum Hk { Positive, Negative, Bytes, Text, Array, Map, Tag, Float, Simple, Break }
+
+/// `v` is the number, tag or length; `open` marks an indefinite length.
+@derive(Copy)
+struct Header { k: Hk, v: u64, f: f64, open: bool }
+
+struct Decoder { b: Vec<u8>, i: u64, tree: data.Tree, left: u32, stack: Vec<u32> }
+
+const SCRATCH: u64 = 4096
+
+fn err(msg: str) -> data.DataError { data.DataError { msg: msg.clone() } }
+fn eof() -> data.DataError { err("IO error: failed to fill whole buffer") }
+
+/// Reads one value; anything after it is ignored. `msg` is the text typst shows.
+pub fn decode(bytes: [u8]) -> data.Tree fails { data.DataError } {
+    let d: Decoder = Decoder { b: bytes.to_vec(), i: 0, tree: data.Tree.new(), left: 256, stack: [] }
+    let root: u32 = d.value()?
+    d.tree.root = root
+    move d.tree
+}
+
+fn half_to_f64(h: u32) -> f64 {
+    let sign: f64 = if (h & 0x8000) != 0 { -1.0 } else { 1.0 }
+    let e: u32 = (h >> 10) & 31
+    let m: f64 = (h & 1023).to_f64()
+    if e == 31 { return if (h & 1023) != 0 { std.f64.from_bits(0x7ff8000000000000) } else { sign / 0.0 } }
+    if e == 0 { return sign * m / 16777216.0 }
+    let v: f64 = (m + 1024.0) / 1024.0
+    let p: u32 = e
+    while p > 15 {
+        v = v * 2.0
+        p -= 1
+    }
+    while p < 15 {
+        v = v / 2.0
+        p += 1
+    }
+    sign * v
+}
+
+fn Decoder.pull(mut d: Decoder) -> Header fails { data.DataError } {
+    if d.i >= d.b.len() { fail eof() }
+    let first: u8 = d.b[d.i]
+    let major: u8 = first >> 5
+    let minor: u64 = (first & 31).to_u64()
+    d.i += 1
+    if minor >= 28 && minor < 31 { fail err("syntax error") }
+    let n: u64 = if minor < 24 || minor == 31 { 0 } else { 1u64 << (minor - 24) }
+    if d.b.len() - d.i < n { fail eof() }
+    let v: u64 = if minor < 24 { minor } else { 0 }
+    for _ in 0..n {
+        v = (v << 8) | d.b[d.i].to_u64()
+        d.i += 1
+    }
+    let open: bool = minor == 31
+    let h: Header = Header { k: .Positive, v, f: 0.0, open }
+    if major == 7 {
+        if open { return Header { k: .Break, ..h } }
+        if n == 0 || n == 1 { return Header { k: .Simple, ..h } }
+        let f: f64 = 0.0
+        if n == 2 { f = half_to_f64(v.to_u32()) }
+        else if n == 4 { f = std.f32.from_bits(v.to_u32()).to_f64() }
+        else { f = std.f64.from_bits(v) }
+        return Header { k: .Float, f, ..h }
+    }
+    if open && (major < 2 || major == 6) { fail err("syntax error") }
+    h.k = if major == 0 { .Positive } else if major == 1 { .Negative } else if major == 2 { .Bytes }
+        else if major == 3 { .Text } else if major == 4 { .Array } else if major == 5 { .Map } else { .Tag }
+    h
+}
+
+/// `invalid type: ..., expected ...` for a header.
+fn unexpected(h: Header, want: str) -> data.DataError {
+    let o: str = "invalid type: "
+    match h.k {
+        .Positive => o.push("integer `${h.v}`")
+        .Negative => {
+            // The crate's `v as i64 ^ !0`, which wraps beyond 63 bits.
+            if h.v <= 0x7fff_ffff_ffff_ffff { o.push("integer `${-1i64 - h.v.to_i64()}`") }
+            else { o.push("integer `${0xffff_ffff_ffff_ffff - h.v}`") }
+        }
+        .Bytes => o.push("bytes")
+        .Text => o.push("string")
+        .Array => o.push("sequence")
+        .Map => o.push("map")
+        .Tag => o.push("tag")
+        .Break => o.push("break")
+        .Float => {
+            let text: str = data.fmt.f64_str(h.f)
+            o.push("floating point `${text}")
+            if h.f.is_finite() && !text.contains(".") { o.push(".0") }
+            o.push("`")
+        }
+        .Simple => {
+            if h.v == 20 { o.push("boolean `false`") }
+            else if h.v == 21 { o.push("boolean `true`") }
+            else if h.v == 22 { o.push("null") }
+            else if h.v == 23 { o.push("undefined") }
+            else { o.push("simple") }
+        }
+    }
+    o.push(", expected ${want}")
+    data.DataError { msg: o }
+}
+
+fn Decoder.enter(mut d: Decoder) -> () fails { data.DataError } {
+    if d.left == 0 { fail err("recursion limit exceeded") }
+    d.left -= 1
+}
+
+fn Decoder.value(mut d: Decoder) -> u32 fails { data.DataError } {
+    let h: Header = d.pull()?
+    match h.k {
+        .Positive => {
+            if h.v <= 0x7fff_ffff_ffff_ffff { d.tree.add(.Int(h.v.to_i64())) } else { d.tree.add(.Float(h.v.to_f64())) }
+        }
+        .Negative => {
+            if h.v <= 0x7fff_ffff_ffff_ffff { d.tree.add(.Int(-1i64 - h.v.to_i64())) }
+            else { d.tree.add(.Float(big_negative(0, h.v))) }
+        }
+        .Float => d.tree.add(.Float(h.f))
+        .Bytes | .Text => d.chunks(h)?
+        .Array => {
+            d.enter()?
+            let base: u64 = d.stack.len()
+            let n: u64 = 0
+            while h.open || n < h.v {
+                if h.open && d.at_break()? { break }
+                let v: u32 = d.value()?
+                d.stack.push(v)
+                n += 1
+            }
+            d.left += 1
+            let id: u32 = d.tree.add_array(d.stack[base..d.stack.len()])
+            d.stack.truncate(base)
+            id
+        }
+        .Map => {
+            d.enter()?
+            let base: u64 = d.stack.len()
+            let n: u64 = 0
+            while h.open || n < h.v {
+                if h.open && d.at_break()? { break }
+                let k: u32 = d.key()?
+                d.stack.push(k)
+                let v: u32 = d.value()?
+                d.stack.push(v)
+                n += 1
+            }
+            d.left += 1
+            let id: u32 = d.tree.finish_map(d.stack[base..d.stack.len()])
+            d.stack.truncate(base)
+            id
+        }
+        .Tag => d.tagged(h.v)?
+        .Simple => {
+            if h.v == 20 || h.v == 21 { return d.tree.add(.Bool(h.v == 21)) }
+            if h.v == 22 || h.v == 23 { return d.tree.add(.None) }
+            fail unexpected(h, "known simple value")
+        }
+        .Break => fail unexpected(h, "non-break")
+    }
+}
+
+fn Decoder.at_break(mut d: Decoder) -> bool fails { data.DataError } {
+    let from: u64 = d.i
+    if d.pull()?.k == .Break { return true }
+    d.i = from
+    false
+}
+
+/// Keys go through `deserialize_str`, which skips tags and takes short text of known length only.
+fn Decoder.key(mut d: Decoder) -> u32 fails { data.DataError } {
+    loop {
+        let h: Header = d.pull()?
+        if h.k == .Tag { continue }
+        if h.k != .Text || h.open || h.v > SCRATCH { fail unexpected(h, "str") }
+        return d.chunks(h)?
+    }
+}
+
+/// Text or bytes, in one piece or as an indefinite run of pieces.
+fn Decoder.chunks(mut d: Decoder, h: Header) -> u32 fails { data.DataError } {
+    let at: u64 = d.tree.text.len()
+    let depth: u64 = 0
+    let next: Header = h
+    loop {
+        if next.k == .Break {
+            depth -= 1
+            if depth == 0 { break }
+        } else if next.k != h.k { fail err("syntax error") }
+        else if next.open { depth += 1 }
+        else {
+            let have: u64 = d.b.len() - d.i
+            let whole: bool = next.v <= have
+            // Long text is checked per 4 KiB read, before the end of the input shows.
+            let n: u64 = if whole { next.v } else if h.k == .Text && next.v > SCRATCH { have / SCRATCH * SCRATCH } else { 0 }
+            let piece: [u8] = d.b[d.i..d.i + n]
+            if h.k == .Text && !std.bytes.is_valid_utf8(piece) {
+                if whole || first_invalid(piece) + 3 < n { fail err("syntax error") }
+            }
+            if !whole { fail eof() }
+            d.tree.text.push_bytes(piece)
+            d.i += n
+            if depth == 0 { break }
+        }
+        next = d.pull()?
+    }
+    let len: u32 = (d.tree.text.len() - at).to_u32()
+    d.tree.add(if h.k == .Text { .Str { at: at.to_u32(), len } } else { .Bytes { at: at.to_u32(), len } })
+}
+
+fn first_invalid(b: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < b.len() {
+        let next: u64 = try { std.bytes.utf8_step(b, i)? } catch { std.Malformed { .. } => i }
+        if next == i { return i }
+        i = next
+    }
+    i
+}
+
+/// Only big integers survive a tag; everything else is an enum to serde, which typst has no use for.
+fn Decoder.tagged(mut d: Decoder, tag: u64) -> u32 fails { data.DataError } {
+    let from: u64 = d.i
+    let h: Header = d.pull()?
+    if (tag == 2 || tag == 3) && h.k == .Bytes && !h.open && h.v <= 16 {
+        if d.b.len() - d.i < h.v { fail eof() }
+        let hi: u64 = 0
+        let lo: u64 = 0
+        for _ in 0..h.v {
+            hi = (hi << 8) | (lo >> 56)
+            lo = ((lo & 0x00ff_ffff_ffff_ffff) << 8) | d.b[d.i].to_u64()
+            d.i += 1
+        }
+        if tag == 2 {
+            if hi == 0 && lo <= 0x7fff_ffff_ffff_ffff { return d.tree.add(.Int(lo.to_i64())) }
+            return d.tree.add(.Float(wide_f64(hi, lo)))
+        }
+        if hi > 0x7fff_ffff_ffff_ffff { fail err("integer too large") }
+        if hi == 0 && lo <= 0x7fff_ffff_ffff_ffff { return d.tree.add(.Int(-1i64 - lo.to_i64())) }
+        return d.tree.add(.Float(big_negative(hi, lo)))
+    }
+    d.i = from
+    d.enter()?
+    fail err("invalid type: enum, expected a Typst value")
+}
+
+/// `-1 - (hi, lo)` as a float.
+fn big_negative(hi: u64, lo: u64) -> f64 {
+    if lo == 0xffff_ffff_ffff_ffff { return -wide_f64(hi + 1, 0) }
+    -wide_f64(hi, lo + 1)
+}
+
+/// A 128-bit integer rounded to the nearest float.
+pub fn wide_f64(hi: u64, lo: u64) -> f64 {
+    if hi == 0 { return lo.to_f64() }
+    let shift: u64 = 64
+    let h: u64 = hi
+    while (h & 0x8000_0000_0000_0000) == 0 {
+        h = h << 1
+        shift -= 1
+    }
+    let m: u64 = h
+    if shift < 64 { m = m | (lo >> shift) }
+    let rest: u64 = if shift < 64 { lo & ((1u64 << shift) - 1) } else { lo }
+    if rest != 0 { m = m | 1 }
+    let v: f64 = m.to_f64()
+    for _ in 0..shift { v = v * 2.0 }
+    v
+}
+
+/// `ciborium::into_writer`.
+pub fn encode(t: data.Tree) -> std.bytes.Bytes {
+    let o: std.bytes.Bytes = std.bytes.Bytes.new()
+    write(t, t.root, mut o)
+    o
+}
+
+fn head(mut o: std.bytes.Bytes, major: u8, v: u64) {
+    let m: u8 = major << 5
+    if v < 24 { o.push_byte(m | v.to_u8()) }
+    else if v <= 0xff {
+        o.push_byte(m | 24)
+        o.push_byte(v.to_u8())
+    } else if v <= 0xffff {
+        o.push_byte(m | 25)
+        o.push_u16_be(v.to_u16())
+    } else if v <= 0xffff_ffff {
+        o.push_byte(m | 26)
+        o.push_u32_be(v.to_u32())
+    } else {
+        o.push_byte(m | 27)
+        o.push_u64_be(v)
+    }
+}
+
+/// The half float equal to `f`, if there is one.
+fn exact_half(f: f64) -> Option<u32> {
+    let raw: u64 = f.to_bits()
+    let sign: u32 = if (raw >> 63) != 0 { 0x8000 } else { 0 }
+    let e: i64 = ((raw >> 52) & 0x7ff).to_i64()
+    let m: u64 = raw & 0x000f_ffff_ffff_ffff
+    if e == 0 && m == 0 { return .Some(sign) }
+    if e == 0x7ff {
+        if (m & 0x3ff_ffff_ffff) != 0 { return .None }
+        return .Some(sign | 0x7c00 | (m >> 42).to_u32())
+    }
+    let x: i64 = e - 1023
+    if x > 15 || x < -24 { return .None }
+    if x >= -14 {
+        if (m & 0x3ff_ffff_ffff) != 0 { return .None }
+        return .Some(sign | ((x + 15).to_u32() << 10) | (m >> 42).to_u32())
+    }
+    let full: u64 = m | 0x0010_0000_0000_0000
+    let shift: u64 = (28 - x).to_u64()
+    if (full & ((1u64 << shift) - 1)) != 0 { return .None }
+    .Some(sign | (full >> shift).to_u32())
+}
+
+fn write(t: data.Tree, id: u32, mut o: std.bytes.Bytes) {
+    match t.node(id) {
+        .None => o.push_byte(0xf6)
+        .Bool(b) => o.push_byte(if b { 0xf5 } else { 0xf4 })
+        .Int(i) => if i >= 0 { head(mut o, 0, i.to_u64()) } else { head(mut o, 1, (-1i64 - i).to_u64()) }
+        .Float(f) => {
+            if exact_half(f) is .Some(h) {
+                o.push_byte(0xf9)
+                o.push_u16_be(h.to_u16())
+            } else if f.to_f32().to_f64().to_bits() == f.to_bits() {
+                o.push_byte(0xfa)
+                o.push_u32_be(f.to_f32().to_bits())
+            } else {
+                o.push_byte(0xfb)
+                o.push_u64_be(f.to_bits())
+            }
+        }
+        .Str { at, len } => {
+            head(mut o, 3, len.to_u64())
+            o.push_bytes(t.raw(at, len))
+        }
+        .Bytes { at, len } => {
+            head(mut o, 2, len.to_u64())
+            o.push_bytes(t.raw(at, len))
+        }
+        .Datetime(d) => {
+            let s: str = d.repr()
+            head(mut o, 3, s.len())
+            o.push_str(s)
+        }
+        .Array { first, n } => {
+            head(mut o, 4, n.to_u64())
+            for i in 0..n { write(t, t.kid(first + i), mut o) }
+        }
+        .Map { first, n } => {
+            head(mut o, 5, n.to_u64())
+            for i in 0..2 * n { write(t, t.kid(first + i), mut o) }
+        }
+    }
+}

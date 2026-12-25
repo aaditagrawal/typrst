@@ -1,0 +1,340 @@
+namespace sfnt
+
+// Character maps. Ports ttf-parser 0.25 src/tables/cmap/*.rs.
+
+/// A parsed cmap subtable. `a..d` are offsets into the table whose meaning depends on `format`.
+@derive(Copy)
+struct CmapSub {
+    format: u16
+    unicode: bool
+    /// Offset of the subtable in the file, and its bytes up to the end of `cmap`.
+    span: Span
+    /// Segments, groups, glyphs or records.
+    count: u64
+    first: u32 = 0u32
+}
+
+/// An inclusive range of code points.
+@derive(Copy, Eq)
+pub struct CpRange {
+    pub first: u32
+    pub last: u32
+}
+
+fn parse_cmap(data: [u8], table: Span) -> Vec<CmapSub> fails { Bad } {
+    let d = table.of(data)
+    let count = off16_at(d, 2)?
+    need(d, 4, count * 8)?
+    let out: Vec<CmapSub> = Vec.new<CmapSub>()
+    for i in 0..count {
+        let s = parse_cmap_sub(data, table, 4 + i * 8) catch { _ => return out }
+        out.push(s)
+    }
+    out
+}
+
+fn parse_cmap_sub(data: [u8], table: Span, rec: u64) -> CmapSub fails { Bad } {
+    let t = table.of(data)
+    let platform = u16_at(t, rec)?
+    if platform > 4 { fail Bad {} }
+    let encoding = u16_at(t, rec + 2)?
+    let at = off32_at(t, rec + 4)?
+    let d = tail(t, at)?
+    let format = u16_at(d, 0)?
+    let count: u64 = 0
+    let first: u32 = 0
+    match format {
+        0 => need(d, 6, 256)?,
+        2 => {
+            need(d, 6, 512)?
+            for i in 0u64..256u64 {
+                let n = off16_at(d, 6 + i * 2)? / 8
+                if n > count { count = n }
+            }
+            count += 1
+            need(d, 518, count * 8)?
+        },
+        4 => {
+            let x2 = off16_at(d, 6)?
+            if x2 < 2 { fail Bad {} }
+            count = x2 / 2
+            need(d, 14, count * 8 + 2)?
+        },
+        6 => {
+            first = u16_at(d, 6)?.to_u32()
+            count = off16_at(d, 8)?
+            need(d, 10, count * 2)?
+        },
+        8 => {},
+        10 => {
+            first = u32_at(d, 12)?
+            count = off32_at(d, 16)?
+            need(d, 20, count * 2)?
+        },
+        12 | 13 => {
+            count = off32_at(d, 12)?
+            need(d, 16, count * 12)?
+        },
+        14 => {
+            count = off32_at(d, 6)?
+            need(d, 10, count * 11)?
+        },
+        _ => fail Bad {},
+    }
+    let unicode = if platform == 0 {
+        true
+    } else if platform == 3 {
+        encoding == 1 || (encoding == 10 && (format == 12 || format == 13))
+    } else {
+        false
+    }
+    CmapSub {
+        format: format
+        unicode: unicode
+        span: Span { off: table.off + at, len: table.len - at }
+        count: count
+        first: first
+    }
+}
+
+fn CmapSub.lookup(s: CmapSub, data: [u8], cp: u32) -> Option<u16> {
+    let d = s.span.of(data)
+    match s.format {
+        4 => s.lookup4(d, cp),
+        12 => s.lookup12(d, cp),
+        0 => {
+            if cp >= 256 { return .None }
+            let g = d[6 + cp.to_u64()]
+            if g == 0 { .None } else { .Some(g.to_u16()) }
+        },
+        2 => {
+            let g = s.lookup2(d, cp) catch { _ => return .None }
+            .Some(g)
+        },
+        6 => {
+            if cp > 0xffffu32 || cp < s.first { return .None }
+            let i = (cp - s.first).to_u64()
+            if i >= s.count { .None } else { .Some(std.bytes.load_u16_be(d, 10 + i * 2)) }
+        },
+        10 => {
+            if cp < s.first { return .None }
+            let i = (cp - s.first).to_u64()
+            if i >= s.count { .None } else { .Some(std.bytes.load_u16_be(d, 20 + i * 2)) }
+        },
+        13 => {
+            for i in 0..s.count {
+                let p = 16 + i * 12
+                if cp >= std.bytes.load_u32_be(d, p) && cp <= std.bytes.load_u32_be(d, p + 4) {
+                    let g = std.bytes.load_u32_be(d, p + 8)
+                    return if g > 0xffffu32 { .None } else { .Some(g.to_u16()) }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn CmapSub.lookup4(s: CmapSub, d: [u8], cp: u32) -> Option<u16> {
+    if cp > 0xffffu32 { return .None }
+    let ends: u64 = 14
+    let starts = 16 + s.count * 2
+    let start: u64 = 0
+    let end = s.count
+    while end > start {
+        let i = (start + end) / 2
+        if std.bytes.load_u16_be(d, ends + i * 2).to_u32() < cp {
+            start = i + 1
+            continue
+        }
+        let first = std.bytes.load_u16_be(d, starts + i * 2).to_u32()
+        if first > cp {
+            end = i
+            continue
+        }
+        let delta = std.bytes.load_u16_be(d, starts + s.count * 2 + i * 2).to_u32()
+        let range_pos = starts + s.count * 4 + i * 2
+        let range = std.bytes.load_u16_be(d, range_pos).to_u32()
+        if range == 0 { return .Some((cp + delta).to_u16()) }
+        if range == 0xffffu32 { return .None }
+        let off = (cp - first) * 2
+        if off > 0xffffu32 { return .None }
+        let pos = (((range_pos.to_u32() & 0xffffu32) + off + range) & 0xffffu32).to_u64()
+        if pos + 2 > d.len() { return .None }
+        let g = std.bytes.load_u16_be(d, pos).to_u32()
+        if g == 0 { return .None }
+        let id = (g + delta) & 0xffffu32
+        return if id > 0x7fffu32 { .None } else { .Some(id.to_u16()) }
+    }
+    .None
+}
+
+fn CmapSub.lookup12(s: CmapSub, d: [u8], cp: u32) -> Option<u16> {
+    if s.count == 0 { return .None }
+    let size = s.count
+    let base: u64 = 0
+    while size > 1 {
+        let half = size / 2
+        let mid = base + half
+        if std.bytes.load_u32_be(d, 16 + mid * 12) <= cp { base = mid }
+        size -= half
+    }
+    let p = 16 + base * 12
+    let first = std.bytes.load_u32_be(d, p)
+    if first > cp || std.bytes.load_u32_be(d, p + 4) < cp { return .None }
+    let id = std.bytes.load_u32_be(d, p + 8).to_u64() + (cp - first).to_u64()
+    if id > 0xffff { .None } else { .Some(id.to_u16()) }
+}
+
+fn CmapSub.lookup2(s: CmapSub, d: [u8], cp: u32) -> u16 fails { Bad } {
+    if cp > 0xffffu32 { fail Bad {} }
+    let low = (cp & 0xffu32).to_u64()
+    let i: u64 = if cp < 0xff { 0 } else { off16_at(d, 6 + (cp >> 8).to_u64() * 2)? / 8 }
+    let h = 518 + i * 8
+    let first = off16_at(d, h)?
+    let end = first + off16_at(d, h + 2)?
+    if end > 0xffff || low < first || low >= end { fail Bad {} }
+    let g = u16_at(d, 518 + 8 * (i + 1) - 2 + off16_at(d, h + 6)? + (low - first) * 2)?
+    if g == 0 { fail Bad {} }
+    let v = (g.to_i32() + i16_at(d, h + 4)?.to_i32()) % 65536
+    if v < 0 { fail Bad {} }
+    v.to_u16()
+}
+
+fn CmapSub.ranges(s: CmapSub, data: [u8], mut out: Vec<CpRange>) {
+    let d = s.span.of(data)
+    match s.format {
+        0 => {
+            for i in 0u32..256u32 {
+                if d[6 + i.to_u64()] != 0 { push_cp(mut out, i, i) }
+            }
+        },
+        2 => s.ranges2(d, mut out) catch { _ => {} },
+        4 => {
+            for i in 0..s.count {
+                let end = std.bytes.load_u16_be(d, 14 + i * 2).to_u32()
+                let start = std.bytes.load_u16_be(d, 16 + s.count * 2 + i * 2).to_u32()
+                if start == end && start == 0xffffu32 { break }
+                if start <= end { out.push(CpRange { first: start, last: end }) }
+            }
+        },
+        6 | 10 => {
+            if s.count == 0 { return }
+            let limit: u64 = if s.format == 6 { 0xffff } else { 0xffffffff }
+            let last = s.first.to_u64() + s.count - 1
+            if last > limit { last = limit }
+            out.push(CpRange { first: s.first, last: last.to_u32() })
+        },
+        12 | 13 => {
+            for i in 0..s.count {
+                let a = std.bytes.load_u32_be(d, 16 + i * 12)
+                let b = std.bytes.load_u32_be(d, 20 + i * 12)
+                if a <= b { out.push(CpRange { first: a, last: b }) }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn push_cp(mut out: Vec<CpRange>, a: u32, b: u32) {
+    let n = out.len()
+    if n > 0 && out[n - 1].last < 0xffffffffu32 && out[n - 1].last + 1 == a && out[n - 1].first <= a {
+        out[n - 1].last = b
+    } else {
+        out.push(CpRange { first: a, last: b })
+    }
+}
+
+fn CmapSub.ranges2(s: CmapSub, d: [u8], mut out: Vec<CpRange>) fails { Bad } {
+    for hi in 0u64..256u64 {
+        let i = off16_at(d, 6 + hi * 2)? / 8
+        let first = off16_at(d, 518 + i * 8)?
+        let n = off16_at(d, 520 + i * 8)?
+        if i == 0 {
+            if first + n > 0xffff { fail Bad {} }
+            if hi >= first && hi < first + n { out.push(CpRange { first: hi.to_u32(), last: hi.to_u32() }) }
+        } else if n > 0 {
+            let base = first + hi * 256
+            if base > 0xffff { fail Bad {} }
+            let last = base + n - 1
+            if last > 0xffff {
+                out.push(CpRange { first: base.to_u32(), last: 0xffffu32 })
+                fail Bad {}
+            }
+            out.push(CpRange { first: base.to_u32(), last: last.to_u32() })
+        }
+    }
+}
+
+/// `None` for no entry, `Some(None)` for "use the default glyph".
+fn CmapSub.variation(s: CmapSub, data: [u8], cp: u32, variation: u32) -> Option<u16> fails { Bad } {
+    let d = s.span.of(data)
+    if s.count == 0 { fail Bad {} }
+    let size = s.count
+    let base: u64 = 0
+    while size > 1 {
+        let half = size / 2
+        let mid = base + half
+        if u24_at(d, 10 + mid * 11)? <= variation { base = mid }
+        size -= half
+    }
+    let r = 10 + base * 11
+    if u24_at(d, r)? != variation { fail Bad {} }
+    let def = off32_at(d, r + 3)?
+    if def != 0 {
+        let n = off32_at(d, def)?
+        need(d, def + 4, n * 4)?
+        for i in 0..n {
+            let p = def + 4 + i * 4
+            let start = std.bytes.load_u24_be(d, p)
+            if cp >= start && cp <= start + d[p + 3].to_u32() { return .None }
+        }
+    }
+    let non = off32_at(d, r + 7)?
+    if non == 0 { fail Bad {} }
+    let n = off32_at(d, non)?
+    need(d, non + 4, n * 5)?
+    if n == 0 { fail Bad {} }
+    size = n
+    base = 0
+    while size > 1 {
+        let half = size / 2
+        let mid = base + half
+        if u24_at(d, non + 4 + mid * 5)? <= cp { base = mid }
+        size -= half
+    }
+    if u24_at(d, non + 4 + base * 5)? != cp { fail Bad {} }
+    .Some(u16_at(d, non + 7 + base * 5)?)
+}
+
+/// The glyph of a code point: the first match among the Unicode subtables.
+pub fn Face.glyph_index(f: Face, data: [u8], cp: u32) -> Option<u16> {
+    for i in 0..f.cmap.len() {
+        if f.cmap[i].unicode {
+            let g = f.cmap[i].lookup(data, cp)
+            if g is .Some(_) { return g }
+        }
+    }
+    .None
+}
+
+/// The glyph of a code point followed by a variation selector.
+pub fn Face.glyph_variation_index(f: Face, data: [u8], cp: u32, variation: u32) -> Option<u16> {
+    for i in 0..f.cmap.len() {
+        if f.cmap[i].format == 14 {
+            let g = f.cmap[i].variation(data, cp, variation) catch { _ => return .None }
+            return if g is .Some(_) { g } else { f.glyph_index(data, cp) }
+        }
+    }
+    .None
+}
+
+/// Every code point range the Unicode subtables map, in table order. Ranges of
+/// different subtables overlap, and a mapped code point can still have glyph 0.
+pub fn Face.codepoint_ranges(f: Face, data: [u8]) -> Vec<CpRange> {
+    let out: Vec<CpRange> = Vec.new<CpRange>()
+    for i in 0..f.cmap.len() {
+        if f.cmap[i].unicode { f.cmap[i].ranges(data, mut out) }
+    }
+    out
+}

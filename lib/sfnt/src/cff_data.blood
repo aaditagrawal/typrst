@@ -1,0 +1,283 @@
+namespace sfnt
+
+// CFF building blocks: INDEX, DICT, charsets, encodings.
+// Ports ttf-parser 0.25 src/tables/cff/{index,dict,charset,encoding}.rs.
+// All offsets are relative to the CFF table, which is passed as `d`.
+
+/// A CFF INDEX. `count` is the number of items.
+@derive(Copy)
+struct CffIndex {
+    count: u32 = 0u32
+    size: u64 = 1
+    offsets: u64 = 0
+    data: u64 = 0
+    data_len: u64 = 0
+}
+
+@inline
+fn load_be(d: [u8], p: u64, size: u64) -> u32 {
+    match size {
+        1 => d[p].to_u32(),
+        2 => std.bytes.load_u16_be(d, p).to_u32(),
+        3 => std.bytes.load_u24_be(d, p),
+        _ => std.bytes.load_u32_be(d, p),
+    }
+}
+
+/// Parses an INDEX whose count has `count_size` bytes (2 in CFF, 4 in CFF2); moves `p` past it.
+fn read_index(d: [u8], mut p: u64, count_size: u64) -> CffIndex fails { Bad } {
+    need(d, p, count_size)?
+    let count = load_be(d, p, count_size)
+    p += count_size
+    if count == 0 || count == 0xffffffffu32 { return CffIndex {} }
+    let size = rd_u8(d, mut p)?.to_u64()
+    if size < 1 || size > 4 { fail Bad {} }
+    let len = (count.to_u64() + 1) * size
+    if len > 0xffffffff { fail Bad {} }
+    need(d, p, len)?
+    let offsets = p
+    p += len
+    let last = load_be(d, p - size, size).to_u64()
+    if last == 0 { return CffIndex {} }
+    need(d, p, last - 1)?
+    let r = CffIndex { count: count, size: size, offsets: offsets, data: p, data_len: last - 1 }
+    p += last - 1
+    r
+}
+
+/// Item `i` as a range of `d`.
+@inline
+fn CffIndex.at(x: CffIndex, d: [u8], i: u32) -> Span fails { Bad } {
+    if i >= x.count || x.size == 0 { fail Bad {} }
+    let o = x.offsets + i.to_u64() * x.size
+    let a = load_be(d, o, x.size).to_u64()
+    let b = load_be(d, o + x.size, x.size).to_u64()
+    if a == 0 || b < a || b - 1 > x.data_len { fail Bad {} }
+    Span { off: x.data + a - 1, len: b - a }
+}
+
+fn CffIndex.get(x: CffIndex, d: [u8], i: u32) -> [u8] fails { Bad } {
+    let s = x.at(d, i)?
+    d[s.off..s.off + s.len]
+}
+
+/// Iterates over the operators of a DICT.
+@derive(Copy)
+struct DictReader {
+    p: u64 = 0
+    operands: u64 = 0
+}
+
+fn is_dict_op(b: u8) -> bool { b <= 27 || b == 31 || b == 255 }
+
+/// The next operator (two byte ones as 1200 + second byte), 0xffff at the end.
+fn DictReader.next(mut r: DictReader, d: [u8]) -> u32 {
+    let v = r.next_in(d) catch { _ => return 0xffffu32 }
+    v
+}
+
+fn DictReader.next_in(mut r: DictReader, d: [u8]) -> u32 fails { Bad } {
+    let p = r.p
+    r.operands = r.p
+    while p < d.len() {
+        let b = rd_u8(d, mut p)?
+        if is_dict_op(b) {
+            let op = b.to_u32()
+            if b == 12 { op = 1200u32 + rd_u8(d, mut p)?.to_u32() }
+            r.p = p
+            return op
+        }
+        if b == 28 {
+            p += 2
+        } else if b == 29 {
+            p += 4
+        } else if b == 30 {
+            while p < d.len() {
+                let c = rd_u8(d, mut p)?
+                if (c >> 4) == 15 || (c & 15u8) == 15 { break }
+            }
+        } else if b >= 247 {
+            p += 1
+        }
+    }
+    fail Bad {}
+}
+
+/// The operands of the last operator, at most `max`.
+fn DictReader.numbers(r: DictReader, d: [u8], max: u64) -> Vec<f64> fails { Bad } {
+    let out: Vec<f64> = Vec.new<f64>()
+    let p = r.operands
+    while p < d.len() {
+        let b = rd_u8(d, mut p)?
+        if is_dict_op(b) { break }
+        out.push(dict_number(d, b, mut p)?)
+        if out.len() >= max { break }
+    }
+    out
+}
+
+fn dict_number(d: [u8], b: u8, mut p: u64) -> f64 fails { Bad } {
+    if b == 28 { return rd_i16(d, mut p)?.to_f64() }
+    if b == 29 { return rd_u32(d, mut p)?.to_i32().to_f64() }
+    if b == 30 { return dict_float(d, mut p)? }
+    let v = b.to_i32()
+    if v >= 32 && v <= 246 { return (v - 139).to_f64() }
+    if v >= 247 && v <= 250 { return ((v - 247) * 256 + rd_u8(d, mut p)?.to_i32() + 108).to_f64() }
+    if v >= 251 && v <= 254 { return (-(v - 251) * 256 - rd_u8(d, mut p)?.to_i32() - 108).to_f64() }
+    fail Bad {}
+}
+
+/// The text of a real number.
+fn real_text(d: [u8], mut p: u64) -> Vec<u8> fails { Bad } {
+    let text: Vec<u8> = Vec.new<u8>()
+    let done = false
+    while !done {
+        let b = rd_u8(d, mut p)?
+        for k in 0..2 {
+            let n = if k == 0 { b >> 4 } else { b & 15u8 }
+            if n == 15 {
+                done = true
+                break
+            }
+            if text.len() == 64 { fail Bad {} }
+            if n <= 9 {
+                text.push(48u8 + n)
+            } else if n == 10 {
+                text.push(46u8)
+            } else if n == 11 {
+                text.push(69u8)
+            } else if n == 12 {
+                if text.len() == 63 { fail Bad {} }
+                text.push(69u8)
+                text.push(45u8)
+            } else if n == 14 {
+                text.push(45u8)
+            } else {
+                fail Bad {}
+            }
+        }
+    }
+    text
+}
+
+fn dict_float(d: [u8], mut p: u64) -> f64 fails { Bad } {
+    let text = real_text(d, mut p)?
+    let v = std.num.parse_f64_bytes(text.view_of()) catch { _ => fail Bad {} }
+    v
+}
+
+/// A single non-negative operand; `NONE` otherwise.
+fn DictReader.offset(r: DictReader, d: [u8]) -> u64 {
+    let v = r.numbers(d, 48) catch { _ => return NONE }
+    if v.len() != 1 { return NONE }
+    let n = v[0].to_i32()
+    if n < 0 { NONE } else { n.to_u64() }
+}
+
+/// The operands `len offset` as a range.
+fn DictReader.range(r: DictReader, d: [u8]) -> Option<Span> {
+    let v = r.numbers(d, 48) catch { _ => return .None }
+    if v.len() != 2 { return .None }
+    let len = v[0].to_i32()
+    let start = v[1].to_i32()
+    if len < 0 || start < 0 { return .None }
+    .Some(Span { off: start.to_u64(), len: len.to_u64() })
+}
+
+/// "Not present" for offsets.
+const NONE: u64 = 0xffffffffffffffff
+
+/// A glyph id to string id (or CID) map. `format` 0..2, or 3 ISOAdobe, 4 Expert, 5 ExpertSubset.
+@derive(Copy)
+struct Charset {
+    format: u32 = 3u32
+    at: u64 = 0
+    count: u64 = 0
+}
+
+fn read_charset(d: [u8], at: u64, glyphs: u64) -> Charset fails { Bad } {
+    let format = u8_at(d, at)?.to_u32()
+    if format == 0 {
+        need(d, at + 1, (glyphs - 1) * 2)?
+        return Charset { format: format, at: at + 1, count: glyphs - 1 }
+    }
+    if format > 2 { fail Bad {} }
+    let p = at + 1
+    let left = glyphs - 1
+    let count: u64 = 0
+    while left > 0 {
+        let n: u64 = if format == 1 { u8_at(d, p + 2)?.to_u64() + 1 } else { off16_at(d, p + 2)? + 1 }
+        if n > left || n > 0xffff { fail Bad {} }
+        left -= n
+        p += format.to_u64() + 2
+        count += 1
+    }
+    Charset { format: format, at: at + 1, count: count }
+}
+
+fn Charset.sid_to_gid(c: Charset, d: [u8], sid: u16) -> u16 fails { Bad } {
+    if sid == 0 { return 0 }
+    if c.format == 0 {
+        for i in 0..c.count {
+            if std.bytes.load_u16_be(d, c.at + i * 2) == sid { return (i + 1).to_u16() }
+        }
+        fail Bad {}
+    }
+    if c.format > 2 { fail Bad {} }
+    let gid: u64 = 1
+    let step = c.format.to_u64() + 2
+    for i in 0..c.count {
+        let p = c.at + i * step
+        let first = std.bytes.load_u16_be(d, p).to_u64()
+        let left = load_be(d, p + 2, step - 2).to_u64()
+        let s = sid.to_u64()
+        if first <= s && s <= first + left { return (gid + s - first).to_u16() }
+        gid += left + 1
+    }
+    fail Bad {}
+}
+
+fn Charset.gid_to_sid(c: Charset, d: [u8], gid: u16) -> u16 fails { Bad } {
+    let g = gid.to_u64()
+    match c.format {
+        3 => { if g <= 228 { gid } else { fail Bad {} } },
+        4 => u16_at(EXPERT_CHARSET, g * 2)?,
+        5 => u16_at(EXPERT_SUBSET_CHARSET, g * 2)?,
+        _ => {
+            if g == 0 { return 0 }
+            let left = g - 1
+            if c.format == 0 {
+                if left >= c.count { fail Bad {} }
+                return std.bytes.load_u16_be(d, c.at + left * 2)
+            }
+            let step = c.format.to_u64() + 2
+            for i in 0..c.count {
+                let p = c.at + i * step
+                let n = load_be(d, p + 2, step - 2).to_u64()
+                if left <= n {
+                    let s = left + std.bytes.load_u16_be(d, p).to_u64()
+                    if s > 0xffff { fail Bad {} }
+                    return s.to_u16()
+                }
+                if n + 1 > 0xffff { fail Bad {} }
+                left -= n + 1
+            }
+            fail Bad {}
+        },
+    }
+}
+
+/// Checks a custom encoding as `parse_encoding` does; its contents are not needed.
+fn check_encoding(d: [u8], at: u64) fails { Bad } {
+    let p = at
+    let format = rd_u8(d, mut p)?
+    let count = rd_u8(d, mut p)?.to_u64()
+    let kind = format & 0x7fu8
+    if kind > 1 { fail Bad {} }
+    p += count * (kind.to_u64() + 1)
+    if p > d.len() { fail Bad {} }
+    if (format & 0x80u8) != 0 {
+        let n = rd_u8(d, mut p)?.to_u64()
+        need(d, p, n * 3)?
+    }
+}

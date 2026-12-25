@@ -1,0 +1,521 @@
+namespace ty
+
+// Grouping rules, textual show rules and space collapsing of realization (typst-realize/src/{lib,spaces}.rs).
+
+@derive(Copy, Eq) pub enum GroupRule { Nothing, Textual, Par, Cites, List, Enum, Terms }
+@derive(Copy) pub struct Grouping { start: u64, rule: GroupRule, interrupted: bool = false, neutral: bool = false }
+@derive(Copy, Eq) priv enum Effect { Trigger, Inner, Neutral, Interrupt }
+
+priv const MAX_GROUPING_STEPS: u64 = 512
+
+fn GroupRule.priority(r: GroupRule) -> u8 { match r { .Textual => 3, .Par => 1, .Nothing => 0, _ => 2 } }
+fn GroupRule.keeps_tags(r: GroupRule) -> bool { r == .Textual || r == .Par }
+
+fn World.rule_effect(w: World, r: GroupRule, c: Content) -> Effect {
+    let e = w.node(c).elem
+    if e == E_SPACE { return .Inner }
+    match r {
+        .Textual => if e == E_TEXT || e == E_LINEBREAK || e == E_SMART_QUOTE { .Trigger } else { .Interrupt },
+        .Par => {
+            if e == E_TEXT || e == E_H || e == E_LINEBREAK || e == E_SMART_QUOTE || e == E_INLINE || e == E_BOX { .Trigger }
+            else if e == E_HTML { if groups_into_pars(w.html_tag_name(c)) { .Trigger } else { .Neutral } }
+            else { .Interrupt }
+        },
+        .Cites => if e == E_CITE { .Trigger } else { .Interrupt },
+        .List => if e == E_LIST_ITEM { .Trigger } else if e == E_PARBREAK { .Inner } else { .Interrupt },
+        .Enum => if e == E_ENUM_ITEM { .Trigger } else if e == E_PARBREAK { .Inner } else { .Interrupt },
+        .Terms => if e == E_TERM_ITEM { .Trigger } else if e == E_PARBREAK { .Inner } else { .Interrupt },
+        .Nothing => .Interrupt,
+    }
+}
+// GroupingRule.interrupt
+fn GroupRule.interrupted_by(r: GroupRule, e: u16) -> bool {
+    match r {
+        .Textual => true,
+        .Par => e == E_PAR || e == E_ALIGN,
+        .Cites => e == E_CITE_GROUP || e == E_PAR || e == E_ALIGN,
+        .List => e == E_LIST || e == E_ALIGN,
+        .Enum => e == E_ENUM || e == E_ALIGN,
+        .Terms => e == E_TERMS || e == E_ALIGN,
+        .Nothing => false,
+    }
+}
+// Whether the realization kind knows the paragraph rule (FLOW_RULES).
+fn Realizer.is_flow(s: Realizer) -> bool { s.is_document() || s.is_fragment() }
+// The first rule of the kind's list that this element triggers.
+fn World.triggered(w: World, s: Realizer, c: Content) -> GroupRule {
+    let e = w.node(c).elem
+    if s.kind == .Bundle { return .Nothing }
+    if e == E_TEXT || e == E_LINEBREAK || e == E_SMART_QUOTE { return if s.in_math() { GroupRule.Nothing } else { GroupRule.Textual } }
+    if e == E_H || e == E_INLINE || e == E_BOX { return if s.is_flow() { GroupRule.Par } else { GroupRule.Nothing } }
+    if e == E_HTML { return if s.is_flow() && groups_into_pars(w.html_tag_name(c)) { GroupRule.Par } else { GroupRule.Nothing } }
+    if e == E_CITE { return .Cites }
+    if e == E_LIST_ITEM { return .List }
+    if e == E_ENUM_ITEM { return .Enum }
+    if e == E_TERM_ITEM { return .Terms }
+    .Nothing
+}
+
+// visit_grouping_rules
+fn rz_grouping_rules(mut w: World, mut s: Realizer, mut l: SplitLocator, c: Content, st: Chain) -> bool needs { Io } fails { Err } {
+    let matching = w.triggered(s, c)
+    let i: u64 = 0
+    while !s.groups.is_empty() {
+        let k = s.groups.len() - 1
+        let active = s.groups[k]
+        if matching.priority() > active.rule.priority() { break }
+        let effect = w.rule_effect(active.rule, c)
+        if !active.interrupted && effect != .Interrupt {
+            if effect == .Neutral { s.groups[k].neutral = true }
+            s.sink.push(Pair { c, st })
+            return true
+        }
+        rz_finish_innermost(mut w, mut s, mut l)?
+        i += 1
+        if i > MAX_GROUPING_STEPS { w.bail<()>(w.span_of(c), "maximum grouping depth exceeded")? }
+    }
+    if matching == .Nothing { return false }
+    s.groups.push(Grouping { start: s.sink.len(), rule: matching })
+    s.sink.push(Pair { c, st })
+    true
+}
+
+// visit_filter_rules
+fn rz_filter_rules(mut w: World, mut s: Realizer, c: Content, st: Chain) -> bool {
+    if s.kind == .Par || s.kind == .Math { return false }
+    let e = w.node(c).elem
+    if e == E_SPACE { return true }
+    if e == E_PARBREAK {
+        s.may_attach = false
+        s.saw_parbreak = true
+        return true
+    }
+    if !s.may_attach && e == E_V && w.bool_field(c, V_ATTACH, st) { return true }
+    s.may_attach = e == E_PAR
+    false
+}
+
+fn rz_finish(mut w: World, mut s: Realizer, mut l: SplitLocator) needs { Io } fails { Err } {
+    let i: u64 = 0
+    loop {
+        if w.is_fully_inline(s) {
+            s.frag = .Inline
+            s.groups.truncate(0)
+            w.collapse_spaces(mut s.sink, 0)
+            break
+        }
+        if s.groups.is_empty() { break }
+        rz_step(mut w, mut s, mut l, mut i)?
+    }
+    if s.kind == .Par || s.kind == .Math { w.collapse_spaces(mut s.sink, 0) }
+}
+// One round of finish_grouping_while.
+fn rz_step(mut w: World, mut s: Realizer, mut l: SplitLocator, mut i: u64) needs { Io } fails { Err } {
+    rz_finish_innermost(mut w, mut s, mut l)?
+    i += 1
+    if i > MAX_GROUPING_STEPS { w.bail<()>(NO_SPAN, "maximum grouping depth exceeded")? }
+}
+
+// finish_interrupted
+fn rz_interrupted(mut w: World, mut s: Realizer, mut l: SplitLocator, local: Styles) needs { Io } fails { Err } {
+    if s.groups.is_empty() { return }
+    let last: Option<u16> = .None
+    for i in 0..local.n {
+        let .Some(e) = w.style_element(w.styles[(local.lo + i).to_u64()]) else { continue }
+        if last is .Some(x) && x == e { continue }
+        last = .Some(e)
+        let steps: u64 = 0
+        loop {
+            let hit = false
+            for g in s.groups { if g.rule.interrupted_by(e) { hit = true } }
+            if !hit { break }
+            if w.is_fully_inline(s) { s.groups[0].interrupted = true; break }
+            rz_step(mut w, mut s, mut l, mut steps)?
+        }
+    }
+}
+
+fn rz_revisit(mut w: World, mut s: Realizer, mut l: SplitLocator, pairs: [Pair]) needs { Io } fails { Err } {
+    for p in pairs { rz_visit(mut w, mut s, mut l, p.c, p.st)? }
+}
+
+// finish_innermost_grouping
+fn rz_finish_innermost(mut w: World, mut s: Realizer, mut l: SplitLocator) needs { Io } fails { Err } {
+    let .Some(g) = s.groups.try_pop() else { return }
+    if !g.neutral { rz_finish_grouping(mut w, mut s, mut l, g.rule, g.start)?; return }
+    // Segment out neutral elements and finish the subgroups separately.
+    let elems: Vec<Pair> = s.sink.view_of()[g.start..].to_vec()
+    s.sink.truncate(g.start)
+    let i: u64 = 0
+    while i < elems.len() {
+        let neutral = w.rule_effect(g.rule, elems[i].c) == .Neutral
+        let j = i + 1
+        while j < elems.len() && (w.rule_effect(g.rule, elems[j].c) == .Neutral) == neutral { j += 1 }
+        if neutral { rz_revisit(mut w, mut s, mut l, elems.view_of()[i..j])? } else {
+            // finish_grouping only trims trailing elements.
+            let k = i
+            while k < j && w.rule_effect(g.rule, elems[k].c) != .Trigger { k += 1 }
+            rz_revisit(mut w, mut s, mut l, elems.view_of()[i..k])?
+            if k < j {
+                let start = s.sink.len()
+                for x in k..j { s.sink.push(elems[x]) }
+                rz_finish_grouping(mut w, mut s, mut l, g.rule, start)?
+            }
+        }
+        i = j
+    }
+}
+
+// finish_grouping
+fn rz_finish_grouping(mut w: World, mut s: Realizer, mut l: SplitLocator, rule: GroupRule, from: u64) needs { Io } fails { Err } {
+    let start = from
+    let end = s.sink.len()
+    while end > start && w.rule_effect(rule, s.sink[end - 1].c) != .Trigger { end -= 1 }
+    if rule.keeps_tags() {
+        if rule == .Par {
+            // Spaces between trailing tags would be destroyed anyway.
+            let k = end
+            for i in end..s.sink.len() {
+                let p = s.sink[i]
+                if w.is(p.c, E_SPACE) { continue }
+                s.sink[k] = p
+                k += 1
+            }
+            s.sink.truncate(k)
+        }
+        // Include tags at the boundaries whose partner is within or at the other boundary.
+        let tag_before = start > 0 && w.is(s.sink[start - 1].c, E_TAG)
+        let tag_after = end < s.sink.len() && w.is(s.sink[end].c, E_TAG)
+        if tag_before || tag_after {
+            let within: Vec<u64> = []
+            for i in start..end { if w.is(s.sink[i].c, E_TAG) { within.push(w.tag_of(s.sink[i].c).loc.v) } }
+            within.sort()
+            let before: Vec<u64> = []
+            let i = start
+            while i > 0 && w.is(s.sink[i - 1].c, E_TAG) { i -= 1; before.push(w.tag_of(s.sink[i].c).loc.v) }
+            let after: Vec<u64> = []
+            i = end
+            while i < s.sink.len() && w.is(s.sink[i].c, E_TAG) { after.push(w.tag_of(s.sink[i].c).loc.v); i += 1 }
+            let first = start
+            let past = end
+            let sorted_before = before.clone()
+            sorted_before.sort()
+            let sorted_after = after.clone()
+            sorted_after.sort()
+            for k in 0..before.len() { if has_loc(within, before[k]) || has_loc(sorted_after, before[k]) { start = first - k - 1 } }
+            for k in 0..after.len() { if has_loc(within, after[k]) || has_loc(sorted_before, after[k]) { end = past + k + 1 } }
+        }
+    }
+    let tail: Vec<Pair> = if end < s.sink.len() { s.sink.view_of()[end..].to_vec() } else { [] }
+    s.sink.truncate(end)
+    // Remove and collect the tags if the rule is not interested in them.
+    let tags: Vec<Pair> = []
+    if !rule.keeps_tags() {
+        let k = start
+        for i in start..end {
+            let p = s.sink[i]
+            if w.is(p.c, E_TAG) { tags.push(p); continue }
+            if k < i { s.sink[k] = p }
+            k += 1
+        }
+        s.sink.truncate(k)
+    }
+    match rule {
+        .Textual => rz_finish_textual(mut w, mut s, mut l, start)?,
+        .Par => rz_finish_par(mut w, mut s, mut l, start)?,
+        .Cites => rz_finish_cites(mut w, mut s, mut l, start)?,
+        _ => rz_finish_list(mut w, mut s, mut l, rule, start)?,
+    }
+    rz_revisit(mut w, mut s, mut l, tags)?
+    rz_revisit(mut w, mut s, mut l, tail)?
+}
+priv fn has_loc(sorted: [u64], x: u64) -> bool {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if sorted[m] < x { lo = m + 1 } else { hi = m }
+    }
+    lo < sorted.len() && sorted[lo] == x
+}
+
+fn rz_finish_textual(mut w: World, mut s: Realizer, mut l: SplitLocator, from: u64) needs { Io } fails { Err } {
+    let start = from
+    // visit_textual
+    if w.find_regex_in_elems(s.sink.view_of()[start..]) is .Some(hit) {
+        w.collapse_spaces(mut s.sink, start)
+        let elems: Vec<Pair> = s.sink.view_of()[start..].to_vec()
+        s.sink.truncate(start)
+        rz_regex_match(mut w, mut s, mut l, elems, hit.m, hit.text)?
+        return
+    }
+    // Terminate all non-paragraph groupings.
+    if in_non_par_grouping(s) {
+        let elems: Vec<Pair> = s.sink.view_of()[start..].to_vec()
+        s.sink.truncate(start)
+        let i: u64 = 0
+        while in_non_par_grouping(s) { rz_step(mut w, mut s, mut l, mut i)? }
+        start = s.sink.len()
+        for p in elems { s.sink.push(p) }
+    }
+    if s.groups.is_empty() && s.is_flow() { s.groups.push(Grouping { start, rule: .Par }) }
+}
+fn in_non_par_grouping(s: Realizer) -> bool {
+    if s.groups.is_empty() { return false }
+    let g = s.groups[s.groups.len() - 1]
+    g.rule != .Par || g.interrupted
+}
+// is_fully_inline_or_neutral
+fn World.is_fully_inline(w: World, s: Realizer) -> bool {
+    if !s.is_fragment() || s.saw_parbreak || s.groups.len() != 1 || s.groups[0].rule != .Par { return false }
+    for i in 0..s.groups[0].start {
+        let c = s.sink[i].c
+        if !w.is(c, E_TAG) && w.rule_effect(.Par, c) != .Neutral { return false }
+    }
+    true
+}
+
+fn World.select_span(w: World, pairs: [Pair]) -> Span {
+    for p in pairs { let s = w.span_of(p.c); if !s.is_detached() { return s } }
+    NO_SPAN
+}
+
+fn rz_finish_par(mut w: World, mut s: Realizer, mut l: SplitLocator, start: u64) needs { Io } fails { Err } {
+    w.collapse_spaces(mut s.sink, start)
+    let span = w.select_span(s.sink.view_of()[start..])
+    let body = w.repack(s.sink.view_of()[start..])
+    s.sink.truncate(start)
+    let c = w.elem(E_PAR, span, [fv(PAR_BODY, .Content(body.c))])
+    rz_visit(mut w, mut s, mut l, c, body.st)?
+}
+fn rz_finish_cites(mut w: World, mut s: Realizer, mut l: SplitLocator, start: u64) needs { Io } fails { Err } {
+    let span = w.select_span(s.sink.view_of()[start..])
+    let trunk = s.sink[start].st
+    let items: Vec<Value> = []
+    for i in start..s.sink.len() { items.push(.Content(s.sink[i].c)) }
+    s.sink.truncate(start)
+    let children = w.arr(items)
+    let c = w.elem(E_CITE_GROUP, span, [fv(CITE_GROUP_CHILDREN, children)])
+    rz_visit(mut w, mut s, mut l, c, trunk)?
+}
+// finish_list_like
+fn rz_finish_list(mut w: World, mut s: Realizer, mut l: SplitLocator, rule: GroupRule, start: u64) needs { Io } fails { Err } {
+    let span = w.select_span(s.sink.view_of()[start..])
+    let item = if rule == .List { E_LIST_ITEM } else if rule == .Enum { E_ENUM_ITEM } else { E_TERM_ITEM }
+    let tight = true
+    let found = false
+    let trunk = Chain { }
+    for i in start..s.sink.len() {
+        let p = s.sink[i]
+        if w.is(p.c, E_PARBREAK) { tight = false }
+        if w.is(p.c, item) { trunk = if found { w.trunk(trunk, p.st) } else { p.st }; found = true }
+    }
+    let depth = w.link(trunk).depth
+    let items: Vec<Value> = []
+    for i in start..s.sink.len() {
+        let p = s.sink[i]
+        if !w.is(p.c, item) { continue }
+        let local = w.chain_suffix(p.st, depth)
+        let c = p.c
+        if local.n > 0 {
+            if rule == .List { c = w.style_field(c, LIST_ITEM_BODY, local) }
+            else if rule == .Enum { c = w.style_field(c, ENUM_ITEM_BODY, local) }
+            else { c = w.style_field(c, TERM_ITEM_TERM, local); c = w.style_field(c, TERM_ITEM_DESCRIPTION, local) }
+        }
+        items.push(.Content(c))
+    }
+    s.sink.truncate(start)
+    let children = w.arr(items)
+    let t = Value.Bool(tight)
+    let c = if rule == .List { w.elem(E_LIST, span, [fv(LIST_TIGHT, t), fv(LIST_CHILDREN, children)]) }
+        else if rule == .Enum { w.elem(E_ENUM, span, [fv(ENUM_TIGHT, t), fv(ENUM_CHILDREN, children)]) }
+        else { w.elem(E_TERMS, span, [fv(TERMS_TIGHT, t), fv(TERMS_CHILDREN, children)]) }
+    rz_visit(mut w, mut s, mut l, c, trunk)?
+}
+fn World.style_field(mut w: World, c: Content, f: Fld, local: Styles) -> Content {
+    let x = w.styled(w.body(c, f), local)
+    w.with_field(c, f, .Content(x))
+}
+
+// Turn pairs back into content plus the styles shared by all of them.
+pub fn World.repack(mut w: World, pairs: [Pair]) -> Pair {
+    let trunk = w.trunk_from_pairs(pairs) ?? Chain { }
+    let depth = w.link(trunk).depth
+    let seq = Vec.with_capacity<Value>(pairs.len())
+    let i: u64 = 0
+    while i < pairs.len() {
+        let st = pairs[i].st
+        let j = i + 1
+        while j < pairs.len() && w.same_link(pairs[j].st.i, st.i) { j += 1 }
+        let suffix = w.chain_suffix(st, depth)
+        if suffix.n == 0 { for k in i..j { seq.push(.Content(pairs[k].c)) } }
+        else if j == i + 1 { let c = w.styled(pairs[i].c, suffix); seq.push(.Content(c)) }
+        else {
+            let part = Vec.with_capacity<Value>(j - i)
+            for k in i..j { part.push(.Content(pairs[k].c)) }
+            let inner = w.sequence(part)
+            let c = w.styled(inner, suffix)
+            seq.push(.Content(c))
+        }
+        i = j
+    }
+    Pair { c: w.sequence(seq), st: trunk }
+}
+
+// ---------------------------------------------------------------- textual show rules
+
+@derive(Copy, Eq) priv enum SpaceState { Invisible, Destructive, Supportive, Space }
+priv struct ElemsMatch { m: RegexMatch, text: str }
+
+// find_regex_match_in_elems. Offsets are relative to the concatenated text of all elements.
+fn World.find_regex_in_elems(mut w: World, pairs: [Pair]) -> Option<ElemsMatch> {
+    let any = false
+    let seen: u32 = 0
+    for p in pairs {
+        if p.st.i == seen { continue }
+        seen = p.st.i
+        if w.has_regex_recipes(p.st) { any = true; break }
+    }
+    if !any { return .None }
+    let buf = ""
+    let base: u64 = 0
+    let current = Chain { }
+    let state = SpaceState.Destructive
+    let hit: Option<RegexMatch> = .None
+    for p in pairs {
+        let e = w.node(p.c).elem
+        if e == E_TAG { continue }
+        if e == E_LINEBREAK {
+            if state == .Space { buf = buf[0..buf.len() - 1].clone() }
+            state = .Destructive
+        } else if e == E_SPACE {
+            if state != .Supportive { continue }
+            state = .Space
+        } else { state = .Supportive }
+        // If styles differ, search before adding the new element's text.
+        if !buf.is_empty() && !w.same_link(p.st.i, current.i) {
+            hit = w.find_regex_in_str(buf, current)
+            if hit is .Some(_) { break }
+            base += buf.len()
+            buf = ""
+        }
+        current = p.st
+        if e == E_LINEBREAK { buf.push("\n") }
+        else if e == E_SPACE { buf.push(" ") }
+        else if e == E_SMART_QUOTE { buf.push(if w.bool_field(p.c, SMART_QUOTE_DOUBLE, p.st) { "\"" } else { "'" }) }
+        else if w.get(p.c, TEXT_TEXT) is .Str(x) { buf.push(w.s(x)) }
+    }
+    if hit is .None { hit = w.find_regex_in_str(buf, current) }
+    let .Some(found) = hit else { return .None }
+    let m = found
+    let text = buf[m.start..m.end].clone()
+    m.start += base
+    m.end += base
+    .Some(ElemsMatch { m, text })
+}
+
+// visit_regex_match. `text` is the matched text.
+fn rz_regex_match(mut w: World, mut s: Realizer, mut l: SplitLocator, elems: [Pair], m: RegexMatch, text: str) needs { Io } fails { Err } {
+    let cursor: u64 = 0
+    let done = false
+    for p in elems {
+        let e = w.node(p.c).elem
+        if e == E_TAG { rz_visit(mut w, mut s, mut l, p.c, p.st)?; continue }
+        let sliceable = e == E_TEXT || e == E_SYMBOL
+        let len = if sliceable { w.textual_slice(p.c).len.to_u64() } else { 1u64 }
+        let lo = cursor
+        let hi = cursor + len
+        cursor = hi
+        if hi <= m.start || m.end <= lo { rz_visit(mut w, mut s, mut l, p.c, p.st)?; continue }
+        if lo < m.start {
+            let head = w.slice_textual(p.c, 0, m.start - lo)
+            rz_visit(mut w, mut s, mut l, head, p.st)?
+        }
+        if !done {
+            done = true
+            let matched = if m.end <= hi && sliceable { w.slice_textual(p.c, m.start - lo, m.end - lo) } else {
+                let t = w.text(text)
+                w.spanned(t, w.span_of(p.c))
+            }
+            let out = w.apply_recipe(m.recipe, Ctx { styles: m.st, known: true }, matched)?
+            let revocation = w.styles_of([Style { kind: .Revoke, recipe: m.index }])
+            let chained = w.chain(m.st, revocation)
+            rz_visit(mut w, mut s, mut l, out, chained)?
+        }
+        if hi > m.end {
+            let rest = w.slice_textual(p.c, m.end - lo, len)
+            rz_visit(mut w, mut s, mut l, rest, p.st)?
+        }
+    }
+}
+fn World.textual_slice(w: World, c: Content) -> Str {
+    let v = if w.is(c, E_SYMBOL) { w.get(c, SYMBOL_TEXT) } else { w.get(c, TEXT_TEXT) }
+    if v is .Str(x) { x } else { Str { } }
+}
+fn World.slice_textual(mut w: World, c: Content, lo: u64, hi: u64) -> Content {
+    let t = w.textual_slice(c)
+    let part = Str { off: t.off + lo.to_u32(), len: (hi - lo).to_u32() }
+    w.with_field(c, if w.is(c, E_SYMBOL) { SYMBOL_TEXT } else { TEXT_TEXT }, .Str(part))
+}
+
+// ---------------------------------------------------------------- spaces (spaces.rs)
+
+fn World.collapse_state(mut w: World, p: Pair) -> SpaceState {
+    let e = w.node(p.c).elem
+    if e == E_TAG { return .Invisible }
+    if e == E_SPACE { return .Space }
+    if e == E_LINEBREAK { return .Destructive }
+    if e == E_H {
+        return if w.get(p.c, H_AMOUNT) is .Fraction(_) || w.bool_field(p.c, H_WEAK, p.st) { SpaceState.Destructive } else { SpaceState.Invisible }
+    }
+    if e == E_HTML && collapses_whitespace(w.html_tag_name(p.c)) { return .Destructive }
+    .Supportive
+}
+// Remove spaces next to destructive elements and at the start and end, in place.
+pub fn World.collapse_spaces(mut w: World, mut buf: Vec<Pair>, start: u64) {
+    let cursor = start
+    let prev_space = start
+    let state = SpaceState.Destructive
+    for i in start..buf.len() {
+        let p = buf[i]
+        match w.collapse_state(p) {
+            .Invisible => (),
+            .Destructive => {
+                if state == .Space { drop_pair(mut buf, prev_space, cursor); cursor -= 1 }
+                state = .Destructive
+            },
+            .Supportive => state = .Supportive,
+            .Space => {
+                if state != .Supportive { continue }
+                prev_space = cursor
+                state = .Space
+            },
+        }
+        if cursor < i { buf[cursor] = p }
+        cursor += 1
+    }
+    if state == .Space { drop_pair(mut buf, prev_space, cursor); cursor -= 1 }
+    buf.truncate(cursor)
+}
+priv fn drop_pair(mut buf: Vec<Pair>, at: u64, end: u64) {
+    for k in at + 1..end { let p = buf[k]; buf[k - 1] = p }
+}
+
+// ---------------------------------------------------------------- HTML tags (typst-html/src/{tag,property}.rs)
+
+fn World.html_tag_name(w: World, c: Content) -> str { if w.get(c, HTML_TAG) is .Str(s) { w.owned(s) } else { "" } }
+
+// is_whitespace_collapsing: elements displayed as blocks, and <br>.
+priv const BLOCK_TAGS: [str; 41] = [
+    "address", "article", "aside", "blockquote", "body", "br", "dd", "details", "dialog", "div", "dl", "dt", "fieldset", "figcaption", "figure",
+    "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "html", "legend", "main", "menu", "nav", "ol", "optgroup",
+    "option", "p", "pre", "search", "section", "summary", "ul", "",
+]
+fn collapses_whitespace(tag: str) -> bool { !tag.is_empty() && contains_str(BLOCK_TAGS, tag) }
+// should_group_into_pars: phrasing content that is not hidden.
+priv const PHRASING_TAGS: [str; 46] = [
+    "a", "abbr", "audio", "b", "bdi", "bdo", "br", "button", "canvas", "cite", "code", "data", "del", "dfn", "em", "embed", "i", "iframe", "img",
+    "input", "ins", "kbd", "label", "map", "mark", "math", "meter", "noscript", "object", "output", "picture", "progress", "q", "ruby", "s", "samp",
+    "select", "slot", "small", "span", "strong", "sub", "sup", "textarea", "time", "u",
+]
+fn groups_into_pars(tag: str) -> bool { contains_str(PHRASING_TAGS, tag) || tag == "var" || tag == "video" || tag == "wbr" }

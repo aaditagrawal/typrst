@@ -1,0 +1,366 @@
+namespace ty
+
+// Ports typst-bundle: a project that compiles to several files.
+
+// Settings for bundle export.
+pub struct BundleOptions {
+    pretty: bool = false,           // HTML
+    pdf: PdfOpts = PdfOpts { },
+    png: RenderOptions = RenderOptions { },
+    svg: SvgOptions = SvgOptions { },
+}
+
+@derive(Copy) enum BundleChild { Tag(Tag), Asset(Content), Document(Content, Chain, Locator) }
+
+// ------------------------------------------------------------ creation
+
+// Bundle::create: the bundle of one iteration, as w.x.html.items. Returns the index of its introspector.
+pub fn World.create_bundle(mut w: World, content: Content, outer: Chain) -> u32 needs { Io } fails { Err } {
+    w.html_clear()
+    let route = std.mem.replace(mut w.route, Route { })
+    let r = try w.bundle_inner(content, outer)
+    w.route = route
+    // The documents are in w.x.html.
+    w.doc = Document.new()
+    r?
+    w.bundle_introspect()
+}
+priv fn World.bundle_inner(mut w: World, content: Content, outer: Chain) needs { Io } fails { Err } {
+    let l = Locator.root().split()
+    // Mark the external styles as "outside" so that they are valid at the page level.
+    let all = w.chain_styles(outer)
+    let styles = w.styles_outside(all)
+    let st = w.chain(Chain { }, styles)
+    let pairs = w.realize(.Bundle, mut l, content, st)?.pairs
+    let children = w.bundle_collect(pairs, mut l)?
+    let failed = false
+    for c in children {
+        // The errors of all documents are reported together.
+        try { w.bundle_item(c)? } catch { Err { .. } => { failed = true } }
+    }
+    if failed { fail Err { } }
+}
+// The documents and assets in the bundle.
+priv fn World.bundle_collect(mut w: World, pairs: [Pair], mut l: SplitLocator) -> Vec<BundleChild> fails { Err } {
+    let out: Vec<BundleChild> = []
+    let seen: Map<str, Span> = Map.new()
+    let failed = false
+    for p in pairs {
+        let e = w.node(p.c).elem
+        let span = w.span_of(p.c)
+        let path: Str = Str { }
+        if e == E_TAG {
+            out.push(.Tag(w.tag_of(p.c)))
+            continue
+        }
+        if e == E_ASSET {
+            out.push(.Asset(p.c))
+            if w.get(p.c, ASSET_PATH) is .Str(s) { path = s }
+        } else if e == E_DOCUMENT {
+            out.push(.Document(p.c, p.st, l.next(span.v)))
+            if w.get(p.c, DOCUMENT_PATH) is .Str(s) { path = s }
+        } else {
+            failed = true
+            w.errs.push(Diag {
+                severity: .Error, span, trace: [], msg: "${elem_name(e)} is not allowed at the top-level in bundle export",
+                hints: [Hint { msg: "try wrapping the content in a `document` instead" }],
+            })
+            continue
+        }
+        let key = w.owned(path)
+        if seen.lookup(key) is .Some(first) {
+            w.delayed.push(Diag {
+                severity: .Error, span, trace: [], msg: "path `${bundle_relative(key)}` occurs multiple times in the bundle",
+                hints: [Hint { msg: "${elem_name(e)} paths must be unique in the bundle" }, Hint { msg: "path is already in use here", span: first }],
+            })
+        } else { seen.insert(key, span) }
+    }
+    if failed { fail Err { } }
+    out
+}
+// VirtualPath::get_without_slash
+fn bundle_relative(path: str) -> str { if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() } }
+
+// determine_format_from_path
+fn bundle_format(path: str) -> Option<BundleFormat> {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '.' && path.byte(i - 1) != '/' { i -= 1 }
+    // Neither a missing extension nor a leading dot counts.
+    if i < 2 || path.byte(i - 1) != '.' || path.byte(i - 2) == '/' { return .None }
+    bundle_format_named(path[i..path.len()])
+}
+priv fn bundle_format_named(s: str) -> Option<BundleFormat> {
+    match s { "pdf" => .Some(.Pdf), "svg" => .Some(.Svg), "png" => .Some(.Png), "html" => .Some(.Html), _ => .None }
+}
+priv fn World.bundle_item(mut w: World, c: BundleChild) needs { Io } fails { Err } {
+    match c {
+        .Tag(t) => w.x.html.items.push(BundleItem { body: .Tag(t) }),
+        .Asset(e) => {
+            let .Str(path) = w.get(e, ASSET_PATH) else { return w.err("typrst: asset without a path")? }
+            let .Bytes(data) = w.get(e, ASSET_DATA) else { return w.err("typrst: asset without data")? }
+            w.x.html.items.push(BundleItem { body: .Asset(data), path, loc: w.node(e).loc, span: w.span_of(e) })
+        },
+        .Document(e, st, loc) => w.bundle_document(e, st, loc)?,
+    }
+}
+// compile_document
+priv fn World.bundle_document(mut w: World, e: Content, st: Chain, loc: Locator) needs { Io } fails { Err } {
+    let span = w.span_of(e)
+    let .Str(path) = w.get(e, DOCUMENT_PATH) else { return w.err("typrst: document without a path")? }
+    let found = if w.field(e, DOCUMENT_FORMAT, st) is .Str(s) { bundle_format_named(w.s(s)) } else { bundle_format(w.s(path)) }
+    let .Some(format) = found else { return w.hinted(span, "unknown document format", "try specifying the `format` explicitly")? }
+    let target = w.sym_str(if format == .Html { K_HTML } else { K_PAGED })
+    if w.s(target) != "paged" { w.x.content.unpaged = true }
+    let styles = w.chain1(st, TARGET_TARGET, .Str(target))
+    let body = w.body(e, DOCUMENT_BODY)
+    let at = w.node(e).loc
+    if format == .Html {
+        if !w.opts.html {
+            let mark = w.errs.len()
+            try {
+                w.hinted<()>(span, "html export is only available when the `html` feature is enabled", "html export is under active development and incomplete")?
+            } catch { Err { .. } => { w.hint(mark, "to enable both bundle and html export, pass `--features bundle,html`"); fail Err { } } }
+        }
+        let i = w.html_make_document(body, loc, styles)?
+        w.x.html.items.push(BundleItem { body: .Html(i), path, loc: at, format, span })
+        return
+    }
+    layout_document(mut w, body, loc, styles)?
+    let doc = std.mem.replace(mut w.doc, Document.new())
+    let n = doc.pages.len()
+    if n != 1 && format != .Pdf {
+        w.delayed.push(Diag {
+            severity: .Error, span, trace: [], msg: "expected document to have a single page",
+            hints: [Hint { msg: "the document resulted in ${n} pages" }, Hint { msg: "documents exported to an image format only support a single page" }],
+        })
+    }
+    let i = w.x.html.paged.len().to_u32()
+    w.x.html.paged.push(move doc)
+    w.x.html.named.push([])
+    w.x.html.items.push(BundleItem { body: .Paged(i), path, loc: at, format, span })
+}
+
+// ------------------------------------------------------------ introspection
+
+// BundleIntrospector::new, create_link_anchors and set_anchors.
+priv fn World.bundle_introspect(mut w: World) -> u32 {
+    let b = IntroBuilder.new()
+    let index = BundleIndex { paths: Map.new(), docs: Map.new(), pages: Map.new() }
+    let numberings: Vec<Value> = []
+    let supplements: Vec<Content> = []
+    for it in w.x.html.items {
+        match it.body {
+            .Tag(t) => b.add_tag(t, 0, Point { }),
+            .Asset(_) => index.paths.insert(it.loc.v, it.path),
+            .Html(d) => {
+                index.paths.insert(it.loc.v, it.path)
+                let inner = IntroBuilder.new()
+                html_discover(w, mut inner, w.x.html.docs[d.to_u64()].nodes)
+                b.add_document(inner)
+            },
+            .Paged(d) => {
+                index.paths.insert(it.loc.v, it.path)
+                let lo = numberings.len().to_u32()
+                let n: u32 = 0
+                let inner = IntroBuilder.new()
+                for p in w.x.html.paged[d.to_u64()].pages {
+                    n += 1
+                    intro_discover_frame(w, mut inner, p.frame, Transform { }, n)
+                    numberings.push(p.numbering)
+                    supplements.push(p.supplement)
+                }
+                b.add_document(inner)
+                index.pages.insert(it.loc.v, BundlePages { lo, n })
+            },
+        }
+    }
+    let k = w.intro_finish(b, 0)
+    let s = k.to_u64()
+    w.x.intro.specs[s].numberings = move numberings
+    w.x.intro.specs[s].supplements = move supplements
+    // The document's tags are around it, so the elements inside of it are the descendants of the document element.
+    let i: u64 = 0
+    while i < w.x.intro.specs[s].elems.len() {
+        let e = w.x.intro.specs[s].elems[i]
+        i += 1
+        if w.node(e.c).elem != E_DOCUMENT { continue }
+        while i < e.end.to_u64() && i < w.x.intro.specs[s].elems.len() {
+            index.docs.insert(w.x.intro.specs[s].elems[i].loc.v, e.loc.v)
+            i += 1
+        }
+    }
+    while w.x.html.index.len() < s { w.x.html.index.push(BundleIndex { paths: Map.new(), docs: Map.new(), pages: Map.new() }) }
+    w.x.html.index.push(move index)
+    let cur = w.x.intro.cur
+    w.x.intro.cur = k
+    let anchors = w.bundle_anchors()
+    w.x.intro.cur = cur
+    for (loc, id) in anchors { w.set_anchor(loc, id) }
+    k
+}
+// create_link_anchors
+priv fn World.bundle_anchors(mut w: World) -> Vec<(Loc, Str)> {
+    let all = w.link_destinations()
+    for t in w.link_targets() { all.push(t) }
+    // The targets by the document they are in.
+    let groups: Vec<Vec<Loc>> = []
+    let group_of: Map<u64, u32> = Map.new()
+    let seen: Set<u64> = Set.new()
+    for t in all {
+        if !seen.insert(t.v) { continue }
+        let .Some(d) = w.bundle_document_of(t) else { continue }
+        if group_of.lookup(d.v) is .Some(g) { groups[g.to_u64()].push(t) } else {
+            group_of.insert(d.v, groups.len().to_u32())
+            groups.push([t])
+        }
+    }
+    let out: Vec<(Loc, Str)> = []
+    let bundle = w.x.intro.cur
+    for i in 0..w.x.html.items.len() {
+        let it = w.x.html.items[i]
+        if it.body is .Tag(_) { continue }
+        if group_of.lookup(it.loc.v) is .Some(g) {
+            let targets = groups[g.to_u64()].clone()
+            // Whether a label is unique depends only on the document.
+            match it.body {
+                .Html(d) => {
+                    let b = IntroBuilder.new()
+                    html_discover(w, mut b, w.x.html.docs[d.to_u64()].nodes)
+                    w.x.intro.cur = w.intro_finish(b, 0)
+                    for a in w.html_link_anchors(d, targets) { out.push(a) }
+                    let _ = w.x.intro.specs.try_pop()
+                },
+                .Paged(d) => {
+                    let order: Vec<(u32, Loc)> = []
+                    for t in targets { if w.intro_index(t) is .Some(at) { order.push((at, t)) } }
+                    order.sort_by({ (a: (u32, Loc), b: (u32, Loc)) -> Ordering => a.0.cmp(b.0) })
+                    let b = IntroBuilder.new()
+                    let n: u32 = 0
+                    for p in w.x.html.paged[d.to_u64()].pages { n += 1; intro_discover_frame(w, mut b, p.frame, Transform { }, n) }
+                    w.x.intro.cur = w.intro_finish(b, n)
+                    let gen = AnchorGenerator.new()
+                    let named: Vec<(Loc, Str)> = []
+                    for (_, t) in order {
+                        let .Some(c) = w.query_loc(t) else { continue }
+                        let label = w.node(c).label
+                        let id = gen.identify(mut w, label)
+                        let s = w.str(id)
+                        named.push((t, s))
+                        out.push((t, s))
+                    }
+                    w.x.html.named[d.to_u64()] = move named
+                    let _ = w.x.intro.specs.try_pop()
+                },
+                _ => (),
+            }
+            w.x.intro.cur = bundle
+        }
+        // Assets and documents have an empty anchor so that they can be linked to directly.
+        out.push((it.loc, Str { }))
+    }
+    out
+}
+priv fn World.bundle_index(w: World) -> Option<u64> {
+    let k = w.x.intro.cur.to_u64()
+    if k < w.x.html.index.len() { .Some(k) } else { .None }
+}
+// Introspector::document: the document that contains the location, or is it.
+pub fn World.bundle_document_of(w: World, loc: Loc) -> Option<Loc> {
+    let .Some(k) = w.bundle_index() else { return .None }
+    if w.x.html.index[k].docs.lookup(loc.v) is .Some(d) { return .Some(Loc { v: d }) }
+    let .Some(c) = w.query_loc(loc) else { return .None }
+    if w.node(c).elem == E_DOCUMENT { .Some(loc) } else { .None }
+}
+// Introspector::path: the absolute path of the document that contains the location, or of the document or asset itself.
+pub fn World.bundle_path_of(w: World, loc: Loc) -> Option<Str> {
+    let .Some(k) = w.bundle_index() else { return .None }
+    let d = w.x.html.index[k].docs.lookup(loc.v) ?? loc.v
+    w.x.html.index[k].paths.lookup(d)
+}
+// The pages of the document that contains the location: where they start in the numberings of the introspector, and their
+// number. .None if this is not a bundle or the location is not in a paged document.
+pub fn World.bundle_pages_of(w: World, loc: Loc) -> Option<BundlePages> {
+    let .Some(k) = w.bundle_index() else { return .None }
+    let .Some(d) = w.x.html.index[k].docs.lookup(loc.v) else { return .None }
+    w.x.html.index[k].pages.lookup(d)
+}
+
+// ------------------------------------------------------------ export
+
+// Exports the bundle that World.compile made: all files in document order. The introspector of the bundle must be current.
+pub fn export_bundle(mut w: World, opts: BundleOptions) -> Vec<BundleFile> needs { Io, std.tasks.Tasks } fails { Err } {
+    let out: Vec<BundleFile> = []
+    let failed = false
+    // Links resolve to the document that contains their target.
+    let paths: Map<u64, Str> = Map.new()
+    let bundle = w.x.intro.cur.to_u64()
+    if w.bundle_index() is .Some(k) {
+        for i in 0..w.x.intro.specs[bundle].elems.len() {
+            let loc = w.x.intro.specs[bundle].elems[i].loc
+            if w.x.html.index[k].paths.lookup(w.x.html.index[k].docs.lookup(loc.v) ?? loc.v) is .Some(p) { paths.insert(loc.v, p) }
+        }
+    }
+    w.x.svg.link_paths = move paths
+    for i in 0..w.x.html.items.len() {
+        let it = w.x.html.items[i]
+        if it.body is .Tag(_) { continue }
+        let path = w.owned(it.path)
+        try {
+            let data = w.bundle_export(it, path, opts)?
+            out.push(BundleFile { path: bundle_relative(path), data: move data })
+        } catch { Err { .. } => { failed = true } }
+    }
+    w.x.svg.link_paths = Map.new()
+    if failed { fail Err { } }
+    out
+}
+priv fn World.bundle_export(mut w: World, it: BundleItem, path: str, opts: BundleOptions) -> Vec<u8> needs { Io, std.tasks.Tasks } fails { Err } {
+    match it.body {
+        .Tag(_) => [],
+        .Asset(b) => w.bytes(b).to_vec(),
+        .Html(d) => { let s = w.html_encode(d, opts.pretty, path)?; std.bytes.of_str(s) },
+        .Paged(d) => {
+            let k = d.to_u64()
+            // The exporters work on w.doc.
+            w.doc = std.mem.replace(mut w.x.html.paged[k], Document.new())
+            let r = try w.bundle_export_paged(it, k, path, opts)
+            w.x.html.paged[k] = std.mem.replace(mut w.doc, Document.new())
+            r?
+        },
+    }
+}
+priv fn World.bundle_export_paged(mut w: World, it: BundleItem, k: u64, path: str, opts: BundleOptions) -> Vec<u8> needs { Io, std.tasks.Tasks } fails { Err } {
+    let named = w.x.html.named[k].clone()
+    match it.format {
+        .Png => { let p = render(mut w, 0, opts.png)?; encode_pixmap(move p) },
+        .Svg => {
+            let anchors: Vec<(Point, Str)> = []
+            for (loc, id) in named { anchors.push((w.position(loc).1, id)) }
+            let s = export_svg_in_bundle(mut w, 0, opts.svg, path, anchors)?
+            std.bytes.of_str(s)
+        },
+        _ => {
+            let anchors: Vec<(Loc, str)> = []
+            for (loc, id) in named { anchors.push((loc, w.owned(id))) }
+            let bundle = w.x.intro.cur
+            // Relative URIs for the links that lead out of this document.
+            let cross: Map<u64, str> = Map.new()
+            let targets = w.link_destinations()
+            for t in w.link_targets() { targets.push(t) }
+            for t in targets {
+                let inside = if w.bundle_document_of(t) is .Some(d) { d == it.loc && t != it.loc } else { false }
+                if inside || cross.contains(t.v) { continue }
+                let .Some(id) = w.anchor_of(t) else { continue }
+                let .Some(to) = w.bundle_path_of(t) else { continue }
+                let uri = relative_uri(path, w.owned(to), w.s(id))
+                cross.insert(t.v, uri)
+            }
+            // The headings, positions and page numbers are those of the document alone.
+            w.x.intro.cur = w.intro_paged()
+            let r = try export_pdf_in_bundle(mut w, opts.pdf, anchors, move cross)
+            let _ = w.x.intro.specs.try_pop()
+            w.x.intro.cur = bundle
+            r?
+        },
+    }
+}

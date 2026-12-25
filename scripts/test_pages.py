@@ -12,6 +12,8 @@ try:
 except ImportError:
     fitz = None
 
+from oracle import alone, assert_same_pdf
+
 BIN = Path(os.environ.get("TYPRST_BIN", "./typrst")).resolve()
 TYPST = shutil.which(os.environ.get("TYPRST_TYPST", "typst"))
 PAGE = "#set page(width:240pt,height:165pt,margin:(left:15pt,right:25pt,top:35pt,bottom:45pt))\n"
@@ -44,7 +46,8 @@ class PageTests(unittest.TestCase):
 
     def compile(self, engine, status=0, output="-", *options):
         cmd = [TYPST, "compile"] if engine == "reference" else [BIN, "compile", "--engine", engine]
-        p = subprocess.run([*cmd, self.src, output, *options], env=self.env, timeout=10,
+        env = alone(self.env) if engine == "auto" else self.env
+        p = subprocess.run([*cmd, self.src, output, *options], env=env, timeout=10,
                            capture_output=True)
         self.assertEqual(p.returncode, status, p.stderr)
         self.assertNotIn(b"blood trap:", p.stderr)
@@ -233,8 +236,9 @@ class PageTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.src.write_text(PAGE + body, encoding="utf-8")
                 self.compile("native", 1)
+                got = self.compile("auto")
                 if TYPST:
-                    self.assertEqual(self.compile("auto"), self.compile("reference"))
+                    assert_same_pdf(self, got, self.compile("reference"))
         for body in (
             "#footnote(<unknown>)",
             "Body#footnote[#unknown]",
@@ -342,8 +346,9 @@ class PageTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.src.write_text(PAGE + body, encoding="utf-8")
                 self.compile("native", 1)
+                got = self.compile("auto")
                 if TYPST:
-                    self.assertEqual(self.compile("auto"), self.compile("reference"))
+                    assert_same_pdf(self, got, self.compile("reference"))
 
     def test_transformed_heading_smallcaps(self):
         rules = ('#set par(justify:true)\n'
@@ -772,8 +777,9 @@ An inserted sheet.
             with self.subTest(suffix=suffix):
                 self.src.write_text(PAGE + cover + suffix, encoding="utf-8")
                 self.compile("native", 1)
+                got = self.compile("auto")
                 if TYPST:
-                    self.assertEqual(self.compile("auto"), self.compile("reference"))
+                    assert_same_pdf(self, got, self.compile("reference"))
 
     def test_metadata_filtered_margins(self):
         helper = ('#let marked(name) = query(metadata.where(value:name))'
@@ -905,7 +911,7 @@ An inserted sheet.
         self.src.write_text(PAGE + '#let unused = [#stack(image("logo.svg"))]\nBody.', encoding="utf-8")
         self.assertNotIn(b"/Subtype /Image", self.compile("native"))
 
-    def test_delegation_before_writing(self):
+    def test_refusal_before_writing(self):
         # A wrapped header can only be detected after body pagination.
         self.src.write_text(PAGE + '#set page(numbering:"1",header:[A\\ B])\nBody', encoding="utf-8")
         target = self.src.with_suffix(".pdf")
@@ -913,16 +919,17 @@ An inserted sheet.
         self.compile("native", 1, target)
         svg = target.with_suffix(".svg")
         svg.write_bytes(b"old")
-        self.compile("auto", 1, target, "--svg", svg, "--typst", self.src.with_suffix(".missing"))
+        self.compile("typst", 1, target, "--svg", svg, "--typst", self.src.with_suffix(".missing"))
         self.assertEqual(svg.read_bytes(), b"old")
         self.assertEqual(target.read_bytes(), b"old")
+        got = self.compile("auto")
         if TYPST:
-            self.assertEqual(self.compile("auto"), self.compile("reference"))
+            assert_same_pdf(self, got, self.compile("reference"))
         self.src.write_text('#set page(numbering:"1",number-align:top+bottom)\nA', encoding="utf-8")
         self.compile("native", 1, target)
+        self.compile("auto", 1, target)
         if TYPST:
             self.compile("reference", 1)
-            self.compile("auto", 1, target)
         self.assertEqual(target.read_bytes(), b"old")
 
 

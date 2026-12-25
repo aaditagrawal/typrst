@@ -1,0 +1,526 @@
+// Ports BibliographyDriver, CitationRequest and standalone_citation of hayagriva 0.10.1 src/csl/mod.rs.
+//
+//     let d = csl.Driver.new()
+//     let s = d.add_style(csl.archive_by_name("apa")?.unwrap())
+//     let e = d.add_entry(entry)
+//     d.citation(s, "de-DE", [csl.CiteItem { entry: e }], .None)?
+//     let r = d.finish(s, "de-DE")?
+namespace csl
+
+/// One item of a citation (CitationItem). `entry` and `locator` come from `add_entry`, `add_locator` and
+/// `add_custom_locator`.
+@derive(Copy)
+pub struct CiteItem {
+    entry: u32,
+    /// `NONE` without a locator.
+    locator: u32 = NONE,
+    /// Whether the text of the entry is English, from a locale override of this item.
+    english: Option<bool> = .None,
+    /// Counts for numbering and disambiguation, but is not in the output.
+    hidden: bool = false,
+    purpose: Option<Purpose> = .None
+}
+
+/// A style with a requested locale.
+struct StyleUse { style: u32, locale: str, x: StyleCtx, english: Option<bool>, collator: Collator }
+
+@derive(Copy)
+struct Request { ctx: u32, note_number: Option<u32>, items: Range }
+
+pub struct Driver {
+    styles: Vec<Style>,
+    uses: Vec<StyleUse>,
+    db: Db,
+    requests: Vec<Request>,
+    /// Items of all requests in the order they were given.
+    items: Vec<CiteItem>,
+    /// Added to every citation number.
+    citation_number_offset: u32
+}
+
+pub struct RenderedCitation {
+    /// The footnote number, only for note styles.
+    note_number: Option<u32>,
+    /// Child list in `Rendered.tree`; empty if all items are hidden.
+    content: Range
+}
+
+pub struct BibItem {
+    key: str,
+    /// Element id of the first field, only with `second_field_align`.
+    first_field: Option<u32>,
+    content: Range
+}
+
+pub struct RenderedBibliography {
+    hanging_indent: bool,
+    second_field_align: Option<SecondFieldAlign>,
+    line_spacing: i64,
+    entry_spacing: i64,
+    items: Vec<BibItem>
+}
+
+pub struct Rendered {
+    tree: Tree,
+    /// In the order the citations were added.
+    citations: Vec<RenderedCitation>,
+    /// `.None` if the style has no bibliography.
+    bibliography: Option<RenderedBibliography>
+}
+
+/// The locale tag of citationberg's LocaleCode::fallback; "" without one.
+const LOCALE_FALLBACK: [str; 40] = [
+    "af-ZA", "bg-BG", "ca-AD", "cs-CZ", "da-DK", "de-DE", "el-GR", "en-US", "es-ES", "et-EE", "fa-IR", "fi-FI", "fr-FR",
+    "he-IL", "hr-HR", "hu-HU", "is-IS", "it-IT", "ja-JP", "km-KH", "ko-KR", "lt-LT", "lv-LV", "mn-MN", "nb-NO", "nl-NL",
+    "nn-NO", "pl-PL", "pt-PT", "ro-RO", "ru-RU", "sk-SK", "sl-SI", "sr-RS", "sv-SE", "th-TH", "tr-TR", "uk-UA", "vi-VN",
+    "zh-CN"
+]
+
+/// First part of a tag.
+fn tag_language(tag: str) -> view str {
+    tag[0..std.text.find_byte_in(tag, 0, tag.len(), 45)]
+}
+
+/// Second part of a tag, or "".
+fn tag_rest(tag: str) -> view str {
+    let n = tag.len()
+    let a = std.text.find_byte_in(tag, 0, n, 45)
+    if a >= n { return tag[n..n] }
+    tag[a + 1..std.text.find_byte_in(tag, a + 1, n, 45)]
+}
+
+fn locale_fallback(tag: str) -> str {
+    let first = tag_language(tag)
+    if first.len() != 2 { return "" }
+    for i in 0..LOCALE_FALLBACK.len() {
+        if LOCALE_FALLBACK[i][0..2] == first { return if LOCALE_FALLBACK[i] == tag { "" } else { LOCALE_FALLBACK[i].clone() } }
+    }
+    ""
+}
+
+/// The language looked up in the locales of a style itself.
+fn base_language(tag: str) -> str {
+    let first = tag_language(tag)
+    if first == "i" || first == "I" { return tag_rest(tag).to_owned() }
+    if first.len() == 2 { return first.to_owned() }
+    ""
+}
+
+/// LocaleCode::is_english
+pub fn is_english(tag: str) -> bool { tag.starts_with("en") && (tag.len() == 2 || tag.byte(2) == 45) }
+
+/// Index of the first locale in `from..to` with this language; "" means without one.
+fn Style.find_locale(s: Style, from: u64, to: u64, lang: str) -> Option<u32> {
+    for i in from..to {
+        let l = s.locales[i].lang
+        if lang.is_empty() { if l == NONE { return .Some(i.to_u32()) } }
+        else if l != NONE { if s.strs[l.to_u64()] == lang { return .Some(i.to_u32()) } }
+    }
+    .None
+}
+
+pub fn Driver.new() -> Driver {
+    Driver { styles: Vec.new(), uses: Vec.new(), db: Db.new(), requests: Vec.new(), items: Vec.new(), citation_number_offset: 0 }
+}
+
+/// Numbers citations from `offset + 1`, for documents with multiple bibliographies.
+pub fn Driver.set_citation_number_offset(mut d: Driver, offset: u32) { d.citation_number_offset = offset }
+
+/// Registers an independent style and returns its handle.
+pub fn Driver.add_style(mut d: Driver, move s: Style) -> u32 {
+    // Used by `cite_author`.
+    s.name_vars.push(.Author)
+    d.styles.push(move s)
+    (d.styles.len() - 1).to_u32()
+}
+
+pub fn Driver.style(d: Driver, style: u32) -> view Style { d.styles[style.to_u64()] }
+
+/// Registers an entry; entries with the same key are the same.
+pub fn Driver.add_entry(mut d: Driver, e: bib.Entry) -> u32 { d.db.add_entry(e) }
+
+/// A locator with text (LocatorPayload::Str).
+pub fn Driver.add_locator(mut d: Driver, kind: Locator, text: str) -> u32 {
+    for i in 0..d.db.locators.len() {
+        if d.db.locators[i].kind == kind {
+            if d.db.locators[i].payload is .Str { text: t, .. } {
+                if d.db.vals[t.to_u64()].chunks[0].value == text { return i.to_u32() }
+            }
+        }
+    }
+    let num = d.db.add_num(numeric_of(text))
+    let val = d.db.add_val(bib.ChunkedString.normal(text))
+    d.db.locators.push(LocatorVal { kind, payload: .Str { num, text: val } })
+    (d.db.locators.len() - 1).to_u32()
+}
+
+/// A locator the consumer renders itself: it appears as an element of kind `Transparent` with the index of the item
+/// in its citation (LocatorPayload::Transparent). Locators with equal keys are equal.
+pub fn Driver.add_custom_locator(mut d: Driver, kind: Locator, key: u64) -> u32 {
+    let v = LocatorVal { kind, payload: .Transparent { key } }
+    for i in 0..d.db.locators.len() { if d.db.locators[i] == v { return i.to_u32() } }
+    d.db.locators.push(v)
+    (d.db.locators.len() - 1).to_u32()
+}
+
+/// The locale files of `tag` that are not loaded yet (exact, fallback, en-US) and the lookup chain over all locales.
+fn Driver.use_of(mut d: Driver, style: u32, locale: str) -> u32 fails { StyleError } {
+    for i in 0..d.uses.len() { if d.uses[i].style == style && d.uses[i].locale == locale { return i.to_u32() } }
+    let s = style.to_u64()
+    let tag = locale.clone()
+    if tag.is_empty() { tag = if d.styles[s].default_locale != NONE { d.styles[s].strs[d.styles[s].default_locale.to_u64()].clone() } else { "en-US" } }
+    let fallback = locale_fallback(tag)
+    for t in [tag.clone(), fallback.clone(), "en-US"] {
+        if t.is_empty() { continue }
+        if d.styles[s].find_locale(d.styles[s].own_locales, d.styles[s].locales.len(), t) is .Some(_) { continue }
+        if locale_text(t)? is .Some(xml) {
+            let old = std.mem.replace(mut d.styles[s], Style.empty())
+            d.styles[s] = (move old).load_locale(xml)?
+        }
+    }
+    let st: view Style = d.styles[s]
+    let x = NO_CTX
+    let own = st.own_locales
+    let end = st.locales.len()
+    let base = base_language(tag)
+    let steps = [
+        st.find_locale(0, own, tag), if base.is_empty() { .None } else { st.find_locale(0, own, base) }, st.find_locale(0, own, ""),
+        st.find_locale(own, end, tag), if fallback.is_empty() { .None } else { st.find_locale(own, end, fallback) },
+        st.find_locale(own, end, "en-US")
+    ]
+    for i in 0..steps.len() { if steps[i] is .Some(l) { x.chain[x.len] = l; x.len += 1 } }
+    let punct = false
+    for i in 0..x.len {
+        let l: view Locale = st.locales[x.chain[i].to_u64()]
+        if i == 0 { x.limit_day_ordinals = l.limit_day_ordinals_to_day_1 ?? false }
+        if !punct && l.punctuation_in_quote is .Some(b) { x.punctuation_in_quote = b; punct = true }
+        if x.ordinals == NONE && l.has_ordinals { x.ordinals = x.chain[i] }
+    }
+    let w = Writer.new()
+    w.x = x
+    x.close_quote = w.term(st, term_other(OT_CLOSE_QUOTE), .Long, false)
+    x.close_inner_quote = w.term(st, term_other(OT_CLOSE_INNER_QUOTE), .Long, false)
+    // The locale of the request, then the default of the style decide unless the item does.
+    let english: Option<bool> = .Some(true)
+    if !locale.is_empty() { english = .Some(is_english(locale)) } else if st.default_locale != NONE { english = .Some(is_english(tag)) }
+    // Only text is collated; loading the rules of some languages takes a while.
+    let collates = false
+    for k in st.sort_keys {
+        match k.kind {
+            .Variable(.Standard(_)) | .Macro { .. } => { collates = true },
+            _ => {}
+        }
+    }
+    let collator = Collator.new(if collates { tag } else { "" })
+    d.uses.push(StyleUse { style, locale: locale.clone(), x, english, collator })
+    (d.uses.len() - 1).to_u32()
+}
+
+/// Adds a citation (CitationRequest) and returns its index. `locale` may be "" for the default of the style.
+/// `note_number` is only used by note styles.
+pub fn Driver.citation(mut d: Driver, style: u32, locale: str, items: Vec<CiteItem>, note_number: Option<u32>) -> u32 fails { StyleError } {
+    let ctx = d.use_of(style, locale)?
+    let at = d.items.len().to_u32()
+    for i in 0..items.len() { d.items.push(items[i]) }
+    let note: Option<u32> = if d.styles[style.to_u64()].is_note() { note_number } else { .None }
+    d.requests.push(Request { ctx, note_number: note, items: Range { at, len: items.len().to_u32() } })
+    (d.requests.len() - 1).to_u32()
+}
+
+/// Item of a citation while it is rendered repeatedly (SpeculativeItemRender).
+@derive(Copy)
+struct ItemRender {
+    kids: Range,
+    entry: u32,
+    p: Props,
+    checked_disambiguate: bool,
+    /// Index into `Writer.props` or `NONE`.
+    first_name: u32,
+    /// String handle of the style, `DASH`, or `NONE` for the delimiter of the layout.
+    delim: u32,
+    /// 0 if not grouped.
+    group: u32,
+    locator: u32,
+    hidden: bool,
+    english: bool,
+    /// Of the item itself, see `CiteItem`.
+    item_english: Option<bool>,
+    purpose: Option<Purpose>,
+    verdict: Verdict
+}
+
+const DASH: u32 = 4294967294
+
+@derive(Copy)
+struct CiteRender { ctx: u32, note_number: Option<u32>, items: Range }
+
+/// IbidState::with_last
+fn ibid_of(entry: u32, locator: u32, last_entry: u32, last_locator: u32, last_hidden: bool) -> IbidState {
+    if last_entry != entry || last_hidden { return .Different }
+    if last_locator == locator { return .Ibid }
+    // Without a locator the position is only "subsequent".
+    if locator == NONE { .Different } else { .IbidWithLocator }
+}
+
+fn english_of(db: Db, entry: u32, item: Option<bool>, request: Option<bool>) -> bool {
+    if db.english[entry.to_u64()] is .Some(b) { return b }
+    if item is .Some(b) { return b }
+    request ?? true
+}
+
+fn rerender(d: Driver, mut w: Writer, c: CiteRender, it: ItemRender) -> Range {
+    let u = c.ctx.to_u64()
+    let st: view Style = d.styles[d.uses[u].style.to_u64()]
+    w.begin(st, d.db, d.uses[u].x, it.entry, it.p, it.english, false, .None)
+    cite(st, d.db, mut w, it.purpose, it.verdict)
+    w.flush()
+}
+
+fn Tree.text_of(mut t: Tree, st: Style, id: u32, fmt: Formatting) -> u32 {
+    let s: view str = if id == DASH { "–" } else { st.str(id) }
+    t.add_text(s.to_owned(), fmt)
+}
+
+/// Whether the text at the end of the list ends with the string.
+fn Tree.list_ends_with(t: Tree, ids: Vec<u32>, s: str) -> bool {
+    if ids.is_empty() { return false }
+    if t.last_text_of(ids[ids.len() - 1]) is .Some(e) { t.texts[t.elems[e.to_u64()].text.to_u64()].ends_with(s) } else { false }
+}
+
+/// Renders all citations and the bibliography in the given style (BibliographyDriver::finish).
+pub fn Driver.finish(mut d: Driver, style: u32, locale: str) -> Rendered fails { StyleError } {
+    let bib_use = d.use_of(style, locale)?.to_u64()
+    render_all(d, bib_use)
+}
+
+fn render_all(d: Driver, bib_use: u64) -> Rendered {
+    let w = Writer.new()
+    let bst: view Style = d.styles[d.uses[bib_use].style.to_u64()]
+    let bctx = d.uses[bib_use].x
+    let n_entries = d.db.keys.len()
+
+    // 1. Assign citation numbers by bibliography or citation order and render without locators.
+    let entries: Vec<u32> = Vec.new()
+    let seen: Vec<bool> = Vec.filled(n_entries, false)
+    for it in d.items { if !seen[it.entry.to_u64()] { seen[it.entry.to_u64()] = true; entries.push(it.entry) } }
+    let bib_sort: Option<Range> = if bst.bibliography is .Some(b) { b.sort } else { .None }
+    if bib_sort is .Some(_) {
+        let list: Vec<SortItem> = Vec.with_capacity(entries.len())
+        for e in entries { list.push(SortItem { entry: e, locator: NONE, number: 0, english: english_of(d.db, e, .None, d.uses[bib_use].english) }) }
+        let sorted: Vec<u32> = Vec.with_capacity(entries.len())
+        for i in sort_items(bst, d.db, mut w, bctx, d.uses[bib_use].collator, list, bib_sort) { sorted.push(entries[i.to_u64()]) }
+        entries = move sorted
+    }
+    let number: Vec<u32> = Vec.filled(n_entries, 0u32)
+    for i in 0..entries.len() { number[entries[i].to_u64()] = d.citation_number_offset + i.to_u32() }
+
+    let items: Vec<ItemRender> = Vec.with_capacity(d.items.len())
+    let cites: Vec<CiteRender> = Vec.with_capacity(d.requests.len())
+    // Per entry: number of the first note that cites it, 1 + index of the last citation in a note that does.
+    let first_note: Vec<Option<u32>> = Vec.filled(n_entries, .None)
+    let last_note: Vec<u32> = Vec.filled(n_entries, 0u32)
+    for i in 0..seen.len() { seen[i] = false }
+    let last: Option<CiteItem> = .None
+    for c in 0..d.requests.len() {
+        let req = d.requests[c]
+        let u = req.ctx.to_u64()
+        let st: view Style = d.styles[d.uses[u].style.to_u64()]
+        let list: Vec<SortItem> = Vec.with_capacity(req.items.len.to_u64())
+        for i in req.items.at..req.items.at + req.items.len {
+            let it = d.items[i.to_u64()]
+            list.push(SortItem {
+                entry: it.entry, locator: it.locator, number: number[it.entry.to_u64()],
+                english: english_of(d.db, it.entry, it.english, d.uses[u].english)
+            })
+        }
+        let order = sort_items(st, d.db, mut w, d.uses[u].x, d.uses[u].collator, list, st.citation.sort)
+        let at = items.len()
+        for o in order {
+            let it = d.items[(req.items.at + o).to_u64()]
+            let e = it.entry.to_u64()
+            let p = Props { note_number: req.note_number, is_first: !seen[e], initial_idx: o, citation_number: number[e] }
+            if req.note_number is .Some(n) {
+                p.first_note_number = .Some(first_note[e] ?? n)
+                p.is_near_note = last_note[e] != 0 && c.to_u32() + 1 - last_note[e] <= st.citation.near_note_distance
+            }
+            seen[e] = true
+            if last is .Some(l) { p.ibid = ibid_of(it.entry, it.locator, l.entry, l.locator, l.hidden) }
+            let r = ItemRender {
+                kids: NO_RANGE, entry: it.entry, p, checked_disambiguate: false, first_name: NONE, delim: NONE, group: 0,
+                locator: it.locator, hidden: it.hidden, english: list[o.to_u64()].english, item_english: it.english,
+                purpose: it.purpose, verdict: .None
+            }
+            r.kids = rerender(d, mut w, CiteRender { ctx: req.ctx, note_number: req.note_number, items: NO_RANGE }, r)
+            // Assume that the usage does not change throughout disambiguation.
+            r.p.usage = w.usage
+            r.checked_disambiguate = w.checked_disambiguate
+            r.first_name = w.first_name
+            items.push(r)
+            last = .Some(it)
+        }
+        if req.note_number is .Some(n) {
+            for i in at..items.len() {
+                let e = items[i].entry.to_u64()
+                if first_note[e] is .None { first_note[e] = .Some(n) }
+                last_note[e] = c.to_u32() + 1
+            }
+        }
+        cites.push(CiteRender { ctx: req.ctx, note_number: req.note_number, items: Range { at: at.to_u32(), len: (items.len() - at).to_u32() } })
+    }
+
+    // 2. Disambiguate. Every item of an entry gets the same state.
+    for _ in 0..3 {
+        let states = disambiguate(d, mut w, cites, items)
+        if states.is_empty() { break }
+        for c in cites {
+            for i in c.items.at..c.items.at + c.items.len {
+                let s = states[items[i.to_u64()].entry.to_u64()]
+                if s == .None { continue }
+                items[i.to_u64()].p.dis = s
+                items[i.to_u64()].kids = rerender(d, mut w, c, items[i.to_u64()])
+            }
+        }
+    }
+
+    // 3. Group adjacent citations.
+    for c in cites { group_items(d.styles[d.uses[c.ctx.to_u64()].style.to_u64()], d.db, w, c.items, mut items) }
+
+    // 4. Make the final calls on ibid, locator and citation number.
+    let prev: Option<(u32, u32)> = .None
+    for c in cites {
+        if c.items.len == 0 { prev = .None }
+        for i in c.items.at..c.items.at + c.items.len {
+            let k = i.to_u64()
+            items[k].p.ibid = if prev is .Some(l) { ibid_of(items[k].entry, items[k].locator, l.0, l.1, false) } else { .Different }
+            items[k].p.locator = items[k].locator
+            prev = .Some((items[k].entry, items[k].locator))
+        }
+    }
+    if bib_sort is .None {
+        let next = d.citation_number_offset
+        let final_number: Vec<u32> = Vec.filled(n_entries, NONE)
+        for i in 0..items.len() {
+            let e = items[i].entry.to_u64()
+            if final_number[e] == NONE { final_number[e] = next; next += 1 }
+            items[i].p.citation_number = final_number[e]
+        }
+    }
+
+    let citations: Vec<RenderedCitation> = Vec.with_capacity(cites.len())
+    for c in cites { citations.push(RenderedCitation { note_number: c.note_number, content: finish_citation(d, mut w, c, mut items) }) }
+
+    let bibliography: Option<RenderedBibliography> = .None
+    if bst.bibliography is .Some(b) { bibliography = .Some(finish_bibliography(d, mut w, bib_use, b, entries, items)) }
+    let Writer { t: tree, .. } = move w
+    Rendered { tree, citations, bibliography }
+}
+
+/// 5. and 6.: collapses, renders a last time and adds the affixes of the layout.
+fn finish_citation(d: Driver, mut w: Writer, c: CiteRender, mut items: Vec<ItemRender>) -> Range {
+    let u = c.ctx.to_u64()
+    let st: view Style = d.styles[d.uses[u].style.to_u64()]
+    let layout = st.citation.layout
+    let regular = true
+    let all_hidden = true
+    let from = c.items.at.to_u64()
+    let to = from + c.items.len.to_u64()
+    for i in from..to { if items[i].purpose is .Some(_) { regular = false } }
+    if regular { collapse_items(st, w.t, from, to, mut items) }
+    for i in from..to {
+        if items[i].purpose == .Some(.Year) {
+            w.begin(st, d.db, d.uses[u].x, items[i].entry, items[i].p, items[i].english, false, .None)
+            items[i].kids = cite_year(st, d.db, mut w)
+        } else { items[i].kids = rerender(d, mut w, c, items[i]) }
+        if !items[i].hidden { all_hidden = false }
+    }
+    if all_hidden { return NO_RANGE }
+    let fmt = Formatting {}.apply(layout.fmt)
+    let out: Vec<u32> = Vec.new()
+    if regular && layout.affixes.prefix != NONE { out.push(w.t.text_of(st, layout.affixes.prefix, fmt)) }
+    for i in from..to {
+        if items[i].hidden { continue }
+        if i != from {
+            let delim = sid_or(items[i].delim, layout.delimiter)
+            if delim != NONE { out.push(w.t.text_of(st, delim, fmt)) }
+        }
+        out.push(w.t.push(Elem { kind: .Elem, kids: items[i].kids, meta: .Entry { ix: items[i].p.initial_idx } }))
+    }
+    if regular && layout.affixes.suffix != NONE {
+        if !w.t.list_ends_with(out, st.str(layout.affixes.suffix)) { out.push(w.t.text_of(st, layout.affixes.suffix, fmt)) }
+    }
+    let r = w.t.add_list(out.view_of())
+    w.t.simplify(r)
+}
+
+fn finish_bibliography(d: Driver, mut w: Writer, bib_use: u64, b: BibliographyNode, entries: Vec<u32>, items: Vec<ItemRender>) -> RenderedBibliography {
+    let st: view Style = d.styles[d.uses[bib_use].style.to_u64()]
+    let first_cite: Vec<u32> = Vec.filled(d.db.keys.len(), NONE)
+    for i in 0..items.len() { let e = items[i].entry.to_u64(); if first_cite[e] == NONE { first_cite[e] = i.to_u32() } }
+    let lists: Vec<Range> = Vec.with_capacity(entries.len())
+    for e in entries {
+        let it = items[first_cite[e.to_u64()].to_u64()]
+        let p = it.p
+        p.locator = NONE
+        let english = english_of(d.db, e, it.item_english, d.uses[bib_use].english)
+        w.begin(st, d.db, d.uses[bib_use].x, e, p, english, true, .None)
+        cite_full(st, d.db, mut w, b)
+        let r = w.flush()
+        lists.push(w.t.simplify(r))
+    }
+    if b.subsequent_author_substitute != NONE {
+        substitute_authors(mut w.t, d.db, st.str(b.subsequent_author_substitute), b.subsequent_author_substitute_rule, mut lists)
+    }
+    let out: Vec<BibItem> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let key = d.db.keys[entries[i].to_u64()].clone()
+        if b.second_field_align is .Some(_) {
+            let r = w.t.remove_any_meta(lists[i])
+            out.push(BibItem { key, first_field: r.0, content: r.1 })
+        } else { out.push(BibItem { key, first_field: .None, content: lists[i] }) }
+    }
+    RenderedBibliography {
+        hanging_indent: b.hanging_indent, second_field_align: b.second_field_align, line_spacing: b.line_spacing,
+        entry_spacing: b.entry_spacing, items: out
+    }
+}
+
+/// Renders citation `index` alone, without disambiguation and other features that need the whole bibliography
+/// (standalone_citation).
+pub fn Driver.standalone(d: Driver, index: u32) -> (Tree, Range) {
+    let w = Writer.new()
+    let req = d.requests[index.to_u64()]
+    let u = req.ctx.to_u64()
+    let st: view Style = d.styles[d.uses[u].style.to_u64()]
+    let layout = st.citation.layout
+    let fmt = Formatting {}.apply(layout.fmt)
+    let list: Vec<SortItem> = Vec.new()
+    for i in req.items.at..req.items.at + req.items.len {
+        let it = d.items[i.to_u64()]
+        list.push(SortItem { entry: it.entry, locator: it.locator, number: 0, english: english_of(d.db, it.entry, it.english, d.uses[u].english) })
+    }
+    let out: Vec<u32> = Vec.new()
+    let first = true
+    for o in sort_items(st, d.db, mut w, d.uses[u].x, d.uses[u].collator, list, st.citation.sort) {
+        let it = d.items[(req.items.at + o).to_u64()]
+        if it.hidden { continue }
+        w.begin(st, d.db, d.uses[u].x, it.entry, Props { locator: it.locator, initial_idx: 0 }, list[o.to_u64()].english, false, .None)
+        let r = NO_RANGE
+        if it.purpose == .Some(.Year) { r = cite_year(st, d.db, mut w) } else {
+            cite(st, d.db, mut w, it.purpose, .None)
+            r = w.flush()
+        }
+        if !w.t.list_has_content(r) { continue }
+        if first { if layout.affixes.prefix != NONE { out.push(w.t.text_of(st, layout.affixes.prefix, fmt)) } }
+        else if layout.delimiter != NONE { out.push(w.t.text_of(st, layout.delimiter, fmt)) }
+        else { out.push(w.t.add_text(", ", fmt)) }
+        first = false
+        for i in 0..r.len { out.push(w.t.at(r, i)) }
+    }
+    if !first && layout.affixes.suffix != NONE {
+        if !w.t.list_ends_with(out, st.str(layout.affixes.suffix)) { out.push(w.t.text_of(st, layout.affixes.suffix, fmt)) }
+    }
+    let all = w.t.add_list(out.view_of())
+    let r = w.t.simplify(all)
+    let Writer { t: tree, .. } = move w
+    (tree, r)
+}

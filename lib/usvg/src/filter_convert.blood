@@ -1,0 +1,528 @@
+// Ports usvg 0.47 parser/filter.rs.
+namespace usvg
+
+// False when the element must not be rendered.
+fn Env.convert_filters(e: Env, st: State, mut c: Cx, node: u32, bbox: Option<Rect>, mut out: Vec<u32>) -> bool {
+    let .Some(v) = e.doc.str_attr(node, .Filter) else { return true }
+    let bad = false
+    for f in parse_filter_list(v) {
+        match f {
+            .Invalid => {
+                out.clear()
+                return true
+            }
+            .Url(u) => {
+                let i = NIL
+                if e.doc.by_id(u) is .Some(l) { i = e.convert_filter(st, mut c, l, bbox) }
+                if i == NIL { bad = true } else { out.push(i) }
+            }
+            _ => {
+                let .Some(b) = bbox else { continue }
+                let blur = f is .Blur(_) || f is .DropShadow { .. }
+                let r = if blur { Rect.nz_from_xywh(-0.5, -0.5, 2.0, 2.0) } else { Rect.nz_from_xywh(-0.1, -0.1, 1.2, 1.2) }
+                let rect = (r ?? b).bbox_transform(b)
+                let k = e.filter_fn_kind(st, node, f)
+                let a = c.t.prims.len().to_u32()
+                c.t.prims.push(Primitive { rect: rect, linear_rgb: false, result: "result", kind: k })
+                let id = c.gen_id(GEN_FILTER)
+                out.push(c.t.filters.len().to_u32())
+                c.t.filters.push(Filter { id: id, rect: rect, prim_a: a, prim_b: a + 1 })
+            }
+        }
+    }
+    !(out.len() == 0 && bad)
+}
+
+fn min1(v: f64) -> f32 { v.min(1.0).to_f32() }
+
+fn linear_fn(s: f32, i: f32) -> FilterKind {
+    .ComponentTransfer {
+        input: .SourceGraphic, r: .Linear { slope: s, intercept: i }, g: .Linear { slope: s, intercept: i }
+        b: .Linear { slope: s, intercept: i }, a: .Identity
+    }
+}
+
+fn pos(v: f32) -> f32 { if v >= 0.0 && v.is_finite() { v } else { 0.0 } }
+
+fn Env.filter_fn_kind(e: Env, st: State, node: u32, f: FilterValue) -> FilterKind {
+    match f {
+        .Blur(l) => {
+            let s = pos(e.user_length(st, node, .Dx, l))
+            .GaussianBlur { input: .SourceGraphic, std_x: s, std_y: s }
+        }
+        .DropShadow { color, dx, dy, std } => {
+            let s = pos(e.user_length(st, node, .Dx, std))
+            let q = (color ?? e.doc.current_color(node)).split()
+            .DropShadow {
+                input: .SourceGraphic, dx: e.user_length(st, node, .Dx, dx), dy: e.user_length(st, node, .Dy, dy)
+                std_x: s, std_y: s, color: q.0, opacity: q.1
+            }
+        }
+        .Brightness(v) => linear_fn(v.to_f32(), 0.0)
+        .Contrast(v) => {
+            let a = v.to_f32()
+            linear_fn(a, -(0.5 * a) + 0.5)
+        }
+        .Grayscale(v) => {
+            let k = 1.0 - min1(v)
+            .ColorMatrix { input: .SourceGraphic, matrix: .Matrix([
+                0.2126 + 0.7874 * k, 0.7152 - 0.7152 * k, 0.0722 - 0.0722 * k, 0.0, 0.0,
+                0.2126 - 0.2126 * k, 0.7152 + 0.2848 * k, 0.0722 - 0.0722 * k, 0.0, 0.0,
+                0.2126 - 0.2126 * k, 0.7152 - 0.7152 * k, 0.0722 + 0.9278 * k, 0.0, 0.0,
+                0.0, 0.0, 0.0, 1.0, 0.0
+            ]) }
+        }
+        .Sepia(v) => {
+            let k = 1.0 - min1(v)
+            .ColorMatrix { input: .SourceGraphic, matrix: .Matrix([
+                0.393 + 0.607 * k, 0.769 - 0.769 * k, 0.189 - 0.189 * k, 0.0, 0.0,
+                0.349 - 0.349 * k, 0.686 + 0.314 * k, 0.168 - 0.168 * k, 0.0, 0.0,
+                0.272 - 0.272 * k, 0.534 - 0.534 * k, 0.131 + 0.869 * k, 0.0, 0.0,
+                0.0, 0.0, 0.0, 1.0, 0.0
+            ]) }
+        }
+        .Saturate(v) => .ColorMatrix { input: .SourceGraphic, matrix: .Saturate(pos(v.to_f32())) }
+        .HueRotate(v) => .ColorMatrix { input: .SourceGraphic, matrix: .HueRotate(v.to_f32()) }
+        .Invert(v) => {
+            let a = min1(v)
+            .ComponentTransfer { input: .SourceGraphic, r: .Table([a, 1.0 - a]), g: .Table([a, 1.0 - a]), b: .Table([a, 1.0 - a]), a: .Identity }
+        }
+        .Opacity(v) => .ComponentTransfer { input: .SourceGraphic, r: .Identity, g: .Identity, b: .Identity, a: .Table([0.0, min1(v)]) }
+        .Url(_) | .Invalid => dummy_prim()
+    }
+}
+
+// NIL on errors.
+fn Env.convert_filter(e: Env, st: State, mut c: Cx, node: u32, bbox: Option<Rect>) -> u32 {
+    let d: view Doc = e.doc
+    let units = e.server_units(node, .FilterUnits, .ObjectBoundingBox)
+    let pu = e.server_units(node, .PrimitiveUnits, .UserSpaceOnUse)
+    let cacheable = units == .UserSpaceOnUse && pu == .UserSpaceOnUse
+    if cacheable { if c.filter_ids.lookup(node) is .Some(i) { return i } }
+    let m = Length.pct(-10.0)
+    let p = Length.pct(120.0)
+    let .Some(rect) = Rect.nz_from_xywh(
+        e.server_num(st, node, .X, units, m), e.server_num(st, node, .Y, units, m)
+        e.server_num(st, node, .Width, units, p), e.server_num(st, node, .Height, units, p)
+    ) else { return NIL }
+    if units == .ObjectBoundingBox {
+        let .Some(b) = bbox else { return NIL }
+        rect = rect.bbox_transform(b)
+    }
+    let src = NIL
+    for l in d.href_chain(node) {
+        if !d.is(l, .Filter) { return NIL }
+        if d.n(l).first != NIL {
+            src = l
+            break
+        }
+    }
+    if src == NIL { return NIL }
+    let prims = e.convert_prims(st, mut c, src, pu, bbox, rect)
+    if prims.len() == 0 || blank(d.element_id(node)) { return NIL }
+    let own = cacheable || c.filter_ids.lookup(node) is .None
+    let id = if own { c.t.intern(d.element_id(node)) } else { c.gen_id(GEN_FILTER) }
+    let a = c.t.prims.len().to_u32()
+    for x in move prims { c.t.prims.push(x) }
+    let i = c.t.filters.len().to_u32()
+    c.t.filters.push(Filter { id: id, rect: rect, prim_a: a, prim_b: c.t.prims.len().to_u32() })
+    if own { c.filter_ids.insert(node, i) }
+    i
+}
+
+fn dummy_prim() -> FilterKind { .Flood { color: Color {}, opacity: 0.0 } }
+
+fn Env.convert_prims(e: Env, st: State, mut c: Cx, filter: u32, units: Units, bbox: Option<Rect>, area: Rect) -> Vec<Primitive> {
+    let d: view Doc = e.doc
+    let out: Vec<Primitive> = []
+    let sc = Size { w: 1.0, h: 1.0 }
+    if units == .ObjectBoundingBox {
+        let .Some(b) = bbox else { return out }
+        sc = b.size()
+    }
+    let names: Set<str> = Set.new()
+    let idx: u64 = 1
+    let k = d.n(filter).first
+    while k != NIL {
+        let n = k
+        k = d.n(k).next
+        if !d.is_element(n) { continue }
+        let .Some(r) = e.prim_region(st, n, units, bbox, area) else { break }
+        let kind: FilterKind = match d.n(n).tag {
+            .FeDropShadow => e.fe_drop_shadow(n, sc, out)
+            .FeGaussianBlur => {
+                let s = e.std_dev(n, sc, "0 0")
+                .GaussianBlur { input: e.input(n, .In, out), std_x: s.x, std_y: s.y }
+            }
+            .FeOffset => .Offset { input: e.input(n, .In, out), dx: (d.num(n, .Dx) ?? 0.0) * sc.w, dy: (d.num(n, .Dy) ?? 0.0) * sc.h }
+            .FeBlend => .Blend { input1: e.input(n, .In, out), input2: e.input(n, .In2, out), mode: parse_blend_mode(d.str_attr(n, .Mode) ?? "") ?? .Normal }
+            .FeFlood => {
+                let q = e.flood(n)
+                .Flood { color: q.0, opacity: q.1 }
+            }
+            .FeComposite => .Composite { input1: e.input(n, .In, out), input2: e.input(n, .In2, out), op: e.composite_op(n) }
+            .FeMerge => {
+                let l: Vec<Input> = []
+                let m = d.n(n).first
+                while m != NIL {
+                    l.push(e.input(m, .In, out))
+                    m = d.n(m).next
+                }
+                .Merge(l)
+            }
+            .FeTile => .Tile(e.input(n, .In, out))
+            .FeImage => e.fe_image(st, mut c, n, r)
+            .FeComponentTransfer => e.component_transfer(n, out)
+            .FeColorMatrix => .ColorMatrix { input: e.input(n, .In, out), matrix: e.color_matrix(n) }
+            .FeConvolveMatrix => e.convolve(n, out) ?? dummy_prim()
+            .FeMorphology => e.morphology(n, sc, out)
+            .FeDisplacementMap => .DisplacementMap {
+                input1: e.input(n, .In, out), input2: e.input(n, .In2, out), scale: (d.num(n, .Scale) ?? 0.0) * ((sc.w + sc.h) / 2.0)
+                x_channel: e.channel(n, .XChannelSelector), y_channel: e.channel(n, .YChannelSelector)
+            }
+            .FeTurbulence => e.turbulence(n)
+            .FeDiffuseLighting => match e.lighting(n, false, out) {
+                .Some(l) => .DiffuseLighting(l)
+                .None => dummy_prim()
+            }
+            .FeSpecularLighting => match e.lighting(n, true, out) {
+                .Some(l) => .SpecularLighting(l)
+                .None => dummy_prim()
+            }
+            _ => continue
+        }
+        let name = ""
+        if d.str_attr(n, .Result) is .Some(v) {
+            name = v.to_owned()
+            let _ = names.insert(v.to_owned())
+            idx += 1
+        } else {
+            while true {
+                name = "result"
+                name.push("${idx}")
+                idx += 1
+                if !names.contains(name) { break }
+            }
+        }
+        let lin = (d.find_str(n, .ColorInterpolationFilters) ?? "linearRGB") != "sRGB"
+        out.push(Primitive { rect: r, linear_rgb: lin, result: name, kind: kind })
+    }
+    out
+}
+
+fn Env.try_len(e: Env, st: State, n: u32, aid: AId, units: Units) -> Option<f32> {
+    .Some(e.length(st, n, aid, units, e.doc.len_attr(n, aid)?))
+}
+
+fn Env.prim_region(e: Env, st: State, n: u32, units: Units, bbox: Option<Rect>, area: Rect) -> Option<Rect> {
+    let x = e.try_len(st, n, .X, units)
+    let y = e.try_len(st, n, .Y, units)
+    let w = e.try_len(st, n, .Width, units)
+    let h = e.try_len(st, n, .Height, units)
+    let tag = e.doc.n(n).tag
+    if units == .ObjectBoundingBox {
+        let flood = tag == .FeFlood || tag == .FeImage
+        let b = area
+        if flood { b = bbox? }
+        let r = Rect.nz_from_xywh(x ?? 0.0, y ?? 0.0, w ?? 1.0, h ?? 1.0)?
+        return .Some(if flood { r.bbox_transform(b) } else { area.bbox_transform(r) })
+    }
+    Rect.nz_from_xywh(x ?? area.x(), y ?? area.y(), w ?? area.width(), h ?? area.height())
+}
+
+fn Env.input(e: Env, n: u32, aid: AId, prims: Vec<Primitive>) -> Input {
+    let k = prims.len()
+    if e.doc.str_attr(n, aid) is .Some(v) {
+        match v {
+            "SourceGraphic" | "BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint" => return .SourceGraphic
+            "SourceAlpha" => return .SourceAlpha
+            _ => {}
+        }
+        let i = k
+        while i > 0 {
+            i -= 1
+            if prims[i].result == v { return .Prim(i.to_u32()) }
+        }
+    }
+    if k == 0 { return .SourceGraphic }
+    // By name: the last primitive with this name is the previous one itself.
+    .Prim((k - 1).to_u32())
+}
+
+fn Env.composite_op(e: Env, n: u32) -> CompositeOp {
+    let d: view Doc = e.doc
+    match (d.str_attr(n, .Operator) ?? "over") {
+        "in" => .In
+        "out" => .Out
+        "atop" => .Atop
+        "xor" => .Xor
+        "arithmetic" => .Arithmetic { k1: d.num(n, .K1) ?? 0.0, k2: d.num(n, .K2) ?? 0.0, k3: d.num(n, .K3) ?? 0.0, k4: d.num(n, .K4) ?? 0.0 }
+        _ => .Over
+    }
+}
+
+fn Env.channel(e: Env, n: u32, aid: AId) -> u8 {
+    match (e.doc.str_attr(n, aid) ?? "A") {
+        "R" => 0
+        "G" => 1
+        "B" => 2
+        _ => 3
+    }
+}
+
+fn Env.color_attr(e: Env, n: u32, aid: AId) -> Rgba {
+    let .Some(v) = e.doc.str_attr(n, aid) else { return Rgba {} }
+    parse_color(v) ?? Rgba {}
+}
+
+fn Env.flood(e: Env, n: u32) -> (Color, f32) {
+    let q = e.color_attr(n, .FloodColor).split()
+    (q.0, q.1 * (e.doc.opacity(n, .FloodOpacity) ?? 1.0))
+}
+
+fn Env.std_dev(e: Env, n: u32, sc: Size, def: str) -> Point {
+    let s = Cur { t: e.doc.str_attr(n, .StdDeviation) ?? def }
+    let a = (try s.list_number()).ok()
+    let b: Option<f64> = .None
+    let c: Option<f64> = .None
+    if a is .Some(_) { b = (try s.list_number()).ok() }
+    if b is .Some(_) { c = (try s.list_number()).ok() }
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    if a is .Some(v) {
+        if c is .None {
+            x = v
+            y = b ?? v
+        }
+    }
+    Point.xy(pos(x.to_f32() * sc.w), pos(y.to_f32() * sc.h))
+}
+
+fn Env.fe_drop_shadow(e: Env, n: u32, sc: Size, prims: Vec<Primitive>) -> FilterKind {
+    let s = e.std_dev(n, sc, "2 2")
+    let q = e.flood(n)
+    .DropShadow {
+        input: e.input(n, .In, prims), dx: (e.doc.num(n, .Dx) ?? 2.0) * sc.w, dy: (e.doc.num(n, .Dy) ?? 2.0) * sc.h
+        std_x: s.x, std_y: s.y, color: q.0, opacity: q.1
+    }
+}
+
+fn Env.color_matrix(e: Env, n: u32) -> ColorMatrix {
+    let l = e.doc.nums(n, .Values)
+    match (e.doc.str_attr(n, .Type) ?? "") {
+        "saturate" => {
+            if l is .Some(v) {
+                let x: f32 = if v.len() > 0 { v[0] } else { 1.0 }
+                return .Saturate(if x > 1.0 { 1.0 } else if x < 0.0 { 0.0 } else { x })
+            }
+        }
+        "hueRotate" => { if l is .Some(v) { return .HueRotate(if v.len() > 0 { v[0] } else { 0.0 }) } }
+        "luminanceToAlpha" => return .LuminanceToAlpha
+        _ => { if l is .Some(v) { if v.len() == 20 { return .Matrix(v.clone()) } } }
+    }
+    .Matrix([
+        1.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0
+    ])
+}
+
+fn Env.transfer_fn(e: Env, n: u32) -> Option<TransferFn> {
+    let d: view Doc = e.doc
+    match d.str_attr(n, .Type)? {
+        "identity" => .Some(.Identity)
+        "table" => .Some(.Table(d.nums(n, .TableValues) ?? []))
+        "discrete" => .Some(.Discrete(d.nums(n, .TableValues) ?? []))
+        "linear" => .Some(.Linear { slope: d.num(n, .Slope) ?? 1.0, intercept: d.num(n, .Intercept) ?? 0.0 })
+        "gamma" => .Some(.Gamma { amplitude: d.num(n, .Amplitude) ?? 1.0, exponent: d.num(n, .Exponent) ?? 1.0, offset: d.num(n, .Offset) ?? 0.0 })
+        _ => .None
+    }
+}
+
+fn Env.component_transfer(e: Env, n: u32, prims: Vec<Primitive>) -> FilterKind {
+    let d: view Doc = e.doc
+    let r: TransferFn = .Identity
+    let g: TransferFn = .Identity
+    let b: TransferFn = .Identity
+    let a: TransferFn = .Identity
+    let k = d.n(n).first
+    while k != NIL {
+        let m = k
+        k = d.n(k).next
+        if !d.is_element(m) { continue }
+        let .Some(f) = e.transfer_fn(m) else { continue }
+        match d.n(m).tag {
+            .FeFuncR => { r = f }
+            .FeFuncG => { g = f }
+            .FeFuncB => { b = f }
+            .FeFuncA => { a = f }
+            _ => {}
+        }
+    }
+    .ComponentTransfer { input: e.input(n, .In, prims), r: r, g: g, b: b, a: a }
+}
+
+fn conv_target(t: Option<f32>, order: u32) -> Option<u32> {
+    let v = (t ?? (order.to_f32() / 2.0).floor()).to_i32_sat()
+    if v < 0 || v >= order.to_i32() { return .None }
+    .Some(v.to_u32())
+}
+
+fn Env.convolve(e: Env, n: u32, prims: Vec<Primitive>) -> Option<FilterKind> {
+    let d: view Doc = e.doc
+    let ox: u32 = 3
+    let oy: u32 = 3
+    if d.str_attr(n, .Order) is .Some(v) {
+        let s = Cur { t: v }
+        let a = (try s.list_number()).ok()
+        let x: i32 = 3
+        if a is .Some(q) { x = q.to_i32_sat() }
+        let y = x
+        if a is .Some(_) { if (try s.list_number()).ok() is .Some(q) { y = q.to_i32_sat() } }
+        if x > 0 && y > 0 {
+            ox = x.to_u32()
+            oy = y.to_u32()
+        }
+    }
+    let m: Vec<f32> = []
+    if d.nums(n, .KernelMatrix) is .Some(l) { if l.len() == ox.to_u64() * oy.to_u64() { m = l.clone() } }
+    let sum: f32 = 0.0
+    for x in m { sum = sum + x }
+    sum = (sum * 1000000.0).round() / 1000000.0
+    if approx_zero_ulps(sum, 4) { sum = 1.0 }
+    let div = d.num(n, .Divisor) ?? sum
+    if approx_zero_ulps(div, 4) { return .None }
+    let tx = conv_target(d.num(n, .TargetX), ox)?
+    let ty = conv_target(d.num(n, .TargetY), oy)?
+    if m.len() != ox.to_u64() * oy.to_u64() { return .None }
+    let em = d.str_attr(n, .EdgeMode) ?? "duplicate"
+    .Some(.ConvolveMatrix(Convolve {
+        input: e.input(n, .In, prims), target_x: tx, target_y: ty, columns: ox, rows: oy, data: m, divisor: div, bias: d.num(n, .Bias) ?? 0.0
+        edge_mode: if em == "none" { .None } else if em == "wrap" { .Wrap } else { .Duplicate }
+        preserve_alpha: (d.str_attr(n, .PreserveAlpha) ?? "false") == "true"
+    }))
+}
+
+fn sign_pos(v: f32) -> bool { (v.to_bits() >> 31) == 0 }
+
+fn pair(l: Option<Vec<f32>>) -> Option<Point> {
+    if l is .Some(v) {
+        if v.len() == 2 { return .Some(Point.xy(v[0], v[1])) }
+        if v.len() == 1 { return .Some(Point.xy(v[0], v[0])) }
+        return .Some(Point {})
+    }
+    .None
+}
+
+fn Env.morphology(e: Env, n: u32, sc: Size, prims: Vec<Primitive>) -> FilterKind {
+    let rx = sc.w
+    let ry = sc.h
+    if pair(e.doc.nums(n, .Radius)) is .Some(p) {
+        let x = p.x
+        let y = p.y
+        let zx = approx_zero_ulps(x, 4)
+        let zy = approx_zero_ulps(y, 4)
+        if zx { x = 1.0 }
+        if zy { y = 1.0 }
+        if sign_pos(x) && sign_pos(y) {
+            rx = x * sc.w
+            ry = y * sc.h
+        }
+    }
+    .Morphology { input: e.input(n, .In, prims), dilate: (e.doc.str_attr(n, .Operator) ?? "erode") == "dilate", rx: rx, ry: ry }
+}
+
+fn Env.turbulence(e: Env, n: u32) -> FilterKind {
+    let d: view Doc = e.doc
+    let f = Point {}
+    if pair(d.nums(n, .BaseFrequency)) is .Some(p) { if sign_pos(p.x) && sign_pos(p.y) { f = p } }
+    let oct = d.num(n, .NumOctaves) ?? 1.0
+    if !sign_pos(oct) { oct = 0.0 }
+    .Turbulence(Turbulence {
+        fx: f.x, fy: f.y, octaves: oct.round().to_i32_sat().to_u32(), seed: (d.num(n, .Seed) ?? 0.0).trunc().to_i32_sat()
+        stitch: (d.str_attr(n, .StitchTiles) ?? "") == "stitch", fractal_noise: (d.str_attr(n, .Type) ?? "") == "fractalNoise"
+    })
+}
+
+fn Env.lighting(e: Env, n: u32, spec: bool, prims: Vec<Primitive>) -> Option<Lighting> {
+    let d: view Doc = e.doc
+    let k = d.n(n).first
+    while k != NIL && !(d.is(k, .FeDistantLight) || d.is(k, .FePointLight) || d.is(k, .FeSpotLight)) { k = d.n(k).next }
+    if k == NIL { return .None }
+    let light: LightSource = match d.n(k).tag {
+        .FeDistantLight => .Distant { azimuth: d.num(k, .Azimuth) ?? 0.0, elevation: d.num(k, .Elevation) ?? 0.0 }
+        .FePointLight => .Point { x: d.num(k, .X) ?? 0.0, y: d.num(k, .Y) ?? 0.0, z: d.num(k, .Z) ?? 0.0 }
+        _ => {
+            let se = d.num(k, .SpecularExponent) ?? 1.0
+            .Spot {
+                x: d.num(k, .X) ?? 0.0, y: d.num(k, .Y) ?? 0.0, z: d.num(k, .Z) ?? 0.0
+                at_x: d.num(k, .PointsAtX) ?? 0.0, at_y: d.num(k, .PointsAtY) ?? 0.0, at_z: d.num(k, .PointsAtZ) ?? 0.0
+                exponent: if se >= 0.0 { se } else { 1.0 }, cone: d.num(k, .LimitingConeAngle)
+            }
+        }
+    }
+    let exp: f32 = 1.0
+    if spec {
+        exp = d.num(n, .SpecularExponent) ?? 1.0
+        if !(exp >= 1.0 && exp <= 128.0) { return .None }
+    }
+    let col = Color { r: 255, g: 255, b: 255 }
+    if d.str_attr(n, .LightingColor) is .Some(v) {
+        if v == "currentColor" {
+            col = d.current_color(n).split().0
+        } else if parse_color(v) is .Some(x) {
+            col = x.split().0
+        }
+    }
+    let con = if spec { d.num(n, .SpecularConstant) } else { d.num(n, .DiffuseConstant) }
+    .Some(Lighting { input: e.input(n, .In, prims), surface_scale: d.num(n, .SurfaceScale) ?? 1.0, constant: con ?? 1.0, exponent: exp, color: col, light: light })
+}
+
+fn Env.fe_image(e: Env, st: State, mut c: Cx, n: u32, area: Rect) -> FilterKind {
+    let d: view Doc = e.doc
+    let root = c.empty_group()
+    if d.node_attr(n, .Href) is .Some(l) {
+        e.convert_element(st, mut c, l, root)
+        if !c.t.has_children(root) { return dummy_prim() }
+        c.t.calc_boxes(root)
+        let a = c.t.groups[root.to_u64()].children[0]
+        // Move the id of the only child to the group.
+        if a.kind == .Group && c.t.has_children(a.idx) {
+            let b = c.t.groups[a.idx.to_u64()].children[0]
+            c.t.groups[a.idx.to_u64()].id = c.t.take_id(b)
+        }
+        return .Image(root)
+    }
+    let .Some(href) = d.str_attr(n, .Href) else { return dummy_prim() }
+    let .Some(im) = e.load_href(mut c, href) else { return dummy_prim() }
+    let id = c.gen_id(GEN_IMAGE)
+    let .Some(r) = Rect.nz_from_xywh(0.0, 0.0, area.width(), area.height()) else { return dummy_prim() }
+    c.place_image(im, id, true, e.image_rendering(n), d.aspect(n) ?? AspectRatio {}, r, root)
+    c.t.calc_boxes(root)
+    .Image(root)
+}
+
+fn Tree.take_id(mut t: Tree, n: NodeRef) -> u32 {
+    let i = n.idx.to_u64()
+    let r: u32 = 0
+    match n.kind {
+        .Group => {
+            r = t.groups[i].id
+            t.groups[i].id = 0
+        }
+        .Path => {
+            r = t.paths[i].id
+            t.paths[i].id = 0
+        }
+        .Image => {
+            r = t.images[i].id
+            t.images[i].id = 0
+        }
+        .Text => {
+            r = t.texts[i].id
+            t.texts[i].id = 0
+        }
+    }
+    r
+}

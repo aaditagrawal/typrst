@@ -1,0 +1,178 @@
+// Ports hayagriva 0.10.1 src/csl/sort.rs. Sort keys are computed once per item, and only for items the previous keys
+// left tied, instead of in every comparison; the order is the same as that of the stable sort in Rust.
+namespace csl
+
+/// An item to sort: the entry, its locator, the citation number (0-based) and the language of its text.
+@derive(Copy)
+struct SortItem { entry: u32, locator: u32, number: u32, english: bool }
+
+/// Reverses unless exactly the ascending case applies; missing values always come last.
+fn directed(o: Ordering, reverse: bool) -> Ordering {
+    if !reverse { return o }
+    match o { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+}
+
+fn missing_cmp(a: bool, b: bool) -> Ordering { if a == b { .Equal } else if a { .Greater } else { .Less } }
+
+/// The order of `items` as indices.
+fn sort_items(st: Style, db: Db, mut w: Writer, x: StyleCtx, col: Collator, items: Vec<SortItem>, keys: Option<Range>) -> Vec<u32> {
+    let order: Vec<u32> = Vec.with_capacity(items.len())
+    for i in 0..items.len() { order.push(i.to_u32()) }
+    let .Some(r) = keys else { return order }
+    // Runs of tied items as (start, end) in `order`.
+    let runs: Vec<(u64, u64)> = Vec.new()
+    if items.len() > 1 { runs.push((0, items.len())) }
+    for k in r.at..r.at + r.len {
+        if runs.is_empty() { break }
+        let next: Vec<(u64, u64)> = Vec.new()
+        for run in runs { sort_run(st, db, mut w, x, col, items, st.sort_keys[k.to_u64()], mut order, run.0, run.1, mut next) }
+        runs = move next
+    }
+    order
+}
+
+fn num_cmp(db: Db, a: NumVal, b: NumVal) -> Ordering {
+    let ta = false
+    let tb = false
+    if a is .Transparent { .. } { ta = true }
+    if b is .Transparent { .. } { tb = true }
+    if ta && tb { return .Equal }
+    if ta || tb { return if tb { .Less } else { .Greater } }
+    match a {
+        .Num { id: i } => match b {
+            .Num { id: j } => bib.maybe_numeric_csl_cmp(db.nums[i.to_u64()], db.nums[j.to_u64()]),
+            .Int { n } => bib.maybe_numeric_csl_cmp(db.nums[i.to_u64()], .Typed(bib.Numeric.new(n))),
+            _ => .Equal
+        },
+        .Int { n } => match b {
+            .Num { id: j } => bib.maybe_numeric_csl_cmp(.Typed(bib.Numeric.new(n)), db.nums[j.to_u64()]),
+            .Int { n: m } => n.cmp(m),
+            _ => .Equal
+        },
+        _ => .Equal
+    }
+}
+
+fn names_cmp(st: Style, db: Db, a: Range, b: Range, desc: bool) -> Ordering {
+    let demote = st.settings.demote_non_dropping_particle != .Never
+    let i: u32 = 0
+    while i < a.len && i < b.len {
+        // This order ignores the direction, like in hayagriva.
+        let o = db.person(a, i).csl_cmp(db.person(b, i), .Long, demote)
+        if o != .Equal { return o }
+        i += 1
+    }
+    directed(a.len.cmp(b.len), desc)
+}
+
+/// The values of one sort key for a run of items. Only the vector that fits the key is filled.
+struct KeyVals {
+    desc: bool,
+    /// Collation keys; an empty `Option` is a missing value.
+    texts: Vec<Option<Vec<u8>>>,
+    dates: Vec<Option<bib.Date>>,
+    nums: Vec<Option<NumVal>>,
+    pages: Vec<u32>,
+    names: Vec<Range>
+}
+
+fn KeyVals.cmp(k: KeyVals, st: Style, db: Db, i: u32, j: u32) -> Ordering {
+    let a = i.to_u64()
+    let b = j.to_u64()
+    if k.texts.len() > 0 {
+        let .Some(x) = k.texts[a] else { return missing_cmp(true, k.texts[b] is .None) }
+        let .Some(y) = k.texts[b] else { return .Less }
+        return directed(bytes_cmp(x, y), k.desc)
+    }
+    if k.dates.len() > 0 {
+        let .Some(x) = k.dates[a] else { return missing_cmp(true, k.dates[b] is .None) }
+        let .Some(y) = k.dates[b] else { return .Less }
+        return directed(x.csl_cmp(y), k.desc)
+    }
+    if k.nums.len() > 0 {
+        let .Some(x) = k.nums[a] else { return missing_cmp(true, k.nums[b] is .None) }
+        let .Some(y) = k.nums[b] else { return .Less }
+        return directed(num_cmp(db, x, y), k.desc)
+    }
+    if k.pages.len() > 0 {
+        let x = k.pages[a]
+        let y = k.pages[b]
+        if x == NONE || y == NONE { return missing_cmp(x == NONE, y == NONE) }
+        return directed(bib.maybe_pages_csl_cmp(db.pages[x.to_u64()], db.pages[y.to_u64()]), k.desc)
+    }
+    if k.names.len() > 0 { return names_cmp(st, db, k.names[a], k.names[b], k.desc) }
+    .Equal
+}
+
+fn bytes_cmp(a: Vec<u8>, b: Vec<u8>) -> Ordering {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+        i += 1
+    }
+    a.len().cmp(b.len())
+}
+
+/// Sorts `order[from..to]` by one key and adds the runs that are still tied to `ties`.
+fn sort_run(
+    st: Style, db: Db, mut w: Writer, x: StyleCtx, col: Collator, items: Vec<SortItem>, key: SortKey, mut order: Vec<u32>,
+    from: u64, to: u64, mut ties: Vec<(u64, u64)>
+) {
+    let k = KeyVals {
+        desc: key.direction == .Descending, texts: Vec.new(), dates: Vec.new(), nums: Vec.new(), pages: Vec.new(), names: Vec.new()
+    }
+    // Pairs of the position in the key vectors and the item.
+    let run: Vec<(u32, u32)> = Vec.with_capacity(to - from)
+    for i in from..to {
+        let it = items[order[i].to_u64()]
+        run.push(((i - from).to_u32(), order[i]))
+        match key.kind {
+            .Variable(v) => match v {
+                .Standard(s) => {
+                    let id = db.std_id(it.entry, s, .Long)
+                    if id == NONE { k.texts.push(.None) }
+                    else { k.texts.push(.Some(col.key(bib.to_lowercase(db.vals[id.to_u64()].to_str())))) }
+                },
+                .Date(d) => k.dates.push(db.date(it.entry, d)),
+                .Name(n) => k.names.push(db.names_of(it.entry, n)),
+                .Page => k.pages.push(db.page_ids[it.entry.to_u64()]),
+                .Number(n) => {
+                    w.entry = it.entry
+                    w.p = Props { locator: it.locator, citation_number: it.number }
+                    k.nums.push(w.raw_num(db, n))
+                }
+            },
+            .Macro { ix } => {
+                let s = macro_text(st, db, mut w, x, it, key, ix)
+                k.texts.push(.Some(col.key(s)))
+            }
+        }
+    }
+    run.sort_by(|a, b| k.cmp(st, db, a.0, b.0))
+    for i in 0..run.len() { order[from + i] = run[i].1 }
+    let start: u64 = 0
+    for i in 1..run.len() + 1 {
+        if i < run.len() { if k.cmp(st, db, run[i - 1].0, run[i].0) == .Equal { continue } }
+        if i - start > 1 { ties.push((from + start, from + i)) }
+        start = i
+    }
+}
+
+/// The macro rendered as plain lowercase text.
+fn macro_text(st: Style, db: Db, mut w: Writer, x: StyleCtx, it: SortItem, key: SortKey, ix: u32) -> str {
+    let out = ""
+    if ix == NONE { return out }
+    w.begin(st, db, x, it.entry, Props { locator: it.locator, citation_number: it.number }, it.english, false, .Macro)
+    w.name_options.push(InheritableNameOptions {
+        et_al_min: key.names_min, et_al_subsequent_min: key.names_min, et_al_use_first: key.names_use_first,
+        et_al_subsequent_use_first: key.names_use_first, et_al_use_last: key.names_use_last
+    })
+    let kids = st.macros[ix.to_u64()].kids
+    for i in kids.at..kids.at + kids.len { render(st, db, mut w, st.nodes[i.to_u64()]) }
+    let r = w.flush()
+    for i in 0..r.len {
+        w.t.write_plain(w.t.at(r, i), mut out)
+        out = bib.to_lowercase(out)
+    }
+    out
+}

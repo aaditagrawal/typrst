@@ -1,0 +1,300 @@
+// Ports resvg 0.47 lib.rs, render.rs, geom.rs, clip.rs, mask.rs, path.rs and image.rs: rasterisation
+// of a tree on top of lib/raster. Pixels are sRGB, premultiplied.
+namespace usvg
+
+fn Transform.rs(t: Transform) -> raster.Transform { raster.Transform { sx: t.sx, kx: t.kx, ky: t.ky, sy: t.sy, tx: t.tx, ty: t.ty } }
+fn Rect.rs(r: Rect) -> raster.Rect { raster.Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom } }
+fn alpha_u8(v: f32) -> u8 { (v * 255.0 + 0.5).to_u8() }
+
+fn max_layer(w: u32, h: u32) -> Option<raster.IntRect> {
+    if w > 400000000 || h > 400000000 { return .None }
+    raster.IntRect.from_xywh(-w.to_i32() * 2, -h.to_i32() * 2, w * 5, h * 5)
+}
+
+/// Renders the whole tree with `ts` as root transform.
+pub fn Tree.render(t: Tree, ts: Transform, mut px: raster.Pixmap) {
+    let .Some(max) = max_layer(px.width, px.height) else { return }
+    t.render_nodes(t.root, max, ts, mut px)
+}
+
+/// resvg::render_node for a group: the top left corner of the group's absolute layer box is moved
+/// to the origin before `ts` applies.
+pub fn Tree.render_group_at(t: Tree, g: u32, ts: Transform, mut px: raster.Pixmap) {
+    let b = t.groups[g.to_u64()].abs_layer_bbox
+    let .Some(max) = max_layer(px.width, px.height) else { return }
+    t.render_group(g, max, ts.pre_translate(-b.x(), -b.y()), mut px)
+}
+
+fn Tree.render_nodes(t: Tree, g: u32, max: raster.IntRect, ts: Transform, mut px: raster.Pixmap) {
+    let ch: view Vec<NodeRef> = t.groups[g.to_u64()].children
+    for i in 0..ch.len() {
+        let c = ch[i]
+        match c.kind {
+            .Group => t.render_group(c.idx, max, ts, mut px)
+            .Path => t.render_path(c.idx, raster.BlendMode.SourceOver, max, ts, mut px)
+            .Image => t.render_image(c.idx, ts, mut px)
+            .Text => t.render_group(t.texts[c.idx.to_u64()].flattened, max, ts, mut px)
+        }
+    }
+}
+
+// fit_to_rect.
+fn fit_int(r: raster.IntRect, b: raster.IntRect) -> Option<raster.IntRect> { r.intersect(b) }
+
+fn expanded(b: Rect) -> Option<raster.IntRect> {
+    let x = b.x().floor().to_i32().to_i64() - 2
+    let y = b.y().floor().to_i32().to_i64() - 2
+    let w = b.width().ceil().to_u32().to_u64() + 4
+    let h = b.height().ceil().to_u32().to_u64() + 4
+    if x < -2147483648 || y < -2147483648 || w > 4294967295 || h > 4294967295 { return .None }
+    raster.IntRect.from_xywh(x.to_i32(), y.to_i32(), w.to_u32(), h.to_u32())
+}
+
+fn Tree.render_group(t: Tree, gi: u32, max: raster.IntRect, parent_ts: Transform, mut px: raster.Pixmap) {
+    let g: view Group = t.groups[gi.to_u64()]
+    let ts = parent_ts.pre_concat(g.transform)
+    if !g.should_isolate() {
+        t.render_nodes(gi, max, ts, mut px)
+        return
+    }
+    let .Some(bbox) = g.layer_bbox.nz_transform(ts) else { return }
+    let .Some(full) = (if g.filters.len() == 0 { expanded(bbox) } else { bbox.rs().to_int_rect() }) else { return }
+    let .Some(ib) = fit_int(full, max) else { return }
+    let dx = bbox.x()
+    let dy = bbox.y()
+    dx -= bbox.x() - ib.x.to_f32()
+    dy -= bbox.y() - ib.y.to_f32()
+    let ts2 = Transform.from_translate(-dx, -dy).pre_concat(ts)
+    let .Some(sub) = raster.Pixmap.new(ib.w, ib.h) else { return }
+    t.render_nodes(gi, max, ts2, mut sub)
+    for f in g.filters { t.apply_filter(f, ts2, mut sub) }
+    if g.clip_path != NIL { t.apply_clip(g.clip_path, ts2, mut sub) }
+    if g.mask != NIL { t.apply_mask(g.mask, max, ts2, mut sub) }
+    let paint = raster.PixmapPaint { opacity: g.opacity, blend_mode: raster_blend(g.blend) }
+    px.draw_pixmap(ib.x, ib.y, sub.as_ref(), paint, raster.Transform.identity(), .None)
+}
+
+fn raster_blend(b: BlendMode) -> raster.BlendMode {
+    match b {
+        .Normal => .SourceOver
+        .Multiply => .Multiply
+        .Screen => .Screen
+        .Overlay => .Overlay
+        .Darken => .Darken
+        .Lighten => .Lighten
+        .ColorDodge => .ColorDodge
+        .ColorBurn => .ColorBurn
+        .HardLight => .HardLight
+        .SoftLight => .SoftLight
+        .Difference => .Difference
+        .Exclusion => .Exclusion
+        .Hue => .Hue
+        .Saturation => .Saturation
+        .Color => .Color
+        .Luminosity => .Luminosity
+    }
+}
+
+// Clip paths.
+
+fn Tree.apply_clip(t: Tree, ci: u32, ts: Transform, mut px: raster.Pixmap) {
+    let c = t.clip_paths[ci.to_u64()]
+    let .Some(cp) = raster.Pixmap.new(px.width, px.height) else { return }
+    cp.fill(raster.BLACK)
+    t.clip_children(c.root, raster.BlendMode.Clear, ts.pre_concat(c.transform), mut cp)
+    if c.clip_path != NIL { t.apply_clip(c.clip_path, ts, mut px) }
+    let mask = raster.Mask.from_pixmap(cp.as_ref(), raster.MaskType.Alpha)
+    mask.invert()
+    px.apply_mask(mask)
+}
+
+fn Tree.clip_children(t: Tree, g: u32, mode: raster.BlendMode, ts: Transform, mut px: raster.Pixmap) {
+    let ch: view Vec<NodeRef> = t.groups[g.to_u64()].children
+    // The layer limit is not used by clip shapes unless they have a pattern fill.
+    let max = raster.IntRect { x: 0, y: 0, w: 1, h: 1 }
+    for i in 0..ch.len() {
+        let c = ch[i]
+        match c.kind {
+            .Path => {
+                let p = t.paths[c.idx.to_u64()]
+                if p.visible { t.fill_shape(p, mode, max, ts, mut px) }
+            }
+            .Text => t.clip_children(t.texts[c.idx.to_u64()].flattened, mode, ts, mut px)
+            .Group => {
+                let s: view Group = t.groups[c.idx.to_u64()]
+                let ts2 = ts.pre_concat(s.transform)
+                if s.clip_path == NIL {
+                    t.clip_children(c.idx, mode, ts2, mut px)
+                    continue
+                }
+                let .Some(cp) = raster.Pixmap.new(px.width, px.height) else { continue }
+                t.clip_children(c.idx, raster.BlendMode.SourceOver, ts2, mut cp)
+                t.apply_clip(s.clip_path, ts2, mut cp)
+                px.draw_pixmap(0, 0, cp.as_ref(), raster.PixmapPaint { blend_mode: raster.BlendMode.Xor }, raster.Transform.identity(), .None)
+            }
+            .Image => {}
+        }
+    }
+}
+
+// Masks.
+
+fn Tree.apply_mask(t: Tree, mi: u32, max: raster.IntRect, ts: Transform, mut px: raster.Pixmap) {
+    let m = t.masks[mi.to_u64()]
+    if !t.has_children(m.root) {
+        px.fill(raster.TRANSPARENT)
+        return
+    }
+    let .Some(mp) = raster.Pixmap.new(px.width, px.height) else { return }
+    let .Some(am) = raster.Mask.new(px.width, px.height) else { return }
+    am.fill_path(raster.PathBuilder.from_rect(m.rect.rs()), raster.FillRule.Winding, true, ts.rs())
+    t.render_nodes(m.root, max, ts, mut mp)
+    mp.apply_mask(am)
+    if m.mask != NIL { t.apply_mask(m.mask, max, ts, mut px) }
+    let kind: raster.MaskType = if m.kind == .Luminance { .Luminance } else { .Alpha }
+    px.apply_mask(raster.Mask.from_pixmap(mp.as_ref(), kind))
+}
+
+// Paths.
+
+fn Tree.render_path(t: Tree, pi: u32, mode: raster.BlendMode, max: raster.IntRect, ts: Transform, mut px: raster.Pixmap) {
+    let p = t.paths[pi.to_u64()]
+    if !p.visible { return }
+    if p.paint_order == .FillStroke {
+        t.fill_shape(p, mode, max, ts, mut px)
+        t.stroke_shape(p, mode, max, ts, mut px)
+    } else {
+        t.stroke_shape(p, mode, max, ts, mut px)
+        t.fill_shape(p, mode, max, ts, mut px)
+    }
+}
+
+fn Tree.fill_shape(t: Tree, p: PathNode, mode: raster.BlendMode, max: raster.IntRect, ts: Transform, mut px: raster.Pixmap) {
+    let .Some(f) = p.fill else { return }
+    let geom: view Path = t.geoms[p.geom.to_u64()]
+    if geom.bounds.width() == 0.0 || geom.bounds.height() == 0.0 { return }
+    t.draw_shape(geom.to_raster(), .None, f.rule, f.paint, f.opacity, p.rendering.antialias(), mode, max, ts, mut px)
+}
+
+fn Tree.stroke_shape(t: Tree, p: PathNode, mode: raster.BlendMode, max: raster.IntRect, ts: Transform, mut px: raster.Pixmap) {
+    let .Some(s) = p.stroke else { return }
+    let st = raster.Stroke { width: s.width, miter_limit: s.miter_limit, line_cap: s.cap.to_raster(), line_join: s.join.to_raster() }
+    if s.dash_b > s.dash_a { st.dash = raster.StrokeDash.new(t.dash_array(s), s.dash_offset) }
+    t.draw_shape(t.geoms[p.geom.to_u64()].to_raster(), .Some(st), .NonZero, s.paint, s.opacity, p.rendering.antialias(), mode, max, ts, mut px)
+}
+
+/// The dash array of a stroke, empty when it is solid.
+pub fn Tree.dash_array(t: Tree, s: Stroke) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for i in s.dash_a..s.dash_b { v.push(t.dashes[i.to_u64()]) }
+    v
+}
+
+fn Tree.draw_shape(t: Tree, path: raster.Path, stroke: Option<raster.Stroke>, rule: FillRule, paint: Paint, opacity: f32, aa: bool,
+    mode: raster.BlendMode, max: raster.IntRect, ts: Transform, mut px: raster.Pixmap) {
+    match paint {
+        .Color(c) => {
+            let s = raster.Shader.Solid(raster.Color.from_rgba8(c.r, c.g, c.b, alpha_u8(opacity)))
+            draw_shaded(path, stroke, rule, raster.Paint { shader: s, blend_mode: mode, anti_alias: aa }, ts, mut px)
+        }
+        .Linear(i) => {
+            let g = t.linear[i.to_u64()]
+            let stops = t.raster_stops(g.stop_a, g.stop_b, opacity)
+            let .Some(s) = raster.Shader.linear_gradient(raster.Point.new(g.x1, g.y1), raster.Point.new(g.x2, g.y2), stops, raster_spread(g.spread), g.transform.rs()) else { return }
+            draw_shaded(path, stroke, rule, raster.Paint { shader: s, blend_mode: mode, anti_alias: aa }, ts, mut px)
+        }
+        .Radial(i) => {
+            let g = t.radial[i.to_u64()]
+            let stops = t.raster_stops(g.stop_a, g.stop_b, opacity)
+            let .Some(s) = raster.Shader.radial_gradient(raster.Point.new(g.fx, g.fy), g.fr, raster.Point.new(g.cx, g.cy), g.r, stops, raster_spread(g.spread), g.transform.rs()) else { return }
+            draw_shaded(path, stroke, rule, raster.Paint { shader: s, blend_mode: mode, anti_alias: aa }, ts, mut px)
+        }
+        .Pattern(i) => {
+            let pt = t.patterns[i.to_u64()]
+            let sc = ts.pre_concat(pt.transform).get_scale()
+            let .Some(tile) = raster.Pixmap.new((pt.rect.width() * sc.x).round().to_u32(), (pt.rect.height() * sc.y).round().to_u32()) else { return }
+            t.render_nodes(pt.root, max, Transform.from_scale(sc.x, sc.y), mut tile)
+            let pts = Transform {}.pre_concat(pt.transform).pre_translate(pt.rect.x(), pt.rect.y()).pre_scale(1.0 / sc.x, 1.0 / sc.y)
+            let s = raster.Shader.Pattern(raster.Pattern.new(tile.as_ref(), raster.SpreadMode.Repeat, raster.FilterQuality.Bicubic, opacity, pts.rs()))
+            draw_shaded(path, stroke, rule, raster.Paint { shader: s, blend_mode: mode, anti_alias: aa }, ts, mut px)
+        }
+    }
+}
+
+fn draw_shaded(path: raster.Path, stroke: Option<raster.Stroke>, rule: FillRule, paint: raster.Paint, ts: Transform, mut px: raster.Pixmap) {
+    match stroke {
+        .Some(s) => px.stroke_path(path, paint, s, ts.rs(), .None)
+        .None => px.fill_path(path, paint, if rule == .EvenOdd { raster.FillRule.EvenOdd } else { raster.FillRule.Winding }, ts.rs(), .None)
+    }
+}
+
+fn raster_spread(s: SpreadMethod) -> raster.SpreadMode {
+    match s {
+        .Pad => .Pad
+        .Reflect => .Reflect
+        .Repeat => .Repeat
+    }
+}
+
+fn Tree.raster_stops(t: Tree, a: u32, b: u32, opacity: f32) -> Vec<raster.GradientStop> {
+    let v: Vec<raster.GradientStop> = Vec.with_capacity((b - a).to_u64())
+    for i in a..b {
+        let s = t.stops[i.to_u64()]
+        let c = raster.Color.from_rgba8(s.color.r, s.color.g, s.color.b, alpha_u8(s.opacity * opacity))
+        v.push(raster.GradientStop.new(s.offset, c))
+    }
+    v
+}
+
+// Images.
+
+fn Tree.render_image(t: Tree, i: u32, ts: Transform, mut px: raster.Pixmap) {
+    let m = t.images[i.to_u64()]
+    if !m.visible { return }
+    if m.kind == .Svg {
+        let .Some(sub) = raster.Pixmap.new(px.width, px.height) else { return }
+        let .Some(max) = max_layer(px.width, px.height) else { return }
+        t.render_nodes(m.data, max, ts, mut sub)
+        px.draw_pixmap(0, 0, sub.as_ref(), raster.PixmapPaint {}, raster.Transform.identity(), .None)
+        return
+    }
+    let .Some(src) = decode_blob(m.kind, t.blobs[m.data.to_u64()]) else { return }
+    let .Some(r) = raster.Rect.non_zero_xywh(0.0, 0.0, src.width.to_f32(), src.height.to_f32()) else { return }
+    let q: raster.FilterQuality = match m.rendering {
+        .OptimizeQuality | .HighQuality => .Bicubic
+        .Smooth => .Bilinear
+        _ => .Nearest
+    }
+    let s = raster.Shader.Pattern(raster.Pattern.new(src.as_ref(), raster.SpreadMode.Pad, q, 1.0, raster.Transform.identity()))
+    px.fill_rect(r, raster.Paint { shader: s }, ts.rs(), .None)
+}
+
+// Decodes to premultiplied pixels with the rounding resvg uses for each format.
+fn decode_blob(kind: ImageKind, data: [u8]) -> Option<raster.Pixmap> {
+    let im = (try image.decode(data, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })).ok()?
+    let w = im.w
+    let h = im.h
+    let p = move im.pixels
+    if kind == .Png {
+        let i: u64 = 0
+        while i + 3 < p.len() {
+            if p[i + 3] != 255 {
+                let c = raster.premultiply_rgba8([p[i], p[i + 1], p[i + 2], p[i + 3]])
+                p[i] = c[0]
+                p[i + 1] = c[1]
+                p[i + 2] = c[2]
+            }
+            i += 4
+        }
+    } else if kind != .Jpeg {
+        let i: u64 = 0
+        while i + 3 < p.len() {
+            if p[i + 3] != 255 {
+                let a = p[i + 3].to_f64() / 255.0
+                for k in 0..3 { p[i + k] = (p[i + k].to_f64() * a + 0.5).to_u8() }
+            }
+            i += 4
+        }
+    }
+    raster.Pixmap.from_vec(p, w, h)
+}

@@ -1,0 +1,367 @@
+/// Lazily built DFA over atoms. A state is the ordered list of NFA threads before their epsilon
+/// closure plus facts about the scalar behind them; the closure runs when the next scalar is known,
+/// so every look-around is resolved exactly and no input makes the DFA give up.
+namespace rx
+
+const T_UNKNOWN: u32 = 0xffff_ffff
+/// Transition flags: a match ended before the scalar just read; the new state only seeks.
+const T_MATCH: u32 = 0x8000_0000
+const T_SEEK: u32 = 0x4000_0000
+const T_STATE: u32 = 0x3fff_ffff
+/// Transition entries kept before the DFA is thrown away and started over.
+const DFA_LIMIT: u64 = 1048576
+
+@derive(Copy)
+struct DState { off: u32, len: u32, flags: u32 }
+
+struct Dfa {
+    states: Vec<DState>,
+    items: Vec<u32>,
+    trans: Vec<u32>,
+    /// Open addressing table of state ids + 1.
+    table: Vec<u32>,
+    /// State id + 1 per facts behind the start position.
+    starts: Vec<u32>,
+    seen: Vec<u32>,
+    queued: Vec<u32>,
+    gen: u32,
+    stack: Vec<u32>,
+    list: Vec<u32>,
+}
+
+/// Mutable search state for one `Regex`. Keep one per thread and pattern: it is warm after the
+/// first searches, and then searching does not allocate.
+pub struct Cache { fwd: Dfa, rev: Dfa, bt: Backtrack }
+
+@derive(Copy)
+struct Ended { from: u64, end: u64 }
+
+fn Dfa.new() -> Dfa {
+    Dfa { states: [], items: [], trans: [], table: [], starts: [], seen: [], queued: [], gen: 0, stack: [], list: [] }
+}
+
+pub fn Cache.new() -> Cache { Cache { fwd: Dfa.new(), rev: Dfa.new(), bt: Backtrack.new() } }
+
+fn Dfa.reset(mut d: Dfa, insts: u64, stride: u64) {
+    d.states.clear()
+    d.items.clear()
+    d.trans.clear()
+    d.table.clear()
+    for _ in 0..64 { d.table.push(0) }
+    d.starts.clear()
+    for _ in 0..32 { d.starts.push(0) }
+    if d.seen.len() != insts {
+        d.seen = Vec.filled(insts, 0)
+        d.queued = Vec.filled(insts, 0)
+        d.gen = 0
+    }
+    d.states.push(DState { off: 0, len: 0, flags: 0 })
+    for _ in 0..stride { d.trans.push(0) }
+}
+
+@overflow(wrap)
+fn hash_items(items: Vec<u32>, flags: u32) -> u64 {
+    let h: u64 = 0xcbf29ce484222325 ^ flags.to_u64()
+    for x in items { h = (h ^ x.to_u64()) * 0x9e3779b97f4a7c15; h = h ^ (h >> 29) }
+    h
+}
+
+/// The id of the state with threads `d.list` and facts `flags`.
+fn Dfa.intern(mut d: Dfa, flags: u32, insts: u64, stride: u64) -> u32 {
+    if d.list.len() == 0 { return 0 }
+    if d.trans.len() > DFA_LIMIT { d.reset(insts, stride) }
+    let h: u64 = hash_items(d.list, flags)
+    let mask: u64 = d.table.len() - 1
+    let i: u64 = h & mask
+    while d.table[i] != 0 {
+        let id: u32 = d.table[i] - 1
+        let s: DState = d.states[id.to_u64()]
+        if s.flags == flags && s.len.to_u64() == d.list.len() {
+            let same: bool = true
+            for k in 0..d.list.len() {
+                if d.items[s.off.to_u64() + k] != d.list[k] {
+                    same = false
+                    break
+                }
+            }
+            if same { return id }
+        }
+        i = (i + 1) & mask
+    }
+    let id: u32 = d.states.len().to_u32()
+    d.table[i] = id + 1
+    d.states.push(DState { off: d.items.len().to_u32(), len: d.list.len().to_u32(), flags })
+    for k in 0..d.list.len() { d.items.push(d.list[k]) }
+    for _ in 0..stride { d.trans.push(T_UNKNOWN) }
+    if d.states.len() * 2 > d.table.len() { d.grow() }
+    id
+}
+
+fn Dfa.grow(mut d: Dfa) {
+    let n: u64 = d.table.len() * 2
+    d.table.clear()
+    for _ in 0..n { d.table.push(0) }
+    for id in 1..d.states.len() {
+        let s: DState = d.states[id]
+        d.list.clear()
+        for k in 0..s.len.to_u64() { d.list.push(d.items[s.off.to_u64() + k]) }
+        let i: u64 = hash_items(d.list, s.flags) & (n - 1)
+        while d.table[i] != 0 { i = (i + 1) & (n - 1) }
+        d.table[i] = id.to_u32() + 1
+    }
+}
+
+fn Dfa.start(mut d: Dfa, p: Program, entry: u32, flags: u32, stride: u64) -> u32 {
+    if d.states.len() == 0 { d.reset(p.insts.len(), stride) }
+    let known: u32 = d.starts[flags.to_u64()]
+    if known != 0 { return known - 1 }
+    d.list.clear()
+    d.list.push(entry)
+    let id: u32 = d.intern(flags, p.insts.len(), stride)
+    d.starts[flags.to_u64()] = id + 1
+    id
+}
+
+/// Computes the transition of state `s` on `atom` (`alphabet.count` stands for the text's edge).
+fn Dfa.step(mut d: Dfa, re: Regex, p: Program, s: u32, atom: u64, reverse: bool) -> u32 {
+    let stride: u64 = re.alphabet.count + 1
+    let edge: bool = atom + 1 == stride
+    let facts: u32 = if edge { AT_EDGE } else { re.alphabet.flags[atom] }
+    let st: DState = d.states[s.to_u64()]
+    let bf: u32 = if reverse { facts } else { st.flags }
+    let af: u32 = if reverse { st.flags } else { facts }
+    d.list.clear()
+    if d.gen == 0xffff_ffff {
+        for i in 0..d.seen.len() {
+            d.seen[i] = 0
+            d.queued[i] = 0
+        }
+        d.gen = 0
+    }
+    d.gen += 1
+    let gen: u32 = d.gen
+    let hit: bool = false
+    let k: u32 = 0
+    while k < st.len && (reverse || !hit) {
+        d.stack.clear()
+        d.stack.push(d.items[(st.off + k).to_u64()])
+        k += 1
+        while d.stack.try_pop() is .Some(pc) {
+            let i: u64 = pc.to_u64()
+            if d.seen[i] == gen { continue }
+            d.seen[i] = gen
+            let n: Inst = p.insts[i]
+            let next: u32 = NO_MAX
+            match n.op {
+                .Set => { if !edge && re.alphabet.has(n.a, atom) { next = n.b } }
+                .Any => { if !edge { next = n.b } }
+                .Split => {
+                    d.stack.push(n.b)
+                    d.stack.push(n.a)
+                }
+                .Look => { if look_ok(n.a, bf, af) { d.stack.push(n.b) } }
+                .Save => d.stack.push(n.b)
+                .Match => {
+                    hit = true
+                    if !reverse { break }
+                }
+                .Fail => {}
+            }
+            if next != NO_MAX && d.queued[next.to_u64()] != gen {
+                d.queued[next.to_u64()] = gen
+                d.list.push(next)
+            }
+        }
+    }
+    let before: u64 = d.states.len()
+    let seeks: bool = !reverse && d.list.len() == 1 && d.list[0] == p.seek
+    let to: u32 = d.intern(facts & re.need, p.insts.len(), stride)
+    let t: u32 = to
+    if hit { t = t | T_MATCH }
+    if seeks { t = t | T_SEEK }
+    // A smaller DFA than before means it was restarted and `s` is gone.
+    if d.states.len() >= before { d.trans[s.to_u64() * stride + atom] = t }
+    t
+}
+
+@derive(Copy)
+struct Scalar { c: u32, w: u64 }
+
+@inline
+fn scalar_at(d: [u8], at: u64) -> Scalar {
+    let b: u32 = d[at].to_u32()
+    if b < 0x80 { return Scalar { c: b, w: 1 } }
+    let c1: u32 = (d[at + 1] & 63).to_u32()
+    if b < 0xe0 { return Scalar { c: ((b & 31) << 6) | c1, w: 2 } }
+    let c2: u32 = (d[at + 2] & 63).to_u32()
+    if b < 0xf0 { return Scalar { c: ((b & 15) << 12) | (c1 << 6) | c2, w: 3 } }
+    Scalar { c: ((b & 7) << 18) | (c1 << 12) | (c2 << 6) | (d[at + 3] & 63).to_u32(), w: 4 }
+}
+
+fn scalar_before(d: [u8], at: u64) -> Scalar {
+    let i: u64 = at - 1
+    while (d[i] & 0xc0) == 0x80 { i -= 1 }
+    scalar_at(d, i)
+}
+
+fn Regex.facts_before(re: Regex, d: [u8], at: u64) -> u32 {
+    if re.need == 0 { return 0 }
+    if at == 0 { return AT_EDGE & re.need }
+    re.alphabet.flags[re.alphabet.classify(scalar_before(d, at).c)] & re.need
+}
+
+fn Regex.facts_after(re: Regex, d: [u8], at: u64) -> u32 {
+    if re.need == 0 { return 0 }
+    if at >= d.len() { return AT_EDGE & re.need }
+    re.alphabet.flags[re.alphabet.classify(scalar_at(d, at).c)] & re.need
+}
+
+/// First offset at or after `at` where `needle` occurs in `text`, or `NO_SLOT`.
+fn find_bytes(text: str, needle: str, at: u64) -> u64 {
+    if needle.len() == 0 { return at }
+    text.find_from(needle, at) ?? NO_SLOT
+}
+
+/// Next position at or after `at` where a match could start; the text's end when there is none.
+@inline
+fn Regex.skip(re: Regex, text: str, d: [u8], at0: u64) -> u64 {
+    let n: u64 = d.len()
+    if re.one_byte < 256 { return std.text.find_byte_in(text, at0, n, re.one_byte.to_u8()) }
+    let first: [bool] = re.first
+    let at: u64 = at0
+    while at < n && !first[d[at].to_u64()] { at += 1 }
+    at
+}
+
+/// Where the loop over known transitions stopped: at the end of the search, or in front of a
+/// transition (`s` on `atom`) that has to be computed.
+@derive(Copy)
+struct Run { s: u32, at: u64, atom: u64, width: u64, from: u64, last: u64, done: bool }
+
+fn Regex.run_forward(re: Regex, dfa: Dfa, text: str, r0: Run, earliest: bool) -> Run {
+    let r: Run = r0
+    let d: [u8] = text
+    let n: u64 = d.len()
+    let stride: u64 = re.alphabet.count + 1
+    let trans: [u32] = dfa.trans
+    let ascii: [u32] = re.alphabet.ascii
+    let skips: bool = re.first.len() == 256
+    while true {
+        let atom: u64 = stride - 1
+        let w: u64 = 0
+        if r.at < n {
+            let b: u64 = d[r.at].to_u64()
+            if b < 128 {
+                atom = ascii[b].to_u64()
+                w = 1
+            } else {
+                let sc: Scalar = scalar_at(d, r.at)
+                atom = re.alphabet.classify(sc.c)
+                w = sc.w
+            }
+        }
+        let t: u32 = trans[r.s.to_u64() * stride + atom]
+        if t == T_UNKNOWN {
+            r.atom = atom
+            r.width = w
+            return r
+        }
+        if (t & T_MATCH) != 0 {
+            r.last = r.at
+            if earliest { break }
+        }
+        r.s = t & T_STATE
+        if r.s == 0 || w == 0 { break }
+        r.at += w
+        if (t & T_SEEK) != 0 {
+            r.from = r.at
+            if skips && r.at < n && !re.first[d[r.at].to_u64()] {
+                let to: u64 = re.skip(text, d, r.at)
+                if to >= n { break }
+                r.at = to
+                r.from = to
+                if re.need != 0 {
+                    // The facts behind the position changed: let the caller pick the start state.
+                    r.s = 0
+                    r.width = NO_SLOT
+                    return r
+                }
+            }
+        }
+    }
+    r.done = true
+    r
+}
+
+/// End of the leftmost-first match at or after `start`, and a position its start cannot precede.
+fn Regex.end_at(re: Regex, mut c: Cache, text: str, start: u64, earliest: bool) -> Ended {
+    let d: [u8] = text
+    let at: u64 = start
+    if re.anchored && start > 0 || re.inner.len() > 0 && find_bytes(text, re.inner, start) == NO_SLOT {
+        return Ended { from: start, end: NO_SLOT }
+    }
+    if re.first.len() == 256 {
+        if re.prefix.len() > 1 {
+            at = find_bytes(text, re.prefix, start)
+            if at == NO_SLOT { return Ended { from: start, end: NO_SLOT } }
+        } else {
+            at = re.skip(text, d, start)
+            if at >= d.len() { return Ended { from: start, end: NO_SLOT } }
+        }
+    }
+    if re.anchored && at > 0 { return Ended { from: start, end: NO_SLOT } }
+    // An anchored pattern need not look for later starts.
+    let entry: u32 = if re.anchored { re.fwd.start } else { re.fwd.seek }
+    let stride: u64 = re.alphabet.count + 1
+    let s: u32 = c.fwd.start(re.fwd, entry, re.facts_before(d, at), stride)
+    let r: Run = Run { s, at, atom: 0, width: 0, from: at, last: NO_SLOT, done: false }
+    while true {
+        r = re.run_forward(c.fwd, text, r, earliest)
+        if r.done { break }
+        if r.width == NO_SLOT {
+            r.s = c.fwd.start(re.fwd, entry, re.facts_before(d, r.at), stride)
+            continue
+        }
+        let t: u32 = c.fwd.step(re, re.fwd, r.s, r.atom, false)
+        if (t & T_MATCH) != 0 {
+            r.last = r.at
+            if earliest { break }
+        }
+        r.s = t & T_STATE
+        if r.s == 0 || r.width == 0 { break }
+        r.at += r.width
+        if (t & T_SEEK) != 0 { r.from = r.at }
+    }
+    Ended { from: r.from, end: r.last }
+}
+
+/// Start of the leftmost match ending at `end`, which is not before `lo`.
+fn Regex.start_of(re: Regex, mut c: Cache, text: str, lo: u64, end: u64) -> u64 {
+    let d: [u8] = text
+    let stride: u64 = re.alphabet.count + 1
+    let s: u32 = c.rev.start(re.rev, re.rev.start, re.facts_after(d, end), stride)
+    let at: u64 = end
+    let best: u64 = end
+    while true {
+        let atom: u64 = stride - 1
+        let w: u64 = 0
+        if at > 0 {
+            let b: u64 = d[at - 1].to_u64()
+            if b < 128 {
+                atom = re.alphabet.ascii[b].to_u64()
+                w = 1
+            } else {
+                let sc: Scalar = scalar_before(d, at)
+                atom = re.alphabet.classify(sc.c)
+                w = sc.w
+            }
+        }
+        let t: u32 = c.rev.trans[s.to_u64() * stride + atom]
+        if t == T_UNKNOWN { t = c.rev.step(re, re.rev, s, atom, true) }
+        if (t & T_MATCH) != 0 { best = at }
+        s = t & T_STATE
+        if s == 0 || at <= lo { break }
+        at -= w
+    }
+    best
+}

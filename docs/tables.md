@@ -1,5 +1,9 @@
 # Tables and grids
 
+> This page describes the small renderer, `--engine native`. The default engine
+> compiles these documents like Typst 0.15.1 does. Where the page says that a
+> document is delegated to Typst, the small renderer refuses it.
+
 The native engine supports rectangular text tables and grids. This table shades
 its first row and aligns numbers at the right edge. The grid leaves a gap
 between columns and uses a repeating color palette.

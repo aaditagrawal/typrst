@@ -1,0 +1,417 @@
+// Syntax definitions, decoded on first use. Plays the role of syntect 5.3 parsing/syntax_set.rs.
+namespace highlight
+
+const NONE_ID: u32 = 0xffff_ffff
+/// Marks an entry of a pattern list as an included context.
+const INCLUDE: u32 = 0x8000_0000
+
+const DO_PUSH: u8 = 0
+const DO_SET: u8 = 1
+const DO_POP: u8 = 2
+const DO_NONE: u8 = 3
+
+/// Lists are indices into `SyntaxSet.lists`; contexts are named `syntax << 16 | index`.
+@derive(Copy)
+struct Pattern {
+    op: u8,
+    refs: bool,
+    regex: u32,
+    scope: u32,
+    /// Triples of flattened entries: group, count, scopes.
+    captures: u32 = 0,
+    targets: u32 = 0,
+    proto: u32 = NONE_ID,
+}
+
+@derive(Copy)
+struct Context {
+    meta: u32,
+    content: u32,
+    /// 0 none, 1 all, otherwise 2 plus the number of scopes to clear.
+    clear: u32,
+    proto: u32,
+    refs: bool,
+    patterns: u32,
+    /// Start of 257 list indices in `tables`, by next byte, once prepared.
+    table: u32 = NONE_ID,
+}
+
+/// A regex with its programs, compiled when first needed. `first`: the index in FIRST_SETS of the bytes a match can begin
+/// with (none if the regex is invalid), known without compiling it for the built-in syntaxes.
+@derive(Copy)
+struct Regex { start: u32, len: u32, first: u32 = NONE_ID, state: u8 = 0, prog: u32 = 0, captures: u32 = NONE_ID }
+
+pub struct Syntax {
+    pub name: str,
+    pub extensions: Vec<str>,
+    pub scope: str,
+    pub hidden: bool,
+    first_line: Option<str>,
+    start: u32,
+    chunk: u32,
+    at: u64,
+    packed: u64,
+    size: u64,
+    /// First context in `SyntaxSet.contexts` once loaded.
+    base: u32,
+}
+
+pub struct SyntaxSet {
+    pub syntaxes: Vec<Syntax>,
+    scopes: Scopes,
+    contexts: Vec<Context>,
+    patterns: Vec<Pattern>,
+    /// Lists of numbers, each preceded by its length. List 0 is empty.
+    lists: Vec<u32>,
+    tables: Vec<u32>,
+    text: Vec<u8>,
+    regexes: Vec<Regex>,
+    progs: Vec<Prog>,
+    vm: Vm,
+    /// Regexes with substituted back-references.
+    dynamic: Map<str, u32>,
+}
+
+struct Unpacker { at: u64 }
+
+fn Unpacker.num(mut u: Unpacker, b: [u8]) -> u32 {
+    let r: u32 = 0
+    let shift: u32 = 0
+    loop {
+        let x = b[u.at].to_u32()
+        u.at = u.at + 1
+        r = r | ((x & 127) << shift)
+        if x < 128 { return r }
+        shift = shift + 7
+    }
+}
+
+fn Unpacker.text(mut u: Unpacker, b: [u8]) -> str {
+    let n = u.num(b).to_u64()
+    u.at = u.at + n
+    std.text.from_utf8_lossy(b[u.at - n..u.at])
+}
+
+fn SyntaxSet.empty() -> SyntaxSet {
+    SyntaxSet {
+        syntaxes: Vec.new<Syntax>(), scopes: Scopes.new(), contexts: Vec.new<Context>(), patterns: Vec.new<Pattern>(),
+        lists: [0u32], tables: Vec.new<u32>(), text: Vec.new<u8>(), regexes: Vec.new<Regex>(), progs: Vec.new<Prog>(), vm: Vm.new(),
+        dynamic: Map.new<str, u32>(),
+    }
+}
+
+/// The syntaxes that ship with Typst (two-face's extended set). Only their names are read here.
+pub fn SyntaxSet.builtin() -> SyntaxSet {
+    let set = SyntaxSet.empty()
+    let b: [u8] = SYNTAX_INDEX
+    let u = Unpacker { at: 0 }
+    let n = u.num(b)
+    for _ in 0..n {
+        let name = u.text(b)
+        let extensions = Vec.new<str>()
+        let count = u.num(b)
+        for _ in 0..count { extensions.push(u.text(b)) }
+        let scope = u.text(b)
+        let hidden = u.num(b) != 0
+        let first_line: Option<str> = if u.num(b) == 0 { .None } else { .Some(u.text(b)) }
+        let start = u.num(b)
+        let chunk = u.num(b)
+        let at = u.num(b).to_u64()
+        let packed = u.num(b).to_u64()
+        let size = u.num(b).to_u64()
+        set.syntaxes.push(Syntax { name, extensions, scope, hidden, first_line, start, chunk, at, packed, size, base: NONE_ID })
+    }
+    set
+}
+
+fn SyntaxSet.list(mut set: SyntaxSet, items: Vec<u32>) -> u32 {
+    if items.is_empty() { return 0 }
+    let at = set.lists.len().to_u32()
+    set.lists.push(items.len().to_u32())
+    for x in items { set.lists.push(x) }
+    at
+}
+
+fn SyntaxSet.add_regex(mut set: SyntaxSet, source: str) -> u32 {
+    let start = set.text.len().to_u32()
+    set.text.push_str(source)
+    set.regexes.push(Regex { start, len: source.len().to_u32() })
+    (set.regexes.len() - 1).to_u32()
+}
+
+fn inflate_part(data: [u8], at: u64, packed: u64, size: u64) -> Vec<u8> {
+    let options = std.compress.deflate.Options { max_out: size, max_blocks: std.u64.MAX, size_hint: size }
+    std.compress.deflate.inflate(data[at..at + packed], options) catch { _ => Vec.new<u8>() }
+}
+
+/// Decodes the contexts of a built-in syntax.
+fn SyntaxSet.load_syntax(mut set: SyntaxSet, syntax: u32) {
+    let k = syntax.to_u64()
+    let size = set.syntaxes[k].size
+    let b = syntax_data(set.syntaxes[k].chunk, set.syntaxes[k].at, set.syntaxes[k].packed, size)
+    assert b.len() == size
+    let u = Unpacker { at: 0 }
+    let scopes = Vec.new<u32>()
+    let n = u.num(b)
+    for _ in 0..n { scopes.push(set.scopes.intern(u.text(b))) }
+    let regexes = set.regexes.len().to_u32()
+    n = u.num(b)
+    let known = FIRST_BASE[k].to_u64()
+    for i in 0..n.to_u64() {
+        let id = set.add_regex(u.text(b))
+        set.regexes[id.to_u64()].first = FIRST_OF[known + i].to_u32()
+    }
+    set.syntaxes[k].base = set.contexts.len().to_u32()
+    n = u.num(b)
+    for _ in 0..n {
+        let meta = set.scope_list(mut u, b, scopes)
+        let content = set.scope_list(mut u, b, scopes)
+        let clear = u.num(b)
+        let proto = u.maybe(b, syntax)
+        let refs = u.num(b) != 0
+        let entries = Vec.new<u32>()
+        let count = u.num(b)
+        for _ in 0..count {
+            let tag = u.num(b)
+            if tag == 0 {
+                entries.push(INCLUDE | u.context(b, syntax))
+                continue
+            }
+            let regex = regexes + u.num(b)
+            let scope = set.scope_list(mut u, b, scopes)
+            let caps = Vec.new<u32>()
+            let groups = u.num(b)
+            for _ in 0..groups {
+                caps.push(u.num(b))
+                let m = u.num(b)
+                caps.push(m)
+                for _ in 0..m { caps.push(scopes[u.num(b).to_u64()]) }
+            }
+            let targets = Vec.new<u32>()
+            let m = u.num(b)
+            for _ in 0..m { targets.push(u.context(b, syntax)) }
+            let with = u.maybe(b, syntax)
+            entries.push(set.patterns.len().to_u32())
+            let captures = set.list(caps)
+            let pushes = set.list(targets)
+            set.patterns.push(Pattern { op: ((tag - 1) & 7).to_u8(), refs: tag > 8, regex, scope, captures, targets: pushes, proto: with })
+        }
+        let patterns = set.list(entries)
+        set.contexts.push(Context { meta, content, clear, proto, refs, patterns })
+    }
+}
+
+fn SyntaxSet.scope_list(mut set: SyntaxSet, mut u: Unpacker, b: [u8], scopes: Vec<u32>) -> u32 {
+    let n = u.num(b)
+    if n == 0 { return 0 }
+    let at = set.lists.len().to_u32()
+    set.lists.push(n)
+    for _ in 0..n { set.lists.push(scopes[u.num(b).to_u64()]) }
+    at
+}
+
+fn Unpacker.context(mut u: Unpacker, b: [u8], own: u32) -> u32 {
+    let s = u.num(b)
+    let i = u.num(b)
+    ((if s == 0 { own } else { s - 1 }) << 16) | i
+}
+
+fn Unpacker.maybe(mut u: Unpacker, b: [u8], own: u32) -> u32 {
+    if u.num(b) == 0 { NONE_ID } else { u.context(b, own) }
+}
+
+/// The position in `contexts` of a context name, decoding its syntax if needed.
+@inline
+fn SyntaxSet.resolve(mut set: SyntaxSet, name: u32) -> u32 {
+    let k = (name >> 16).to_u64()
+    if set.syntaxes[k].base == NONE_ID { set.load_syntax(name >> 16) }
+    set.syntaxes[k].base + (name & 0xffff)
+}
+
+/// The syntax for a language tag: by extension, then by name, ignoring ASCII case.
+/// Later syntaxes win.
+pub fn SyntaxSet.find(set: SyntaxSet, token: str) -> Option<u32> {
+    if set.find_extension(token) is .Some(i) { return .Some(i) }
+    let i = set.syntaxes.len()
+    while i > 0 {
+        i = i - 1
+        if same_ignoring_case(set.syntaxes[i].name, token) { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+pub fn SyntaxSet.find_extension(set: SyntaxSet, extension: str) -> Option<u32> {
+    let i = set.syntaxes.len()
+    while i > 0 {
+        i = i - 1
+        for e in set.syntaxes[i].extensions { if same_ignoring_case(e, extension) { return .Some(i.to_u32()) } }
+    }
+    .None
+}
+
+/// The syntax with exactly this name.
+pub fn SyntaxSet.find_name(set: SyntaxSet, name: str) -> Option<u32> {
+    let i = set.syntaxes.len()
+    while i > 0 {
+        i = i - 1
+        if set.syntaxes[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// The syntax whose first-line pattern matches, for shebangs and mode lines.
+pub fn SyntaxSet.find_first_line(mut set: SyntaxSet, line: str) -> Option<u32> {
+    let s: [u8] = line
+    if line.starts_with("\u{feff}") { s = s[3..s.len()] }
+    let w = Work.new()
+    let i = set.syntaxes.len()
+    while i > 0 {
+        i = i - 1
+        if set.syntaxes[i].first_line is .Some(re) {
+            let source = re.clone()
+            let k = set.dynamic_regex(source)
+            if k != NONE_ID && set.vm.search(mut w, set.progs[k.to_u64()], s, 0) { return .Some(i.to_u32()) }
+        }
+    }
+    .None
+}
+
+fn same_ignoring_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a.byte(i) == b.byte(i) { continue }
+        let x = a.byte(i) | 32
+        if x != (b.byte(i) | 32) || x < 'a' || x > 'z' { return false }
+    }
+    true
+}
+
+/// Compiles a regex if needed; false if it is invalid.
+fn SyntaxSet.compile(mut set: SyntaxSet, id: u32) -> bool {
+    let r = set.regexes[id.to_u64()]
+    if r.state != 0 { return r.state == 1 }
+    let from = r.start.to_u64()
+    let prog: Option<Prog> = try { .Some(set.vm.compile(set.text[from..from + r.len.to_u64()], false)?) } catch { RegexError { .. } => .None }
+    let .Some(p) = prog else {
+        set.regexes[id.to_u64()].state = 2
+        return false
+    }
+    set.progs.push(p)
+    set.regexes[id.to_u64()].prog = (set.progs.len() - 1).to_u32()
+    set.regexes[id.to_u64()].state = 1
+    true
+}
+
+/// The bytes a match can begin with. Most of a syntax's regexes are never tried because of them, and need no program.
+fn SyntaxSet.first_of(mut set: SyntaxSet, id: u32) -> ByteSet {
+    let k = set.regexes[id.to_u64()].first.to_u64()
+    if k < FIRST_SETS.len() / 4 {
+        return ByteSet { w0: FIRST_SETS[4 * k], w1: FIRST_SETS[4 * k + 1], w2: FIRST_SETS[4 * k + 2], w3: FIRST_SETS[4 * k + 3], end: FIRST_END[k] != 0 }
+    }
+    if set.compile(id) { set.progs[set.regexes[id.to_u64()].prog.to_u64()].first } else { NONE }
+}
+
+/// The program of a valid regex that records groups.
+fn SyntaxSet.capturing(mut set: SyntaxSet, id: u32) -> u32 {
+    let r = set.regexes[id.to_u64()]
+    if r.captures != NONE_ID { return r.captures }
+    let from = r.start.to_u64()
+    let prog: Option<Prog> = try { .Some(set.vm.compile(set.text[from..from + r.len.to_u64()], true)?) } catch { RegexError { .. } => .None }
+    let .Some(p) = prog else { return r.prog }
+    set.progs.push(p)
+    set.regexes[id.to_u64()].captures = (set.progs.len() - 1).to_u32()
+    (set.progs.len() - 1).to_u32()
+}
+
+/// Compiles a regex that is not part of a syntax, with groups; `NONE_ID` if it is invalid.
+fn SyntaxSet.dynamic_regex(mut set: SyntaxSet, source: str) -> u32 {
+    if set.dynamic.lookup(source) is .Some(id) { return id }
+    let id = NONE_ID
+    let prog: Option<Prog> = try { .Some(set.vm.compile(source, true)?) } catch { RegexError { .. } => .None }
+    if prog is .Some(p) {
+        set.progs.push(p)
+        id = (set.progs.len() - 1).to_u32()
+    }
+    set.dynamic.insert(source.clone(), id)
+    id
+}
+
+/// Collects the patterns of a context with those of its includes.
+fn SyntaxSet.flatten(mut set: SyntaxSet, ctx: u32, mut path: Vec<u32>, mut out: Vec<u32>) {
+    // A cycle of includes would never end in syntect.
+    if path.contains(ctx) { return }
+    path.push(ctx)
+    let l = set.contexts[ctx.to_u64()].patterns.to_u64()
+    for i in l + 1..l + 1 + set.lists[l].to_u64() {
+        let x = set.lists[i]
+        if (x & INCLUDE) == 0 { out.push(x) } else {
+            let to = set.resolve(x ^ INCLUDE)
+            set.flatten(to, mut path, mut out)
+        }
+    }
+    path.truncate(path.len() - 1)
+}
+
+/// Builds the lists of patterns that can match before each byte value.
+fn SyntaxSet.prepare(mut set: SyntaxSet, ctx: u32) {
+    if set.contexts[ctx.to_u64()].table != NONE_ID { return }
+    let flat = Vec.new<u32>()
+    let path = Vec.new<u32>()
+    set.flatten(ctx, mut path, mut flat)
+    let sets = Vec.with_capacity<ByteSet>(flat.len())
+    let counts = Vec.filled<u32>(257, 0)
+    let hashes = Vec.filled<u64>(257, 7)
+    for id in flat {
+        let p = set.patterns[id.to_u64()]
+        let s = if p.refs { ALL } else { set.first_of(p.regex) }
+        sets.push(s)
+        let n = s.next(0)
+        while n < 257 {
+            let b = n.to_u64()
+            counts[b] = counts[b] + 1
+            hashes[b] = mix(hashes[b], id)
+            n = s.next(n + 1)
+        }
+    }
+    let table = set.tables.len()
+    let leaders = Vec.new<u64>()
+    for b in 0u64..257 {
+        if counts[b] == 0 {
+            set.tables.push(0)
+            continue
+        }
+        let same: u64 = 257
+        for l in leaders { if hashes[l] == hashes[b] && counts[l] == counts[b] { same = l; break } }
+        if same < 257 {
+            set.tables.push(set.tables[table + same])
+            continue
+        }
+        leaders.push(b)
+        set.tables.push(set.lists.len().to_u32())
+        set.lists.push(counts[b])
+        for i in 0..flat.len() { if sets[i].has(b.to_u32()) { set.lists.push(flat[i]) } }
+    }
+    set.contexts[ctx.to_u64()].table = table.to_u32()
+}
+
+@overflow(wrap)
+fn mix(h: u64, x: u32) -> u64 {
+    let k = (h ^ x.to_u64()) * 0x9E37_79B9_7F4A_7C15u64
+    k ^ (k >> 29)
+}
+
+/// A name with the file extensions that select it, for `raw.languages`.
+pub struct Language { pub name: str, pub extensions: Vec<str> }
+
+/// All built-in languages in Typst's order, followed by Typst's own three.
+pub fn languages() -> Vec<Language> {
+    let out = Vec.new<Language>()
+    for s in SyntaxSet.builtin().syntaxes { out.push(Language { name: s.name.clone(), extensions: s.extensions.clone() }) }
+    out.push(Language { name: "Typst", extensions: ["typ"] })
+    out.push(Language { name: "Typst (code)", extensions: ["typc"] })
+    out.push(Language { name: "Typst (math)", extensions: ["typm"] })
+    out
+}
+
+/// The built-in syntax for a language tag. Prefer `SyntaxSet.find` for repeated lookups.
+pub fn find_syntax(token: str) -> Option<u32> { SyntaxSet.builtin().find(token) }

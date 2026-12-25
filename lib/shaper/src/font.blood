@@ -1,0 +1,541 @@
+namespace shaper
+
+// Port of rustybuzz `hb/face.rs` with the parts of ttf-parser it reads (table directory, head,
+// hhea, maxp, hmtx, OS/2, VORG, HVAR, VVAR, MVAR, fvar).
+
+pub enum FontError { Bad }
+
+/// An `hmtx` or `vmtx` table.
+@derive(Copy)
+struct Metrics {
+    off: u64 = 0
+    /// Glyphs with a full record.
+    long: u32 = 0
+    /// Glyphs with an advance.
+    total: u32 = 0
+    /// Glyphs with a side bearing.
+    bearings: u32 = 0
+}
+
+/// An `HVAR` or `VVAR` table.
+struct MetricVar {
+    present: bool = false
+    store: VarStore = VarStore {}
+    scalars: Vec<f32>
+    advance: u64 = 0
+    bearing: u64 = 0
+    origin: u64 = 0
+    end: u64 = 0
+    /// No region is active, so all deltas are zero.
+    idle: bool = true
+}
+
+/// A parsed font instance. The font file is passed to every call.
+pub struct Font {
+    num_glyphs: u32
+    upem: u32
+    /// Normalized coordinates, one per axis; empty for static fonts.
+    coords: Vec<i16>
+    variable: bool = false
+    non_default: bool = false
+    /// The advance depends on `gvar`.
+    outline_metrics: bool = false
+    gsub: Layout
+    gpos: Layout
+    gdef: Gdef
+    gprops: Vec<u16>
+    cmap: Cmap
+    low: Vec<u32>
+    hmtx: Metrics = Metrics {}
+    vmtx: Metrics = Metrics {}
+    hvar: MetricVar
+    vvar: MetricVar
+    vorg: u64 = 0
+    asc: i32 = 0
+    desc: i32 = 0
+    outlines: Outlines = Outlines {}
+    /// Whether any embedded image table exists.
+    images: bool = false
+    colr: Tab = Tab {}
+    aat: Aat
+    face: sfnt.Face
+}
+
+const NO_GLYPH: u32 = 0xFFFFFFFF
+
+/// Finds a table of a font face; missing and truncated tables have a zero offset.
+struct Directory {
+    records: u64
+    count: u64
+}
+
+fn open_directory(d: [u8], index: u32) -> Directory fails { FontError } {
+    let magic = be32(d, 0)
+    let o: u64 = 0
+    if magic == 0x74746366 {
+        let n = be32(d, 8)
+        if !fits(d.len(), 12, n.to_u64() * 4) || index >= n {
+            fail FontError.Bad
+        }
+        o = be32(d, 12 + index.to_u64() * 4).to_u64()
+        if o < 12 + n.to_u64() * 4 || o > d.len() {
+            fail FontError.Bad
+        }
+        magic = be32(d, o)
+    } else if index != 0 {
+        fail FontError.Bad
+    }
+    if !(magic == 0x00010000 || magic == 0x74727565 || magic == 0x4F54544F) {
+        fail FontError.Bad
+    }
+    let count = be16(d, o + 4).to_u64()
+    if !fits(d.len(), o + 12, count * 16) {
+        fail FontError.Bad
+    }
+    Directory { records: o + 12, count }
+}
+
+fn Directory.find(t: Directory, d: [u8], name: str) -> Tab {
+    let k = tag(name)
+    let r = Tab {}
+    for i in 0..t.count {
+        let o = t.records + i * 16
+        if be32(d, o) == k {
+            let off = be32(d, o + 8).to_u64()
+            let len = be32(d, o + 12).to_u64()
+            if off != 0 && fits(d.len(), off, len) {
+                r = Tab { off, end: off + len }
+            }
+        }
+    }
+    r
+}
+
+fn parse_metrics(d: [u8], t: Tab, long: u32, glyphs: u32) -> Metrics {
+    if t.off == 0 || long == 0 || !fits(t.end, t.off, long.to_u64() * 4) {
+        return Metrics {}
+    }
+    let m = Metrics { off: t.off, long, total: long, bearings: long }
+    if glyphs > long {
+        m.total = glyphs
+        if fits(t.end, t.off + long.to_u64() * 4, (glyphs - long).to_u64() * 2) {
+            m.bearings = glyphs
+        }
+    }
+    m
+}
+
+fn Metrics.advance(m: Metrics, d: [u8], g: u32) -> i32 {
+    if g >= m.total {
+        return -1
+    }
+    be16(d, m.off + std.num.min(g, m.long - 1).to_u64() * 4).to_i32()
+}
+
+fn Metrics.bearing(m: Metrics, d: [u8], g: u32) -> Option<i32> {
+    if m.off == 0 || g >= m.bearings {
+        return .None
+    }
+    if g < m.long {
+        return .Some(bei16(d, m.off + g.to_u64() * 4 + 2))
+    }
+    .Some(bei16(d, m.off + m.long.to_u64() * 4 + (g - m.long).to_u64() * 2))
+}
+
+fn parse_metric_var(d: [u8], t: Tab, coords: [i16], vertical: bool) -> MetricVar {
+    let v = MetricVar { scalars: Vec.new() }
+    let need: u64 = if vertical { 24 } else { 20 }
+    if t.off == 0 || !fits(t.end, t.off, need) || be32(d, t.off) != 0x00010000 {
+        return v
+    }
+    let s = be32(d, t.off + 4).to_u64()
+    if !fits(t.end, t.off + s, 0) {
+        return v
+    }
+    v.store = VarStore.parse(d, Tab { off: t.off + s, end: t.end })
+    if v.store.off == 0 {
+        return v
+    }
+    v.present = true
+    v.end = t.end
+    v.advance = map_offset(d, t.off, 8)
+    v.bearing = map_offset(d, t.off, 12)
+    if vertical {
+        v.origin = map_offset(d, t.off, 20)
+    }
+    v.scalars = v.store.scalars(d, coords)
+    for i in 0..v.scalars.len() {
+        if v.scalars[i] != 0.0 {
+            v.idle = false
+        }
+    }
+    v
+}
+
+fn map_offset(d: [u8], base: u64, p: u64) -> u64 {
+    let x = be32(d, base + p).to_u64()
+    if x == 0 { 0 } else { base + x }
+}
+
+/// The delta for a glyph through an index map (`DeltaSetIndexMap`); a zero map is the identity.
+fn MetricVar.delta(v: MetricVar, d: [u8], map: u64, g: u32) -> Option<f32> {
+    let outer: u32 = 0
+    let inner = g
+    if map != 0 {
+        if !fits(v.end, map, 4) {
+            return .None
+        }
+        let wide = be8(d, map) != 0
+        let f = be8(d, map + 1)
+        let n = if wide { be32(d, map + 2) } else { be16(d, map + 2) }
+        if n == 0 {
+            return .None
+        }
+        let size = (((f >> 4) & 3) + 1).to_u64()
+        let bits = (f & 15) + 1
+        let p = map + (if wide { 6 } else { 4 }) + std.num.min(g, n - 1).to_u64() * size
+        if !fits(v.end, p, size) {
+            return .None
+        }
+        let x: u32 = 0
+        for i in 0..size {
+            x = (x << 8) | be8(d, p + i)
+        }
+        outer = x >> bits
+        inner = x & ((1u32 << bits) - 1)
+        if outer > 0xFFFF {
+            return .None
+        }
+    }
+    v.store.delta_scaled(d, outer, inner, v.scalars)
+}
+
+/// Opens a font for shaping. `coords` are normalized coordinates (after `avar`) as F2Dot14.
+pub fn Font.new(data: [u8], index: u32, coords: [i16]) -> Font fails { FontError } {
+    let d = data
+    let dir = open_directory(d, index)?
+    let head = dir.find(d, "head")
+    let hhea = dir.find(d, "hhea")
+    let maxp = dir.find(d, "maxp")
+    let long_loca = be16(d, head.off + 50)
+    if head.off == 0 || !fits(head.end, head.off, 54) || long_loca > 1 || hhea.off == 0 || !fits(hhea.end, hhea.off, 36) {
+        fail FontError.Bad
+    }
+    let upem = be16(d, head.off + 18)
+    let version = be32(d, maxp.off)
+    let glyphs = be16(d, maxp.off + 4)
+    if upem < 16 || upem > 16384 || maxp.off == 0 || !fits(maxp.end, maxp.off, 6) || !(version == 0x5000 || version == 0x10000) || glyphs == 0 {
+        fail FontError.Bad
+    }
+    let axes = axis_count(d, dir.find(d, "fvar"))
+    let cs: Vec<i16> = Vec.new()
+    let non_default = false
+    for i in 0..axes {
+        let c: i16 = if i < coords.len() { coords[i] } else { 0 }
+        non_default = non_default || c != 0
+        cs.push(c)
+    }
+    let variable = axes != 0
+    let f = Font {
+        num_glyphs: glyphs
+        upem
+        coords: cs
+        variable
+        non_default
+        gsub: Layout.parse(d, dir.find(d, "GSUB"), false)
+        gpos: Layout.parse(d, dir.find(d, "GPOS"), true)
+        gdef: Gdef.parse(d, dir.find(d, "GDEF"))
+        gprops: Vec.new()
+        cmap: Cmap.parse(d, dir.find(d, "cmap"))
+        low: Vec.new()
+        hvar: parse_metric_var(d, dir.find(d, "HVAR"), cs, false)
+        vvar: parse_metric_var(d, dir.find(d, "VVAR"), cs, true)
+        face: sfnt.parse(d, index) catch { _ => fail FontError.Bad }
+        aat: Aat.parse(d, dir, glyphs)
+    }
+    f.hmtx = parse_metrics(d, dir.find(d, "hmtx"), be16(d, hhea.off + 34), glyphs)
+    let vhea = dir.find(d, "vhea")
+    if vhea.off != 0 && fits(vhea.end, vhea.off, 36) {
+        f.vmtx = parse_metrics(d, dir.find(d, "vmtx"), be16(d, vhea.off + 34), glyphs)
+    }
+    let vorg = dir.find(d, "VORG")
+    if vorg.off != 0 && fits(vorg.end, vorg.off, 8) && be32(d, vorg.off) == 0x00010000 && fits(vorg.end, vorg.off + 8, be16(d, vorg.off + 6).to_u64() * 4) {
+        f.vorg = vorg.off
+    }
+    f.set_ascender(d, hhea, dir.find(d, "OS/2"), dir.find(d, "MVAR"))
+    f.outlines = parse_outlines(d, dir, glyphs, long_loca == 1)
+    if f.face.palette_count() > 0 {
+        f.colr = dir.find(d, "COLR")
+    }
+    for t in ["sbix", "bdat", "EBDT", "CBDT"] {
+        f.images = f.images || dir.find(d, t).off != 0
+    }
+    f.face.set_coords(f.coords)
+    f.outline_metrics = variable && non_default && !f.hvar.present
+    f.fill_gprops(d)
+    f.low.reserve(LOW_CHARS.to_u64())
+    for c in 0u32..LOW_CHARS {
+        let g = f.cmap.nominal(d, c)
+        f.low.push(g)
+    }
+    f
+}
+
+const LOW_CHARS: u32 = 0x180
+
+fn axis_count(d: [u8], t: Tab) -> u64 {
+    if t.off == 0 || !fits(t.end, t.off, 10) || be32(d, t.off) != 0x00010000 {
+        return 0
+    }
+    let n = be16(d, t.off + 8).to_u64()
+    if !fits(t.end, t.off + be16(d, t.off + 4).to_u64(), n * 20) {
+        return 0
+    }
+    std.num.min(n, 64)
+}
+
+/// `Face::ascender` and `Face::descender`.
+fn Font.set_ascender(mut f: Font, d: [u8], hhea: Tab, os2: Tab, mvar: Tab) {
+    let version = be16(d, os2.off)
+    let len: u64 = if version == 0 { 78 } else if version == 1 { 86 } else if version == 5 { 100 } else { 96 }
+    let has = os2.off != 0 && version <= 5 && fits(os2.end, os2.off, len)
+    let o = os2.off
+    if has && version >= 4 && be16(d, o + 62) & 0x80 != 0 {
+        f.asc = f.varied(d, mvar, "hasc", bei16(d, o + 68))
+        f.desc = f.varied(d, mvar, "hdsc", bei16(d, o + 70))
+        return
+    }
+    f.asc = bei16(d, hhea.off + 4)
+    f.desc = bei16(d, hhea.off + 6)
+    if f.asc == 0 && has {
+        let v = bei16(d, o + 68)
+        f.asc = if v == 0 { f.varied(d, mvar, "hcla", bei16(d, o + 74)) } else { f.varied(d, mvar, "hasc", v) }
+    }
+    if f.desc == 0 && has {
+        let v = bei16(d, o + 70)
+        f.desc = if v == 0 { f.varied(d, mvar, "hcld", -bei16(d, o + 76)) } else { f.varied(d, mvar, "hdsc", v) }
+    }
+}
+
+/// Applies a metrics variation (`MVAR`).
+fn Font.varied(f: Font, d: [u8], t: Tab, name: str, value: i32) -> i32 {
+    if !f.variable || t.off == 0 || !fits(t.end, t.off, 12) || be32(d, t.off) != 0x00010000 || be16(d, t.off + 6) != 8 {
+        return value
+    }
+    let n = be16(d, t.off + 8).to_u64()
+    let s = be16(d, t.off + 10).to_u64()
+    if n == 0 || s == 0 || !fits(t.end, t.off + 12, n * 8) {
+        return value
+    }
+    let store = VarStore.parse(d, Tab { off: t.off + s, end: t.end })
+    let k = tag(name)
+    for i in 0..n {
+        let r = t.off + 12 + i * 8
+        if be32(d, r) == k {
+            let v = store.delta(d, be16(d, r + 4), be16(d, r + 6), f.coords) ?? 0.0
+            let x = value.to_f32() + v
+            return if x > -32769.0 && x < 32768.0 { x.trunc().to_i32() } else { value }
+        }
+    }
+    value
+}
+
+fn Font.fill_gprops(mut f: Font, d: [u8]) {
+    let n = f.num_glyphs
+    f.gprops.reserve(n.to_u64())
+    for _i in 0..n {
+        f.gprops.push(0)
+    }
+    let c = f.gdef.classes
+    if c == 0 {
+        return
+    }
+    if be16(d, c) == 1 {
+        let start = be16(d, c + 2)
+        for i in 0..be16(d, c + 4) {
+            if start + i < n {
+                f.gprops[(start + i).to_u64()] = f.gdef.props(d, start + i).to_u16()
+            }
+        }
+        return
+    }
+    for i in 0..be16(d, c + 2).to_u64() {
+        let lo = be16(d, c + 4 + i * 6)
+        let hi = be16(d, c + 6 + i * 6)
+        let g = lo
+        while g <= hi && g < n {
+            f.gprops[g.to_u64()] = f.gdef.props(d, g).to_u16()
+            g += 1
+        }
+    }
+}
+
+@inline
+pub fn Font.glyph_props(f: Font, d: [u8], g: u32) -> u32 {
+    if g < f.num_glyphs { f.gprops[g.to_u64()].to_u32() } else { f.gdef.props(d, g) }
+}
+
+/// The glyph of a character through the preferred `cmap` subtable, `NO_GLYPH` when missing.
+@inline
+pub fn Font.nominal(f: Font, d: [u8], c: u32) -> u32 {
+    if c < LOW_CHARS { f.low[c.to_u64()] } else { f.cmap.nominal(d, c) }
+}
+
+@inline
+pub fn Font.has_glyph(f: Font, d: [u8], c: u32) -> bool {
+    f.nominal(d, c) != NO_GLYPH
+}
+
+fn trunc_u16(v: f32) -> i32 {
+    let x = v.trunc()
+    if x >= 0.0 && x <= 65535.0 { x.to_i32() } else { 0 }
+}
+
+fn trunc_i16(v: f32) -> i32 {
+    let x = v.trunc()
+    if x >= -32768.0 && x <= 32767.0 { x.to_i32() } else { 0 }
+}
+
+@inline
+pub fn Font.h_advance(f: Font, d: [u8], g: u32) -> i32 {
+    if f.outline_metrics {
+        return f.outline_advance(d, g, false)
+    }
+    if f.hmtx.off == 0 {
+        return f.upem.to_i32()
+    }
+    let a = f.hmtx.advance(d, g)
+    if a < 0 {
+        return 0
+    }
+    if f.hvar.present && !f.hvar.idle {
+        let v = f.hvar.delta(d, f.hvar.advance, g)
+        if v is .Some(x) {
+            return trunc_u16(a.to_f32() + (x + 0.5))
+        }
+    }
+    a
+}
+
+/// The vertical advance; negative since the pen moves down.
+pub fn Font.v_advance(f: Font, d: [u8], g: u32) -> i32 {
+    if f.variable && f.non_default && !f.vvar.present {
+        return -f.outline_advance(d, g, true)
+    }
+    if f.vmtx.off == 0 {
+        return -(f.asc - f.desc)
+    }
+    let a = f.vmtx.advance(d, g)
+    if a < 0 {
+        return 0
+    }
+    if f.vvar.present && !f.vvar.idle {
+        let v = f.vvar.delta(d, f.vvar.advance, g)
+        if v is .Some(x) {
+            return -trunc_u16(a.to_f32() + (x + 0.5))
+        }
+    }
+    -a
+}
+
+/// Advances of variable fonts whose metrics vary with the outline only.
+fn Font.outline_advance(f: Font, d: [u8], g: u32, vertical: bool) -> i32 {
+    let p = f.outlines.phantom(d, g, f.coords)
+    if p is .None && !f.hvar.present && !f.vvar.present {
+        let r = f.bounding_box(d, g) ?? return 0
+        return if vertical { r.y_max + r.y_min } else { r.x_max + r.x_min }
+    }
+    let m = if vertical { f.vmtx } else { f.hmtx }
+    if m.off == 0 {
+        return if vertical { f.asc - f.desc } else { f.upem.to_i32() }
+    }
+    let a = m.advance(d, g)
+    if a < 0 {
+        return 0
+    }
+    match p {
+        .Some(q) => trunc_u16(a.to_f32() + ((if vertical { q.bottom_y } else { q.right_x }) + 0.5))
+        .None => a
+    }
+}
+
+@derive(Copy)
+struct Box {
+    x_min: i32
+    y_min: i32
+    x_max: i32
+    y_max: i32
+}
+
+/// The bounding box of the outline of this instance.
+fn Font.bounding_box(f: Font, d: [u8], g: u32) -> Option<Box> {
+    let r = f.face.glyph_bounding_box(d, g.to_u16()) ?? return .None
+    .Some(Box { x_min: r.x_min.to_i32(), y_min: r.y_min.to_i32(), x_max: r.x_max.to_i32(), y_max: r.y_max.to_i32() })
+}
+
+pub fn Font.h_origin(f: Font, d: [u8], g: u32) -> i32 {
+    f.h_advance(d, g) / 2
+}
+
+/// `Face::glyph_y_origin`
+fn Font.y_origin(f: Font, d: [u8], g: u32) -> Option<i32> {
+    if f.vorg == 0 {
+        return .None
+    }
+    let y = bei16(d, f.vorg + 4)
+    let lo: u64 = 0
+    let hi = be16(d, f.vorg + 6).to_u64()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let k = be16(d, f.vorg + 8 + m * 4)
+        if k == g {
+            y = bei16(d, f.vorg + 10 + m * 4)
+            break
+        }
+        if k < g {
+            lo = m + 1
+        } else {
+            hi = m
+        }
+    }
+    if f.variable && f.vvar.present && f.vvar.origin != 0 {
+        let v = f.vvar.delta(d, f.vvar.origin, g)
+        if v is .Some(x) {
+            return .Some(trunc_i16(y.to_f32() + (x + 0.5)))
+        }
+    }
+    .Some(y)
+}
+
+pub fn Font.v_origin(f: Font, d: [u8], g: u32) -> i32 {
+    let y = f.y_origin(d, g)
+    if y is .Some(v) {
+        return v
+    }
+    let e = f.extents(d, g) ?? return f.asc
+    if f.vmtx.off != 0 {
+        return e.y_bearing + f.top_bearing(d, g)
+    }
+    e.y_bearing + ((diff16(f.asc, f.desc) + e.height) >> 1)
+}
+
+/// `glyph_side_bearing` for the vertical direction.
+fn Font.top_bearing(f: Font, d: [u8], g: u32) -> i32 {
+    if f.variable && !f.hvar.present && !f.vvar.present {
+        let r = f.bounding_box(d, g) ?? return 0
+        return r.x_min
+    }
+    let b = f.vmtx.bearing(d, g) ?? return 0
+    if f.variable && f.vvar.present && f.vvar.bearing != 0 {
+        let v = f.vvar.delta(d, f.vvar.bearing, g)
+        if v is .Some(x) {
+            return trunc_i16(b.to_f32() + (x + 0.5))
+        }
+    }
+    b
+}
+
+/// The glyph of a character through any Unicode `cmap` subtable (`Face::glyph_index`).
+pub fn Font.glyph_index(f: Font, data: [u8], c: u32) -> Option<u32> {
+    f.cmap.unicode_glyph(data, c)
+}

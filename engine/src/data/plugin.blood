@@ -1,0 +1,123 @@
+namespace ty
+
+// Ports typst-library/src/foundations/plugin.rs. The interpreter is lib/wasm. Modules, calls and
+// transitions are memoized like in typst.
+
+// The result of a call (`out`: blob) or transition (`out`: module).
+struct PluginMemo { func: u32, args: Vec<u32>, out: u32 }
+pub struct PluginStore {
+    plugins: Vec<wasm.Plugin>, names: Vec<Vec<str>>, sources: Vec<u32>, modules: Vec<u32>,
+    memos: Vec<PluginMemo>, index: Map<u64, Vec<u32>>,
+}
+pub fn PluginStore.new() -> PluginStore {
+    PluginStore { plugins: [], names: [], sources: [], modules: [], memos: [], index: Map.new() }
+}
+
+pub fn cl_plugin_func(mut w: World, v: Value, c: u16) -> Value fails { Err } {
+    let x = w.cast_info(v, c)?
+    if x is .Func(f) { if f.kind == .Plugin { return x } }
+    w.err("expected plugin function")?
+}
+
+pub fn f_plugin(mut w: World, cx: Ctx, a: Args, b: u64) -> Value needs { Io } fails { Err } {
+    let span = w.spans[b]
+    let blob = w.load_bytes(w.stack[b], span)?
+    for k in 0..w.x.data.plugins.sources.len() {
+        let old = BytesId { i: w.x.data.plugins.sources[k] }
+        if old == blob || same_bytes(w.bytes(old), w.bytes(blob)) { return .Module(ModId { i: w.x.data.plugins.modules[k] }) }
+    }
+    let p = wasm.Plugin.load(w.bytes(blob)) catch { wasm.WasmError { msg, .. } => { return w.bail(span, msg)? } }
+    let names = p.functions()
+    let id = w.x.data.plugins.plugins.len().to_u32()
+    w.x.data.plugins.plugins.push(move p)
+    w.x.data.plugins.names.push(move names)
+    w.x.data.plugins.sources.push(blob.i)
+    let m = w.plugin_module(id, 0)
+    w.x.data.plugins.modules.push(m.i)
+    .Module(m)
+}
+fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+// Plugin::into_module
+fn World.plugin_module(mut w: World, plugin: u32, state: u32) -> ModId {
+    let m = w.module_new(NO_SYM, EMPTY, 0)
+    let names = w.x.data.plugins.names[plugin.to_u64()].clone()
+    for n in names {
+        let key = w.sym(n)
+        w.x.data.plugin_fns.push(PluginFn { plugin, state, name: n.clone() })
+        let id = (w.x.data.plugin_fns.len() - 1).to_u32()
+        w.module_bind(m, key, Binding { val: .Func(Func { kind: .Plugin, id }) })
+    }
+    m
+}
+
+pub fn World.plugin_name(w: World, id: u32) -> Sym { w.find_sym(w.x.data.plugin_fns[id.to_u64()].name) ?? NO_SYM }
+
+fn World.plugin_key(w: World, id: u32, list: [BytesId], how: u64) -> u64 {
+    let h = mix(id.to_u64(), how)
+    for x in list { let b = w.bytes(x); h = mix(mix(h, hash_bytes(b).to_u64()), b.len()) }
+    h
+}
+fn World.plugin_known(w: World, key: u64, id: u32, list: [BytesId]) -> Option<u32> {
+    let .Some(at) = w.x.data.plugins.index.lookup(key) else { return .None }
+    for k in at {
+        let m = w.x.data.plugins.memos[k.to_u64()]
+        if m.func != id || m.args.len() != list.len() { continue }
+        let same = true
+        for i in 0..list.len() {
+            let old = BytesId { i: m.args[i] }
+            if old != list[i] && !same_bytes(w.bytes(old), w.bytes(list[i])) { same = false; break }
+        }
+        if same { return .Some(m.out) }
+    }
+    .None
+}
+fn World.plugin_remember(mut w: World, key: u64, func: u32, list: [BytesId], out: u32) {
+    let args: Vec<u32> = []
+    for x in list { args.push(x.i) }
+    let k = w.x.data.plugins.memos.len().to_u32()
+    w.x.data.plugins.memos.push(PluginMemo { func, args: move args, out })
+    let at: Vec<u32> = w.x.data.plugins.index.lookup(key) ?? []
+    at.push(k)
+    w.x.data.plugins.index.insert(key, at)
+}
+fn World.plugin_args(w: World, list: [BytesId]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for x in list { out.push(w.bytes(x).to_vec()) }
+    out
+}
+
+// PluginFunc::call
+pub fn World.plugin_call(mut w: World, id: u32, list: [BytesId]) -> BytesId fails { Err } {
+    let key = w.plugin_key(id, list, 0)
+    if w.plugin_known(key, id, list) is .Some(b) { return BytesId { i: b } }
+    let args = w.plugin_args(list)
+    let k = w.x.data.plugin_fns[id.to_u64()].plugin.to_u64()
+    let state = w.x.data.plugin_fns[id.to_u64()].state
+    let name = w.x.data.plugin_fns[id.to_u64()].name.clone()
+    let out = w.x.data.plugins.plugins[k].call(state, name, move args) catch { wasm.WasmError { msg, .. } => { return w.err(msg)? } }
+    let blob = w.blob(move out)
+    w.plugin_remember(key, id, list, blob.i)
+    blob
+}
+
+// PluginFunc::transition
+pub fn f_plugin_transition(mut w: World, cx: Ctx, a: Args, b: u64) -> Value needs { Io } fails { Err } {
+    let id = w.par_func(b).id
+    let list: Vec<BytesId> = []
+    if w.stack[b + 1] is .Array(x) { for i in 0..w.alen(x) { if w.aget(x, i) is .Bytes(y) { list.push(y) } } }
+    let key = w.plugin_key(id, list, 1)
+    if w.plugin_known(key, id | 0x80000000, list) is .Some(m) { return .Module(ModId { i: m }) }
+    let args = w.plugin_args(list)
+    let plugin = w.x.data.plugin_fns[id.to_u64()].plugin
+    let state = w.x.data.plugin_fns[id.to_u64()].state
+    let name = w.x.data.plugin_fns[id.to_u64()].name.clone()
+    let next = w.x.data.plugins.plugins[plugin.to_u64()].transition(state, name, move args) catch { wasm.WasmError { msg, .. } => { return w.err(msg)? } }
+    let m = w.plugin_module(plugin, next)
+    w.plugin_remember(key, id | 0x80000000, list, m.i)
+    .Module(m)
+}

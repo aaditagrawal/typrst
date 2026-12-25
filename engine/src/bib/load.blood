@@ -1,0 +1,237 @@
+namespace ty
+
+// Bibliography sources and CSL styles (first half of typst-library/src/model/bibliography.rs).
+
+// OneOrMultiple<DataSource>, as an array. `c`: the cast to blame.
+pub fn World.data_sources(mut w: World, v: Value, c: u16) -> Value fails { Err } {
+    if w.castable(v, C_DATA_SOURCE) { let x = w.cast(v, C_DATA_SOURCE)?; return w.arr([x]) }
+    let .Array(a) = v else { return w.mismatch(v, c)? }
+    let out: Vec<Value> = []
+    for i in 0..w.alen(a) { let x = w.aget(a, i); out.push(w.cast(x, C_DATA_SOURCE)?) }
+    w.arr(out)
+}
+// Path::extension
+fn file_extension(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let lo = end
+    while lo > 0 && path.byte(lo - 1) != '/' { lo -= 1 }
+    let dot = end
+    while dot > lo && path.byte(dot - 1) != '.' { dot -= 1 }
+    if dot <= lo + 1 || path[lo..end] == ".." { .None } else { .Some(path[dot..end].clone()) }
+}
+fn World.source_path(w: World, src: Value) -> Option<str> {
+    match src { .Str(s) => .Some(w.owned(s)), .Path(p) => .Some(w.x.paths[p.to_u64()].path.clone()), _ => .None }
+}
+
+pub fn cl_derived_one_or_multiple_data_source_bibliography(mut w: World, v: Value, c: u16) -> Value fails { Err } { w.data_sources(v, c)? }
+pub fn cl_packed_cite_elem(mut w: World, v: Value, c: u16) -> Value fails { Err } { v }
+pub fn cl_citation_form(mut w: World, v: Value, c: u16) -> Value fails { Err } { w.cast_info(v, c)? }
+
+// ---------------------------------------------------------------- Bibliography::load
+// BIBLIOGRAPHY_SOURCES holds .Opaque(a: array of sources, b: .Int index into BibState.libs).
+
+pub fn pf_bibliography_sources(mut w: World, a: Args) -> Option<Value> needs { Io } fails { Err } {
+    let it = w.arg_expect(a, "sources", C_DERIVED_ONE_OR_MULTIPLE_DATA_SOURCE_BIBLIOGRAPHY)?
+    let .Array(sources) = it.val else { return .None }
+    let blobs: Vec<BytesId> = []
+    let key: u64 = 7
+    for i in 0..w.alen(sources) {
+        let s = w.aget(sources, i)
+        let b = w.load_bytes(s, it.vspan)?
+        blobs.push(b)
+        let ext = if w.source_path(s) is .Some(p) { file_extension(p) ?? "" } else { "?" }
+        key = mix(mix(key, blob_key(w.bytes(b))), hash_bytes(ext).to_u64())
+    }
+    // comemo::memoize
+    let id: u32 = 0
+    if w.x.bib.lib_index.lookup(key) is .Some(k) { id = k } else {
+        id = w.bib_decode(sources, blobs, it.vspan)?
+        w.x.bib.lib_index.insert(key, id)
+    }
+    .Some(.Opaque(w.quad(Quad { a: it.val, b: .Int(id.to_i64()), c: .None, d: .None })))
+}
+@overflow(wrap)
+fn blob_key(b: [u8]) -> u64 {
+    // Two independent 32-bit hashes and the length.
+    let h: u64 = 1099511628211
+    for x in b { h = (h + x.to_u64()) * 0x9E3779B97F4A7C15; h = h ^ h >> 32 }
+    mix(h, hash_bytes(b).to_u64() << 32 | b.len() & 4294967295)
+}
+
+// Bibliography::decode
+fn World.bib_decode(mut w: World, sources: Array, blobs: [BytesId], span: Span) -> u32 fails { Err } {
+    let out = BibLib { entries: [], keys: [], index: Map.new() }
+    let duplicates: Vec<str> = []
+    for i in 0..blobs.len() {
+        let src = w.aget(sources, i)
+        let library = w.bib_decode_library(src, blobs[i], span)?
+        let entries = std.mem.take(mut library.entries)
+        for e in move entries {
+            if e.key.is_empty() { return w.bail(span, "bibliography contains entry with empty key")? }
+            let k = w.sym(e.key)
+            if out.index.contains(k.i) { duplicates.push(e.key.clone()); continue }
+            out.index.insert(k.i, out.keys.len().to_u32())
+            out.keys.push(k)
+            out.entries.push(move e)
+        }
+    }
+    if !duplicates.is_empty() { return w.bail(span, "duplicate bibliography keys: ${std.text.join(duplicates, ", ")}")? }
+    w.x.bib.libs.push(move out)
+    (w.x.bib.libs.len() - 1).to_u32()
+}
+
+fn World.bib_decode_library(mut w: World, src: Value, blob: BytesId, span: Span) -> bib.Library fails { Err } {
+    let text = w.load_text(src, blob, span)?
+    if w.source_path(src) is .Some(p) {
+        // If we got a path, use the extension to determine whether it is YAML or BibLaTeX.
+        let ext = uni.case.to_lower(file_extension(p) ?? "")
+        if ext == "yml" || ext == "yaml" {
+            return bib.parse_yaml(text) catch { e => w.bib_yaml_error(src, blob, span, e)? }
+        }
+        if ext == "bib" {
+            return bib.parse_bibtex(text) catch { e => w.bib_tex_error(src, blob, span, e)? }
+        }
+        return w.bail(span, "unknown bibliography format (must be .yaml/.yml or .bib)")?
+    }
+    // If we just got bytes, we need to guess. If it can be decoded as hayagriva YAML, we'll use that.
+    let yaml_error: bib.YamlError = try { return bib.parse_yaml(text)? } catch { e => e }
+    // If the file is almost valid yaml, but contains no `@` character it will be successfully parsed as an empty
+    // BibLaTeX library, since BibLaTeX does support arbitrary text outside of entries.
+    let tex_error: Option<bib.BibtexError> = .None
+    let library = bib.parse_bibtex(text) catch { e => { tex_error = .Some(e); bib.Library { entries: [] } } }
+    if !library.entries.is_empty() { return library }
+    // If neither decoded correctly, check whether `:` or `{` appears more often to guess the format.
+    let yaml: u64 = 0
+    let biblatex: u64 = 0
+    let bytes: [u8] = text
+    for c in bytes { if c == ':' { yaml += 1 } else if c == '{' { biblatex += 1 } }
+    if tex_error is .Some(e) { if biblatex >= yaml { return w.bib_tex_error(src, blob, span, e)? } }
+    w.bib_yaml_error(src, blob, span, yaml_error)?
+}
+fn World.bib_yaml_error<T>(mut w: World, src: Value, blob: BytesId, span: Span, e: bib.YamlError) -> T fails { Err } {
+    let pos = if e.has_location { LoadPos { has_range: true, lo: e.index, hi: e.index, has_line: true, line: e.line, col: e.column } } else { LoadPos { } }
+    w.load_error(src, blob, span, pos, "failed to parse YAML (${e.message})")?
+}
+fn World.bib_tex_error<T>(mut w: World, src: Value, blob: BytesId, span: Span, e: bib.BibtexError) -> T fails { Err } {
+    w.load_error(src, blob, span, LoadPos { has_range: true, lo: e.start, hi: e.end }, "failed to parse BibLaTeX (${e.message})")?
+}
+
+// ---------------------------------------------------------------- CslStyle::load
+// BIBLIOGRAPHY_STYLE and CITE_STYLE hold .Opaque(a: name, path or bytes, b: .Int index into BibState.styles,
+// c: .Int number in the archive or .None). The default is just the name.
+
+fn csl_replacement(style: str) -> Option<str> {
+    if style == "chicago-fullnotes" { return .Some("chicago-notes") }
+    if style == "modern-humanities-research-association" { return .Some("modern-humanities-research-association-notes") }
+    if style == "council-of-science-editors" { return .Some("cse-citation-sequence-brackets-8th-edition") }
+    if style == "council-of-science-editors-author-date" { return .Some("cse-name-year") }
+    if style == "modern-language-association-8" || style == "mla-8" { return .Some("modern-language-association") }
+    if style == "vancouver" { return .Some("nlm-citation-sequence") }
+    if style == "vancouver-superscript" { return .Some("nlm-citation-sequence-superscript") }
+    .None
+}
+fn csl_deprecation(name: str) -> Option<str> {
+    if csl_replacement(name) is .Some(n) { .Some("style `${str_repr(name)}` has been deprecated in favor of `${str_repr(n)}`") } else { .None }
+}
+// CslSource::from_value. Named styles stay strings without an extension.
+pub fn cl_derived_csl_source_csl_style(mut w: World, v: Value, c: u16) -> Value fails { Err } {
+    let x = if v is .Symbol(s) { Value.Str(w.symbol_text(s)) } else { v }
+    if x is .Str(s) {
+        let name = w.owned(s)
+        if file_extension(name) is .None {
+            if csl.archive_find(name) is .None {
+                if csl_deprecation(name) is .Some(m) { return w.err(m)? }
+                return w.err("unknown style: ${name}")?
+            }
+            return x
+        }
+    }
+    if !w.castable(x, C_DATA_SOURCE) { return w.mismatch(v, C_DATA_SOURCE)? }
+    w.cast(x, C_DATA_SOURCE)?
+}
+fn style_error(e: csl.StyleError) -> str { match e { .Invalid { msg } => msg.clone() } }
+// CslStyle::from_archived
+fn World.csl_archived(mut w: World, i: u64) -> u32 fails { Err } {
+    if w.x.bib.archived.lookup(i) is .Some(k) { return k }
+    let style = csl.archive_style(i) catch { e => w.err("failed to load CSL style (${style_error(e)})")? }
+    w.x.bib.styles.push(move style)
+    let k = (w.x.bib.styles.len() - 1).to_u32()
+    w.x.bib.archived.insert(i, k)
+    k
+}
+fn World.csl_load(mut w: World, src: Value, span: Span) -> Value needs { Io } fails { Err } {
+    if src is .Str(s) {
+        let name = w.owned(s)
+        if file_extension(name) is .None {
+            if csl_deprecation(name) is .Some(m) { w.warn(span, m) }
+            let i = csl.archive_find(name) ?? 0
+            let mark = w.errs.len()
+            let k = try { w.csl_archived(i)? } catch { Err { .. } => w.at(mark, span)? }
+            // We prefer the shorter names which are at the back of the array.
+            let names = csl.archive_style_names(i)
+            let a = w.sv(names[names.len() - 1])
+            return .Opaque(w.quad(Quad { a, b: .Int(k.to_i64()), c: .Int(i.to_i64()), d: .None }))
+        }
+    }
+    let blob = w.load_bytes(src, span)?
+    let key = blob_key(w.bytes(blob))
+    let k: u32 = 0
+    if w.x.bib.loaded.lookup(key) is .Some(x) { k = x } else {
+        let text = w.load_text(src, blob, span)?
+        let style = csl.parse_style(text) catch { e => w.load_error(src, blob, span, LoadPos { }, "failed to load CSL style (${style_error(e)})")? }
+        w.x.bib.styles.push(move style)
+        k = (w.x.bib.styles.len() - 1).to_u32()
+        w.x.bib.loaded.insert(key, k)
+    }
+    .Opaque(w.quad(Quad { a: src, b: .Int(k.to_i64()), c: .None, d: .None }))
+}
+pub fn pf_bibliography_style(mut w: World, a: Args) -> Option<Value> needs { Io } fails { Err } {
+    let .Some(it) = w.arg_named(a, K_STYLE, C_DERIVED_CSL_SOURCE_CSL_STYLE)? else { return .None }
+    .Some(w.csl_load(it.val, it.vspan)?)
+}
+pub fn pf_cite_style(mut w: World, a: Args) -> Option<Value> needs { Io } fails { Err } {
+    let .Some(it) = w.arg_named(a, K_STYLE, C_SMART_DERIVED_CSL_SOURCE_CSL_STYLE)? else { return .None }
+    if it.val is .Auto { return .Some(.Auto) }
+    .Some(w.csl_load(it.val, it.vspan)?)
+}
+// The style of a field value: index into BibState.styles and number in the archive, if it comes from there.
+fn World.csl_of(mut w: World, v: Value) -> (u32, Option<u64>) fails { Err } {
+    match v {
+        .Opaque(q) => {
+            let x = w.quad_at(q)
+            let k: u32 = if x.b is .Int(i) { i.to_u32() } else { 0 }
+            (k, if x.c is .Int(i) { .Some(i.to_u64()) } else { .None })
+        },
+        .Str(s) => { let i = csl.archive_find(w.s(s)) ?? 0; (w.csl_archived(i)?, .Some(i)) },
+        _ => { let i = csl.archive_find("ieee") ?? 0; (w.csl_archived(i)?, .Some(i)) },
+    }
+}
+
+// ---------------------------------------------------------------- queries
+
+fn World.bib_of(w: World, c: Content) -> Option<u64> {
+    if w.own(c, BIBLIOGRAPHY_SOURCES) is .Some(.Opaque(q)) { if w.quad_at(q).b is .Int(i) { return .Some(i.to_u64()) } }
+    .None
+}
+fn World.bib_contains(w: World, c: Content, key: Sym) -> bool {
+    if w.bib_of(c) is .Some(i) { w.x.bib.libs[i].index.contains(key.i) } else { false }
+}
+// BibliographyElem::has
+pub fn World.bibliography_has(mut w: World, key: Sym, span: Span) -> bool {
+    let sel = w.select_elem(E_BIBLIOGRAPHY)
+    for c in w.introspect_query(sel, span) { if w.bib_contains(c, key) { return true } }
+    false
+}
+// BibliographyElem::keys, with the title of each entry.
+pub fn World.bibliography_keys(mut w: World) -> Vec<(Sym, Option<str>)> {
+    let out: Vec<(Sym, Option<str>)> = []
+    for c in w.query_elem(E_BIBLIOGRAPHY) {
+        let .Some(i) = w.bib_of(c) else { continue }
+        for k in 0..w.x.bib.libs[i].keys.len() {
+            let title: Option<str> = if w.x.bib.libs[i].entries[k].title is .Some(t) { .Some(t.value.to_str()) } else { .None }
+            out.push((w.x.bib.libs[i].keys[k], move title))
+        }
+    }
+    out
+}

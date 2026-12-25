@@ -1,0 +1,317 @@
+// Ports tiny-skia-path 0.12: path.rs and path_builder.rs.
+namespace raster
+
+@derive(Copy, Eq, Show)
+pub enum PathVerb { Move, Line, Quad, Cubic, Close }
+
+/// A finished path: at least one segment besides the move, finite bounds.
+pub struct Path { verbs: Vec<PathVerb>, points: Vec<Point>, bounds: Rect }
+
+@derive(Copy, Eq, Show)
+pub enum PathSegment { MoveTo(Point), LineTo(Point), QuadTo(Point, Point), CubicTo(Point, Point, Point), Close }
+
+@derive(Copy)
+pub struct SegmentIter {
+    verb_index: u64 = 0,
+    points_index: u64 = 0,
+    is_auto_close: bool = false,
+    last_move_to: Point,
+    last_point: Point,
+}
+
+pub fn SegmentIter.new(is_auto_close: bool) -> SegmentIter {
+    SegmentIter { is_auto_close, last_move_to: Point.zero(), last_point: Point.zero() }
+}
+
+@inline
+pub fn SegmentIter.next(mut it: SegmentIter, path: Path) -> Option<PathSegment> {
+    if it.verb_index >= path.verbs.len() { return .None }
+    let verb = path.verbs[it.verb_index]
+    it.verb_index += 1
+    match verb {
+        .Move => {
+            it.points_index += 1
+            it.last_move_to = path.points[it.points_index - 1]
+            it.last_point = it.last_move_to
+            .Some(PathSegment.MoveTo(it.last_move_to))
+        }
+        .Line => {
+            it.points_index += 1
+            it.last_point = path.points[it.points_index - 1]
+            .Some(PathSegment.LineTo(it.last_point))
+        }
+        .Quad => {
+            it.points_index += 2
+            it.last_point = path.points[it.points_index - 1]
+            .Some(PathSegment.QuadTo(path.points[it.points_index - 2], it.last_point))
+        }
+        .Cubic => {
+            it.points_index += 3
+            it.last_point = path.points[it.points_index - 1]
+            .Some(PathSegment.CubicTo(path.points[it.points_index - 3], path.points[it.points_index - 2], it.last_point))
+        }
+        .Close => {
+            if it.is_auto_close && it.last_point != it.last_move_to {
+                it.verb_index -= 1
+                it.last_point = it.last_move_to
+                return .Some(PathSegment.LineTo(it.last_move_to))
+            }
+            it.last_point = it.last_move_to
+            .Some(PathSegment.Close)
+        }
+    }
+}
+
+fn SegmentIter.has_valid_tangent(it: SegmentIter, path: Path) -> bool {
+    let i = it
+    while true {
+        let .Some(seg) = i.next(path) else { return false }
+        // `last_point` is already the end of the segment here, as upstream.
+        let l = i.last_point
+        match seg {
+            .MoveTo(_) => { return false }
+            .LineTo(p) => { if l != p { return true } }
+            .QuadTo(p1, p2) => { if !(l == p1 && l == p2) { return true } }
+            .CubicTo(p1, p2, p3) => { if !(l == p1 && l == p2 && l == p3) { return true } }
+            .Close => { return false }
+        }
+    }
+    false
+}
+
+pub fn Path.len(p: Path) -> u64 { p.verbs.len() }
+
+pub fn Path.transform(move p: Path, ts: Transform) -> Option<Path> {
+    if ts.is_identity() { return .Some(move p) }
+    let n = p.points.len()
+    ts.map_points(mut p.points.slice_mut(0, n))
+    let .Some(b) = Rect.from_points(p.points.view_of()) else { return .None }
+    p.bounds = b
+    .Some(move p)
+}
+
+pub fn Path.compute_tight_bounds(p: Path) -> Option<Rect> {
+    let lo = p.points[0]
+    let hi = lo
+    let it = SegmentIter.new(false)
+    let last = Point.zero()
+    while true {
+        let .Some(seg) = it.next(p) else { break }
+        let ex = [Point.zero(); 5]
+        let count: u64 = 0
+        match seg {
+            .MoveTo(a) => { ex[0] = a; count = 1 }
+            .LineTo(a) => { ex[0] = a; count = 1 }
+            .QuadTo(a, b) => {
+                let src = [last, a, b]
+                if find_quad_extrema(last.x, a.x, b.x) is .Some(t) { ex[count] = eval_quad_at(src, t); count += 1 }
+                if find_quad_extrema(last.y, a.y, b.y) is .Some(t) { ex[count] = eval_quad_at(src, t); count += 1 }
+                ex[count] = b
+                count += 1
+            }
+            .CubicTo(a, b, c) => {
+                let src = [last, a, b, c]
+                let (n0, ts0) = find_cubic_extrema(last.x, a.x, b.x, c.x)
+                let (n1, ts1) = find_cubic_extrema(last.y, a.y, b.y, c.y)
+                for i in 0..n0 { ex[count] = eval_cubic_pos_at(src, ts0[i]); count += 1 }
+                for i in 0..n1 { ex[count] = eval_cubic_pos_at(src, ts1[i]); count += 1 }
+                ex[count] = c
+                count += 1
+            }
+            .Close => {}
+        }
+        last = it.last_point
+        for i in 0..count {
+            let q = ex[i]
+            lo = Point { x: std.f32.min(lo.x, q.x), y: std.f32.min(lo.y, q.y) }
+            hi = Point { x: std.f32.max(hi.x, q.x), y: std.f32.max(hi.y, q.y) }
+        }
+    }
+    Rect.from_ltrb(lo.x, lo.y, hi.x, hi.y)
+}
+
+pub struct PathBuilder {
+    verbs: Vec<PathVerb>,
+    points: Vec<Point>,
+    last_move_to_index: u64,
+    is_move_required: bool,
+}
+
+pub fn PathBuilder.new() -> PathBuilder {
+    PathBuilder { verbs: Vec.new(), points: Vec.new(), last_move_to_index: 0, is_move_required: true }
+}
+pub fn PathBuilder.with_capacity(verbs: u64, points: u64) -> PathBuilder {
+    PathBuilder { verbs: Vec.with_capacity(verbs), points: Vec.with_capacity(points), last_move_to_index: 0, is_move_required: true }
+}
+pub fn PathBuilder.len(b: PathBuilder) -> u64 { b.verbs.len() }
+pub fn PathBuilder.is_empty(b: PathBuilder) -> bool { b.verbs.is_empty() }
+
+pub fn PathBuilder.from_rect(r: Rect) -> Path {
+    let verbs: Vec<PathVerb> = Vec.with_capacity(5)
+    let points: Vec<Point> = Vec.with_capacity(4)
+    verbs.push(.Move)
+    verbs.push(.Line)
+    verbs.push(.Line)
+    verbs.push(.Line)
+    verbs.push(.Close)
+    points.push(Point.new(r.left, r.top))
+    points.push(Point.new(r.right, r.top))
+    points.push(Point.new(r.right, r.bottom))
+    points.push(Point.new(r.left, r.bottom))
+    Path { verbs: move verbs, points: move points, bounds: r }
+}
+pub fn PathBuilder.from_circle(cx: f32, cy: f32, radius: f32) -> Option<Path> {
+    let b = PathBuilder.new()
+    b.push_circle(cx, cy, radius)
+    PathBuilder.finish(move b)
+}
+pub fn PathBuilder.from_oval(oval: Rect) -> Option<Path> {
+    let b = PathBuilder.new()
+    b.push_oval(oval)
+    PathBuilder.finish(move b)
+}
+
+pub fn PathBuilder.move_to(mut b: PathBuilder, x: f32, y: f32) {
+    let n = b.verbs.len()
+    if n > 0 && b.verbs[n - 1] == .Move {
+        let i = b.points.len() - 1
+        b.points[i] = Point { x, y }
+        return
+    }
+    b.last_move_to_index = b.points.len()
+    b.is_move_required = false
+    b.verbs.push(.Move)
+    b.points.push(Point { x, y })
+}
+
+fn PathBuilder.inject_move(mut b: PathBuilder) {
+    if !b.is_move_required { return }
+    let p = if b.last_move_to_index < b.points.len() { b.points[b.last_move_to_index] } else { Point.zero() }
+    b.move_to(p.x, p.y)
+}
+
+pub fn PathBuilder.line_to(mut b: PathBuilder, x: f32, y: f32) {
+    b.inject_move()
+    b.verbs.push(.Line)
+    b.points.push(Point { x, y })
+}
+pub fn PathBuilder.quad_to(mut b: PathBuilder, x1: f32, y1: f32, x: f32, y: f32) {
+    b.inject_move()
+    b.verbs.push(.Quad)
+    b.points.push(Point { x: x1, y: y1 })
+    b.points.push(Point { x, y })
+}
+pub fn PathBuilder.cubic_to(mut b: PathBuilder, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+    b.inject_move()
+    b.verbs.push(.Cubic)
+    b.points.push(Point { x: x1, y: y1 })
+    b.points.push(Point { x: x2, y: y2 })
+    b.points.push(Point { x, y })
+}
+fn PathBuilder.line_pt(mut b: PathBuilder, p: Point) { b.line_to(p.x, p.y) }
+fn PathBuilder.quad_pt(mut b: PathBuilder, p1: Point, p: Point) { b.quad_to(p1.x, p1.y, p.x, p.y) }
+fn PathBuilder.cubic_pt(mut b: PathBuilder, p1: Point, p2: Point, p: Point) {
+    b.cubic_to(p1.x, p1.y, p2.x, p2.y, p.x, p.y)
+}
+
+fn PathBuilder.conic_to(mut b: PathBuilder, p1: Point, p2: Point, weight: f32) {
+    if !(weight > 0.0) {
+        b.line_pt(p2)
+    } else if !weight.is_finite() {
+        b.line_pt(p1)
+        b.line_pt(p2)
+    } else if weight == 1.0 {
+        b.quad_pt(p1, p2)
+    } else {
+        b.inject_move()
+        let last = b.points[b.points.len() - 1]
+        let c = Conic { points: [last, p1, p2], weight }
+        let .Some(pow2) = c.compute_quad_pow2(0.25) else { return }
+        let pts = [Point.zero(); 64]
+        let n = c.chop_into_quads_pow2(pow2, mut pts)
+        for i in 0..n { b.quad_pt(pts[1 + 2 * i], pts[2 + 2 * i]) }
+    }
+}
+
+pub fn PathBuilder.close(mut b: PathBuilder) {
+    let n = b.verbs.len()
+    if n > 0 && b.verbs[n - 1] != .Close { b.verbs.push(.Close) }
+    b.is_move_required = true
+}
+pub fn PathBuilder.last_point(b: PathBuilder) -> Option<Point> {
+    let n = b.points.len()
+    if n == 0 { .None } else { .Some(b.points[n - 1]) }
+}
+fn PathBuilder.last_point_or_zero(b: PathBuilder) -> Point { b.last_point() ?? Point.zero() }
+fn PathBuilder.set_last_point(mut b: PathBuilder, p: Point) {
+    let n = b.points.len()
+    if n == 0 { b.move_to(p.x, p.y) } else { b.points[n - 1] = p }
+}
+fn PathBuilder.is_zero_length_since(b: PathBuilder, start: u64) -> bool {
+    let n = b.points.len()
+    if n < start + 2 { return true }
+    let first = b.points[start]
+    for i in start + 1..n { if first != b.points[i] { return false } }
+    true
+}
+
+pub fn PathBuilder.push_rect(mut b: PathBuilder, r: Rect) {
+    b.move_to(r.left, r.top)
+    b.line_to(r.right, r.top)
+    b.line_to(r.right, r.bottom)
+    b.line_to(r.left, r.bottom)
+    b.close()
+}
+pub fn PathBuilder.push_oval(mut b: PathBuilder, o: Rect) {
+    let cx = o.left * 0.5 + o.right * 0.5
+    let cy = o.top * 0.5 + o.bottom * 0.5
+    let w = SCALAR_ROOT_2_OVER_2
+    b.move_to(o.right, cy)
+    b.conic_to(Point.new(o.right, o.bottom), Point.new(cx, o.bottom), w)
+    b.conic_to(Point.new(o.left, o.bottom), Point.new(o.left, cy), w)
+    b.conic_to(Point.new(o.left, o.top), Point.new(cx, o.top), w)
+    b.conic_to(Point.new(o.right, o.top), Point.new(o.right, cy), w)
+    b.close()
+}
+pub fn PathBuilder.push_circle(mut b: PathBuilder, x: f32, y: f32, r: f32) {
+    if Rect.from_xywh(x - r, y - r, r + r, r + r) is .Some(o) { b.push_oval(o) }
+}
+pub fn PathBuilder.push_path(mut b: PathBuilder, other: Path) {
+    b.last_move_to_index = b.points.len()
+    b.verbs.append_copy(other.verbs)
+    b.points.append_copy(other.points)
+}
+fn PathBuilder.push_builder(mut b: PathBuilder, other: PathBuilder) {
+    if other.is_empty() { return }
+    if b.last_move_to_index != 0 { b.last_move_to_index = b.points.len() + other.last_move_to_index }
+    b.verbs.append_copy(other.verbs)
+    b.points.append_copy(other.points)
+}
+fn PathBuilder.reverse_path_to(mut b: PathBuilder, other: PathBuilder) {
+    if other.is_empty() { return }
+    let at = other.points.len() - 1
+    let i = other.verbs.len()
+    while i > 0 {
+        i -= 1
+        match other.verbs[i] {
+            .Move => { return }
+            .Line => { b.line_pt(other.points[at - 1]); at -= 1 }
+            .Quad => { b.quad_pt(other.points[at - 1], other.points[at - 2]); at -= 2 }
+            .Cubic => { b.cubic_pt(other.points[at - 1], other.points[at - 2], other.points[at - 3]); at -= 3 }
+            .Close => {}
+        }
+    }
+}
+pub fn PathBuilder.clear(mut b: PathBuilder) {
+    b.verbs.clear()
+    b.points.clear()
+    b.last_move_to_index = 0
+    b.is_move_required = true
+}
+/// `.None` for empty paths, a lone move, or non-finite bounds.
+pub fn PathBuilder.finish(move b: PathBuilder) -> Option<Path> {
+    if b.verbs.len() < 2 { return .None }
+    let .Some(bounds) = Rect.from_points(b.points.view_of()) else { return .None }
+    let PathBuilder { verbs, points, .. } = move b
+    .Some(Path { verbs: move verbs, points: move points, bounds })
+}

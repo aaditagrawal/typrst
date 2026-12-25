@@ -1,5 +1,9 @@
 # Measuring typrst
 
+> This page describes the small renderer, `--engine native`. The default engine
+> compiles these documents like Typst 0.15.1 does. Where the page says that a
+> document is delegated to Typst, the small renderer refuses it.
+
 First check which renderer the project uses. For native builds, the time
 breakdown covers input, composition, pagination, PDF creation and writing.
 A project using Typst can benefit from its watch mode on subsequent edits.
@@ -93,7 +97,8 @@ python3 scripts/hillclimb.py --cpu --generated --math --projects --rounds 17 \
 ```
 
 This optional build needs Clang's profiling runtime and a matching
-`llvm-profdata`. Set `LLVM_PROFDATA` to the tool path if needed.
+`llvm-profdata`. The script also looks for the one of Xcode. Set
+`LLVM_PROFDATA` to the tool path if needed.
 `make optimized` compiles an ordinary release baseline and an instrumented
 executable, collects execution counts, merges them, and recompiles with
 Blood's `--pgo use`. Before installing `./typrst-pgo`, the script compares

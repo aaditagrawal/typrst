@@ -1,0 +1,489 @@
+// Fonts of a document: glyph allocation, source text of glyphs, CID font serialization, ToUnicode.
+// Ports krilla/src/text/{font,cid,mod}.rs and the CMap writer of pdf-writer/src/font.rs.
+namespace pdfw
+
+/// A shaped glyph. Advances and offsets are in em, y up; `start..end` is its source text.
+@derive(Copy)
+pub struct Glyph {
+    pub id: u16
+    pub x_advance: f32
+    pub x_offset: f32 = 0.0
+    pub y_advance: f32 = 0.0
+    pub y_offset: f32 = 0.0
+    pub start: u32 = 0
+    pub end: u32 = 0
+    /// Location for validation errors, 0 = none.
+    pub loc: u64 = 0
+}
+
+/// Font 0 is the CID font, n the Type 3 font n - 1; `code` is the character code in it.
+@derive(Copy, Eq)
+struct Slot { font: u32 = 0, code: u32 = 0 }
+
+/// Source text of a character code: a range of `FontRec.arena`. `head` holds the first eight bytes of it.
+@derive(Copy)
+struct CodeText { set: bool = false, at: u32 = 0, len: u32 = 0, loc: u64 = 0, head: u64 = 0 }
+
+/// The first eight bytes of `text[at..at + n]`, zeros behind its end.
+@inline
+@overflow(wrap)
+fn text_head(text: [u8], at: u64, n: u64) -> u64 {
+    if at + 8 <= text.len() {
+        let x = std.bytes.load_u64_le(text, at)
+        return if n >= 8 { x } else { x & ((1 << (8 * n)) - 1) }
+    }
+    let x: u64 = 0
+    for i in 0..std.num.min(n, 8) { x = x | (text[at + i].to_u64() << (8 * i)) }
+    x
+}
+
+@derive(Copy)
+struct Type3Glyph {
+    id: u16
+    /// 0xRRGGBB for parts painted in the text color.
+    color: u32
+    /// The caller could not draw its SVG document.
+    declined: bool = false
+}
+
+/// `bb`, `res` and `procs` grow while the glyphs are drawn.
+struct Type3 {
+    r: u32 = 0, glyphs: Vec<Type3Glyph> = [], widths: Vec<f32> = [], texts: Vec<CodeText> = [],
+    bb: Rect, res: Res, procs: Vec<u32> = [],
+}
+
+struct FontRec {
+    face: sfnt.Face
+    /// Draws outlines; made when the first one is needed, empty before.
+    scaler: Vec<sfnt.Scaler> = []
+    index: u32
+    coords: Vec<sfnt.Variation>
+    upem: f32
+    name: Option<str>
+    last_resort: bool
+    has_glyf: bool
+    has_cff: bool
+    /// glyf, CFF or CFF2.
+    outlines: bool
+    has_svg: bool
+    ascent: f32
+    descent: f32
+    cap_height: Option<f32>
+    bbox: Rect
+    /// By glyph: 0 = not seen, code + 1 for the CID font, TYPE3 = look in `colored`.
+    slots: Vec<u32>
+    colored: Map<u64, Slot>
+    r: u32
+    gids: sfnt.Remapper
+    /// By code: advance in font units and in thousandths of an em (NaN = unknown).
+    widths: Vec<f32>
+    advances: Vec<f32>
+    texts: Vec<CodeText>
+    used: bool
+    embedded: bool
+    type3: Vec<Type3>
+    /// Type 3 fonts written so far.
+    t3_done: u64
+    arena: std.bytes.Bytes
+}
+
+const TYPE3: u32 = 0xffffffff
+const NAN: f32 = std.f32.from_bits(0x7fc00000)
+
+fn font_fail(font: u32, m: str) -> PdfError { PdfError.Font { font: font, message: m.clone() } }
+
+fn postscript_name(f: sfnt.Face, data: [u8]) -> Option<str> {
+    for n in f.names(data) {
+        if n.name_id != 6 { continue }
+        if n.platform_id == 1 {
+            // Mac Roman; PostScript names are ASCII.
+            return .Some(std.text.from_utf8_lossy(n.text.of(data)))
+        }
+        if n.decode(data) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+/// Registers a font instance; ids count up from 0.
+/// `data` is only read during the call.
+pub fn Doc.add_font(mut d: Doc, data: [u8], index: u32, coords: [sfnt.Variation]) -> u32 fails { PdfError } {
+    let id = d.fonts.len().to_u32()
+    let f = sfnt.parse(data, index) catch { _ => fail font_fail(id, "failed to parse font") }
+    for c in coords { let _ = f.set_variation(data, c.tag, c.value) }
+    let name = postscript_name(f, data)
+    let last = false
+    if name is .Some(n) { last = n == "LastResort" }
+    let has_glyf = f.has_table(data, sfnt.tag("glyf"))
+    let has_cff = f.has_table(data, sfnt.tag("CFF "))
+    let has_cff2 = f.has_table(data, sfnt.tag("CFF2"))
+    let svg = f.has_table(data, sfnt.tag("SVG "))
+    let upem = f.units_per_em().to_f32()
+    let b = f.global_bounding_box()
+    let asc = f.typographic_ascender(data) ?? f.ascender(data)
+    let desc = f.typographic_descender(data) ?? f.descender(data)
+    let cap: Option<f32> = .None
+    if f.capital_height(data) is .Some(c) { cap = .Some(c.to_f32()) }
+    let n = f.number_of_glyphs().to_u64()
+    let rec = FontRec {
+        face: move f, index: index, coords: coords.to_vec(), upem: upem, name: move name, last_resort: last,
+        has_glyf: has_glyf, has_cff: has_cff, outlines: has_glyf || has_cff || has_cff2, has_svg: svg,
+        ascent: asc.to_f32(), descent: desc.to_f32(), cap_height: cap,
+        bbox: Rect.ltrb(b.x_min.to_f32(), b.y_min.to_f32(), b.x_max.to_f32(), b.y_max.to_f32()),
+        slots: std.Vec.filled(n, 0), colored: Map.new(), r: 0, gids: sfnt.Remapper.new(),
+        widths: [], advances: [], texts: [CodeText {}], used: false, embedded: false, type3: [], t3_done: 0, arena: std.bytes.Bytes.new(),
+    }
+    rec.push_width(data, 0)
+    d.fonts.push(move rec)
+    id
+}
+
+fn FontRec.push_width(mut f: FontRec, data: [u8], glyph: u16) {
+    if f.face.glyph_hor_advance(data, glyph) is .Some(w) {
+        f.widths.push(w.to_f32())
+        f.advances.push(w.to_f32() / f.upem * 1000.0)
+    } else {
+        f.widths.push(0.0)
+        f.advances.push(NAN)
+    }
+}
+
+/// krilla also uses Type 3 for every glyph of a font with an SVG table.
+fn FontRec.is_plain(f: FontRec, data: [u8], glyph: u16) -> bool {
+    if !f.outlines || f.has_svg || f.face.is_color_glyph(data, glyph) { return false }
+    if f.face.glyph_raster_image(data, glyph, 65535) is .Some(i) { return i.format != .Png }
+    true
+}
+
+/// `add_glyph` for a glyph that mostly was there before.
+@inline
+fn FontRec.slot(mut f: FontRec, data: [u8], glyph: u16, color: u32) -> Slot {
+    let g = glyph.to_u64()
+    if g < f.slots.len() {
+        let s = f.slots[g]
+        if s != 0 && s != TYPE3 { return Slot { font: 0, code: s - 1 } }
+    }
+    f.add_glyph(data, glyph, color)
+}
+
+fn FontRec.add_glyph(mut f: FontRec, data: [u8], glyph: u16, color: u32) -> Slot {
+    let g = glyph.to_u64()
+    if g >= f.slots.len() {
+        // Out of range ids stay out of the dense table.
+        let code = f.gids.remap(glyph)
+        if code.to_u64() >= f.widths.len() {
+            f.push_width(data, glyph)
+            f.texts.push(CodeText {})
+        }
+        f.used = true
+        return Slot { font: 0, code: code.to_u32() }
+    }
+    let s = f.slots[g]
+    if s != 0 && s != TYPE3 { return Slot { font: 0, code: s - 1 } }
+    if s == 0 && f.is_plain(data, glyph) {
+        let code = f.gids.remap(glyph)
+        if code.to_u64() >= f.widths.len() {
+            f.push_width(data, glyph)
+            f.texts.push(CodeText {})
+        }
+        f.used = true
+        f.slots[g] = code.to_u32() + 1
+        return Slot { font: 0, code: code.to_u32() }
+    }
+    f.slots[g] = TYPE3
+    let key = (color.to_u64() << 16) | g
+    if f.colored.lookup(key) is .Some(x) { return x }
+    if f.type3.len() == 0 || f.type3[f.type3.len() - 1].glyphs.len() == 256 { f.type3.push(Type3 { bb: Rect.ltrb(0.0, 0.0, 1.0, 1.0), res: Res.new() }) }
+    let i = f.type3.len() - 1
+    let code = f.type3[i].glyphs.len().to_u32()
+    let w: f32 = 0.0
+    if f.face.glyph_hor_advance(data, glyph) is .Some(v) { w = v.to_f32() }
+    f.type3[i].glyphs.push(Type3Glyph { id: glyph, color: color })
+    f.type3[i].widths.push(w)
+    f.type3[i].texts.push(CodeText {})
+    let x = Slot { font: i.to_u32() + 1, code: code }
+    f.colored.insert(key, x)
+    x
+}
+
+@inline
+fn FontRec.text_of(f: FontRec, s: Slot) -> CodeText {
+    if s.font == 0 { f.texts[s.code.to_u64()] } else { f.type3[s.font.to_u64() - 1].texts[s.code.to_u64()] }
+}
+
+/// Whether the text of `g` is the one recorded in `t`.
+@inline
+fn FontRec.same_text(f: FontRec, t: CodeText, text: [u8], g: Glyph) -> bool {
+    let from = g.start.to_u64()
+    let n = g.end.to_u64() - from
+    if t.len.to_u64() != n || t.head != text_head(text, from, n) { return false }
+    let at = t.at.to_u64()
+    for i in 8..n {
+        if f.arena.byte(at + i) != text[from + i] { return false }
+    }
+    true
+}
+
+fn FontRec.set_text(mut f: FontRec, s: Slot, text: [u8], loc: u64) {
+    let t = CodeText { set: true, at: f.arena.len().to_u32(), len: text.len().to_u32(), loc: loc, head: text_head(text, 0, text.len()) }
+    f.arena.push_bytes(text)
+    if s.font == 0 {
+        f.texts[s.code.to_u64()] = t
+    } else {
+        f.type3[s.font.to_u64() - 1].texts[s.code.to_u64()] = t
+    }
+}
+
+// ---- serialization ----
+
+/// Six capital letters from a hash of the glyph set: `stable_hash128` in base 26.
+fn subset_tag(gids: [u16]) -> str {
+    let k = std.bytes.Bytes.new()
+    k.push_u64_le(gids.len())
+    for g in gids { k.push_u16_le(g) }
+    let (lo, hi) = sip128(k.view_of())
+    let limbs: [u64; 4] = [hi >> 32, hi & 0xffffffff, lo >> 32, lo & 0xffffffff]
+    let out = std.bytes.Bytes.new()
+    for _ in 0..6 {
+        let r: u64 = 0
+        for i in 0u64..4u64 {
+            let v = (r << 32) | limbs[i]
+            limbs[i] = v / 26
+            r = v % 26
+        }
+        out.push_byte(65 + r.to_u8())
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn FontRec.trimmed_name(f: FontRec, rest: u64) -> str {
+    let .Some(n) = f.name else { return "unknown" }
+    let max: u64 = 127 - rest
+    if n.len() <= max { return n.clone() }
+    std.text.from_utf8_lossy(n[0..max])
+}
+
+fn FontRec.flags(f: FontRec) -> i64 {
+    let v: i64 = 0
+    if f.name is .Some(n) {
+        if n.contains("Serif") { v += 2 }
+    }
+    if f.face.is_monospaced() { v += 1 }
+    if f.face.italic_angle() != 0.0 { v += 64 }
+    // Symbolic, small caps.
+    v + 4 + 131072
+}
+
+struct CMap { b: std.bytes.Bytes, m: std.bytes.Bytes, count: u64 }
+
+fn CMap.new(wide: bool) -> CMap {
+    let b = std.bytes.Bytes.new()
+    b.push_str("%!PS-Adobe-3.0 Resource-CMap\n%%DocumentNeededResources: procset CIDInit\n%%IncludeResource: procset CIDInit\n")
+    b.push_str("%%BeginResource: CMap Custom\n%%Title: (Custom Adobe Identity 0)\n%%Version: 1\n%%EndComments\n")
+    b.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo 3 dict dup begin\n")
+    b.push_str("    /Registry (Adobe) def\n    /Ordering (Identity) def\n    /Supplement 0 def\nend def\n")
+    b.push_str("/CMapName /Custom def\n/CMapVersion 1 def\n/CMapType 0 def\n/WMode 0 def\n1 begincodespacerange\n")
+    b.push_str(if wide { "<0000> <FFFF>\n" } else { "<00> <FF>\n" })
+    b.push_str("endcodespacerange\n")
+    CMap { b: move b, m: std.bytes.Bytes.new(), count: 0 }
+}
+
+fn CMap.flush(mut c: CMap) {
+    if c.count == 0 { return }
+    c.b.push_u64(c.count)
+    c.b.push_str(" beginbfchar\n")
+    c.b.push_bytes(c.m.view_of())
+    c.b.push_str("endbfchar\n")
+    c.count = 0
+    c.m.clear()
+}
+
+fn CMap.finish(mut c: CMap) -> Vec<u8> {
+    c.flush()
+    c.b.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n%%EndResource\n%%EOF")
+    std.bytes.Bytes.into_vec(std.mem.take(mut c.b))
+}
+
+fn Sc.glyph_error(mut sc: Sc, k: ErrKind, font: u32, glyph: u32, ch: u32, loc: u64) {
+    sc.report(ValidationError { kind: k, loc: loc, font: font, glyph: glyph, ch: ch })
+}
+
+/// `glyph` in the errors is the character code, as in krilla.
+fn Sc.cmap_entry(mut sc: Sc, mut c: CMap, font: u32, code: u32, wide: bool, t: CodeText, text: [u8]) {
+    if !t.set {
+        sc.glyph_error(.NoCodepointMapping, font, code, 0, 0)
+        return
+    }
+    let invalid: u32 = 0
+    let has_invalid = false
+    let private: u32 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let (ch, n) = utf8_at(text, i)
+        i += n
+        if ch == 0 || ch == 0xfeff || ch == 0xfffe {
+            invalid = ch
+            has_invalid = true
+        }
+        if (ch >= 0xe000 && ch <= 0xf8ff) || (ch >= 0xf0000 && ch <= 0xffffd) || (ch >= 0x100000 && ch <= 0x10fffd) { private = ch }
+    }
+    if has_invalid {
+        sc.glyph_error(.InvalidCodepointMapping, font, code, invalid, t.loc)
+    } else if text.len() == 0 {
+        sc.glyph_error(.NoCodepointMapping, font, code, 0, t.loc)
+    }
+    if private != 0 { sc.glyph_error(.UnicodePrivateArea, font, code, private, t.loc) }
+    if text.len() == 0 { return }
+    c.m.push_byte(60)
+    if wide { push_hex16(mut c.m, code) } else { push_hex8(mut c.m, code.to_u8()) }
+    c.m.push_str("> <")
+    push_utf16_hex(mut c.m, text)
+    c.m.push_str(">\n")
+    c.count += 1
+    if c.count >= 100 { c.flush() }
+}
+
+fn Sc.cmap_stream(mut sc: Sc, r: u32, mut c: CMap) {
+    sc.w.stream(r, CAT_S_FONTS, c.finish(), .Content)
+    sc.w.kname("Type", "CMap")
+    sc.w.filter_here()
+    sc.w.kint("WMode", 0)
+    sc.w.end_stream()
+}
+
+/// Whether text was drawn with a font. Such fonts have to be passed to `embed_font`.
+pub fn Doc.font_used(d: Doc, font: u32) -> bool {
+    let i = font.to_u64()
+    d.fonts[i].used || d.fonts[i].type3.len() > 0
+}
+
+/// Subsets and embeds a font. Call once per used font, in id order, after the last page and before `finish`;
+/// `data` is what `add_font` was given.
+pub fn Doc.embed_font(mut d: Doc, font: u32, data: [u8]) fails { PdfError } {
+    let i = font.to_u64()
+    if d.fonts[i].embedded || !d.font_used(font) { return }
+    d.fonts[i].embedded = true
+    while d.next_svg_glyph(font, data)? is .Some(_) { fail .Usage { message: "an SVG glyph was not drawn, call next_svg_glyph before embed_font" } }
+    if d.fonts[i].used { d.sc.write_cid(d.fonts[i], font, data)? }
+}
+
+fn Sc.write_cid(mut sc: Sc, f: FontRec, id: u32, data: [u8]) fails { PdfError } {
+    if f.r == 0 { return }
+    let cid = sc.w.new_ref()
+    let desc = sc.w.new_ref()
+    let cmap = sc.w.new_ref()
+    let cid_set = sc.w.new_ref()
+    let file = sc.w.new_ref()
+    if !f.outlines { fail font_fail(id, "font is missing an outline table") }
+    if f.face.embedding_type() is .Some(e) {
+        if e.1 & 0xf == 2 { sc.report(ValidationError { kind: .RestrictedLicense, font: id }) }
+    }
+    let sub = sfnt.subset_with_variations(data, f.index, f.coords, f.gids) catch { _ => fail font_fail(id, "failed to subset font") }
+    let sf = sfnt.parse(sub, 0) catch { _ => fail font_fail(id, "failed to subset font") }
+    let glyphs = sf.number_of_glyphs()
+    let bb = f.bbox
+    let any = false
+    let scaler = sfnt.Scaler.new(sub, 0, []) catch { _ => fail font_fail(id, "failed to subset font") }
+    let scratch: Vec<sfnt.Seg> = []
+    for g in 0u16..glyphs {
+        if scaler.control_box(sub, g, mut scratch) is .Some(r) {
+            if r.x_min == r.x_max && r.y_min == r.y_max { continue }
+            let q = Rect.ltrb(r.x_min, r.y_min, r.x_max, r.y_max)
+            bb = if any { bb.expand(q) } else { q }
+            any = true
+        }
+    }
+    let is_cff = f.has_cff
+    let base = "${subset_tag(f.gids.glyphs())}+${f.trimmed_name(18)}"
+    let k: f32 = f.upem
+
+    sc.w.obj(f.r, CAT_FONTS)
+    sc.w.dict()
+    sc.w.kname("Type", "Font")
+    sc.w.kname("Subtype", "Type0")
+    sc.w.kname("BaseFont", if is_cff { "$base-Identity-H" } else { base })
+    sc.w.kname("Encoding", "Identity-H")
+    sc.w.key("DescendantFonts")
+    sc.w.arr()
+    sc.w.rf(cid)
+    sc.w.end_arr()
+    sc.w.kref("ToUnicode", cmap)
+    sc.w.end_dict()
+    sc.w.end()
+
+    sc.w.obj(cid, CAT_FONTS)
+    sc.w.dict()
+    sc.w.kname("Type", "Font")
+    sc.w.kname("Subtype", if is_cff { "CIDFontType0" } else { "CIDFontType2" })
+    sc.w.kname("BaseFont", base)
+    sc.w.key("CIDSystemInfo")
+    sc.w.dict()
+    sc.w.key("Registry")
+    sc.w.bytes("Adobe")
+    sc.w.key("Ordering")
+    sc.w.bytes("Identity")
+    sc.w.kint("Supplement", 0)
+    sc.w.end_dict()
+    sc.w.kref("FontDescriptor", desc)
+    sc.w.kreal("DW", 0.0)
+    if !is_cff { sc.w.kname("CIDToGIDMap", "Identity") }
+    sc.w.key("W")
+    sc.w.arr()
+    let i: u64 = 0
+    while i < f.widths.len() {
+        let j = i + 1
+        while j < f.widths.len() && f.widths[j] == f.widths[i] { j += 1 }
+        if f.widths[i] != 0.0 {
+            sc.w.int(i.to_i64())
+            sc.w.int((j - 1).to_i64())
+            sc.w.real(f.widths[i] / k * 1000.0)
+        }
+        i = j
+    }
+    sc.w.end_arr()
+    sc.w.end_dict()
+    sc.w.end()
+
+    let sets = !sc.version().at_least(.V20)
+    if sets {
+        let b: Vec<u8> = std.Vec.filled(glyphs.to_u64() / 8, 0xff)
+        let pad = glyphs.to_u32() % 8
+        if pad != 0 { b.push((0xff ^ (0xff >> pad)).to_u8()) }
+        sc.w.stream(cid_set, CAT_S_FONTS, move b, .Flate)
+        sc.w.end_stream()
+    }
+
+    let asc = f.ascent / k * 1000.0
+    let cap = asc
+    if f.cap_height is .Some(c) { cap = c / k * 1000.0 }
+    sc.w.obj(desc, CAT_FONTS)
+    sc.w.dict()
+    sc.w.kname("Type", "FontDescriptor")
+    sc.w.kname("FontName", base)
+    sc.w.kint("Flags", f.flags())
+    sc.w.krect("FontBBox", Rect.ltrb(bb.l / k * 1000.0, bb.t / k * 1000.0, bb.r / k * 1000.0, bb.b / k * 1000.0))
+    sc.w.kreal("ItalicAngle", f.face.italic_angle())
+    sc.w.kreal("Ascent", asc)
+    sc.w.kreal("Descent", f.descent / k * 1000.0)
+    sc.w.kreal("CapHeight", cap)
+    sc.w.kreal("StemV", 10.0 + 0.244 * (f.face.weight().to_f32() - 50.0))
+    if sets { sc.w.kref("CIDSet", cid_set) }
+    sc.w.kref(if is_cff { "FontFile3" } else { "FontFile2" }, file)
+    sc.w.end_dict()
+    sc.w.end()
+
+    let c = CMap.new(true)
+    for g in 1..f.gids.num_glyphs().to_u64() {
+        let t = f.texts[g]
+        sc.cmap_entry(mut c, id, g.to_u32(), true, t, f.arena.view_range(t.at.to_u64(), (t.at + t.len).to_u64()))
+    }
+    sc.cmap_stream(cmap, mut c)
+
+    let cff = sf.table_data(sub, sfnt.tag("CFF "))
+    if cff.len() > 0 {
+        sc.w.stream(file, CAT_S_FONTS, cff.to_vec(), .Flate)
+    } else {
+        sc.w.stream(file, CAT_S_FONTS, move sub, .Flate)
+    }
+    if is_cff { sc.w.kname("Subtype", "CIDFontType0C") }
+    sc.w.end_stream()
+}

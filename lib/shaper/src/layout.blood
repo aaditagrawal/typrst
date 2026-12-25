@@ -1,0 +1,601 @@
+namespace shaper
+
+// Port of ttf-parser `ggg/*`, `tables/{gdef,gsub,gpos}.rs` and rustybuzz `hb/ot_layout_common.rs`:
+// the common layout tables. Lookups are parsed once into flat arrays with a digest per lookup and
+// subtable; everything else is read from the font bytes on use. All offsets are absolute.
+
+/// A table (or part of one) as a byte range of the font file; `off` is zero when missing.
+@derive(Copy)
+pub struct Tab {
+    off: u64 = 0
+    end: u64 = 0
+}
+
+@derive(Copy)
+pub struct Lookup {
+    first: u32
+    count: u32
+    props: u32
+    reverse: bool
+    digest: Digest
+}
+
+/// A lookup subtable: `kind` is the lookup type with extensions resolved (GSUB 8 is reverse
+/// chaining, GPOS 7 and 8 are stored as `K_CONTEXT` and `K_CHAIN`).
+@derive(Copy)
+pub struct Sub {
+    kind: u32
+    fmt: u32
+    off: u64
+    cov: u64
+    digest: Digest
+}
+
+pub const K_CONTEXT: u32 = 20
+pub const K_CHAIN: u32 = 21
+
+pub struct Layout {
+    tab: Tab
+    scripts: u64 = 0
+    features: u64 = 0
+    variations: u64 = 0
+    lookups: Vec<Lookup>
+    subs: Vec<Sub>
+}
+
+@derive(Copy)
+pub struct Gdef {
+    present: bool = false
+    end: u64 = 0
+    classes: u64 = 0
+    attach: u64 = 0
+    mark_sets: u64 = 0
+    store: VarStore = VarStore {}
+}
+
+// ---- coverage and class definitions
+
+fn coverage_ok(d: [u8], o: u64, end: u64) -> bool {
+    let f = be16(d, o)
+    let n = be16(d, o + 2).to_u64()
+    fits(end, o, 4) && ((f == 1 && fits(end, o + 4, n * 2)) || (f == 2 && fits(end, o + 4, n * 6)))
+}
+
+/// Coverage index of a glyph, or -1.
+@inline
+pub fn coverage(d: [u8], o: u64, g: u32) -> i32 {
+    let f = be16(d, o)
+    let n = be16(d, o + 2).to_u64()
+    if f == 1 {
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let m = (lo + hi) / 2
+            let k = be16(d, o + 4 + m * 2)
+            if k == g {
+                return m.to_i32()
+            }
+            if k < g {
+                lo = m + 1
+            } else {
+                hi = m
+            }
+        }
+        return -1
+    }
+    let r = find_range(d, o + 4, n, g)
+    if r == 0 || f != 2 {
+        return -1
+    }
+    let v = be16(d, r + 4) + (g - be16(d, r))
+    if v > 0xFFFF { -1 } else { v.to_i32() }
+}
+
+/// Offset of the range record holding a glyph, or zero.
+fn find_range(d: [u8], base: u64, n: u64, g: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let r = base + m * 6
+        if g < be16(d, r) {
+            hi = m
+        } else if g <= be16(d, r + 2) {
+            return r
+        } else {
+            lo = m + 1
+        }
+    }
+    0
+}
+
+pub fn coverage_digest(d: [u8], o: u64, mut dg: Digest) {
+    let n = be16(d, o + 2).to_u64()
+    if be16(d, o) == 1 {
+        for i in 0..n {
+            dg.add(be16(d, o + 4 + i * 2))
+        }
+    } else {
+        for i in 0..n {
+            dg.add_range(be16(d, o + 4 + i * 6), be16(d, o + 6 + i * 6))
+        }
+    }
+}
+
+fn classdef_ok(d: [u8], o: u64, end: u64) -> bool {
+    match be16(d, o) {
+        1 => fits(end, o, 6) && fits(end, o + 6, be16(d, o + 4).to_u64() * 2)
+        2 => fits(end, o, 4) && fits(end, o + 4, be16(d, o + 2).to_u64() * 6)
+        _ => false
+    }
+}
+
+/// Class of a glyph; a zero offset is the empty definition.
+@inline
+pub fn class_of(d: [u8], o: u64, g: u32) -> u32 {
+    if o == 0 {
+        return 0
+    }
+    if be16(d, o) == 1 {
+        let start = be16(d, o + 2)
+        if g < start || g - start >= be16(d, o + 4) {
+            return 0
+        }
+        return be16(d, o + 6 + (g - start).to_u64() * 2)
+    }
+    let r = find_range(d, o + 4, be16(d, o + 2).to_u64(), g)
+    if r == 0 { 0 } else { be16(d, r + 4) }
+}
+
+// ---- layout tables
+
+fn arr16_ok(d: [u8], o: u64, end: u64, size: u64) -> bool {
+    fits(end, o, 2) && fits(end, o + 2, be16(d, o).to_u64() * size)
+}
+
+pub fn Layout.empty() -> Layout {
+    Layout { tab: Tab {}, lookups: Vec.new(), subs: Vec.new() }
+}
+
+pub fn Layout.present(l: Layout) -> bool {
+    l.tab.off != 0
+}
+
+pub fn Layout.parse(d: [u8], t: Tab, gpos: bool) -> Layout {
+    let l = Layout.empty()
+    let o = t.off
+    if o == 0 || !fits(t.end, o, 10) || be16(d, o) != 1 {
+        return l
+    }
+    let minor = be16(d, o + 2)
+    let scripts = o + be16(d, o + 4).to_u64()
+    let features = o + be16(d, o + 6).to_u64()
+    let list = o + be16(d, o + 8).to_u64()
+    if !arr16_ok(d, scripts, t.end, 6) || !arr16_ok(d, features, t.end, 6) || !arr16_ok(d, list, t.end, 2) {
+        return l
+    }
+    if minor >= 1 {
+        if !fits(t.end, o, 14) {
+            return l
+        }
+        let v = be32(d, o + 10).to_u64()
+        if v != 0 && fits(t.end, o + v, 8) && be16(d, o + v) == 1 && fits(t.end, o + v + 8, be32(d, o + v + 4).to_u64() * 8) {
+            l.variations = o + v
+        }
+    }
+    l.tab = t
+    l.scripts = scripts
+    l.features = features
+    let n = be16(d, list).to_u64()
+    l.lookups.reserve(n)
+    for i in 0..n {
+        let x = be16(d, list + 2 + i * 2).to_u64()
+        // The lookup iterator of ttf-parser ends at the first lookup it cannot parse.
+        if x == 0 || !l.add_lookup(d, list + x, gpos) {
+            break
+        }
+    }
+    l
+}
+
+fn Layout.add_lookup(mut l: Layout, d: [u8], o: u64, gpos: bool) -> bool {
+    let end = l.tab.end
+    if !fits(end, o, 6) {
+        return false
+    }
+    let kind = be16(d, o)
+    let flags = be16(d, o + 2)
+    let n = be16(d, o + 4).to_u64()
+    if !fits(end, o + 6, n * 2) {
+        return false
+    }
+    let props = flags
+    if flags & 0x10 != 0 {
+        if !fits(end, o + 6 + n * 2, 2) {
+            return false
+        }
+        props |= be16(d, o + 6 + n * 2) << 16
+    }
+    let first = l.subs.len()
+    let dg = Digest {}
+    let reverse = true
+    for i in 0..n {
+        let s = o + be16(d, o + 6 + i * 2).to_u64()
+        let sub = parse_sub(d, s, end, kind, gpos) ?? break
+        dg.add_digest(sub.digest)
+        reverse = reverse && sub.kind == 8 && !gpos
+        l.subs.push(sub)
+    }
+    let count = l.subs.len() - first
+    l.lookups.push(Lookup { first: first.to_u32(), count: count.to_u32(), props, reverse: reverse && count > 0, digest: dg })
+    true
+}
+
+fn parse_sub(d: [u8], o0: u64, end: u64, kind0: u32, gpos: bool) -> Option<Sub> {
+    let o = o0
+    let kind = kind0
+    let depth: u64 = 0
+    while (if gpos { kind == 9 } else { kind == 7 }) {
+        if !fits(end, o, 8) || be16(d, o) != 1 || depth > 8 {
+            return .None
+        }
+        kind = be16(d, o + 2)
+        o += be32(d, o + 4).to_u64()
+        depth += 1
+    }
+    if gpos && kind == 7 || !gpos && kind == 5 {
+        kind = K_CONTEXT
+    } else if gpos && kind == 8 || !gpos && kind == 6 {
+        kind = K_CHAIN
+    }
+    if !fits(end, o, 6) {
+        return .None
+    }
+    let fmt = be16(d, o)
+    let cov = o + be16(d, o + 2).to_u64()
+    let ok = false
+    if kind == K_CONTEXT {
+        match fmt {
+            1 => {
+                ok = arr16_ok(d, o + 4, end, 2)
+            }
+            2 => {
+                ok = classdef_ok(d, o + be16(d, o + 4).to_u64(), end) && arr16_ok(d, o + 6, end, 2)
+            }
+            3 => {
+                let n = be16(d, o + 2).to_u64()
+                cov = o + be16(d, o + 6).to_u64()
+                ok = n > 0 && fits(end, o + 6, n * 2 + be16(d, o + 4).to_u64() * 4)
+            }
+            _ => {}
+        }
+    } else if kind == K_CHAIN {
+        match fmt {
+            1 => {
+                ok = arr16_ok(d, o + 4, end, 2)
+            }
+            2 => {
+                ok = arr16_ok(d, o + 10, end, 2)
+                for i in 0..3 {
+                    let c = be16(d, o + 4 + i * 2).to_u64()
+                    ok = ok && (c == 0 || classdef_ok(d, o + c, end))
+                }
+            }
+            3 => {
+                let p = o + 2
+                let q = p
+                ok = arr16_ok(d, p, end, 2)
+                p += 2 + be16(d, p).to_u64() * 2
+                q = p
+                ok = ok && arr16_ok(d, p, end, 2) && be16(d, p) > 0
+                p += 2 + be16(d, p).to_u64() * 2
+                ok = ok && arr16_ok(d, p, end, 2)
+                p += 2 + be16(d, p).to_u64() * 2
+                ok = ok && arr16_ok(d, p, end, 4)
+                cov = o + be16(d, q + 2).to_u64()
+            }
+            _ => {}
+        }
+    } else if !gpos {
+        match kind {
+            1 => {
+                ok = fmt == 1 || (fmt == 2 && arr16_ok(d, o + 4, end, 2))
+            }
+            2 | 3 | 4 => {
+                ok = fmt == 1 && arr16_ok(d, o + 4, end, 2)
+            }
+            8 => {
+                let p = o + 4
+                ok = fmt == 1 && arr16_ok(d, p, end, 2)
+                p += 2 + be16(d, p).to_u64() * 2
+                ok = ok && arr16_ok(d, p, end, 2)
+                p += 2 + be16(d, p).to_u64() * 2
+                ok = ok && arr16_ok(d, p, end, 2)
+            }
+            _ => {}
+        }
+    } else {
+        match kind {
+            1 => {
+                let vs = value_size(be16(d, o + 4))
+                ok = (fmt == 1 && fits(end, o + 6, vs)) || (fmt == 2 && fits(end, o, 8) && fits(end, o + 8, be16(d, o + 6).to_u64() * vs))
+            }
+            2 => {
+                if fmt == 1 {
+                    ok = arr16_ok(d, o + 8, end, 2)
+                } else if fmt == 2 {
+                    let rec = value_size(be16(d, o + 4)) + value_size(be16(d, o + 6))
+                    ok = fits(end, o, 16) && classdef_ok(d, o + be16(d, o + 8).to_u64(), end) && classdef_ok(d, o + be16(d, o + 10).to_u64(), end)
+                    ok = ok && fits(end, o + 16, be16(d, o + 12).to_u64() * be16(d, o + 14).to_u64() * rec)
+                }
+            }
+            3 => {
+                ok = fmt == 1 && arr16_ok(d, o + 4, end, 4)
+            }
+            4 | 5 | 6 => {
+                let marks = o + be16(d, o + 8).to_u64()
+                let arr = o + be16(d, o + 10).to_u64()
+                let classes = be16(d, o + 6).to_u64()
+                ok = fmt == 1 && fits(end, o, 12) && coverage_ok(d, o + be16(d, o + 4).to_u64(), end)
+                ok = ok && arr16_ok(d, marks, end, 4) && arr16_ok(d, arr, end, if kind == 5 { 2 } else { classes * 2 })
+            }
+            _ => {}
+        }
+    }
+    if !ok || !coverage_ok(d, cov, end) {
+        return .None
+    }
+    let dg = Digest {}
+    coverage_digest(d, cov, mut dg)
+    .Some(Sub { kind, fmt, off: o, cov, digest: dg })
+}
+
+/// Byte size of a value record for a format.
+@inline
+pub fn value_size(f: u32) -> u64 {
+    (f & 255).popcount().to_u64() * 2
+}
+
+// ---- scripts, languages and features
+
+fn find_tag(d: [u8], list: u64, t: u32) -> i32 {
+    let lo: u64 = 0
+    let hi = be16(d, list).to_u64()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let k = be32(d, list + 2 + m * 6)
+        if k == t {
+            return m.to_i32()
+        }
+        if k < t {
+            lo = m + 1
+        } else {
+            hi = m
+        }
+    }
+    -1
+}
+
+@derive(Copy)
+pub struct ChosenScript {
+    found: bool = false
+    index: i32 = -1
+    tag: u32 = 0
+}
+
+pub fn Layout.select_script(l: Layout, d: [u8], tags: [u32]) -> ChosenScript {
+    if !l.present() {
+        return ChosenScript {}
+    }
+    for t in tags {
+        let i = find_tag(d, l.scripts, t)
+        if i >= 0 {
+            return ChosenScript { found: true, index: i, tag: t }
+        }
+    }
+    for t in [tag("DFLT"), tag("dflt"), tag("latn")] {
+        let i = find_tag(d, l.scripts, t)
+        if i >= 0 {
+            return ChosenScript { found: false, index: i, tag: t }
+        }
+    }
+    ChosenScript {}
+}
+
+/// Absolute offset of a script table, or zero.
+fn Layout.script_at(l: Layout, d: [u8], script: i32) -> u64 {
+    if script < 0 || !l.present() {
+        return 0
+    }
+    let s = l.scripts + be16(d, l.scripts + 6 + script.to_u64() * 6).to_u64()
+    if arr16_ok(d, s + 2, l.tab.end, 6) { s } else { 0 }
+}
+
+/// Index of the language system, or -1 for the default one.
+pub fn Layout.select_language(l: Layout, d: [u8], script: i32, tags: [u32]) -> i32 {
+    let s = l.script_at(d, script)
+    if s == 0 {
+        return -1
+    }
+    for t in tags {
+        let i = find_tag(d, s + 2, t)
+        if i >= 0 {
+            return i
+        }
+    }
+    find_tag(d, s + 2, tag("dflt"))
+}
+
+/// Absolute offset of the language system table, or zero.
+pub fn Layout.lang_sys(l: Layout, d: [u8], script: i32, lang: i32) -> u64 {
+    let s = l.script_at(d, script)
+    if s == 0 {
+        return 0
+    }
+    let x: u64 = 0
+    if lang >= 0 {
+        x = be16(d, s + 8 + lang.to_u64() * 6).to_u64()
+    } else {
+        x = be16(d, s).to_u64()
+        if x == 0 {
+            return 0
+        }
+    }
+    if arr16_ok(d, s + x + 4, l.tab.end, 2) { s + x } else { 0 }
+}
+
+pub fn Layout.feature_count(l: Layout, d: [u8]) -> u32 {
+    if l.present() { be16(d, l.features) } else { 0 }
+}
+
+pub fn Layout.feature_tag(l: Layout, d: [u8], i: u32) -> u32 {
+    be32(d, l.features + 2 + i.to_u64() * 6)
+}
+
+fn Layout.feature_at(l: Layout, d: [u8], i: u32) -> u64 {
+    if i >= l.feature_count(d) {
+        return 0
+    }
+    let f = l.features + be16(d, l.features + 6 + i.to_u64() * 6).to_u64()
+    if arr16_ok(d, f + 2, l.tab.end, 2) { f } else { 0 }
+}
+
+/// Index of the required feature of a language system, or -1.
+pub fn Layout.required_feature(l: Layout, d: [u8], sys: u64) -> i32 {
+    if sys == 0 {
+        return -1
+    }
+    let i = be16(d, sys + 2)
+    if i == 0xFFFF || l.feature_at(d, i) == 0 { -1 } else { i.to_i32() }
+}
+
+/// Index of a feature of a language system, or -1.
+pub fn Layout.find_feature(l: Layout, d: [u8], sys: u64, t: u32) -> i32 {
+    if sys == 0 {
+        return -1
+    }
+    for i in 0..be16(d, sys + 4).to_u64() {
+        let f = be16(d, sys + 6 + i * 2)
+        if f < l.feature_count(d) && l.feature_tag(d, f) == t && l.feature_at(d, f) != 0 {
+            return f.to_i32()
+        }
+    }
+    -1
+}
+
+/// Index of the first feature record with a tag anywhere in the font, or -1.
+pub fn Layout.find_any_feature(l: Layout, d: [u8], t: u32) -> i32 {
+    for f in 0..l.feature_count(d) {
+        if l.feature_tag(d, f) == t && l.feature_at(d, f) != 0 {
+            return f.to_i32()
+        }
+    }
+    -1
+}
+
+/// The feature table for variation coordinates: absolute offset of its lookup index array.
+pub fn Layout.feature_lookups(l: Layout, d: [u8], feature: u32, variation: i64) -> u64 {
+    if variation >= 0 {
+        let v = l.variations
+        let s = v + be32(d, v + 8 + variation.to_u64() * 8 + 4).to_u64()
+        if be16(d, s) == 1 && fits(l.tab.end, s, 6) && fits(l.tab.end, s + 6, be16(d, s + 4).to_u64() * 6) {
+            for i in 0..be16(d, s + 4).to_u64() {
+                if be16(d, s + 6 + i * 6) == feature {
+                    let f = s + be32(d, s + 8 + i * 6).to_u64()
+                    if arr16_ok(d, f + 2, l.tab.end, 2) {
+                        return f + 2
+                    }
+                    break
+                }
+            }
+        }
+    }
+    let f = l.feature_at(d, feature)
+    if f == 0 { 0 } else { f + 2 }
+}
+
+/// Index of the feature variation record matching the coordinates, or -1.
+pub fn Layout.find_variation(l: Layout, d: [u8], coords: [i16]) -> i64 {
+    let v = l.variations
+    if v == 0 {
+        return -1
+    }
+    let end = l.tab.end
+    for i in 0..be32(d, v + 4).to_u64() {
+        let s = v + be32(d, v + 8 + i * 8).to_u64()
+        if !arr16_ok(d, s, end, 4) {
+            return -1
+        }
+        let all = true
+        for k in 0..be16(d, s).to_u64() {
+            let c = s + be32(d, s + 2 + k * 4).to_u64()
+            if !fits(end, c, 8) || be16(d, c) != 1 {
+                all = false
+                break
+            }
+            let axis = be16(d, c + 2).to_u64()
+            let x = if axis < coords.len() { coords[axis].to_i32() } else { 0 }
+            if x < bei16(d, c + 4) || x > bei16(d, c + 6) {
+                all = false
+                break
+            }
+        }
+        if all {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+// ---- GDEF
+
+pub fn Gdef.parse(d: [u8], t: Tab) -> Gdef {
+    let o = t.off
+    let v = be32(d, o)
+    if o == 0 || !fits(t.end, o, 12) || !(v == 0x00010000 || v == 0x00010002 || v == 0x00010003) {
+        return Gdef {}
+    }
+    let g = Gdef { present: true, end: t.end }
+    let c = be16(d, o + 4).to_u64()
+    if c != 0 && classdef_ok(d, o + c, t.end) {
+        g.classes = o + c
+    }
+    let a = be16(d, o + 10).to_u64()
+    if a != 0 && classdef_ok(d, o + a, t.end) {
+        g.attach = o + a
+    }
+    if v > 0x00010000 {
+        let m = be16(d, o + 12).to_u64()
+        if m != 0 && be16(d, o + m) == 1 && fits(t.end, o + m, 4) && fits(t.end, o + m + 4, be16(d, o + m + 2).to_u64() * 4) {
+            g.mark_sets = o + m
+        }
+    }
+    if v > 0x00010002 {
+        let s = be32(d, o + 14).to_u64()
+        if s != 0 && fits(t.end, o + s, 8) {
+            g.store = VarStore.parse(d, Tab { off: o + s, end: t.end })
+        }
+    }
+    g
+}
+
+/// Glyph properties from the glyph classes (rustybuzz `glyph_props`).
+pub fn Gdef.props(g: Gdef, d: [u8], glyph: u32) -> u32 {
+    if g.classes == 0 {
+        return 0
+    }
+    match class_of(d, g.classes, glyph) {
+        1 => GP_BASE
+        2 => GP_LIGATURE
+        3 => ((class_of(d, g.attach, glyph) & 255) << 8) | GP_MARK
+        _ => 0
+    }
+}
+
+pub fn Gdef.in_mark_set(g: Gdef, d: [u8], glyph: u32, set: u32) -> bool {
+    if g.mark_sets == 0 || set >= be16(d, g.mark_sets + 2) {
+        return false
+    }
+    let c = g.mark_sets + be32(d, g.mark_sets + 4 + set.to_u64() * 4).to_u64()
+    coverage_ok(d, c, g.end) && coverage(d, c, glyph) >= 0
+}
