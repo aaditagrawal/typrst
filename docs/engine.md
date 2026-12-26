@@ -89,7 +89,7 @@ default) and a style with `w.prop(st, X_FIELD)`. Conventions by Rust type:
 
 eval
 - `World.call(mut w, f: Func, cx: Ctx, a: Args) -> Value needs { Io } fails { Err }` (parses, runs, `args.finish`, trace points)
-- `World.call_vals(mut w, f: Func, cx: Ctx, vals: [Value], span: Span) -> Value needs { Io } fails { Err }`
+- `World.call_vals(mut w, f: Func, cx: Ctx, vals: [Value]) -> Value needs { Io } fails { Err }`
 - `World.eval_text(mut w, text: str, span: Span, mode: SyntaxMode, scope: Dict) -> Value …` (`eval()`), `World.import_module(mut w, file: u32) -> ModId …`
 - `World.compile_main(mut w, file: u32) -> Content …`
 found (foundations)

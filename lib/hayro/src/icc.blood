@@ -1,7 +1,7 @@
 namespace hayro
 
-// What moxcms 0.8 computes on 64 bit ARM for an ICC profile with curves (and a matrix) to sRGB:
-// the tables of `create_transform_f32` and `create_transform_8bit`.
+// What moxcms 0.8 computes on 64 bit ARM for an ICC profile to sRGB: with curves (and a matrix) by the tables of
+// `create_transform_f32` and `create_transform_8bit`, with four components by the lookup table in cmyk.blood.
 
 struct Icc {
     n: u32
@@ -10,6 +10,7 @@ struct Icc {
     fine_matrix: [i64; 9], coarse_matrix: [i32; 9]
     // The sRGB curve in 32768 and 4096 steps; for gray the result for each entry.
     fine_out: Vec<u8>, coarse_out: Vec<u8>
+    lut: Vec<u16>, shape: LutShape
 }
 const FINE: u64 = 16384
 // XYZ (D50) to linear sRGB: the inverse of ColorProfile::new_srgb's colorants.
@@ -99,11 +100,33 @@ priv fn fused(lin: Vec<f32>, out: Vec<u8>) -> Vec<u8> {
     for v in lin { t.push(out[(v * top).round().to_u64()]) }
     t
 }
-// ICCProfile::new for profiles of 1 or 3 components with curves; the others are not read.
+// DataReader::read_lut_a_to_b_type for a CMYK profile with Lab: `mft1` and `mft2`.
+priv fn Icc.open_lut(d: [u8]) -> Option<Icc> {
+    if d[16..20] != b"CMYK" || d[20..24] != b"Lab " { return .None }
+    let .Some((at, size)) = icc_tag(d, "A2B0") else { return .None }
+    if size < 52 { return .None }
+    let is_wide = d[at..at + 4] == b"mft2"
+    if (!is_wide && d[at..at + 4] != b"mft1") || d[at + 8] != 4 || d[at + 9] != 3 { return .None }
+    let s = LutShape { ins: 256, grid: d[at + 10].to_u64(), outs: 256, step: if is_wide { 1.0 / 65535.0 } else { 1.0 / 255.0 }, up: if d[8] < 4 { LAB_V2 } else { 1.0 } }
+    if is_wide {
+        s.ins = std.bytes.load_u16_be(d, at + 48).to_u64()
+        s.outs = std.bytes.load_u16_be(d, at + 50).to_u64()
+    }
+    if s.ins < 2 || s.ins > 4096 || s.outs < 2 || s.outs > 4096 || s.grid < 1 { return .None }
+    let count = 4 * s.ins + s.grid * s.grid * s.grid * s.grid * 3 + 3 * s.outs
+    let from = at + (if is_wide { 52 } else { 48 })
+    if from + count * (if is_wide { 2 } else { 1 }) > at + size { return .None }
+    let t: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count { t.push(if is_wide { std.bytes.load_u16_be(d, from + i * 2) } else { d[from + i].to_u16() }) }
+    .Some(Icc { n: 4, fine: [], coarse: [], fine_matrix: [0; 9], coarse_matrix: [0; 9], fine_out: [], coarse_out: [], lut: move t, shape: s })
+}
+// ICCProfile::new for profiles of 1 or 3 components with curves and of 4 with a table; the others are not read.
 fn Icc.open(d: [u8], n: u32) -> Option<Icc> {
-    if d.len() < 132 || d[20..24] != b"XYZ " { return .None }
+    if d.len() < 132 { return .None }
+    if n == 4 { return Icc.open_lut(d) }
+    if d[20..24] != b"XYZ " { return .None }
     if d[16..20] != (if n == 1 { b"GRAY" } else { b"RGB " }) { return .None }
-    let o = Icc { n, fine: [], coarse: [], fine_matrix: [0; 9], coarse_matrix: [0; 9], fine_out: out_table(32768, false), coarse_out: out_table(4096, true) }
+    let o = Icc { n, fine: [], coarse: [], fine_matrix: [0; 9], coarse_matrix: [0; 9], fine_out: out_table(32768, false), coarse_out: out_table(4096, true), lut: [], shape: MICRO }
     if n == 1 {
         let .Some((at, size)) = icc_tag(d, "kTRC") else { return .None }
         let .Some(a) = curve_table(d, at, size, FINE) else { return .None }
@@ -147,6 +170,11 @@ fn Icc.open(d: [u8], n: u32) -> Option<Icc> {
 }
 priv fn fine_index(v: f32) -> u64 { let x = v * 16383.0f32; if !(x > 0.0) { 0 } else if x >= 16383.0 { 16383 } else { x.to_u64() } }
 fn Icc.convert(o: Icc, v: Vec<f32>, mut out: Vec<u8>) {
+    if o.n == 4 {
+        let k: u64 = 0
+        while k + 4 <= v.len() { for x in cmyk_by(o.lut, o.shape, [v[k], v[k + 1], v[k + 2], v[k + 3]]) { out.push(to_u8(x)) }; k += 4 }
+        return
+    }
     if o.n == 1 { for x in v { let g = o.fine_out[fine_index(x)]; out.push(g); out.push(g); out.push(g) }; return }
     let k: u64 = 0
     while k + 3 <= v.len() {
@@ -161,6 +189,12 @@ fn Icc.convert(o: Icc, v: Vec<f32>, mut out: Vec<u8>) {
     }
 }
 fn Icc.convert_bytes(o: Icc, v: Vec<u8>, mut out: Vec<u8>) {
+    if o.n == 4 {
+        let all: Vec<f32> = Vec.with_capacity(v.len())
+        for b in v { all.push(b.to_f32() / 255.0) }
+        o.convert(all, mut out)
+        return
+    }
     if o.n == 1 { for x in v { let g = o.coarse_out[x.to_u64()]; out.push(g); out.push(g); out.push(g) }; return }
     let k: u64 = 0
     while k + 3 <= v.len() {

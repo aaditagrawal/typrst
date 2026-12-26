@@ -1,0 +1,462 @@
+namespace ty
+
+// Ports the glidesort crate (0.1.2), which sorts Typst's arrays. Which pairs it compares, and in which order, is visible: in
+// the error for elements that cannot be compared, and in the result if `by` does not define an order. It even compares
+// elements with themselves, so that eight or more `(key, dictionary)` pairs cannot be sorted although all keys differ.
+
+const SMALL_SORT: u64 = 48
+
+// `m` holds the indices of the elements, then the scratch space, then 64 + 32 places for small sorts.
+pub struct Glide {
+    m: Vec<u32>, n: u64, small: u64 = 0,
+    keys: Vec<Value>, vals: Vec<Value>, key: Option<Func>, by: Option<Func>, cx: Ctx, span: Span,
+}
+@derive(Copy) struct Sl { at: u64, n: u64 }
+fn Sl.end(s: Sl) -> u64 { s.at + s.n }
+fn Sl.first(s: Sl, n: u64) -> Sl { Sl { at: s.at, n } }
+fn Sl.skip(s: Sl, n: u64) -> Sl { Sl { at: s.at + n, n: s.n - n } }
+fn Sl.has(s: Sl, p: u64) -> bool { p >= s.at && p < s.at + s.n }
+// A run in `at` that is to be moved into the gap `to`.
+@derive(Copy) struct Gap { at: u64, to: u64, n: u64 }
+fn Gap.slice(g: Gap) -> Sl { Sl { at: g.at, n: g.n } }
+fn Gap.first(g: Gap, n: u64) -> Gap { Gap { at: g.at, to: g.to, n } }
+fn Gap.skip(g: Gap, n: u64) -> Gap { Gap { at: g.at + n, to: g.to + n, n: g.n - n } }
+
+fn umin(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn umax(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+// The order in which the elements `vals` come out.
+pub fn World.glidesort(mut w: World, move vals: Vec<Value>, key: Option<Func>, by: Option<Func>, cx: Ctx, span: Span) -> Vec<u32> needs { Io } fails { Err } {
+    let n = vals.len()
+    // The size of a `Value`, or of an index and a `Value`. The scratch space is 4 KiB, or allocated.
+    let size: u64 = if by.is_some() { 40 } else { 32 }
+    let scratch = if n < SMALL_SORT { 0 } else if 4096 / size >= n / 2 { 4096 / size }
+        else { umax(umax(umin(n, 1048576 / size), umin(n / 2, 1073741824 / size)), n / 8) }
+    let m = Vec.with_capacity<u32>(n + scratch + 96)
+    for i in 0..n { m.push(i.to_u32()) }
+    for _ in 0..scratch + 96 { m.push(0) }
+    let keys: Vec<Value> = []
+    if key.is_some() { for _ in 0..n { keys.push(.Unset) } }
+    let g = Glide { m: move m, n, small: n + scratch, keys: move keys, vals: move vals, key, by, cx, span }
+    let el = Sl { at: 0, n }
+    if n < SMALL_SORT { w.gs_small(mut g, el)? } else { w.gs_sort(mut g, el, Sl { at: n, n: scratch }, false)? }
+    g.m.truncate(n)
+    std.mem.take(mut g.m)
+}
+fn World.gs_key(mut w: World, mut g: Glide, i: u64) -> Value needs { Io } fails { Err } {
+    let .Some(f) = g.key else { return g.vals[i] }
+    if g.keys[i] is .Unset { g.keys[i] = w.call_vals(f, g.cx, [g.vals[i]])? }
+    g.keys[i]
+}
+// Whether the element x is less than y.
+fn World.gs_less(mut w: World, mut g: Glide, x: u32, y: u32) -> bool needs { Io } fails { Err } {
+    let i = x.to_u64()
+    let j = y.to_u64()
+    if g.by is .Some(f) {
+        if i == j { return false }
+        // `by` gets the elements in their original order.
+        let a = w.gs_key(mut g, umin(i, j))?
+        let b = w.gs_key(mut g, umax(i, j))?
+        let got = w.call_vals(f, g.cx, [a, b])?
+        if got is .Bool(in_order) { return in_order == (i < j) }
+        return w.bail(g.span, "expected boolean from `by` function, got ${w.ty_long(got)}")?
+    }
+    let a = w.gs_key(mut g, i)?
+    let b = w.gs_key(mut g, j)?
+    if a is .Int(p) && b is .Int(q) { return p < q }
+    let mark = w.errs.len()
+    try { w.compare(a, b)? is .Less } catch { Err { .. } => {
+        w.hint(mark, if g.key.is_some() { "consider defining the comparison with `by` or choosing a different `key`" }
+            else { "consider choosing a `key` or defining the comparison with `by`" })
+        w.at(mark, g.span)?
+    } }
+}
+fn World.gs_lt(mut w: World, mut g: Glide, p: u64, q: u64) -> bool needs { Io } fails { Err } { w.gs_less(mut g, g.m[p], g.m[q])? }
+fn Glide.mv(mut g: Glide, from: u64, to: u64, n: u64) {
+    if from >= to { if from != to { for i in 0..n { g.m[to + i] = g.m[from + i] } } }
+    else { let i = n; while i > 0 { i -= 1; g.m[to + i] = g.m[from + i] } }
+}
+
+// ---------------------------------------------------------------- branchless_merge.rs
+@derive(Copy) struct Merge { d: u64, d1: u64, l: u64, l1: u64, r: u64, r1: u64 }
+fn merge_of(l: Sl, r: Sl, to: u64) -> Merge { Merge { d: to, d1: to + l.n + r.n, l: l.at, l1: l.end(), r: r.at, r1: r.end() } }
+fn Merge.safe(x: Merge) -> u64 { umin(x.l1 - x.l, x.r1 - x.r) }
+// Once one side is empty, the other one is compared with itself.
+fn World.gs_begin(mut w: World, mut g: Glide, mut x: Merge) needs { Io } fails { Err } {
+    let ls = if x.l == x.l1 { x.r } else { x.l }
+    let rs = if x.r != x.r1 { x.r } else { x.l }
+    let less = w.gs_lt(mut g, rs, ls)?
+    g.m[x.d] = g.m[if less { rs } else { ls }]
+    x.d += 1
+    if (less && x.r != x.r1) || x.l == x.l1 { x.r += 1 } else { x.l += 1 }
+}
+fn World.gs_end(mut w: World, mut g: Glide, mut x: Merge) needs { Io } fails { Err } {
+    let ls = (if x.l != x.l1 { x.l1 } else { x.r1 }) - 1
+    let rs = (if x.r == x.r1 { x.l1 } else { x.r1 }) - 1
+    let less = w.gs_lt(mut g, rs, ls)?
+    x.d1 -= 1
+    g.m[x.d1] = g.m[if less { ls } else { rs }]
+    if (less && x.l != x.l1) || x.r == x.r1 { x.l1 -= 1 } else { x.r1 -= 1 }
+}
+fn Glide.rest(mut g: Glide, x: Merge) {
+    g.mv(x.l, x.d, x.l1 - x.l)
+    g.mv(x.r, x.d + (x.l1 - x.l), x.r1 - x.r)
+}
+fn World.gs_finish(mut w: World, mut g: Glide, from: Merge) needs { Io } fails { Err } {
+    let x = from
+    loop {
+        let n = x.safe()
+        if n == 0 { break }
+        for _ in 0..n / 4 { for _ in 0..2 { w.gs_begin(mut g, mut x)?; w.gs_end(mut g, mut x)? } }
+        for _ in 0..n % 4 { w.gs_begin(mut g, mut x)? }
+    }
+    g.rest(x)
+}
+
+// ---------------------------------------------------------------- small_sort.rs
+fn World.gs_sort4(mut w: World, mut g: Glide, s: u64, to: u64) needs { Io } fails { Err } {
+    let c1 = w.gs_lt(mut g, s + 1, s)?
+    let c2 = w.gs_lt(mut g, s + 3, s + 2)?
+    let (a, b) = if c1 { (g.m[s + 1], g.m[s]) } else { (g.m[s], g.m[s + 1]) }
+    let (c, d) = if c2 { (g.m[s + 3], g.m[s + 2]) } else { (g.m[s + 2], g.m[s + 3]) }
+    let c3 = w.gs_less(mut g, c, a)?
+    let c4 = w.gs_less(mut g, d, b)?
+    let l = if c3 { a } else if c4 { c } else { b }
+    let r = if c4 { d } else if c3 { b } else { c }
+    let c5 = w.gs_less(mut g, r, l)?
+    g.m[to] = if c3 { c } else { a }
+    g.m[to + 1] = if c5 { r } else { l }
+    g.m[to + 2] = if c5 { l } else { r }
+    g.m[to + 3] = if c4 { b } else { d }
+}
+// Sort the first elements of `s` into `to`, returns how many.
+fn World.gs_partial(mut w: World, mut g: Glide, s: Sl, to: u64) -> u64 needs { Io } fails { Err } {
+    let n: u64 = if s.n >= 32 { 32 } else if s.n >= 16 { 16 } else if s.n >= 8 { 8 } else if s.n >= 4 { 4 } else if s.n >= 2 { 2 } else { 1 }
+    if n < 4 {
+        if n == 2 && w.gs_lt(mut g, s.at + 1, s.at)? { let x = g.m[s.at]; g.m[s.at] = g.m[s.at + 1]; g.m[s.at + 1] = x }
+        g.mv(s.at, to, n)
+        return n
+    }
+    let src = g.small
+    let dst = src + 32
+    for i in 0..n / 4 { w.gs_sort4(mut g, s.at + 4 * i, src + 4 * i)? }
+    if n == 4 { g.mv(src, to, n); return n }
+    let k: u64 = 4
+    while k * 2 < n {
+        for i in 0..n / (4 * k) {
+            let a = src + 4 * k * i
+            let x = merge_of(Sl { at: a, n: k }, Sl { at: a + k, n: k }, dst + 4 * k * i)
+            let y = merge_of(Sl { at: a + 2 * k, n: k }, Sl { at: a + 3 * k, n: k }, dst + 4 * k * i + 2 * k)
+            for _ in 0..k { w.gs_begin(mut g, mut x)?; w.gs_begin(mut g, mut y)?; w.gs_end(mut g, mut x)?; w.gs_end(mut g, mut y)? }
+        }
+        std.mem.swap(mut src, mut dst)
+        k *= 2
+    }
+    let x = merge_of(Sl { at: src, n: k }, Sl { at: src + k, n: k }, to)
+    for _ in 0..k { w.gs_begin(mut g, mut x)?; w.gs_end(mut g, mut x)? }
+    n
+}
+fn World.gs_small(mut w: World, mut g: Glide, el: Sl) needs { Io } fails { Err } {
+    if el.n <= 1 { return }
+    let done = w.gs_partial(mut g, el, el.at)?
+    let tmp = g.small + 64
+    while done < el.n {
+        let k = w.gs_partial(mut g, el.skip(done), tmp)?
+        let hole = el.at + done
+        let end = hole + k
+        done += k
+        while k > 0 {
+            k -= 1
+            while hole != el.at && w.gs_lt(mut g, tmp + k, hole - 1)? { hole -= 1; end -= 1; g.m[end] = g.m[hole] }
+            end -= 1
+            g.m[end] = g.m[tmp + k]
+        }
+    }
+}
+
+// ---------------------------------------------------------------- pivot_selection.rs
+fn World.gs_median(mut w: World, mut g: Glide, a: u64, b: u64, c: u64, n: u64) -> u64 needs { Io } fails { Err } {
+    let (p, q, r) = (a, b, c)
+    if n >= 8 {
+        let k = n / 8
+        p = w.gs_median(mut g, a, a + k * 4, a + k * 7, k)?
+        q = w.gs_median(mut g, b, b + k * 4, b + k * 7, k)?
+        r = w.gs_median(mut g, c, c + k * 4, c + k * 7, k)?
+    }
+    let x = w.gs_lt(mut g, p, q)?
+    if x != w.gs_lt(mut g, p, r)? { return p }
+    if w.gs_lt(mut g, q, r)? != x { r } else { q }
+}
+fn World.gs_pivot(mut w: World, mut g: Glide, l: Sl, r: Sl) -> u64 needs { Io } fails { Err } {
+    let n = l.n + r.n
+    let a = if l.n >= n / 8 { l.at } else { r.at }
+    let b = if l.n >= n / 2 { l.at + n / 2 - n / 8 } else { r.end() - n / 2 }
+    let c = if r.n >= n / 8 { r.end() - n / 8 } else { l.end() - n / 8 }
+    w.gs_median(mut g, a, b, c, if n < 64 { 0 } else { n / 8 })?
+}
+
+// ---------------------------------------------------------------- stable_quicksort.rs
+struct Part {
+    f: Sl, b: Sl, to: Sl, sc: Sl,       // left to scan forwards and backwards; destination and scratch
+    nf: u64 = 0, nb: u64 = 0,           // scanned forwards and backwards
+    lf: u64 = 0, lb: u64 = 0,           // those of them that are less
+    pivot: u32, left: bool,             // `left`: what equals the pivot counts as less
+}
+fn World.gs_is_low(mut w: World, mut g: Glide, p: Part, x: u32) -> bool needs { Io } fails { Err } {
+    if p.left { !w.gs_less(mut g, p.pivot, x)? } else { w.gs_less(mut g, x, p.pivot)? }
+}
+// Both return where the element went.
+fn World.gs_forward(mut w: World, mut g: Glide, mut p: Part) -> u64 needs { Io } fails { Err } {
+    let x = g.m[p.f.at]
+    let low = w.gs_is_low(mut g, p, x)?
+    let out = if low { p.to.at + p.lf } else { p.sc.at + p.nf - p.lf }
+    g.m[out] = x
+    if low { p.lf += 1 }
+    p.nf += 1
+    p.f = p.f.skip(1)
+    out
+}
+fn World.gs_backward(mut w: World, mut g: Glide, mut p: Part) -> u64 needs { Io } fails { Err } {
+    let x = g.m[p.b.end() - 1]
+    let low = w.gs_is_low(mut g, p, x)?
+    let out = if low { p.sc.end() - p.lb - 1 } else { p.to.end() - (p.nb - p.lb) - 1 }
+    g.m[out] = x
+    if low { p.lb += 1 }
+    p.nb += 1
+    p.b.n -= 1
+    out
+}
+fn World.gs_partition(mut w: World, mut g: Glide, mut p: Part, from: u64) -> u64 needs { Io } fails { Err } {
+    let at = from
+    loop {
+        let fl = if p.f.has(at) { at - p.f.at } else { p.f.n }
+        let bl = if p.b.has(at) { p.b.end() - at - 1 } else { p.b.n }
+        for _ in 0..umin(fl, bl) { let _ = w.gs_forward(mut g, mut p)?; let _ = w.gs_backward(mut g, mut p)? }
+        if p.f.n == 0 && p.b.n == 0 { return at }
+        if p.f.n > 0 && p.f.at == at { at = w.gs_forward(mut g, mut p)? }
+        else if p.b.n > 0 && p.b.end() - 1 == at { at = w.gs_backward(mut g, mut p)? }
+        else if p.f.n == 0 {
+            if p.b.n % 2 > 0 { let _ = w.gs_backward(mut g, mut p)? }
+            p.f = p.b.first(p.b.n / 2)
+            p.b = p.b.skip(p.b.n / 2)
+        } else {
+            if p.f.n % 2 > 0 { let _ = w.gs_forward(mut g, mut p)? }
+            p.b = p.f.skip(p.f.n / 2)
+            p.f = p.f.first(p.f.n / 2)
+        }
+    }
+}
+@derive(Copy) enum Strategy { Right, LeftWithPivot(u64), LeftIfEquals(u32) }
+fn World.gs_quick_into(mut w: World, mut g: Glide, l: Sl, r: Sl, to: Sl, sc: Sl, how: Strategy, limit: u64) needs { Io } fails { Err } {
+    let n = to.n
+    if n < SMALL_SORT || limit == 0 {
+        g.mv(l.at, to.at, l.n)
+        g.mv(r.at, to.at + l.n, r.n)
+        if n < SMALL_SORT { w.gs_small(mut g, to)? } else { w.gs_sort(mut g, to, sc, true)? }
+        return
+    }
+    let at = if how is .LeftWithPivot(q) { q } else { w.gs_pivot(mut g, l, r)? }
+    let pivot = g.m[at]
+    let left = match how { .LeftWithPivot(_) => true, .LeftIfEquals(q) => !w.gs_less(mut g, q, pivot)?, .Right => false }
+    let p = Part { f: l, b: r, to, sc, pivot, left }
+    at = w.gs_partition(mut g, mut p, at)?
+    let low = Sl { at: to.at, n: p.lf }
+    let low_sc = Sl { at: sc.end() - p.lb, n: p.lb }
+    let high_sc = Sl { at: sc.at, n: p.nf - p.lf }
+    let high = Sl { at: to.end() - (p.nb - p.lb), n: p.nb - p.lb }
+    let ln = low.n + low_sc.n
+    let hn = high.n + high_sc.n
+    if ln < SMALL_SORT && hn < SMALL_SORT {
+        g.mv(low_sc.at, to.at + low.n, low_sc.n)
+        g.mv(high_sc.at, to.at + ln, high_sc.n)
+        let a = if ln <= 32 && ln & 8 > 0 { (ln + 7) & ~7 } else { ln }
+        w.gs_small(mut g, to.first(a))?
+        let b = if hn <= 32 && hn & 8 > 0 { (hn + 7) & ~7 } else { hn }
+        w.gs_small(mut g, to.skip(n - b))?
+        return
+    }
+    let high_to = to.skip(ln)
+    if ln == 0 && !left { w.gs_quick_into(mut g, high_sc, high, high_to, sc.first(hn), .LeftWithPivot(at), limit - 1)?; return }
+    if left { g.mv(low_sc.at, to.at + low.n, low_sc.n) } else { w.gs_quick_into(mut g, low, low_sc, to.first(ln), sc.skip(hn), .Right, limit - 1)? }
+    let next: Strategy = if !left && (high_sc.has(at) || high.has(at)) { .LeftIfEquals(pivot) } else { .Right }
+    w.gs_quick_into(mut g, high_sc, high, high_to, sc.first(hn), next, limit - 1)?
+}
+fn World.gs_quick(mut w: World, mut g: Glide, el: Sl, sc: Sl) needs { Io } fails { Err } {
+    let logn: u64 = 0
+    while el.n >> logn.to_u32() > 0 { logn += 1 }
+    w.gs_quick_into(mut g, el.first(el.n / 2), el.skip(el.n / 2), el, sc.first(el.n), .Right, 2 * logn)?
+}
+
+// ---------------------------------------------------------------- merge_reduction.rs
+fn World.gs_shrink(mut w: World, mut g: Glide, l: Sl, r: Sl) -> Option<(u64, u64)> needs { Io } fails { Err } {
+    if l.n == 0 || r.n == 0 || !w.gs_lt(mut g, r.at, l.end() - 1)? { return .None }
+    let i: u64 = 0
+    while i < l.n && !w.gs_lt(mut g, r.at, l.at + i)? { i += 1 }
+    let j = r.n
+    while j > 0 && !w.gs_lt(mut g, r.at + j - 1, l.end() - 1)? { j -= 1 }
+    if i < l.n && j > 0 { .Some((i, j)) } else { .None }
+}
+fn World.gs_split(mut w: World, mut g: Glide, l: Sl, r: Sl) -> (u64, u64) needs { Io } fails { Err } {
+    let n = umin(l.n, r.n)
+    let skip = l.n - n
+    let lo: u64 = 0
+    let maybe = n
+    while maybe > 0 {
+        let step = maybe / 2
+        let i = lo + step
+        if w.gs_lt(mut g, r.at + n - 1 - i, l.at + skip + i)? { maybe = step } else { lo += step + 1; maybe -= step + 1 }
+    }
+    (skip + lo, n - lo)
+}
+
+// ---------------------------------------------------------------- physical_merges.rs
+fn World.gs_merge(mut w: World, mut g: Glide, l0: Sl, r0: Sl, sc: Sl) needs { Io } fails { Err } {
+    let l = l0
+    let r = r0
+    loop {
+        let .Some((i, j)) = w.gs_shrink(mut g, l, r)? else { return }
+        l = l.skip(i)
+        r = r.first(j)
+        let (a, b) = w.gs_split(mut g, l, r)?
+        let mid = l.skip(a)
+        if mid.n <= sc.n {
+            g.mv(mid.at, sc.at, mid.n)
+            w.gs_gap_right(mut g, l.first(a), Gap { at: r.at, to: mid.at, n: b })?
+            w.gs_gap_left(mut g, Gap { at: sc.at, to: r.at, n: b }, r.skip(b))?
+            return
+        }
+        for k in 0..b { let x = g.m[mid.at + k]; g.m[mid.at + k] = g.m[r.at + k]; g.m[r.at + k] = x }
+        w.gs_merge(mut g, r.first(b), r.skip(b), sc)?
+        l = l.first(a)
+        r = mid
+    }
+}
+fn World.gs_triple(mut w: World, mut g: Glide, a: Sl, b: Sl, c: Sl, sc: Sl) needs { Io } fails { Err } {
+    if a.n < c.n {
+        let ab = Sl { at: a.at, n: a.n + b.n }
+        if ab.n <= sc.n { w.gs_into(mut g, a, b, sc.at)?; w.gs_gap_left(mut g, Gap { at: sc.at, to: a.at, n: ab.n }, c)? }
+        else { w.gs_merge(mut g, a, b, sc)?; w.gs_merge(mut g, ab, c, sc)? }
+    } else {
+        let bc = Sl { at: b.at, n: b.n + c.n }
+        if bc.n <= sc.n { w.gs_into(mut g, b, c, sc.at)?; w.gs_gap_right(mut g, a, Gap { at: sc.at, to: b.at, n: bc.n })? }
+        else { w.gs_merge(mut g, b, c, sc)?; w.gs_merge(mut g, a, bc, sc)? }
+    }
+}
+fn World.gs_quad(mut w: World, mut g: Glide, a: Sl, b: Sl, c: Sl, d: Sl, sc: Sl) needs { Io } fails { Err } {
+    let l = Sl { at: a.at, n: a.n + b.n }
+    let r = Sl { at: c.at, n: c.n + d.n }
+    if l.n + r.n <= sc.n {
+        w.gs_double(mut g, a, b, c, d, sc.at)?
+        w.gs_into_gap(mut g, Gap { at: sc.at, to: l.at, n: l.n }, Gap { at: sc.at + l.n, to: r.at, n: r.n })?
+        return
+    }
+    // The larger pair goes into the scratch space if it fits, its place then helps to merge the other one.
+    let l_fits = l.n <= sc.n && (l.n >= r.n || r.n > sc.n)
+    let r_fits = !l_fits && r.n <= sc.n
+    if l_fits { w.gs_into(mut g, a, b, sc.at)? } else if r_fits { w.gs_into(mut g, c, d, sc.at)? }
+    if !l_fits { w.gs_merge(mut g, a, b, if r_fits { r } else { sc })? }
+    if !r_fits { w.gs_merge(mut g, c, d, if l_fits { l } else { sc })? }
+    if l_fits { w.gs_gap_left(mut g, Gap { at: sc.at, to: l.at, n: l.n }, r)? }
+    else if r_fits { w.gs_gap_right(mut g, l, Gap { at: sc.at, to: r.at, n: r.n })? }
+    else { w.gs_merge(mut g, l, r, sc)? }
+}
+const MERGE_SPLIT: u64 = 32
+// The gap is before `right`.
+fn World.gs_gap_left(mut w: World, mut g: Glide, left: Gap, right: Sl) needs { Io } fails { Err } {
+    let l = left
+    let r = right
+    while umin(l.n, r.n) >= MERGE_SPLIT {
+        let (a, b) = w.gs_split(mut g, l.slice(), r)?
+        w.gs_into_gap(mut g, l.first(a), Gap { at: r.at, to: l.to + a, n: b })?
+        l = Gap { at: l.at + a, to: r.at, n: b }
+        r = r.skip(b)
+    }
+    let x = merge_of(l.slice(), r, l.to)
+    while x.safe() > 0 { w.gs_begin(mut g, mut x)? }
+    g.rest(x)
+}
+// The gap is after `left`.
+fn World.gs_gap_right(mut w: World, mut g: Glide, left: Sl, right: Gap) needs { Io } fails { Err } {
+    let l = left
+    let r = right
+    while umin(l.n, r.n) >= MERGE_SPLIT {
+        let (a, b) = w.gs_split(mut g, l, r.slice())?
+        w.gs_into_gap(mut g, Gap { at: l.at + a, to: r.to, n: b }, r.skip(b))?
+        r = Gap { at: r.at, to: l.at + a, n: b }
+        l = l.first(a)
+    }
+    let x = merge_of(l, r.slice(), l.at)
+    while x.safe() > 0 { w.gs_end(mut g, mut x)? }
+    g.rest(x)
+}
+// The two gaps are adjacent.
+fn World.gs_into_gap(mut w: World, mut g: Glide, l: Gap, r: Gap) needs { Io } fails { Err } { w.gs_into(mut g, l.slice(), r.slice(), l.to)? }
+fn World.gs_into(mut w: World, mut g: Glide, l: Sl, r: Sl, to: u64) needs { Io } fails { Err } {
+    if umin(l.n, r.n) >= MERGE_SPLIT {
+        let (a, b) = w.gs_split(mut g, l, r)?
+        w.gs_double(mut g, l.first(a), r.first(b), l.skip(a), r.skip(b), to)?
+    } else { w.gs_finish(mut g, merge_of(l, r, to))? }
+}
+fn World.gs_double(mut w: World, mut g: Glide, a: Sl, b: Sl, c: Sl, d: Sl, to: u64) needs { Io } fails { Err } {
+    let x = merge_of(a, b, to)
+    let y = merge_of(c, d, to + a.n + b.n)
+    loop {
+        let n = umin(x.safe(), y.safe())
+        if n < 2 { break }
+        for _ in 0..n / 2 { w.gs_begin(mut g, mut x)?; w.gs_begin(mut g, mut y)?; w.gs_end(mut g, mut x)?; w.gs_end(mut g, mut y)? }
+    }
+    w.gs_finish(mut g, x)?
+    w.gs_finish(mut g, y)?
+}
+
+// ---------------------------------------------------------------- glidesort.rs, powersort.rs
+// mid: 0 = sorted, UNSORTED, or where the second of two sorted halves starts.
+@derive(Copy) struct Run { s: Sl, mid: u64 = 0 }
+const UNSORTED: u64 = 18446744073709551615
+fn World.gs_run(mut w: World, mut g: Glide, el: Sl, eager: bool) -> Run needs { Io } fails { Err } {
+    if el.n >= SMALL_SORT {
+        let down = w.gs_lt(mut g, el.at + 1, el.at)?
+        let n: u64 = 2
+        while n < el.n && w.gs_lt(mut g, el.at + n, el.at + n - 1)? == down { n += 1 }
+        if n >= SMALL_SORT && n * n >= el.n / 2 {
+            if down { for i in 0..n / 2 { let x = g.m[el.at + i]; g.m[el.at + i] = g.m[el.at + n - 1 - i]; g.m[el.at + n - 1 - i] = x } }
+            return Run { s: el.first(n) }
+        }
+    }
+    let s = el.first(umin(SMALL_SORT, el.n))
+    if eager { w.gs_small(mut g, s)?; Run { s } } else { Run { s, mid: UNSORTED } }
+}
+fn World.gs_join(mut w: World, mut g: Glide, left: Run, right: Run, sc: Sl) -> Run needs { Io } fails { Err } {
+    let l = left
+    let r = right
+    let s = Sl { at: l.s.at, n: l.s.n + r.s.n }
+    if l.mid == UNSORTED && r.mid == UNSORTED && s.n <= sc.n { return Run { s, mid: UNSORTED } }
+    if l.mid == UNSORTED { w.gs_quick(mut g, l.s, sc)?; l.mid = 0 }
+    if r.mid == UNSORTED { w.gs_quick(mut g, r.s, sc)?; r.mid = 0 }
+    if l.mid == 0 && r.mid == 0 { return Run { s, mid: l.s.n } }
+    if r.mid == 0 { w.gs_triple(mut g, l.s.first(l.mid), l.s.skip(l.mid), r.s, sc)? }
+    else if l.mid == 0 { w.gs_triple(mut g, l.s, r.s.first(r.mid), r.s.skip(r.mid), sc)? }
+    else { w.gs_quad(mut g, l.s.first(l.mid), l.s.skip(l.mid), r.s.first(r.mid), r.s.skip(r.mid), sc)? }
+    Run { s }
+}
+fn World.gs_sort(mut w: World, mut g: Glide, all: Sl, sc: Sl, eager: bool) needs { Io } fails { Err } {
+    let scale = ((1u64 << 62) + all.n - 1) / all.n
+    let stack: Vec<(Run, u64)> = []
+    let prev = w.gs_run(mut g, all, eager)?
+    let el = all.skip(prev.s.n)
+    while el.n > 0 {
+        let next = w.gs_run(mut g, el, eager)?
+        el = el.skip(next.s.n)
+        // merge_tree_depth, relative to the start of the array.
+        let x = prev.s.at + next.s.at - 2 * all.at
+        let y = next.s.at + next.s.end() - 2 * all.at
+        let depth = ((scale * x) ^ (scale * y)).leading_zeros()
+        let start = prev
+        while stack.len() > 0 && stack[stack.len() - 1].1 >= depth { start = w.gs_join(mut g, stack[stack.len() - 1].0, start, sc)?; let _ = stack.try_pop() }
+        stack.push((start, depth))
+        prev = next
+    }
+    while stack.len() > 0 { prev = w.gs_join(mut g, stack[stack.len() - 1].0, prev, sc)?; let _ = stack.try_pop() }
+    if prev.mid == UNSORTED { w.gs_quick(mut g, prev.s, sc)? }
+    else if prev.mid != 0 { w.gs_merge(mut g, prev.s.first(prev.mid), prev.s.skip(prev.mid), sc)? }
+}

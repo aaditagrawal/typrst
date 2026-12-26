@@ -51,16 +51,16 @@ typrst adds:
 
 ## How close it is to Typst
 
-Measured on 2026-12-25, against the official 0.15.1 crates and program:
+Measured on 2026-12-26, against the official 0.15.1 crates and program:
 
 | Compared | The same |
 | --- | --- |
 | Typst's own test suite: layout and diagnostics | 4,045 of 4,045 |
-| Templates, documentation and package examples | 1,287 of 1,288 |
-| Documents from 359 repositories never used while fixing | 1,491 of 1,495 |
-| PDF files of the test suite | 2,088 of 2,089 |
-| SVG files of the test suite | 2,110 of 2,117 |
-| PNG files of the test suite, by pixel | 2,650 of 2,668, 17 more differ by at most 2 of 255 levels |
+| Templates, documentation and package examples | 1,288 of 1,288 |
+| 6,360 documents from 2,119 projects never used while fixing, first run | 6,352 of 6,360 |
+| PDF files of the test suite | 2,089 of 2,089 |
+| SVG files of the test suite | 2,115 of 2,117 |
+| PNG files of the test suite, by pixel | 2,651 of 2,668, 16 more differ by at most 2 of 255 levels |
 | Command lines, with their messages and output files | 496 of 496 |
 
 [SPEC.md](SPEC.md) lists the known differences and explains how to repeat

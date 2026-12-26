@@ -269,8 +269,12 @@ fn loc(world: &dyn World, span: DiagSpan) -> String {
     };
     let name = json(&file_name(id));
     let Some(range) = world.range(span) else { return format!("{name} ?") };
-    let pos = world.file(id).ok().and_then(|bytes| {
-        let lines = bytes.lines().ok()?;
+    // As in typst-kit's diagnostics: the file itself may start with a byte order mark, the source does not.
+    let lines = match span.get() {
+        DiagSpanKind::Number { .. } => world.source(id).ok().map(|s| s.lines().clone()),
+        _ => world.file(id).ok().and_then(|bytes| bytes.lines().ok()),
+    };
+    let pos = lines.and_then(|lines| {
         let (l1, c1) = lines.byte_to_line_column(range.start)?;
         let (l2, c2) = lines.byte_to_line_column(range.end)?;
         Some(format!("{}:{}-{}:{}", l1 + 1, c1 + 1, l2 + 1, c2 + 1))

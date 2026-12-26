@@ -22,16 +22,21 @@ One difference fails the whole document.
 | Set | Cases | Pass |
 | --- | ---: | ---: |
 | Typst's test suite at tag v0.15.1 (`scripts/conform/suite.py`) | 4,045 | 4,045 |
-| Templates and examples from Typst Universe and Typst's documentation (`corpus.py`) | 1,288 | 1,287 |
-| Held out: documents from 359 other public repositories, first run | 1,495 | 1,491 |
-| Exported PDF files of the suite, object by object (`export.py`) | 2,089 | 2,088 |
-| Exported SVG files, byte by byte | 2,117 | 2,110 |
-| Exported PNG files, pixel by pixel | 2,668 | 2,650 |
+| Templates and examples from Typst Universe and Typst's documentation (`corpus.py`) | 1,288 | 1,288 |
+| Held out: documents from 2,119 other public repositories, first run | 6,360 | 6,352 |
+| Exported PDF files of the suite, object by object (`export.py`) | 2,089 | 2,089 |
+| Exported SVG files, byte by byte | 2,117 | 2,115 |
+| Exported PNG files, pixel by pixel | 2,668 | 2,651 |
 | Command lines of both programs: exit code, messages, files and their modes (`cli.py`) | 496 | 496 |
 
 The first two sets guided the work, so the held-out set is the better
-estimate for a new document. An earlier held-out set of 1,641 documents
-passed 94.45% on its first run. Its failures were then fixed.
+estimate for a new document. Of its 8 failures, 3 were faults of the
+reference tool with files that start with a byte order mark, and 1 was a
+timeout on a busy machine. The other 4 were faults of typrst: images of more
+than 67 million pixels (3) and unresolved references (1). They are fixed.
+Earlier held-out sets passed 94.45% (1,641 documents), 99.73% (1,495) and
+99.75% (10,302: new packages, GitHub, GitLab, and code from issues and the
+forum) on their first run.
 
 ```sh
 make conform   # Typst's test suite, then the exported PDF, SVG and PNG files
@@ -44,13 +49,20 @@ Layout and export:
 
 - Lengths are stored in points. Rust stores multiples of 1/127 pt. A few
   values differ in the last bit, which can change ids in SVG files, a bent
-  edge or a random shape seeded from a position.
-- `bubble-zju` draws one dashed line too long.
+  edge, a random shape seeded from a position, or the place of an empty
+  tag of a package that compares widths.
 - In PNG files, a glyph cut off by the right edge of the page can differ in a
   few pixels on that edge.
-- In PDF images, JPEG 2000, JBIG2 and CCITT data is skipped, ICC profiles
-  with lookup tables count as the device color space, and encrypted files
-  are an error. Embedding them in PDF output is not affected.
+- Encrypted PDF images are an error, even without a password.
+- In PNG and SVG files, PDF images can look different: JPEG 2000 and JBIG2
+  data is skipped, the Lab color space and ICC profiles for Lab or XYZ data
+  are converted differently, and so are soft masks of another size than
+  their image. Embedding in PDF output is not affected.
+- JPEG images inside SVG images can differ by a few levels in PNG files.
+  With CMYK data their colors are wrong.
+- WebP and GIF images can have up to 67,108,864 pixels.
+- Damaged images and damaged compressed data in PDF images can be read
+  further or less far than in Typst.
 - With `--font-path`, equally good fallback fonts are chosen by file name,
   not in the order of the directory.
 - Nesting limits differ: 64 nested `place` or 16 nested `table` elements

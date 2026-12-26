@@ -202,7 +202,7 @@ priv fn Flat.cubic(mut f: Flat, p0: raster.kurbo.Point, p1: raster.kurbo.Point, 
 }
 
 // ------------------------------------------------------------- coverage
-priv fn no_cover(b: [u32; 4]) -> Cover { Cover { x0: b[0], y0: b[1], x1: b[0], y1: b[1], a: [] } }
+priv fn no_cover(b: [u32; 4]) -> Cover { Cover { x0: b[0], y0: b[1], x1: b[0], y1: b[1], a: [], rects: [] } }
 priv fn clamp_px(v: f64, lo: u32, hi: u32) -> u32 { if !(v > lo.to_f64()) { lo } else if v >= hi.to_f64() { hi } else { v.to_u32() } }
 fn cover_path(p: raster.kurbo.BezPath, ts: Affine, even: bool, b: [u32; 4]) -> Cover {
     if b[0] >= b[2] || b[1] >= b[3] { return no_cover(b) }
@@ -262,7 +262,7 @@ fn cover_path(p: raster.kurbo.BezPath, ts: Affine, even: bool, b: [u32; 4]) -> C
             out[y * w + x] = k
         }
     }
-    Cover { x0, y0, x1, y1, a: if all { [] } else { move out } }
+    Cover { x0, y0, x1, y1, a: if all { [] } else { move out }, rects: [[lx, ly, hx, hy]] }
 }
 // One line in one shape: strip.rs, with coordinates relative to tiles of 4x4 pixels.
 priv fn add_edge(e: Edge, bx0: u32, by0: u32, bx1: u32, by1: u32, mut area: Vec<f32>, mut step: Vec<f32>) {
@@ -332,10 +332,10 @@ fn cover_rect(q: raster.kurbo.Rect, b: [u32; 4]) -> Cover {
     for x in x0..x1 { let c = overlap(x, l, r); if c != 1.0 { all = false }; xs.push(c) }
     let ys: Vec<f32> = []
     for y in y0..y1 { let c = overlap(y, t, u); if c != 1.0 { all = false }; ys.push(c) }
-    if all { return Cover { x0, y0, x1, y1, a: [] } }
+    if all { return Cover { x0, y0, x1, y1, a: [], rects: [[l, t, r, u]] } }
     let out: Vec<u8> = Vec.with_capacity(xs.len() * ys.len())
     for c in ys { for d in xs { out.push((d * c * 255.0 + 0.5).to_u8()) } }
-    Cover { x0, y0, x1, y1, a: move out }
+    Cover { x0, y0, x1, y1, a: move out, rects: [[l, t, r, u]] }
 }
 priv fn overlap(p: u32, lo: f32, hi: f32) -> f32 {
     let a = if lo > p.to_f32() { lo } else { p.to_f32() }
@@ -346,6 +346,7 @@ priv fn smaller(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
 priv fn larger(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
 // The intersection of two covers.
 fn Cover.meet(mut c: Cover, o: Cover) {
+    for q in o.rects { c.rects.push(q) }
     let x0 = larger(c.x0, o.x0)
     let y0 = larger(c.y0, o.y0)
     let x1 = larger(smaller(c.x1, o.x1), x0)
@@ -407,8 +408,11 @@ fn Sheet.paint(mut s: Sheet, c: Cover, ink: Ink, mask: [u8], width: u64, blend: 
     let y1 = smaller(c.y1, s.y1)
     if x0 >= x1 || y0 >= y1 { return }
     let w = (c.x1 - c.x0).to_u64()
+    let at: Vec<[f32; 2]> = []
+    let from = x0 / 4 * 4
     for y in y0..y1 {
         let row = (y - c.y0).to_u64() * w
+        if ink is .Image(t) { t.places(c.rects, from, x1, y, mut at) }
         for x in x0..x1 {
             let a: u32 = if c.a.is_empty() { 255 } else { c.a[row + (x - c.x0).to_u64()].to_u32() }
             if a == 0 { continue }
@@ -416,12 +420,48 @@ fn Sheet.paint(mut s: Sheet, c: Cover, ink: Ink, mask: [u8], width: u64, blend: 
             if m == 0 { continue }
             match ink {
                 .Solid(q) => s.put(x, y, [q[0].to_u32(), q[1].to_u32(), q[2].to_u32(), q[3].to_u32()], a, m, blend),
-                .Image(t) => {
-                    let px = x.to_f64() + 0.5
-                    let py = y.to_f64() + 0.5
-                    s.put(x, y, t.sample((t.to.a * px + t.to.c * py + t.to.e).to_f32(), (t.to.b * px + t.to.d * py + t.to.f).to_f32()), a, m, blend)
-                },
+                .Image(t) => { let q = at[(x - from).to_u64()]; s.put(x, y, t.sample(q[0], q[1]), a, m, blend) },
             }
+        }
+    }
+}
+// The role of a tile of 4x4 pixels in shapes that are taken for rectangles: 0 outside, 1 with an edge, 2 inside.
+priv fn tile_role(rects: Vec<[f32; 4]>, x: u32, y: u32) -> u8 {
+    let (px, py) = (x.to_f32(), y.to_f32())
+    let role: u8 = 2
+    for q in rects {
+        if q[0] >= px + 4.0 || q[2] < px { return 0 }
+        if q[0] >= px || px == 0.0 || q[2] < px + 4.0 || (py < q[1] && q[1] < py + 4.0) || (py < q[3] && q[3] < py + 4.0) { role = 1 }
+    }
+    role
+}
+// Where the pixels `from..to` of a row lie in the image. The painters of vello_cpu begin at every run of equal tiles and at
+// every multiple of 256, then add the step up; without skew in f32.
+priv fn Texture.places(t: Texture, rects: Vec<[f32; 4]>, from: u32, to: u32, y: u32, mut at: Vec<[f32; 2]>) {
+    at.clear()
+    let k = (y % 4).to_f32()
+    let py = (y / 4 * 4).to_f64() + 0.5
+    let is_plain = t.quality < 2 && tiny(t.to.b) && tiny(t.to.c)
+    let x_step = t.to.a.to_f32()
+    let was: u8 = 3
+    let (sx, sy): (f64, f64) = (0.0, 0.0)
+    let (fx, fy): (f32, f32) = (0.0, 0.0)
+    for x in from..to {
+        if x % 4 == 0 {
+            let role = tile_role(rects, x, y / 4 * 4)
+            if role != was || x % 256 == 0 {
+                was = role
+                let px = x.to_f64() + 0.5
+                sx = t.to.a * px + t.to.c * py + t.to.e
+                sy = t.to.b * px + t.to.d * py + t.to.f
+                fx = fma(k, t.to.c.to_f32(), sx.to_f32())
+                fy = fma(k, t.to.d.to_f32(), sy.to_f32())
+            }
+        }
+        if is_plain { at.push([fx, fy]); fx += x_step } else {
+            at.push([fma(k, t.to.c.to_f32(), sx.to_f32()), fma(k, t.to.d.to_f32(), sy.to_f32())])
+            sx += t.to.a
+            sy += t.to.b
         }
     }
 }
@@ -577,46 +617,57 @@ priv fn taps(from: u32, to: u32) -> Vec<Tap> {
     }
     out
 }
-priv fn narrow(v: i32) -> u8 { let x = v >> 15; if x <= 0 { 0 } else if x >= 255 { 255 } else { x.to_u8() } }
-// RGBA samples; with `has_alpha` they are premultiplied in between.
-fn resample(move d: Vec<u8>, w: u32, h: u32, nw: u32, nh: u32, has_alpha: bool) -> Vec<u8> {
+// pic-scale 0.7.9 on 64 bit ARM: below a scale of 8 the samples are widened to 14 bits and each product is rounded on its own
+// (SQRDMLAH), above it the products are summed exactly.
+priv struct Sum { rounded: bool, bias: i32, shift: i32 }
+priv fn precision(from: u32, to: u32) -> Sum {
+    if from.to_f32() / to.to_f32() < 8.0 { Sum { rounded: true, bias: 32, shift: 6 } } else { Sum { rounded: false, bias: 16384, shift: 15 } }
+}
+@inline(always) priv fn narrow(v: i32) -> u8 { if v <= 0 { 0 } else if v >= 255 { 255 } else { v.to_u8() } }
+@inline(always) priv fn wide14(v: u8) -> i32 { (v.to_i32() * 257) >> 2 }
+// Samples with `n` channels; 4 channels are premultiplied in between unless their alpha is the same everywhere.
+fn resample(move d: Vec<u8>, w: u32, h: u32, nw: u32, nh: u32, n: u64) -> Vec<u8> {
     if w == nw && h == nh { return move d }
-    if has_alpha { for i in 0..d.len() / 4 { let a = d[i * 4 + 3].to_u32(); for k in 0..3 { let v = d[i * 4 + k].to_u32() * a + 127; d[i * 4 + k] = (v / 255).to_u8() } } }
+    let varies = false
+    if n == 4 { for i in 0..d.len() / 4 { if d[i * 4 + 3] != d[3] { varies = true; break } } }
+    if varies { for i in 0..d.len() / 4 { let a = d[i * 4 + 3].to_u32(); for k in 0..3 { let v = d[i * 4 + k].to_u32() * a + 127; d[i * 4 + k] = (v / 255).to_u8() } } }
     let cur = move d
-    let row = w.to_u64() * 4
+    let row = w.to_u64() * n
     if h != nh {
-        let out = Vec.zeroed_u8(row * nh.to_u64())
-        let y: u64 = 0
+        let out: Vec<u8> = Vec.with_capacity(row * nh.to_u64())
+        let how = precision(h, nh)
         for t in taps(h, nh) {
-            let line = out.slice_mut(y * row, (y + 1) * row)
-            for x in 0..row {
-                let sum: i32 = 16384
-                for k in 0..t.w.len() { sum += t.w[k] * cur[(t.start + k) * row + x].to_i32() }
-                line[x] = narrow(sum)
+            let sums: Vec<i32> = Vec.filled(row, how.bias)
+            for k in 0..t.w.len() {
+                let line = cur[(t.start + k) * row..(t.start + k + 1) * row]
+                let f = t.w[k]
+                if how.rounded { for x in 0..row { sums[x] += (f * wide14(line[x]) + 16384) >> 15 } } else { for x in 0..row { sums[x] += f * line[x].to_i32() } }
             }
-            y += 1
+            for v in sums { out.push(narrow(v >> how.shift)) }
         }
         cur = move out
     }
     if w != nw {
         let list = taps(w, nw)
-        let out: Vec<u8> = Vec.with_capacity(nw.to_u64() * nh.to_u64() * 4)
+        let how = precision(w, nw)
+        let out: Vec<u8> = Vec.with_capacity(nw.to_u64() * nh.to_u64() * n)
         for y in 0..nh.to_u64() {
             for t in list {
-                for c in 0..4 {
-                    let sum: i32 = 16384
-                    for k in 0..t.w.len() { sum += t.w[k] * cur[y * row + (t.start + k) * 4 + c].to_i32() }
-                    out.push(narrow(sum))
+                for c in 0..n {
+                    let sum = how.bias
+                    let at = y * row + t.start * n + c
+                    if how.rounded { for k in 0..t.w.len() { sum += (t.w[k] * wide14(cur[at + k * n]) + 16384) >> 15 } } else { for k in 0..t.w.len() { sum += t.w[k] * cur[at + k * n].to_i32() } }
+                    out.push(narrow(sum >> how.shift))
                 }
             }
         }
         cur = move out
     }
-    if has_alpha {
+    if varies {
         for i in 0..cur.len() / 4 {
-            let a = cur[i * 4 + 3].to_u32()
-            if a == 0 { continue }
-            for k in 0..3 { let v = (cur[i * 4 + k].to_u32() * 255 + a / 2) / a; cur[i * 4 + k] = if v > 255 { 255 } else { v.to_u8() } }
+            let a = cur[i * 4 + 3]
+            let inverse = if a <= 1 { 2147483647i64 } else { (2147483648.0f32 / a.to_f32()).to_i64() }
+            for k in 0..3 { let v = (cur[i * 4 + k].to_i64() * 255 * inverse + 1073741824) >> 31; cur[i * 4 + k] = if a == 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
         }
     }
     cur
