@@ -28,6 +28,7 @@ import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common
 import export
 
 EPOCH = "1700000000"
@@ -683,7 +684,7 @@ def run(program, one, root, fonts):
     skip = {str(p.relative_to(root)): (p.lstat().st_mode, p.lstat().st_mtime_ns, p.lstat().st_ino) for p in root.rglob("*") if not p.is_dir() or p.is_symlink()}
     full = {"PATH": "/usr/bin:/bin", "HOME": str(root.parent / "home"), "TERM": "xterm-256color", "TYPST_IGNORE_SYSTEM_FONTS": "true",
             "SOURCE_DATE_EPOCH": EPOCH, "TMPDIR": str(root.parent), "TZ": "UTC", "RUST_BACKTRACE": "0", **env}
-    args = [program, *shlex.split(line)]
+    args = common.compiler_command([program, *shlex.split(line)])
     try:
         if tty:
             code, out, err = run_tty(args, full, root)
@@ -746,7 +747,7 @@ def text(data, program):
 
 def differences(one, ref, got, programs):
     out = []
-    if ref[0] != got[0]:
+    if ref[0] != got[0] or ref[0] == -signal.SIGKILL:
         out.append(f"exit code: official {ref[0]}, ours {got[0]}")
     # How much a reader sees before it stops is not a property of the program.
     for i, name in [(1, "stdout"), (2, "stderr")]:
@@ -774,7 +775,7 @@ class Watch:
     def __init__(self, program, root, *args):
         self.program = program
         env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "TYPST_IGNORE_SYSTEM_FONTS": "true", "SOURCE_DATE_EPOCH": EPOCH, "TMPDIR": str(root.parent), "TZ": "UTC"}
-        self.child = subprocess.Popen([program, "watch", *args], cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.child = subprocess.Popen(common.compiler_command([program, "watch", *args]), cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.text = b""
         self.seen = 0
         threading.Thread(target=self.read, daemon=True).start()

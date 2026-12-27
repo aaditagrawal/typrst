@@ -11,12 +11,14 @@ import collections
 import concurrent.futures
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common
 import corpus
 import export
 
@@ -34,7 +36,7 @@ def compile(program, case, kind, out, timeout):
     command += ["-" if source is not None else str(Path(case["root"]) / case["main"]), str(out / (f"{{0p}}.{kind}" if kind != "pdf" else "x.pdf"))]
     env = {**os.environ, "SOURCE_DATE_EPOCH": "1735689600", "TYPST_PACKAGE_CACHE_PATH": case["packages"][0]}
     try:
-        done = subprocess.run(command, input=(source or "").encode(), capture_output=True, timeout=timeout, env=env)
+        done = subprocess.run(common.compiler_command(command), input=(source or "").encode(), capture_output=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return "timeout", ""
     return done.returncode, done.stderr.decode("utf-8", "replace")
@@ -54,6 +56,8 @@ def check(case, args):
     with tempfile.TemporaryDirectory(dir=args.keep, delete=args.keep is None) as tmp:
         ref, got = Path(tmp) / "ref", Path(tmp) / "got"
         code, message = compile(args.typst, case, args.kind, ref, args.timeout)
+        if code == -signal.SIGKILL:
+            return "reference killed", message[:200]
         if code != 0:
             return "skipped", message[:200]
         ours, message = compile(args.typrst, case, args.kind, got, args.timeout)

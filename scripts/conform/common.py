@@ -9,6 +9,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,18 @@ ORACLE = Path(os.environ.get("TYPRST_ORACLE", REF.parent / "tmp/oracle/target/re
 
 
 # --- running -----------------------------------------------------------------
+
+
+# Apply the limit to each compiler, including retries. A resident-memory
+# poll misses compressed pages and can lose a race with recursive grid layout.
+COMPILER_LIMIT_MIB = 1024
+
+
+def compiler_command(command):
+    """On macOS the kernel terminates a worker that exceeds its memory budget."""
+    if sys.platform == "darwin":
+        return ["/usr/sbin/taskpolicy", "-m", str(COMPILER_LIMIT_MIB), *command]
+    return command
 
 
 def write_manifest(cases, path):
@@ -84,6 +97,9 @@ def run_engine(command, cases, out, shards, timeout, label="engine"):
     Returns {name: {status: done|crash|timeout, ms, message}}. A process that dies is
     blamed on the cases begun but not ended; the shard goes on after them.
     """
+    command = compiler_command(command)
+    if sys.platform == "darwin":
+        shards = min(shards, 2)
     out.mkdir(parents=True, exist_ok=True)
     for c in cases:
         (out / f"{c['name']}.dump").unlink(missing_ok=True)
@@ -135,6 +151,8 @@ def run_engine(command, cases, out, shards, timeout, label="engine"):
             proc.stdout.close()
             code = proc.wait()
             tail = errors.read_bytes()[-2000:].decode("utf-8", "replace").strip()
+            if code == -signal.SIGKILL and not hung and sys.platform == "darwin":
+                tail = f"SIGKILL (compiler limit {COMPILER_LIMIT_MIB} MiB) " + tail[-500:]
             lost = hung or set(begun)
             for k in lost:
                 status = "timeout" if hung else "crash"
