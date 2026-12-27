@@ -25,11 +25,17 @@ const Z_EXTRA_L: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 
 const Z_EXTRA_D: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
 const Z_BL_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
-/// `fc`: frequency or code, `dl`: parent or length.
-struct ZTree { fc: Vec<u16>, dl: Vec<u16>, max_code: u64 }
+/// `fc`: frequency, `dl`: parent or length, `code`: the bits and their number << 16.
+struct ZTree { fc: Vec<u16>, dl: Vec<u16>, code: Vec<u32>, max_code: u64 }
 
+/// A match or, with length 1, a literal: where the earlier bytes start and the first position which may not have been
+/// inserted into the hash table. Length 0: none.
 @derive(Copy)
-struct ZMatch { ms: u64 = 0, len: u64 = 0, ss: u64 = 0, org: u64 = 0 }
+struct ZMatch { from: u64 = 0, len: u64 = 0, org: u64 = 0 }
+
+/// Where the matcher is: `seen` is the end of the positions which were inserted so far.
+@derive(Copy)
+struct ZPos { at: u64 = 0, ahead: u64 = 0, seen: u64 = 0, next: ZMatch = ZMatch {} }
 
 @derive(Copy, Eq)
 enum ZState { NeedMore, FinishStarted, FinishDone }
@@ -41,25 +47,22 @@ pub struct Zlib {
     /// How much of `win` was written, and in how many pieces, see `wipe`.
     high: u64
     fills: u64
-    /// distance << 8 | literal or length - 3.
+    /// distance << 8 | literal or length - 3, the first `nsyms`.
     syms: Vec<u32>
+    nsyms: u64
     l: ZTree
     d: ZTree
     bl: ZTree
     sl: ZTree
     sd: ZTree
-    len_code: Vec<u8>
+    /// By length - 3: the symbol, the extra bits << 16 and their number << 24.
+    len_code: Vec<u32>
     dist_code: Vec<u8>
-    base_len: Vec<u32>
-    base_dist: Vec<u32>
-    heap: Vec<u32>
-    depth: Vec<u32>
-    heap_len: u64
+    /// While a tree is built: `node_key` of its nodes, then the nodes from `heap_max` on by descending frequency.
+    heap: Vec<u64>
     heap_max: u64
-    strstart: u64
+    pos: ZPos
     block_start: i64
-    lookahead: u64
-    match_start: u64
     opt_len: i64
     static_len: i64
     acc: u64
@@ -73,31 +76,28 @@ pub struct Zlib {
     sum: u32
 }
 
-fn z_tree(n: u64) -> ZTree { ZTree { fc: std.Vec.filled(n, 0), dl: std.Vec.filled(n, 0), max_code: 0 } }
+fn z_tree(n: u64, codes: u64) -> ZTree { ZTree { fc: std.Vec.filled(n, 0), dl: std.Vec.filled(n, 0), code: std.Vec.filled(codes, 0), max_code: 0 } }
 
 pub fn Zlib.new() -> Zlib {
-    let sl = z_tree(289)
+    let sl = z_tree(289, 289)
     for i in 0u64..288u64 { sl.dl[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 } }
     z_gen_codes(mut sl, 287, [0, 0, 0, 0, 0, 0, 0, 24, 152, 112, 0, 0, 0, 0, 0, 0])
-    let sd = z_tree(33)
+    let sd = z_tree(33, 33)
     for i in 0u64..32u64 { sd.dl[i] = 5 }
     z_gen_codes(mut sd, 31, [0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-    let len_code: Vec<u8> = std.Vec.filled(256, 0)
-    let base_len: Vec<u32> = std.Vec.filled(29, 0)
+    let len_code: Vec<u32> = std.Vec.filled(256, 0)
     let n: u64 = 0
-    for c in 0u64..28u64 {
-        base_len[c] = n.to_u32()
-        for _ in 0..(1u64 << Z_EXTRA_L[c].to_u64()) {
-            len_code[n] = c.to_u8()
+    for c in 0u32..28u32 {
+        let x = Z_EXTRA_L[c.to_u64()].to_u32()
+        for i in 0u32..(1u32 << x) {
+            len_code[n] = (c + 257) | (i << 16) | (x << 24)
             n += 1
         }
     }
-    len_code[255] = 28
+    len_code[255] = 285
     let dist_code: Vec<u8> = std.Vec.filled(512, 0)
-    let base_dist: Vec<u32> = std.Vec.filled(30, 0)
     let dist: u64 = 0
     for c in 0u64..30u64 {
-        base_dist[c] = dist.to_u32()
         let end = dist + (1u64 << Z_EXTRA_D[c].to_u64())
         while dist < end {
             if dist < 256 {
@@ -111,10 +111,9 @@ pub fn Zlib.new() -> Zlib {
     }
     Zlib {
         win: std.Vec.filled(Z_WINDOW + Z_PADDING, 0), prev: std.Vec.filled(Z_WSIZE, 0), head: std.Vec.filled(65536, 0), high: 0, fills: 0,
-        syms: std.Vec.with_capacity(Z_MAX_SYMS + 4), l: z_tree(Z_HEAP), d: z_tree(Z_HEAP), bl: z_tree(Z_HEAP), sl: move sl, sd: move sd,
-        len_code: move len_code, dist_code: move dist_code, base_len: move base_len, base_dist: move base_dist,
-        heap: std.Vec.filled(Z_HEAP, 0), depth: std.Vec.filled(Z_HEAP, 0), heap_len: 0, heap_max: 0,
-        strstart: 0, block_start: 0, lookahead: 0, match_start: 0, opt_len: 0, static_len: 0,
+        syms: std.Vec.filled(Z_MAX_SYMS, 0), nsyms: 0, l: z_tree(Z_HEAP, Z_L_CODES), d: z_tree(Z_HEAP, Z_D_CODES), bl: z_tree(Z_HEAP, Z_BL_CODES), sl: move sl, sd: move sd,
+        len_code: move len_code, dist_code: move dist_code, heap: std.Vec.filled(Z_HEAP, 0), heap_max: 0,
+        pos: ZPos {}, block_start: 0, opt_len: 0, static_len: 0,
         acc: 0, nbits: 0, out: std.bytes.Bytes.new(), taken: 0, avail: 0, inp: 0, started: false, finished: false, sum: 1,
     }
 }
@@ -129,10 +128,8 @@ pub fn Zlib.compress(mut z: Zlib, data: [u8]) -> Vec<u8> {
 /// Starts a stream. The bytes that come out depend on how the input is cut into `write` calls, as with flate2.
 pub fn Zlib.begin(mut z: Zlib, capacity: u64) {
     z.wipe()
-    z.strstart = 0
+    z.pos = ZPos {}
     z.block_start = 0
-    z.lookahead = 0
-    z.match_start = 0
     z.acc = 0
     z.nbits = 0
     z.taken = 0
@@ -198,7 +195,7 @@ fn Zlib.step(mut z: Zlib, data: [u8], finish: bool) -> bool {
         z.flush_pending()
     }
     let st: ZState = .FinishDone
-    if z.inp < data.len() || z.lookahead != 0 || (finish && !z.finished) {
+    if z.inp < data.len() || z.pos.ahead != 0 || (finish && !z.finished) {
         st = z.medium(data, finish)
         if st != .NeedMore { z.finished = true }
     }
@@ -244,58 +241,71 @@ fn Zlib.init_block(mut z: Zlib) {
     z.l.fc[256] = 1
     z.opt_len = 0
     z.static_len = 0
-    z.syms.clear()
+    z.nsyms = 0
 }
 
 // ---- matching ----
 
-/// `quick_insert_string`: returns the previous head of the chain.
+/// The hash of the four bytes at a position.
 @inline
 @overflow(wrap)
-fn Zlib.insert(mut z: Zlib, at: u64) -> u64 {
-    let hm = ((std.bytes.load_u32_le(z.win, at) * 2654435761) >> 16).to_u64()
-    let h = z.head[hm].to_u64()
+fn z_hash(win: [u8], at: u64) -> u64 { ((std.bytes.load_u32_le(win, at) * 2654435761) >> 16).to_u64() }
+
+/// `quick_insert_string`: returns the previous head of the chain.
+@inline
+fn z_insert(win: [u8], mut head: [u16], mut prev: [u16], at: u64) -> u64 {
+    let k = z_hash(win, at)
+    let h = head[k].to_u64()
     if h != at {
-        z.prev[at & 32767] = h.to_u16()
-        z.head[hm] = at.to_u16()
+        prev[at & 32767] = (h & 65535).to_u16()
+        head[k] = (at & 65535).to_u16()
     }
     h
 }
 
-fn Zlib.insert_run(mut z: Zlib, at: u64, count: u64) {
-    let end = at + count
-    if end > Z_WINDOW - 3 { end = Z_WINDOW - 3 }
-    if at < end { z_insert_run(z.win, mut z.head, mut z.prev, at, end) }
+/// Inserts a position for the first time; its bytes are the lowest four of `x`.
+@inline
+@overflow(wrap)
+fn z_enter(mut head: [u16], mut prev: [u16], at: u64, x: u64) {
+    let k = ((x & 0xffffffff).to_u32() * 2654435761 >> 16).to_u64()
+    prev[at & 32767] = head[k]
+    head[k] = (at & 65535).to_u16()
 }
 
+/// Inserts the positions `from..end`, of which the ones before `seen` may already be there.
 @overflow(wrap)
-fn z_insert_run(win: [u8], mut head: [u16], mut prev: [u16], from: u64, end: u64) {
-    if head.len() != 65536 || prev.len() != 32768 { return }
-    // One byte repeated, like the opacity of an image: all positions have the same hash, so each one follows the last.
-    let first = std.bytes.load_u64_le(win, from)
-    if first == (first & 255) * 0x0101010101010101 && end - from >= 8 {
-        let same = from + 8
-        while same < end && std.bytes.load_u64_le(win, same) == first { same += 8 }
-        // The hash of a position covers four bytes.
-        let to = std.num.min(end, same - 3)
-        z_insert_each(win, mut head, mut prev, from, from + 1)
-        for i in from + 1..to { prev[i & 32767] = (i - 1).to_u16() }
-        head[((first & 0xffffffff) * 2654435761 >> 16) & 65535] = (to - 1).to_u16()
-        z_insert_each(win, mut head, mut prev, to, end)
-        return
+fn z_insert_run(win: [u8], mut head: [u16], mut prev: [u16], from: u64, end: u64, seen: u64) {
+    if win.len() != Z_WINDOW + Z_PADDING || head.len() != 65536 || prev.len() != Z_WSIZE || end > Z_WINDOW - 3 { return }
+    let i = from
+    while i < end && i < seen {
+        let _ = z_insert(win, mut head, mut prev, i)
+        i += 1
     }
-    z_insert_each(win, mut head, mut prev, from, end)
-}
-@overflow(wrap)
-fn z_insert_each(win: [u8], mut head: [u16], mut prev: [u16], from: u64, end: u64) {
-    if head.len() != 65536 || prev.len() != 32768 { return }
-    for i in from..end {
-        let hm = ((std.bytes.load_u32_le(win, i) * 2654435761) >> 16).to_u64()
-        let h = head[hm]
-        if h.to_u64() != i {
-            prev[i & 32767] = h
-            head[hm] = i.to_u16()
+    // One byte repeated, like the opacity of an image: all positions have the same hash, so each one follows the last.
+    if i + 8 <= end {
+        let first = std.bytes.load_u64_le(win, i)
+        if first == (first & 255) * 0x0101010101010101 {
+            let same = i + 8
+            while same < end && std.bytes.load_u64_le(win, same) == first { same += 8 }
+            // The hash of a position covers four bytes.
+            let to = std.num.min(end, same - 3)
+            let _ = z_insert(win, mut head, mut prev, i)
+            for k in i + 1..to { prev[k & 32767] = (k - 1).to_u16() }
+            head[((first & 0xffffffff) * 2654435761 >> 16) & 65535] = (to - 1).to_u16()
+            i = to
         }
+    }
+    while i + 4 <= end {
+        let x = std.bytes.load_u64_le(win, i & 65535)
+        z_enter(mut head, mut prev, i, x)
+        z_enter(mut head, mut prev, i + 1, x >> 8)
+        z_enter(mut head, mut prev, i + 2, x >> 16)
+        z_enter(mut head, mut prev, i + 3, x >> 24)
+        i += 4
+    }
+    while i < end {
+        z_enter(mut head, mut prev, i, std.bytes.load_u64_le(win, i & 65535))
+        i += 1
     }
 }
 
@@ -310,14 +320,14 @@ fn z_slide(mut t: [u16]) {
 
 fn Zlib.fill_window(mut z: Zlib, data: [u8]) {
     loop {
-        let more = Z_WINDOW - z.lookahead - z.strstart
-        if z.strstart >= Z_WSIZE + Z_MAX_DIST {
+        let more = Z_WINDOW - z.pos.ahead - z.pos.at
+        if z.pos.at >= Z_WSIZE + Z_MAX_DIST {
             for i in 0u64..4096u64 {
                 let v = std.bytes.load_u64_le(z.win, Z_WSIZE + i * 8)
                 std.bytes.store_u64_le_slice(mut z.win, i * 8, v)
             }
-            z.match_start = if z.match_start > Z_WSIZE { z.match_start - Z_WSIZE } else { 0 }
-            z.strstart -= Z_WSIZE
+            z.pos.at -= Z_WSIZE
+            z.pos.seen = if z.pos.seen > Z_WSIZE { z.pos.seen - Z_WSIZE } else { 0 }
             z.block_start -= 32768
             z_slide(mut z.head)
             z_slide(mut z.prev)
@@ -326,25 +336,22 @@ fn Zlib.fill_window(mut z: Zlib, data: [u8]) {
         if z.inp >= data.len() { break }
         let n = data.len() - z.inp
         if n > more { n = more }
-        let at = z.strstart + z.lookahead
+        let at = z.pos.at + z.pos.ahead
         std.Vec.copy_from_slice(mut z.win, at, data, z.inp, n)
         z.fills += 1
         z.high = std.num.max(z.high, at + n)
         z.inp += n
-        z.lookahead += n
-        if z.lookahead >= 3 && z.strstart >= 1 { let _ = z.insert(z.strstart - 1) }
-        if !(z.lookahead < Z_MIN_LOOKAHEAD && z.inp < data.len()) { break }
+        z.pos.ahead += n
+        if z.pos.ahead >= 3 && z.pos.at >= 1 {
+            let _ = z_insert(z.win, mut z.head, mut z.prev, z.pos.at - 1)
+            z.pos.seen = std.num.max(z.pos.seen, z.pos.at)
+        }
+        if !(z.pos.ahead < Z_MIN_LOOKAHEAD && z.inp < data.len()) { break }
     }
 }
 
-/// Returns the length; the start goes to `match_start`.
-fn Zlib.longest_match(mut z: Zlib, from: u64) -> u64 {
-    let (len, start) = z_longest(z.win, z.prev, z.strstart, from, z.lookahead)
-    if len > 2 { z.match_start = start }
-    len
-}
-
-/// The first of up to Z_CHAIN candidates with the greatest length, and where it starts; length 2 when none is longer.
+/// `longest_match`: the first of up to Z_CHAIN candidates with the greatest length, and where it starts; length 2 when
+/// none is longer.
 @overflow(wrap)
 fn z_longest(win: [u8], prev: [u16], s: u64, from: u64, lookahead: u64) -> (u64, u64) {
     // With these lengths no access below needs a check: positions have 16 bits, lengths end at 258.
@@ -360,29 +367,33 @@ fn z_longest(win: [u8], prev: [u16], s: u64, from: u64, lookahead: u64) -> (u64,
     let tail = std.bytes.load_u64_le(win, s)
     let mask: u64 = 0xffffff
     loop {
-        let is_candidate = (std.bytes.load_u64_le(win, (cur & 65535) + (offset & 255)) ^ tail) & mask == 0
-        if is_candidate {
-            let len = z_common(win, s, cur & 65535)
-            if len > best {
-                start = cur
-                if len > lookahead { return (lookahead, start) }
-                best = len
-                if best >= Z_NICE { break }
-                if best >= 8 {
-                    offset = best - 7
-                    tail = std.bytes.load_u64_le(win, s + offset)
-                    mask = std.u64.MAX
-                } else {
-                    mask = std.u64.MAX >> (56 - 8 * best)
-                }
+        if (std.bytes.load_u64_le(win, (cur & 65535) + (offset & 255)) ^ tail) & mask != 0 {
+            chain -= 1
+            if chain == 0 { break }
+            cur = prev[cur & 32767].to_u64()
+            if cur <= limit { break }
+            continue
+        }
+        let len = z_common(win, s, cur & 65535)
+        if len > best {
+            start = cur
+            if len > lookahead { return (lookahead, start) }
+            best = len
+            if best >= Z_NICE { break }
+            if best >= 8 {
+                offset = best - 7
+                tail = std.bytes.load_u64_le(win, s + offset)
+                mask = std.u64.MAX
+            } else {
+                mask = std.u64.MAX >> (56 - 8 * best)
             }
         }
         chain -= 1
         if chain == 0 { break }
         cur = prev[cur & 32767].to_u64()
         // Positions entered before a full output buffer interrupted the matcher can lead forward, up to or past `s`.
-        // As in zlib-rs that only ends the search after a candidate; a match found there counts as none (`find`).
-        if cur <= limit || (is_candidate && cur >= s) { break }
+        // As in zlib-rs that only ends the search after a candidate; a match found there counts as none (`z_find`).
+        if cur <= limit || cur >= s { break }
     }
     (best, start)
 }
@@ -403,64 +414,98 @@ fn z_common(win: [u8], a: u64, b: u64) -> u64 {
     if n > 258 { 258 } else { n }
 }
 
-/// The match at `strstart`, as `current_match` or `next_match`.
-fn Zlib.find(mut z: Zlib, h: u64) -> ZMatch {
-    let m = ZMatch { ms: 0, len: 1, ss: z.strstart, org: z.strstart }
-    if h != 0 && h < z.strstart && z.strstart - h <= Z_MAX_DIST {
-        m.len = z.longest_match(h)
-        m.ms = z.match_start
-        if m.len < 4 || m.ms >= m.ss { m.len = 1 }
+/// The match at `at`, whose hash was last seen at `h`, as `current_match` or `next_match`.
+@inline
+@overflow(wrap)
+fn z_find(win: [u8], prev: [u16], at: u64, h: u64, ahead: u64) -> ZMatch {
+    if h != 0 && h < at && at - h <= Z_MAX_DIST {
+        let (len, from) = z_longest(win, prev, at, h, ahead)
+        if len >= 4 && from < at { return ZMatch { from, len, org: at } }
     }
-    m
+    ZMatch { len: 1, org: at }
+}
+
+/// `deflate_medium` until less than `floor` bytes are ahead or `syms` is full. Returns the number of symbols.
+@overflow(wrap)
+fn z_match(
+    win: [u8], mut head: [u16], mut prev: [u16], mut syms: [u32], count: u64, mut lits: [u16], mut dists: [u16],
+    len_code: [u32], dist_code: [u8], mut pos: ZPos, floor: u64,
+) -> u64 {
+    if win.len() != Z_WINDOW + Z_PADDING || head.len() != 65536 || prev.len() != Z_WSIZE || syms.len() != Z_MAX_SYMS { return count }
+    let n = count
+    let at = pos.at
+    let ahead = pos.ahead
+    let seen = pos.seen
+    let next = pos.next
+    while ahead >= floor && n < Z_MAX_SYMS && at < Z_WINDOW {
+        let cur = next
+        if cur.len == 0 || ahead < Z_MIN_LOOKAHEAD {
+            let h: u64 = 0
+            if ahead >= 4 {
+                h = z_insert(win, mut head, mut prev, at)
+                seen = std.num.max(seen, at + 1)
+            }
+            cur = z_find(win, prev, at, h, ahead)
+        }
+        next.len = 0
+        let end = at + cur.len
+        // `insert_match`
+        if cur.len >= 4 && ahead > cur.len + 4 {
+            let from = std.num.max(at + 1, cur.org)
+            let to = std.num.min(end, Z_WINDOW - 3)
+            z_insert_run(win, mut head, mut prev, from, to, seen)
+            seen = std.num.max(seen, to)
+        }
+        if ahead > Z_MIN_LOOKAHEAD && end < Z_WINDOW - Z_MIN_LOOKAHEAD {
+            let h = z_insert(win, mut head, mut prev, end)
+            seen = std.num.max(seen, end + 1)
+            next = z_find(win, prev, end, h, ahead)
+            if next.len >= 4 && cur.len >= 4 {
+                let k = z_fizzle(win, cur.len, end, next)
+                if k > 0 {
+                    cur.len -= k
+                    next.from -= k
+                    next.len += k
+                    next.org += 1
+                }
+            }
+        }
+        // `emit_match`
+        if cur.len == 1 {
+            let c = win[at]
+            syms[n] = c.to_u32()
+            n += 1
+            lits[c.to_u64()] += 1
+        } else if cur.len > 1 {
+            let dist = at - cur.from
+            let k = (cur.len - 3) & 255
+            syms[n] = ((dist << 8) | k).to_u32()
+            n += 1
+            lits[(len_code[k] & 0xffff).to_u64()] += 1
+            dists[z_dist_code(dist_code, dist - 1)] += 1
+        }
+        ahead -= cur.len
+        at += cur.len
+    }
+    pos = ZPos { at, ahead, seen, next }
+    n
 }
 
 fn Zlib.medium(mut z: Zlib, data: [u8], finish: bool) -> ZState {
-    let cur = ZMatch {}
-    let next = ZMatch {}
+    // A match found before an interruption is forgotten.
+    z.pos.next = ZMatch {}
     loop {
-        if z.lookahead < Z_MIN_LOOKAHEAD {
+        let floor = Z_MIN_LOOKAHEAD
+        if z.pos.ahead < Z_MIN_LOOKAHEAD {
             z.fill_window(data)
-            if z.lookahead < Z_MIN_LOOKAHEAD && !finish { return .NeedMore }
-            if z.lookahead == 0 { break }
-            next.len = 0
+            if z.pos.ahead < Z_MIN_LOOKAHEAD && !finish { return .NeedMore }
+            if z.pos.ahead == 0 { break }
+            z.pos.next = ZMatch {}
+            // Nothing more comes, and the window stays where it is: up to the end at once. Otherwise one step.
+            if z.pos.ahead < Z_MIN_LOOKAHEAD { floor = if z.inp >= data.len() && z.pos.at + z.pos.ahead < Z_WSIZE + Z_MAX_DIST { 1 } else { z.pos.ahead } }
         }
-        if next.len > 0 {
-            cur = next
-            next.len = 0
-        } else {
-            let h: u64 = 0
-            if z.lookahead >= 4 { h = z.insert(z.strstart) }
-            cur = z.find(h)
-        }
-        z.insert_match(cur)
-        if z.lookahead > Z_MIN_LOOKAHEAD && cur.ss + cur.len < Z_WINDOW - Z_MIN_LOOKAHEAD {
-            z.strstart = cur.ss + cur.len
-            let h = z.insert(z.strstart)
-            next = z.find(h)
-            if next.len >= 4 { z_fizzle(z.win, mut cur, mut next) }
-            z.strstart = cur.ss
-        } else {
-            next.len = 0
-        }
-        // emit_match
-        let flush = false
-        if cur.len < 4 {
-            for i in 0..cur.len {
-                let c = z.win[z.strstart + i]
-                z.syms.push(c.to_u32())
-                z.l.fc[c.to_u64()] += 1
-                if z.syms.len() == Z_MAX_SYMS { flush = true }
-            }
-        } else {
-            let dist = cur.ss - cur.ms
-            z.syms.push(((dist << 8) | (cur.len - 3)).to_u32())
-            z.l.fc[z.len_code[cur.len - 3].to_u64() + 257] += 1
-            z.d.fc[z.d_code(dist - 1)] += 1
-            if z.syms.len() == Z_MAX_SYMS { flush = true }
-        }
-        z.lookahead -= cur.len
-        z.strstart += cur.len
-        if flush {
+        z.nsyms = z_match(z.win, mut z.head, mut z.prev, mut z.syms, z.nsyms, mut z.l.fc, mut z.d.fc, z.len_code, z.dist_code, mut z.pos, floor)
+        if z.nsyms == Z_MAX_SYMS {
             z.flush_block(false)
             if z.avail == 0 { return .NeedMore }
         }
@@ -469,51 +514,24 @@ fn Zlib.medium(mut z: Zlib, data: [u8], finish: bool) -> ZState {
     if z.avail == 0 { .FinishStarted } else { .FinishDone }
 }
 
-fn Zlib.insert_match(mut z: Zlib, m: ZMatch) {
-    if z.lookahead <= m.len + 4 { return }
-    if m.len < 4 {
-        if m.len <= 1 { return }
-        let s = m.ss + 1
-        let n = m.len - 1
-        if s >= m.org {
-            if s + n > m.org { z.insert_run(s, n) } else { z.insert_run(s, m.org - s + 1) }
-        }
-        return
+/// By how much a match of length `len` before the match `next` at `at` can be shortened, down to a literal or
+/// nothing, because `next` can start earlier instead; 0 if it stays.
+@overflow(wrap)
+fn z_fizzle(win: [u8], len: u64, at: u64, next: ZMatch) -> u64 {
+    let ms = next.from
+    if win.len() != Z_WINDOW + Z_PADDING || at >= Z_WINDOW || ms >= at || len > 1 + ms { return 0 }
+    if win[ms + 1 - len] != win[at + 1 - len] { return 0 }
+    let limit = if at > Z_MAX_DIST { at - Z_MAX_DIST } else { 0 }
+    let k: u64 = 0
+    while k < ms && win[ms - k - 1] == win[at - k - 1] {
+        if k == len || at - k <= limit || next.len + k >= 256 || ms - k <= 1 { break }
+        k += 1
     }
-    let s = m.ss + 1
-    let n = m.len - 1
-    if s >= m.org {
-        if s + n > m.org { z.insert_run(s, n) } else { z.insert_run(s, m.org - s + 1) }
-    } else if m.org < s + n {
-        z.insert_run(m.org, s + n - m.org)
-    }
-}
-
-fn z_fizzle(win: [u8], mut cur: ZMatch, mut next: ZMatch) {
-    if cur.len <= 1 || cur.len > 1 + next.ms || cur.len > 1 + next.ss { return }
-    if win[next.ms + 1 - cur.len] != win[next.ss + 1 - cur.len] { return }
-    let limit = if next.ss > Z_MAX_DIST { next.ss - Z_MAX_DIST } else { 0 }
-    let c = cur
-    let n = next
-    let changed = false
-    while n.ms > 0 && win[n.ms - 1] == win[n.ss - 1] {
-        if c.len < 1 || n.ss <= limit || n.len >= 256 || n.ms <= 1 { break }
-        n.ss -= 1
-        n.ms -= 1
-        n.len += 1
-        c.len -= 1
-        changed = true
-    }
-    if !changed { return }
-    if c.len <= 1 && n.len != 2 {
-        n.org += 1
-        cur = c
-        next = n
-    }
+    if k + 1 >= len { k } else { 0 }
 }
 
 @inline
-fn Zlib.d_code(z: Zlib, d: u64) -> u64 { z.dist_code[if d < 256 { d } else { 256 + (d >> 7) }].to_u64() }
+fn z_dist_code(t: [u8], d: u64) -> u64 { t[if d < 256 { d } else { 256 + (d >> 7) }].to_u64() }
 
 // ---- trees ----
 
@@ -530,99 +548,95 @@ fn z_gen_codes(mut t: ZTree, max_code: u64, bl_count: [u16]) {
         if len == 0 { continue }
         let v = next[len]
         next[len] = v + 1
-        let r: u32 = 0
-        for _ in 0..len {
-            r = (r << 1) | (v & 1)
-            v = v >> 1
-        }
-        t.fc[n] = r.to_u16()
+        t.code[n] = (std.u16.reverse_bits(v.to_u16()) >> (16 - len.to_u16())).to_u32() | (len.to_u32() << 16)
     }
 }
 
-fn Zlib.weight(z: Zlib, t: ZTree, i: u32) -> u32 { (t.fc[i.to_u64()].to_u32() << 8) | z.depth[i.to_u64()] }
+/// Nodes are ordered by frequency, then by depth. The node itself is in the lowest 16 bits.
+@inline
+@overflow(wrap)
+fn node_key(freq: u64, depth: u64, node: u64) -> u64 { (freq << 32) | (depth << 16) | node }
 
-fn Zlib.down(mut z: Zlib, t: ZTree, from: u64) {
+/// `pqdownheap`: moves the node at `from` down to its place among the first `len`, counted from 1.
+@overflow(wrap)
+fn z_down(mut heap: [u64], len: u64, from: u64) {
+    if heap.len() != Z_HEAP || len >= Z_HEAP || from >= Z_HEAP { return }
     let k = from
-    let v = z.heap[k]
-    let vv = z.weight(t, v)
+    let v = heap[k]
     let j = k << 1
-    while j <= z.heap_len {
-        let jv = z.weight(t, z.heap[j])
-        if j < z.heap_len {
-            let j1 = z.weight(t, z.heap[j + 1])
-            if j1 <= jv {
+    while j <= len {
+        let c = heap[j]
+        if j < len {
+            let d = heap[j + 1]
+            if d >> 16 <= c >> 16 {
                 j += 1
-                jv = j1
+                c = d
             }
         }
-        if vv <= jv { break }
-        z.heap[k] = z.heap[j]
+        if v >> 16 <= c >> 16 { break }
+        heap[k] = c
         k = j
         j = j << 1
     }
-    z.heap[k] = v
+    heap[k] = v
 }
 
 /// `kind`: 0 literals, 1 distances, 2 bit lengths.
 fn Zlib.build_tree(mut z: Zlib, mut t: ZTree, kind: u8) {
     let elems = if kind == 0 { Z_L_CODES } else if kind == 1 { Z_D_CODES } else { Z_BL_CODES }
     let max_code: i64 = -1
-    z.heap_len = 0
-    z.heap_max = Z_HEAP
+    let len: u64 = 0
     for n in 0..elems {
-        if t.fc[n] > 0 {
-            z.heap_len += 1
-            z.heap[z.heap_len] = n.to_u32()
+        let f = t.fc[n].to_u64()
+        if f > 0 {
+            len += 1
+            z.heap[len] = node_key(f, 0, n)
             max_code = n.to_i64()
-            z.depth[n] = 0
         } else {
             t.dl[n] = 0
         }
     }
-    while z.heap_len < 2 {
-        z.heap_len += 1
+    while len < 2 {
+        len += 1
         let node: u64 = 0
         if max_code < 2 {
             max_code += 1
             node = max_code.to_u64()
         }
-        z.heap[z.heap_len] = node.to_u32()
+        z.heap[len] = node_key(1, 0, node)
         t.fc[node] = 1
-        z.depth[node] = 0
         z.opt_len -= 1
         if kind == 0 { z.static_len -= z.sl.dl[node].to_i64() }
         if kind == 1 { z.static_len -= 5 }
     }
     t.max_code = max_code.to_u64()
-    let i = z.heap_len / 2
+    let i = len / 2
     while i >= 1 {
-        z.down(t, i)
+        z_down(mut z.heap, len, i)
         i -= 1
     }
     let node = elems
+    let max = Z_HEAP
     loop {
         let n = z.heap[1]
-        z.heap[1] = z.heap[z.heap_len]
-        z.heap_len -= 1
-        z.down(t, 1)
+        z.heap[1] = z.heap[len]
+        len -= 1
+        z_down(mut z.heap, len, 1)
         let m = z.heap[1]
-        z.heap_max -= 1
-        z.heap[z.heap_max] = n
-        z.heap_max -= 1
-        z.heap[z.heap_max] = m
-        t.fc[node] = t.fc[n.to_u64()] + t.fc[m.to_u64()]
-        let dn = z.depth[n.to_u64()]
-        let dm = z.depth[m.to_u64()]
-        z.depth[node] = (if dn > dm { dn } else { dm }) + 1
-        t.dl[n.to_u64()] = node.to_u16()
-        t.dl[m.to_u64()] = node.to_u16()
-        z.heap[1] = node.to_u32()
+        max -= 2
+        z.heap[max + 1] = n & 0xffff
+        z.heap[max] = m & 0xffff
+        t.dl[n & 0xffff] = node.to_u16()
+        t.dl[m & 0xffff] = node.to_u16()
+        let depth = std.num.max((n >> 16) & 0xffff, (m >> 16) & 0xffff) + 1
+        z.heap[1] = node_key((n >> 32) + (m >> 32), depth, node)
         node += 1
-        z.down(t, 1)
-        if z.heap_len < 2 { break }
+        z_down(mut z.heap, len, 1)
+        if len < 2 { break }
     }
-    z.heap_max -= 1
-    z.heap[z.heap_max] = z.heap[1]
+    max -= 1
+    z.heap[max] = z.heap[1] & 0xffff
+    z.heap_max = max
     let counts = z.gen_bitlen(mut t, kind)
     z_gen_codes(mut t, t.max_code, counts)
 }
@@ -630,10 +644,10 @@ fn Zlib.build_tree(mut z: Zlib, mut t: ZTree, kind: u8) {
 fn Zlib.gen_bitlen(mut z: Zlib, mut t: ZTree, kind: u8) -> [u16; 16] {
     let max_len: u64 = if kind == 2 { 7 } else { 15 }
     let count: [u16; 16] = [0; 16]
-    t.dl[z.heap[z.heap_max].to_u64()] = 0
+    t.dl[z.heap[z.heap_max]] = 0
     let overflow: i64 = 0
     for h in z.heap_max + 1..Z_HEAP {
-        let n = z.heap[h].to_u64()
+        let n = z.heap[h]
         let bits = t.dl[t.dl[n].to_u64()].to_u64() + 1
         if bits > max_len {
             bits = max_len
@@ -667,7 +681,7 @@ fn Zlib.gen_bitlen(mut z: Zlib, mut t: ZTree, kind: u8) -> [u16; 16] {
         let n = count[bits]
         while n != 0 {
             h -= 1
-            let m = z.heap[h].to_u64()
+            let m = z.heap[h]
             if m > t.max_code { continue }
             let old = t.dl[m].to_u64()
             if old != bits {
@@ -733,21 +747,21 @@ fn Zlib.walk_tree(mut z: Zlib, t: ZTree, max_code: u64, send: bool) {
     }
 }
 
-fn Zlib.bl_code(mut z: Zlib, c: u64) { z.bits(z.bl.fc[c].to_u64(), z.bl.dl[c].to_u64()) }
+fn Zlib.bl_code(mut z: Zlib, c: u64) { let e = z.bl.code[c].to_u64(); z.bits(e & 0xffff, e >> 16) }
 
 fn Zlib.flush_block(mut z: Zlib, last: bool) {
-    let stored = z.strstart.to_i64() - z.block_start
+    let stored = z.pos.at.to_i64() - z.block_start
     let opt: i64 = 0
     let stat: i64 = 0
     let max_bl: u64 = 0
-    let l = std.mem.replace(mut z.l, z_tree(0))
-    let d = std.mem.replace(mut z.d, z_tree(0))
-    if z.syms.len() > 0 {
+    let l = std.mem.replace(mut z.l, z_tree(0, 0))
+    let d = std.mem.replace(mut z.d, z_tree(0, 0))
+    if z.nsyms > 0 {
         z.build_tree(mut l, 0)
         z.build_tree(mut d, 1)
         z.walk_tree(l, l.max_code, false)
         z.walk_tree(d, d.max_code, false)
-        let b = std.mem.replace(mut z.bl, z_tree(0))
+        let b = std.mem.replace(mut z.bl, z_tree(0, 0))
         z.build_tree(mut b, 2)
         z.bl = move b
         max_bl = 18
@@ -768,8 +782,8 @@ fn Zlib.flush_block(mut z: Zlib, last: bool) {
         z.out.push_bytes(z.win.view_of()[from..from + n])
     } else if stat == opt {
         z.bits(2 | end, 3)
-        let sl = std.mem.replace(mut z.sl, z_tree(0))
-        let sd = std.mem.replace(mut z.sd, z_tree(0))
+        let sl = std.mem.replace(mut z.sl, z_tree(0, 0))
+        let sd = std.mem.replace(mut z.sd, z_tree(0, 0))
         z.send_block(sl, sd)
         z.sl = move sl
         z.sd = move sd
@@ -787,39 +801,72 @@ fn Zlib.flush_block(mut z: Zlib, last: bool) {
     z.d = move d
     z.init_block()
     if last { z.align() }
-    z.block_start = z.strstart.to_i64()
+    z.block_start = z.pos.at.to_i64()
     z.flush_pending()
 }
 
 fn Zlib.send_block(mut z: Zlib, l: ZTree, d: ZTree) {
-    for i in 0..z.syms.len() {
-        let s = z.syms[i].to_u64()
-        let c = s & 255
-        let dist = s >> 8
-        if dist == 0 {
-            z.bits(l.fc[c].to_u64(), l.dl[c].to_u64())
-            continue
-        }
-        let lc = z.len_code[c].to_u64()
-        let v = l.fc[lc + 257].to_u64()
-        let n = l.dl[lc + 257].to_u64()
-        let x = Z_EXTRA_L[lc].to_u64()
-        if x != 0 {
-            v = v | ((c - z.base_len[lc].to_u64()) << n)
-            n += x
-        }
-        z.bits(v, n)
-        let dc = z.d_code(dist - 1)
-        v = d.fc[dc].to_u64()
-        n = d.dl[dc].to_u64()
-        x = Z_EXTRA_D[dc].to_u64()
-        if x != 0 {
-            v = v | ((dist - 1 - z.base_dist[dc].to_u64()) << n)
-            n += x
-        }
-        z.bits(v, n)
+    let from: u64 = 0
+    while from < z.nsyms {
+        let end = std.num.min(from + 1024, z.nsyms)
+        // Every symbol has at most 48 bits. Eight bytes are written at once.
+        let at = z.out.len()
+        z.out.resize(at + (end - from) * 6 + 16, 0)
+        let to = z.out.len()
+        let (n, acc, nbits) = z_symbols(mut z.out.slice_mut(at, to), z.syms.view_of()[from..end], l.code, d.code, z.len_code, z.dist_code, z.acc, z.nbits)
+        z.out.truncate(at + n)
+        z.acc = acc
+        z.nbits = nbits
+        from = end
     }
-    z.bits(l.fc[256].to_u64(), l.dl[256].to_u64())
+    let e = l.code[256].to_u64()
+    z.bits(e & 0xffff, e >> 16)
+}
+
+/// Writes symbols to `out`. Returns the number of bytes and the bits left over.
+@overflow(wrap)
+fn z_symbols(mut out: [u8], syms: [u32], lits: [u32], dists: [u32], len_code: [u32], dist_code: [u8], acc_in: u64, nbits_in: u64) -> (u64, u64, u64) {
+    let acc = acc_in
+    let nbits = nbits_in
+    let n: u64 = 0
+    // At most seven bits stay between symbols.
+    for _ in 0..4u64 {
+        if nbits < 8 { break }
+        out[n] = (acc & 255).to_u8()
+        n += 1
+        acc = acc >> 8
+        nbits -= 8
+    }
+    for s in syms {
+        let c = (s & 255).to_u64()
+        let dist = (s >> 8).to_u64()
+        if dist == 0 {
+            let e = lits[c].to_u64()
+            acc = acc | ((e & 0xffff) << nbits)
+            nbits += e >> 16
+        } else {
+            let x = len_code[c].to_u64()
+            let e = lits[x & 0xffff].to_u64()
+            acc = acc | ((e & 0xffff) << nbits)
+            nbits += e >> 16
+            acc = acc | (((x >> 16) & 255) << nbits)
+            nbits += x >> 24
+            let far = dist - 1
+            let k = z_dist_code(dist_code, far)
+            let f = dists[k].to_u64()
+            acc = acc | ((f & 0xffff) << nbits)
+            nbits += f >> 16
+            // The first distance of a code is a multiple of 2 to the number of its extra bits.
+            let extra = Z_EXTRA_D[k].to_u64()
+            acc = acc | ((far & ((1 << extra) - 1)) << nbits)
+            nbits += extra
+        }
+        std.bytes.store_u64_le_slice(mut out, n, acc)
+        n += nbits >> 3
+        acc = acc >> (nbits & 56)
+        nbits = nbits & 7
+    }
+    (n, acc, nbits)
 }
 
 // ---- hashing ----

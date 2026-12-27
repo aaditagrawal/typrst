@@ -1,0 +1,999 @@
+namespace raster
+
+// PNG files for whole pages: RGBA with straight alpha. The pixels are those of tiny-skia's encode_png, the compressed
+// bytes are our own. A page is mostly one colour with small shapes on it, so rows stay unfiltered, everything is matched
+// in whole pixels, and rows equal to the one above are never looked at a second time. Now and then a row is tried with a
+// filter as well: where that is much smaller, in gradients and photos, the next rows are filtered and searched with care.
+
+const PW_WINDOW: u64 = 32768
+/// Symbols in one block. Flat areas and text each get their own codes.
+const PW_SYMS: u64 = 8192
+const PW_HASH: u64 = 8192
+/// The first position in the window: the four bytes before a pixel can always be read.
+const PW_START: u64 = 8
+/// Matches other than runs end here, so that a flat area after them becomes a run.
+const PW_FAR_MAX: u64 = 256
+/// Rows with care: how many earlier places are looked at, the length which ends the search, and the length from which
+/// on a match is not weighed against the next one.
+const PW_CHAIN: u64 = 80
+const PW_LONG: u64 = 32
+const PW_NICE: u64 = 128
+/// So many rows are coded alike until the next trial, at most so many when trials keep failing, as in text, and so many
+/// between the trials that must agree before care is taken.
+const PW_BAND: u64 = 16
+const PW_REST: u64 = 32
+const PW_AGAIN: u64 = 4
+/// Pages of at most so many pixels in width are always done with care, many rows at once.
+const PW_NARROW: u64 = 32
+
+const PW_LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const PW_CODE_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Literals and matches of the block, and the finished bytes. A step in `steps` is `literals << 48 | distance << 32 | length`:
+/// so many bytes of `lits`, then a match of any length, which is cut into pieces of 258 when it is written.
+struct PngBits {
+    lits: Vec<u8>, nlits: u64 = 0, steps: Vec<u64>, nsteps: u64 = 0, open: u64 = 0, syms: u64 = 0,
+    // Steps of the blocks before.
+    done: u64 = 0,
+    out: Vec<u8>, at: u64 = 0, acc: u64 = 0, nbits: u64 = 0,
+    // Code and extra bits of a length, and the first length and distance of each code.
+    len_code: Vec<u8>, len_base: Vec<u32>, dist_code: Vec<u8>, dist_base: Vec<u32>,
+}
+
+// ---------------------------------------------------------------- filters
+// Sixteen bytes at a time. The first pixel, `bpp` bytes, has nothing to its left and is done on its own.
+@inline(always)
+priv fn enc_v(d: [u8], i: u64) -> simd<u8, 16> { std.simd.u8x16.load(d, i) }
+// (l + u) / 2 without the carry.
+@inline(always)
+priv fn enc_mean(l: simd<u8, 16>, u: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.wrapping_add(l & u, (l ^ u) >> std.simd.u8x16.splat(1)) }
+// The Paeth predictor. With p = l + u - c the distances are |u - c| to l, |l - c| to u, and to c their sum when both
+// have the same sign, which is never the least, or else their difference.
+@inline(always)
+priv fn enc_guess(l: simd<u8, 16>, u: simd<u8, 16>, c: simd<u8, 16>) -> simd<u8, 16> {
+    let pa = std.simd.u8x16.sat_sub(u, c) | std.simd.u8x16.sat_sub(c, u)
+    let pb = std.simd.u8x16.sat_sub(l, c) | std.simd.u8x16.sat_sub(c, l)
+    let pc = std.simd.u8x16.sat_sub(pa, pb) | std.simd.u8x16.sat_sub(pb, pa)
+    let to_u = pb < pa
+    let near = std.simd.u8x16.select(to_u, u, l)
+    let least = std.simd.u8x16.select(to_u, pb, pa)
+    std.simd.u8x16.select(((u > c) ^ (l > c)) & (pc < least), c, near)
+}
+// Adds |b| of all bytes, seen as signed numbers.
+@inline(always)
+priv fn enc_cost(acc: simd<u32, 4>, b: simd<u8, 16>) -> simd<u32, 4> {
+    let n = std.simd.u8x16.wrapping_sub(std.simd.u8x16.splat(0), b)
+    std.simd.u8x16.udot(acc, std.simd.u8x16.select(b < n, b, n), std.simd.u8x16.splat(1))
+}
+@overflow(wrap)
+priv fn enc_byte(kind: u8, l: u32, u: u32, c: u32, x: u8) -> u8 {
+    let (li, ui, ci) = (l.to_i32(), u.to_i32(), c.to_i32())
+    let pa = (ui - ci).abs()
+    let pb = (li - ci).abs()
+    let pc = (li + ui - ci - ci).abs()
+    x - (match kind { 1 => l, 2 => u, 3 => (l + u) >> 1, _ => if pa <= pb && pa <= pc { l } else if pb <= pc { u } else { c } }).to_u8()
+}
+/// The adaptive filter of the png crate: the kind with the least sum of its output; later kinds win ties.
+@overflow(wrap)
+pub fn png_filter_kind(prev: [u8], cur: [u8], bpp: u64) -> u8 {
+    let n = cur.len()
+    if prev.len() != n || n < bpp { return 2 }
+    let zero = std.simd.u32x4.splat(0)
+    let s1 = zero
+    let s2 = zero
+    let s3 = zero
+    let s4 = zero
+    let i = bpp
+    while i + 16 <= n {
+        let (x, u, l, c) = (enc_v(cur, i), enc_v(prev, i), enc_v(cur, i - bpp), enc_v(prev, i - bpp))
+        s1 = enc_cost(s1, std.simd.u8x16.wrapping_sub(x, l))
+        s2 = enc_cost(s2, std.simd.u8x16.wrapping_sub(x, u))
+        s3 = enc_cost(s3, std.simd.u8x16.wrapping_sub(x, enc_mean(l, u)))
+        s4 = enc_cost(s4, std.simd.u8x16.wrapping_sub(x, enc_guess(l, u, c)))
+        i += 16
+    }
+    let sums = [std.simd.u32x4.reduce_add(s2), std.simd.u32x4.reduce_add(s1), std.simd.u32x4.reduce_add(s3), std.simd.u32x4.reduce_add(s4)]
+    let kinds = [2u8, 1, 3, 4]
+    let rest = i
+    i = 0
+    while i < n {
+        if i == bpp { i = rest; if i >= n { break } }
+        let (l, c) = if i >= bpp { (cur[i - bpp].to_u32(), prev[i - bpp].to_u32()) } else { (0u32, 0u32) }
+        for k in 0..4u64 {
+            let b = enc_byte(kinds[k], l, prev[i].to_u32(), c, cur[i]).to_u32()
+            sums[k] = sums[k] + (if b < 128 { b } else { 256 - b })
+        }
+        i += 1
+    }
+    let best: u64 = 0
+    for k in 1u64..4 { if sums[best] != 0 && sums[k] <= sums[best] { best = k } }
+    kinds[best]
+}
+/// The filtered row.
+@overflow(wrap)
+pub fn png_filter_row(kind: u8, prev: [u8], cur: [u8], bpp: u64, mut out: [u8]) {
+    let n = cur.len()
+    if prev.len() != n || out.len() != n || n < bpp { return }
+    for i in 0..bpp { out[i] = enc_byte(kind, 0, prev[i].to_u32(), 0, cur[i]) }
+    let i = bpp
+    while i + 16 <= n {
+        let (x, u, l) = (enc_v(cur, i), enc_v(prev, i), enc_v(cur, i - bpp))
+        let guess = match kind { 1 => l, 2 => u, 3 => enc_mean(l, u), _ => enc_guess(l, u, enc_v(prev, i - bpp)) }
+        std.simd.u8x16.store(std.simd.u8x16.wrapping_sub(x, guess), mut out, i)
+        i += 16
+    }
+    while i < n {
+        out[i] = enc_byte(kind, cur[i - bpp].to_u32(), prev[i].to_u32(), prev[i - bpp].to_u32(), cur[i])
+        i += 1
+    }
+}
+
+/// How many bits filtered pixels need, roughly, and how many pixels are close to what the filter foretold and how many
+/// are not.
+@overflow(wrap)
+priv fn enc_bits(line: [u8], bits: [u8]) -> (u64, u64, u64) {
+    let sum: u64 = 0
+    let near: u64 = 0
+    let far: u64 = 0
+    if bits.len() != 256 { return (0, 0, 0) }
+    let last: u32 = 0
+    let i: u64 = 0
+    while i + 4 <= line.len() {
+        let r = std.bytes.load_u32_le(line, i)
+        if r != 0 {
+            // Every byte at most 3 away from 0: with 4 added to each on its own, none has more than its lowest three bits.
+            let v = ((r & 0x7f7f7f7f) + 0x04040404) ^ (r & 0x80808080)
+            if (v & 0xf8f8f8f8) == 0 { near += 1 } else { far += 1 }
+            if r != last { sum += (bits[(r & 255).to_u64()] + bits[((r >> 8) & 255).to_u64()] + bits[((r >> 16) & 255).to_u64()] + bits[(r >> 24).to_u64()]).to_u64() }
+        }
+        last = r
+        i += 4
+    }
+    (sum, near, far)
+}
+/// Whether the filtered row `line` is likely to need much less than the plain one, which took about `cost` bits and had
+/// `plain` pixels without a match: 0 no, 1 yes if the next trials agree, 2 yes, as nothing in text looks like it.
+@overflow(wrap)
+priv fn enc_worth(line: [u8], bits: [u8], cost: u64, plain: u64) -> u64 {
+    let (sum, near, far) = enc_bits(line, bits)
+    let width = line.len() / 4
+    // In a gradient nearly all pixels are close, at the edges of text they are not. Photos have many new pixels.
+    if (plain > width / 4 && sum < plain * 24) || (near > width / 16 && near >= 8 * far && sum * 2 < cost) { return 2 }
+    let is_likely = (near >= 8 && near >= 3 * far && sum < cost) || sum * 3 < cost || (plain > width / 16 + 4 && sum < plain * 18)
+        || (plain > width / 48 && plain * 40 >= cost && near * 3 >= far && sum * 8 < cost * 9)
+    if is_likely { 1 } else { 0 }
+}
+/// A cheap look at eight parts of a row, as it is: false when a filter will surely need more than `cost` bits.
+@overflow(wrap)
+priv fn enc_maybe(prev: [u8], cur: [u8], bits: [u8], cost: u64) -> bool {
+    let n = cur.len()
+    if n < 1024 || prev.len() != n { return true }
+    let part: [u8; 128] = [0; 128]
+    let sum: u64 = 0
+    for k in 0u64..8 {
+        let at = (n * k / 8) & 0xfffffffffffffffc
+        let (above, here) = (prev[at..at + 128], cur[at..at + 128])
+        png_filter_row(png_filter_kind(above, here, 4), above, here, 4, mut part)
+        // The first pixel has nothing to its left here.
+        let (one, _, _) = enc_bits(part[4..], bits)
+        sum += one
+    }
+    sum * (n / 1024) * 2 < cost * 3
+}
+/// The row `cur` with its filter in front, into `win` at `at`. `here` gets the row with straight alpha; if `is_next` it has `prev`.
+priv fn enc_filtered(prev: [u8], cur: [u8], is_next: bool, mut above: Vec<u8>, mut here: Vec<u8>, mut win: Vec<u8>, at: u64) {
+    let n = cur.len()
+    if is_next { std.mem.swap(mut above, mut here) } else {
+        std.Vec.copy_from_slice(mut above, 0, prev, 0, n)
+        demultiply_in_place(mut above)
+    }
+    std.Vec.copy_from_slice(mut here, 0, cur, 0, n)
+    demultiply_in_place(mut here)
+    let kind = png_filter_kind(above, here, 4)
+    win[at] = kind
+    png_filter_row(kind, above, here, 4, mut win.slice_mut(at + 1, at + 1 + n))
+}
+
+// ---------------------------------------------------------------- matches
+/// The first position at or after `from` with another byte than `b`, or `to`.
+@inline
+@overflow(wrap)
+priv fn png_run_end(win: [u8], from: u64, to: u64, b: u8) -> u64 {
+    let p = from
+    let all = std.simd.u8x16.splat(b)
+    while p + 32 <= to {
+        if !std.simd.boolx16.all((std.simd.u8x16.load(win, p) == all) & (std.simd.u8x16.load(win, p + 16) == all)) { break }
+        p += 32
+    }
+    while p < to && win[p] == b { p += 1 }
+    p
+}
+/// How many bytes are the same at `a` and `b`, at most `max`.
+@inline(always)
+@overflow(wrap)
+priv fn png_common(win: [u8], a: u64, b: u64, max: u64) -> u64 {
+    let n: u64 = 0
+    while n < max {
+        let x = std.bytes.load_u64_le(win, a + n) ^ std.bytes.load_u64_le(win, b + n)
+        if x != 0 { return zmin(n + (x.trailing_zeros() >> 3), max) }
+        n += 8
+    }
+    max
+}
+@inline(always)
+@overflow(wrap)
+priv fn png_hash4(x: u32) -> u64 { ((x * 2654435761) >> 19).to_u64() }
+@inline(always)
+@overflow(wrap)
+priv fn png_hash8(x: u64) -> u64 { (x * 0x9E3779B97F4A7C15) >> 51 }
+
+/// Codes the pixels at `from..to` of the window. `one` and `two` have the last position (plus `base`) of a pixel and of
+/// a pair of pixels, `low` is where the history starts, `stride` the way to the row above. Returns the number of pixels
+/// without a match.
+@overflow(wrap)
+priv fn png_row(mut t: PngBits, win: [u8], mut one: [u32], mut two: [u32], base: u64, low: u64, from: u64, to: u64, stride: u64) -> u64 {
+    if one.len() != PW_HASH || two.len() != PW_HASH || from < PW_START || to + 8 > win.len() { return 0 }
+    let plain: u64 = 0
+    // The distance of the last match if it was cut.
+    let again: u64 = 0
+    let p = from
+    while p < to {
+        let x = std.bytes.load_u32_le(win, p)
+        let left = to - p
+        // More than what is taken is not compared: rows with a pattern would cost the square of their width.
+        let most = zmin(left, PW_FAR_MAX)
+        let b = win[p - 1]
+        let best: u64 = 0
+        let dist: u64 = 0
+        if again > 0 {
+            // A pattern goes on, unless there is only one color left of it.
+            let n = png_common(win, p - again, p, most) & 0xfffffffffffffffc
+            if n >= 16 && png_common(win, p - 4, p, n) < n {
+                best = n
+                dist = again
+            }
+            again = 0
+        }
+        if best == 0 {
+            if p > low && x == b.to_u32() * 0x01010101 {
+                let n = (png_run_end(win, p + 4, to, b) - p) & 0xfffffffffffffffc
+                t.repeat(n, 1)
+                p += n
+                continue
+            }
+            if p > from && x == std.bytes.load_u32_le(win, p - 4) {
+                let n = png_common(win, p - 4, p, left) & 0xfffffffffffffffc
+                t.repeat(n, 4)
+                p += n
+                continue
+            }
+            // The longest match, of these the nearest.
+            let here = (base + p).to_u32()
+            let reach = zmin(p - low, PW_WINDOW)
+            if stride <= reach && std.bytes.load_u32_le(win, p - stride) == x {
+                best = png_common(win, p - stride, p, most)
+                dist = stride
+            }
+            if left >= 8 {
+                let h = png_hash8(std.bytes.load_u64_le(win, p))
+                let d = (here - two[h]).to_u64()
+                two[h] = here
+                if d - 1 < reach && std.bytes.load_u32_le(win, p - d) == x {
+                    let n = png_common(win, p - d, p, most)
+                    if n > best || (n == best && d < dist) {
+                        best = n
+                        dist = d
+                    }
+                }
+            }
+            let h = png_hash4(x)
+            let d = (here - one[h]).to_u64()
+            one[h] = here
+            if d - 1 < reach && std.bytes.load_u32_le(win, p - d) == x {
+                let n = png_common(win, p - d, p, most)
+                if n > best || (n == best && d < dist) {
+                    best = n
+                    dist = d
+                }
+            }
+            if best < 4 {
+                t.pixel(x)
+                plain += 1
+                p += 4
+                continue
+            }
+            best = best & 0xfffffffffffffffc
+        }
+        t.repeat(best, dist)
+        if best == PW_FAR_MAX { again = dist }
+        let end = p + zmin(best, 64)
+        let q = p + 4
+        while q < end {
+            let at = (base + q).to_u32()
+            one[png_hash4(std.bytes.load_u32_le(win, q))] = at
+            if q + 8 <= to { two[png_hash8(std.bytes.load_u64_le(win, q))] = at }
+            q += 4
+        }
+        p += best
+    }
+    plain
+}
+
+/// What a plain row would take: bits, about, and pixels without a match. It is coded in parts that never fill a block.
+@inline(never)
+@overflow(wrap)
+priv fn png_trial(mut t: PngBits, win: [u8], mut one: [u32], mut two: [u32], base: u64, low: u64, from: u64, to: u64) -> (u64, u64) {
+    let plain: u64 = 0
+    let steps: u64 = 0
+    let p = from
+    while p < to {
+        let end = zmin(p + PW_SYMS / 2, to)
+        plain += png_row(mut t, win, mut one, mut two, base, low, p, end, to - from + 1)
+        steps += t.nsteps
+        t.nlits = 0
+        t.nsteps = 0
+        t.open = 0
+        t.syms = 0
+        p = end
+    }
+    (plain * 18 + steps * 16, plain)
+}
+
+// ---------------------------------------------------------------- matches with care
+/// The places with the same hash: `head` has the last one, `prev` for each the one before. Positions as in `png_row`.
+/// Which channel a place is at is part of the hash: elsewhere there are many short matches, mostly zeros, but no long ones.
+struct PngChains { head: Vec<u32>, prev: Vec<u32> }
+
+@inline(always)
+@overflow(wrap)
+priv fn png_hash(x: u32, channel: u64) -> u64 { (((x + channel.to_u32() * 0x9E3779B1) * 2654435761) >> 17).to_u64() }
+/// The longest match at `p`, of these the nearest, and its distance; 0 if none has four bytes.
+@inline
+@overflow(wrap)
+priv fn png_search(win: [u8], mut head: [u32], mut prev: [u32], base: u64, low: u64, p: u64, to: u64, channel: u64) -> (u64, u64) {
+    let here = (base + p).to_u32()
+    let x = std.bytes.load_u32_le(win, p)
+    let h = png_hash(x, channel)
+    let c = head[h]
+    head[h] = here
+    prev[(here & 32767).to_u64()] = c
+    let reach = zmin(p - low, PW_WINDOW)
+    let max = zmin(to - p, 258)
+    let best: u64 = 3
+    let dist: u64 = 0
+    // The last four bytes of a longer match.
+    let tail = std.bytes.load_u32_le(win, p + best - 3)
+    let d = (here - c).to_u64()
+    for _ in 0..PW_CHAIN {
+        if d - 1 >= reach { break }
+        let q = p - d
+        if std.bytes.load_u32_le(win, q + best - 3) == tail && std.bytes.load_u32_le(win, q) == x {
+            let n = png_common(win, q, p, max)
+            if n > best {
+                best = n
+                dist = d
+                if n >= PW_NICE || n >= max { break }
+                tail = std.bytes.load_u32_le(win, p + best - 3)
+            }
+        }
+        c = prev[(c & 32767).to_u64()]
+        d = (here - c).to_u64()
+    }
+    (best, dist)
+}
+/// Codes the filtered bytes at `from..to` of the window. Like the medium strategy of zlib-rs: the match after a short one
+/// is known before that is written, and takes its place if it can start as early. `channels`: 3 for one row, 0 for many,
+/// which are not a multiple of four apart.
+@overflow(wrap)
+priv fn png_careful(mut t: PngBits, win: [u8], mut chains: PngChains, base: u64, low: u64, from: u64, to: u64, channels: u64) {
+    let head = chains.head.view_of_mut()
+    let prev = chains.prev.view_of_mut()
+    if head.len() != 32768 || prev.len() != 32768 || from < PW_START || to + 8 > win.len() { return }
+    let p = from
+    // The match at `p`, if it is known already, and the first position that is not in the chains.
+    let len: u64 = 0
+    let dist: u64 = 0
+    let seen = from
+    while p + 4 <= to {
+        if len == 0 {
+            let b = win[p - 1]
+            if p > low && std.bytes.load_u32_le(win, p) == b.to_u32() * 0x01010101 {
+                let end = png_run_end(win, p + 4, to, b)
+                if end - p >= 16 {
+                    t.repeat(end - p, 1)
+                    p = end
+                    seen = end
+                    continue
+                }
+            }
+            let (n, d) = png_search(win, mut head, mut prev, base, low, p, to, (p - from) & channels)
+            seen = p + 1
+            if d == 0 {
+                t.byte(win[p])
+                p += 1
+                continue
+            }
+            len = n
+            dist = d
+        }
+        // Rows shorter than a match. In others the rest may be a run, which takes fewer bits.
+        if len == 258 && channels == 0 { len += png_common(win, p + 258 - dist, p + 258, to - p - 258) }
+        let end = p + len
+        let stop = zmin(end, to - 3)
+        // Of a very long match only the end.
+        if seen + 1024 < stop { seen = stop - 512 }
+        while seen < stop {
+            let at = (base + seen).to_u32()
+            let h = png_hash(std.bytes.load_u32_le(win, seen), (seen - from) & channels)
+            prev[(at & 32767).to_u64()] = head[h]
+            head[h] = at
+            seen += 1
+        }
+        if len >= PW_LONG || end + 4 > to || std.bytes.load_u32_le(win, end) == win[end - 1].to_u32() * 0x01010101 {
+            t.repeat(len, dist)
+            p = end
+            len = 0
+            continue
+        }
+        let (n, d) = png_search(win, mut head, mut prev, base, low, end, to, (end - from) & channels)
+        seen = end + 1
+        if d == 0 {
+            t.repeat(len, dist)
+            t.byte(win[end])
+            p = end + 1
+            len = 0
+            continue
+        }
+        let k: u64 = 0
+        while k < len && end - k - d > low && win[end - k - 1] == win[end - k - 1 - d] { k += 1 }
+        if k + 1 >= len {
+            if k < len { t.byte(win[p]) }
+            p = end - k
+            len = n + k
+        } else {
+            t.repeat(len, dist)
+            p = end
+            len = n
+        }
+        dist = d
+    }
+    while p < to {
+        t.byte(win[p])
+        p += 1
+    }
+}
+
+// ---------------------------------------------------------------- deflate
+priv fn PngBits.new(capacity: u64) -> PngBits {
+    let len_code: Vec<u8> = std.Vec.filled(259, 0)
+    let len_base: Vec<u32> = std.Vec.filled(29, 0)
+    let n: u64 = 3
+    for c in 0u64..28u64 {
+        len_base[c] = n.to_u32()
+        for _ in 0..(1u64 << PW_LEN_EXTRA[c].to_u64()) {
+            if n < 259 { len_code[n] = c.to_u8() }
+            n += 1
+        }
+    }
+    len_code[258] = 28
+    len_base[28] = 258
+    let dist_code: Vec<u8> = std.Vec.filled(512, 0)
+    let dist_base: Vec<u32> = std.Vec.filled(30, 0)
+    let d: u64 = 1
+    for c in 0u64..30u64 {
+        dist_base[c] = d.to_u32()
+        for _ in 0..(1u64 << png_dist_extra(c)) {
+            dist_code[if d <= 256 { d - 1 } else { 256 + ((d - 1) >> 7) }] = c.to_u8()
+            d += 1
+        }
+    }
+    PngBits {
+        lits: std.Vec.filled(PW_SYMS + 16, 0), steps: std.Vec.filled(PW_SYMS + 16, 0), out: std.Vec.filled(capacity, 0),
+        len_code: move len_code, len_base: move len_base, dist_code: move dist_code, dist_base: move dist_base,
+    }
+}
+@inline(always)
+priv fn png_dist_extra(code: u64) -> u64 { if code < 4 { 0 } else { code / 2 - 1 } }
+/// The pieces of a match: how many of 258 bytes, and up to two more lengths.
+@inline(always)
+@overflow(wrap)
+priv fn png_pieces(len: u64) -> (u64, u64, u64) {
+    let (whole, rest) = (len / 258, len % 258)
+    if rest == 0 || rest >= 3 { return (whole, rest, 0) }
+    // No piece can be shorter than three bytes.
+    (whole - 1, 255 + rest, 3)
+}
+@inline(always)
+@overflow(wrap)
+priv fn PngBits.pixel(mut t: PngBits, x: u32) {
+    if t.syms >= PW_SYMS { t.block(false) }
+    std.bytes.store_u32_le_slice(mut t.lits, t.nlits, x)
+    t.nlits += 4
+    t.open += 4
+    t.syms += 4
+}
+@inline(always)
+priv fn PngBits.byte(mut t: PngBits, x: u8) {
+    if t.syms >= PW_SYMS { t.block(false) }
+    t.lits[t.nlits] = x
+    t.nlits += 1
+    t.open += 1
+    t.syms += 1
+}
+@inline(always)
+@overflow(wrap)
+priv fn PngBits.repeat(mut t: PngBits, len: u64, dist: u64) {
+    if t.syms >= PW_SYMS { t.block(false) }
+    t.syms += 1 + len / 258
+    if t.open == 0 && t.nsteps > 0 {
+        let last = t.steps[t.nsteps - 1]
+        let all = (last & 0xffffffff) + len
+        if ((last >> 32) & 0xffff) == dist && all < 0x40000000 {
+            t.steps[t.nsteps - 1] = (last & 0xffffffff00000000) | all
+            return
+        }
+    }
+    t.steps[t.nsteps] = (t.open << 48) | (dist << 32) | len
+    t.nsteps += 1
+    t.open = 0
+}
+@inline(always)
+@overflow(wrap)
+priv fn PngBits.put(mut t: PngBits, v: u64, n: u64) {
+    t.acc = t.acc | (v << t.nbits)
+    t.nbits += n
+}
+/// Writes the whole bytes. Before a `put`, up to 57 bits are free after it.
+@inline(always)
+@overflow(wrap)
+priv fn PngBits.flush(mut t: PngBits) {
+    std.bytes.store_u64_le_slice(mut t.out, t.at, t.acc)
+    t.at += t.nbits >> 3
+    t.acc = t.acc >> (t.nbits & 56)
+    t.nbits = t.nbits & 7
+}
+
+/// Code lengths of at most `max` bits (Moffat and Katajainen, In-Place Calculation of Minimum-Redundancy Codes).
+@overflow(wrap)
+priv fn png_lengths(freq: [u64], max: u64) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.filled(freq.len(), 0)
+    let order: Vec<u64> = std.Vec.with_capacity(freq.len())
+    for i in 0..freq.len() { if freq[i] > 0 { order.push((freq[i] << 16) | i) } }
+    let m = order.len()
+    if m == 0 { return out }
+    if m == 1 {
+        out[order[0] & 0xffff] = 1
+        return out
+    }
+    order.sort_u64()
+    let a: Vec<u64> = std.Vec.with_capacity(m)
+    for i in 0..m { a.push(order[i] >> 16) }
+    // Weights of the inner nodes, then their parents.
+    let root: u64 = 0
+    let leaf: u64 = 0
+    for next in 0..m - 1 {
+        let sum: u64 = 0
+        for _ in 0u64..2 {
+            if leaf >= m || (root < next && a[root] < a[leaf]) {
+                sum += a[root]
+                a[root] = next
+                root += 1
+            } else {
+                sum += a[leaf]
+                leaf += 1
+            }
+        }
+        a[next] = sum
+    }
+    // Depths of the inner nodes, then how many leaves there are at each depth.
+    a[m - 2] = 0
+    for k in 0..m - 2 {
+        let i = m - 3 - k
+        a[i] = a[a[i]] + 1
+    }
+    let count: Vec<u64> = std.Vec.filled(max + 1, 0)
+    let free: u64 = 1
+    let depth: u64 = 0
+    let inner = m - 1
+    while free > 0 {
+        let used: u64 = 0
+        while inner > 0 && a[inner - 1] == depth {
+            used += 1
+            inner -= 1
+        }
+        count[zmin(depth, max)] = count[zmin(depth, max)] + free - used
+        free = 2 * used
+        depth += 1
+    }
+    // Too long ones were cut: lengthen others until the code fits.
+    let total: u64 = 0
+    for i in 1..max + 1 { total += count[i] << (max - i) }
+    while total > 1u64 << max {
+        count[max] = count[max] - 1
+        let i = max - 1
+        while count[i] == 0 { i -= 1 }
+        count[i] = count[i] - 1
+        count[i + 1] = count[i + 1] + 2
+        total -= 1
+    }
+    let j: u64 = 0
+    for k in 0..max {
+        for _ in 0..count[max - k] {
+            out[order[j] & 0xffff] = (max - k).to_u8()
+            j += 1
+        }
+    }
+    out
+}
+/// `length << 16 | code` with the bits of the code reversed.
+@overflow(wrap)
+priv fn png_codes(lens: [u8]) -> Vec<u32> {
+    let next: [u32; 17] = [0; 17]
+    for i in 0..lens.len() { if lens[i] > 0 { next[lens[i].to_u64() + 1] = next[lens[i].to_u64() + 1] + 1 } }
+    for i in 2u64..17 { next[i] = (next[i] + next[i - 1]) << 1 }
+    let out: Vec<u32> = std.Vec.filled(lens.len(), 0)
+    for i in 0..lens.len() {
+        let n = lens[i].to_u32()
+        if n == 0 { continue }
+        let v = next[n.to_u64()]
+        next[n.to_u64()] = v + 1
+        let r: u32 = 0
+        for k in 0..n { r = r | (((v >> k) & 1) << (n - 1 - k)) }
+        out[i] = (n << 16) | r
+    }
+    out
+}
+
+@inline(always)
+priv fn png_fixed_length(symbol: u64) -> u64 { if symbol < 144 { 8 } else if symbol < 256 { 9 } else if symbol < 280 { 7 } else { 8 } }
+/// Writes what was collected as one block, nearly always with its own codes.
+@inline(never)
+@overflow(wrap)
+priv fn PngBits.block(mut t: PngBits, is_last: bool) {
+    if t.open > 0 {
+        t.steps[t.nsteps] = t.open << 48
+        t.nsteps += 1
+        t.open = 0
+    }
+    let lf: Vec<u64> = std.Vec.filled(286, 0)
+    let df: Vec<u64> = std.Vec.filled(30, 0)
+    for i in 0..t.nlits { lf[t.lits[i].to_u64()] = lf[t.lits[i].to_u64()] + 1 }
+    lf[256] = 1
+    let matches: u64 = 0
+    for i in 0..t.nsteps {
+        let len = t.steps[i] & 0xffffffff
+        if len == 0 { continue }
+        let (whole, a, b) = png_pieces(len)
+        let d = t.dist_of((t.steps[i] >> 32) & 0xffff)
+        lf[285] = lf[285] + whole
+        let n = whole
+        if a > 0 {
+            lf[257 + t.len_code[a].to_u64()] = lf[257 + t.len_code[a].to_u64()] + 1
+            n += 1
+        }
+        if b > 0 {
+            lf[257 + t.len_code[b].to_u64()] = lf[257 + t.len_code[b].to_u64()] + 1
+            n += 1
+        }
+        df[d] = df[d] + n
+        matches += n
+    }
+    if matches == 0 { df[0] = 1 }
+    let ll = png_lengths(lf, 15)
+    let dl = png_lengths(df, 15)
+    // No symbol takes more than 15 bits, and no match more than 48.
+    let room = t.at + (t.nlits * 15 + matches * 48) / 8 + 1024
+    if room > t.out.len() {
+        let bigger: Vec<u8> = std.Vec.filled(zmax(room, t.out.len() * 2), 0)
+        std.Vec.copy_from_slice(mut bigger, 0, t.out, 0, t.at)
+        t.out = move bigger
+    }
+    t.put(if is_last { 1 } else { 0 }, 1)
+    let (at, acc, nbits) = (t.at, t.acc, t.nbits)
+    t.put(2, 2)
+    t.header(ll, dl)
+    // A block of a few bytes is shorter with the codes that need no header.
+    let own = (t.at - at) * 8 + t.nbits - nbits
+    let fixed: u64 = 2
+    for i in 0u64..286 {
+        own += lf[i] * ll[i].to_u64()
+        fixed += lf[i] * png_fixed_length(i)
+    }
+    for i in 0u64..30 {
+        own += df[i] * dl[i].to_u64()
+        fixed += df[i] * 5
+    }
+    if fixed < own {
+        t.at = at
+        t.acc = acc
+        t.nbits = nbits
+        t.put(1, 2)
+        t.flush()
+        ll = std.Vec.filled(288, 0)
+        for i in 0u64..288 { ll[i] = png_fixed_length(i).to_u8() }
+        dl = std.Vec.filled(30, 5)
+    }
+    let lc = png_codes(ll)
+    let dc = png_codes(dl)
+    let p: u64 = 0
+    for i in 0..t.nsteps {
+        let step = t.steps[i]
+        let end = p + (step >> 48)
+        while p + 3 <= end {
+            let a = lc[t.lits[p].to_u64()].to_u64()
+            let b = lc[t.lits[p + 1].to_u64()].to_u64()
+            let c = lc[t.lits[p + 2].to_u64()].to_u64()
+            t.put(a & 0xffff, a >> 16)
+            t.put(b & 0xffff, b >> 16)
+            t.put(c & 0xffff, c >> 16)
+            t.flush()
+            p += 3
+        }
+        while p < end {
+            let a = lc[t.lits[p].to_u64()].to_u64()
+            t.put(a & 0xffff, a >> 16)
+            t.flush()
+            p += 1
+        }
+        let len = step & 0xffffffff
+        if len == 0 { continue }
+        let dist = (step >> 32) & 0xffff
+        let d = t.dist_of(dist)
+        let code = dc[d].to_u64()
+        let dv = (code & 0xffff) | ((dist - t.dist_base[d].to_u64()) << (code >> 16))
+        let dn = (code >> 16) + png_dist_extra(d)
+        let (whole, a, b) = png_pieces(len)
+        if whole > 0 {
+            let l = lc[285].to_u64()
+            let v = (l & 0xffff) | (dv << (l >> 16))
+            for _ in 0..whole {
+                t.put(v, (l >> 16) + dn)
+                t.flush()
+            }
+        }
+        if a > 0 { t.piece(lc, a, dv, dn) }
+        if b > 0 { t.piece(lc, b, dv, dn) }
+    }
+    t.put(lc[256].to_u64() & 0xffff, lc[256].to_u64() >> 16)
+    t.flush()
+    if is_last && t.nbits > 0 {
+        t.nbits = 8
+        t.flush()
+    }
+    t.done += t.nsteps
+    t.nlits = 0
+    t.nsteps = 0
+    t.syms = 0
+}
+@inline(always)
+@overflow(wrap)
+priv fn PngBits.dist_of(t: PngBits, dist: u64) -> u64 { t.dist_code[if dist <= 256 { dist - 1 } else { 256 + ((dist - 1) >> 7) }].to_u64() }
+@inline(always)
+@overflow(wrap)
+priv fn PngBits.piece(mut t: PngBits, lc: [u32], len: u64, dv: u64, dn: u64) {
+    let c = t.len_code[len].to_u64()
+    let l = lc[257 + c].to_u64()
+    t.put(l & 0xffff, l >> 16)
+    t.put(len - t.len_base[c].to_u64(), PW_LEN_EXTRA[c].to_u64())
+    t.put(dv, dn)
+    t.flush()
+}
+/// The code lengths, themselves with run lengths and a code.
+@overflow(wrap)
+priv fn PngBits.header(mut t: PngBits, ll: [u8], dl: [u8]) {
+    let nl: u64 = 286
+    while nl > 257 && ll[nl - 1] == 0 { nl -= 1 }
+    let nd: u64 = 30
+    while nd > 1 && dl[nd - 1] == 0 { nd -= 1 }
+    let all: Vec<u8> = std.Vec.with_capacity(nl + nd)
+    for i in 0..nl { all.push(ll[i]) }
+    for i in 0..nd { all.push(dl[i]) }
+    // Symbol, extra bits << 8.
+    let runs: Vec<u32> = std.Vec.with_capacity(all.len())
+    let freq: Vec<u64> = std.Vec.filled(19, 0)
+    let i: u64 = 0
+    while i < all.len() {
+        let v = all[i]
+        let n: u64 = 1
+        while i + n < all.len() && all[i + n] == v { n += 1 }
+        i += n
+        if v != 0 {
+            runs.push(v.to_u32())
+            n -= 1
+        }
+        while n >= 3 {
+            let (sym, base, most) = if v != 0 { (16u64, 3u64, 6u64) } else if n >= 11 { (18u64, 11u64, 138u64) } else { (17u64, 3u64, 10u64) }
+            let k = zmin(n, most)
+            runs.push((sym | ((k - base) << 8)).to_u32())
+            n -= k
+        }
+        for _ in 0..n { runs.push(v.to_u32()) }
+    }
+    for k in 0..runs.len() { freq[(runs[k] & 255).to_u64()] = freq[(runs[k] & 255).to_u64()] + 1 }
+    let lens = png_lengths(freq, 7)
+    let codes = png_codes(lens)
+    let nb: u64 = 19
+    while nb > 4 && lens[PW_CODE_ORDER[nb - 1].to_u64()] == 0 { nb -= 1 }
+    t.put(nl - 257, 5)
+    t.put(nd - 1, 5)
+    t.put(nb - 4, 4)
+    t.flush()
+    for k in 0..nb {
+        t.put(lens[PW_CODE_ORDER[k].to_u64()].to_u64(), 3)
+        t.flush()
+    }
+    for k in 0..runs.len() {
+        let sym = (runs[k] & 255).to_u64()
+        t.put(codes[sym].to_u64() & 0xffff, codes[sym].to_u64() >> 16)
+        if sym >= 16 { t.put((runs[k] >> 8).to_u64(), if sym == 16 { 2 } else if sym == 17 { 3 } else { 7 }) }
+        t.flush()
+    }
+}
+
+// ---------------------------------------------------------------- files
+/// `data`: RGBA with premultiplied alpha, as in a `Pixmap`. The file has straight alpha.
+@overflow(wrap)
+pub fn png_page(width: u32, height: u32, data: [u8]) -> Vec<u8> {
+    let row = width.to_u64() * 4
+    let rows = height.to_u64()
+    let zeros: Vec<u8> = std.Vec.filled(row, 0)
+    // Two rows with straight alpha, for the filters.
+    let (above, here): (Vec<u8>, Vec<u8>) = ([], [])
+    let one: Vec<u32> = std.Vec.filled(PW_HASH, 0)
+    let two: Vec<u32> = std.Vec.filled(PW_HASH, 0)
+    let chains = PngChains { head: [], prev: [] }
+    let trial: Vec<PngBits> = []
+    // About log2 of the distance from 0, and something for the code itself.
+    let bits: Vec<u8> = std.Vec.filled(256, 1)
+    for i in 1u64..256 { bits[i] = (2 + 64 - zmin(i, 256 - i).leading_zeros()).to_u8() }
+    let win: Vec<u8> = std.Vec.filled(PW_START + PW_WINDOW + zmax(65536, 2 * (row + 1)) + 16, 0)
+    let t = PngBits.new(data.len() / 32 + 4096)
+    t.out[0] = 0x78
+    t.out[1] = 0x9c
+    t.at = 2
+    // `base + p` counts the bytes of the stream, with gaps where the history is of no use.
+    let base = PW_WINDOW * 2
+    let low = PW_START
+    let p = PW_START
+    let sum: u32 = 1
+    let is_narrow = width.to_u64() <= PW_NARROW
+    // Whether rows are filtered and searched with care, how many rows until the next trial and after it, and how many trials
+    // in a row were for it. What the last plain row took: bits, about, and pixels without a match.
+    let is_careful = is_narrow
+    let wait: u64 = 0
+    // Rows wider than the window are few, and each is worth a look.
+    let is_wide = row >= PW_WINDOW
+    let (band, rest) = if is_wide { (PW_AGAIN, PW_AGAIN) } else { (PW_BAND, PW_REST) }
+    let pause = band
+    let agreed: u64 = 0
+    let cost: u64 = 0
+    let plain: u64 = 0
+    // `here` has the row before this one, 0 for none.
+    let held: u64 = 0
+    let y: u64 = 0
+    while y < rows {
+        let cur = data[y * row..(y + 1) * row]
+        let prev: [u8] = if y > 0 { data[(y - 1) * row..y * row] } else { zeros }
+        // Usual on a page: the row above again.
+        let same: u64 = 0
+        if !is_narrow { while y + same < rows && data[(y + same) * row..(y + same + 1) * row].eq(prev) { same += 1 } }
+        // A match does not go from one row to the next, which matters if there is little in a row.
+        let many = if is_narrow { zmin(rows - y, 32768 / (row + 1)) } else { 1 }
+        let need = if same > 0 { same * (row + 1) } else { many * (row + 1) }
+        if same > 0 {
+            // Rows shorter than one match: a match over many of them.
+            let single = if same > 3 && row < 300 { 1 } else { same }
+            for _ in 0..single {
+                t.byte(2)
+                t.byte(0)
+                t.repeat(row - 1, 1)
+            }
+            if single < same { t.repeat((same - 1) * (row + 1), row + 1) }
+            for _ in 0..same {
+                let a = ((sum & 0xffff) + 2) % 65521
+                sum = ((((sum >> 16).to_u64() + a.to_u64() * (row + 1)) % 65521).to_u32() << 16) | a
+            }
+            y += same
+            if need >= PW_WINDOW {
+                base += p - PW_START + PW_WINDOW
+                p = PW_START
+                low = PW_START
+                continue
+            }
+        }
+        if p + need + 16 > win.len() {
+            let keep = zmin(p - low, PW_WINDOW)
+            win.copy_within(PW_START, p - keep, keep)
+            base += p - keep - PW_START
+            p = PW_START + keep
+            low = PW_START
+        }
+        if same > 0 {
+            for i in p..p + need { win[i] = 0 }
+            for k in 0..same { win[p + k * (row + 1)] = 2 }
+            p += need
+            continue
+        }
+        // While rows are plain, the last one is as good as this one to know what they take.
+        let is_trial = !is_narrow && wait == 0 && (is_careful || (cost >= 24 && enc_maybe(prev, cur, bits, cost)))
+        if wait > 0 { wait -= 1 } else if !is_trial && cost >= 24 {
+            agreed = 0
+            wait = pause - 1
+            pause = zmin(pause * 2, rest)
+        }
+        if (is_careful || is_trial) && above.len() == 0 {
+            above = std.Vec.filled(row, 0)
+            here = std.Vec.filled(row, 0)
+        }
+        if is_trial {
+            if is_careful {
+                if trial.len() == 0 { trial.push(PngBits.new(0)) }
+                std.Vec.copy_from_slice(mut win, p + 1, cur, 0, row)
+                demultiply_in_place(mut win.slice_mut(p + 1, p + 1 + row))
+                let (c, n) = png_trial(mut trial[0], win, mut one, mut two, base, low, p + 1, p + 1 + row)
+                cost = c
+                plain = n
+            }
+            enc_filtered(prev, cur, held == y, mut above, mut here, mut win, p)
+            held = y + 1
+            let worth = enc_worth(win[p + 1..p + 1 + row], bits, cost, plain)
+            // An edge which goes straight down looks like it for a few rows.
+            if worth == 1 && !is_careful && agreed < 2 && !is_wide {
+                agreed += 1
+                wait = PW_AGAIN
+            } else {
+                is_careful = worth > 0
+                agreed = 0
+                pause = if worth > 0 { band } else { zmin(pause * 2, rest) }
+                wait = pause - 1
+            }
+        }
+        if is_careful {
+            if chains.head.len() == 0 {
+                chains.head = std.Vec.filled(32768, 0)
+                chains.prev = std.Vec.filled(32768, 0)
+            }
+            for k in 0..many {
+                let next = data[(y + k) * row..(y + k + 1) * row]
+                let over: [u8] = if y + k > 0 { data[(y + k - 1) * row..(y + k) * row] } else { zeros }
+                if held != y + k + 1 { enc_filtered(over, next, held == y + k, mut above, mut here, mut win, p + k * (row + 1)) }
+                held = y + k + 1
+            }
+            sum = std.compress.deflate.adler32_from(sum, win[p..p + need])
+            png_careful(mut t, win, mut chains, base, low, p, p + need, if is_narrow { 0 } else { 3 })
+        } else {
+            std.Vec.copy_from_slice(mut win, p + 1, cur, 0, row)
+            demultiply_in_place(mut win.slice_mut(p + 1, p + 1 + row))
+            win[p] = 0
+            sum = std.compress.deflate.adler32_from(sum, win[p..p + row + 1])
+            t.byte(0)
+            let steps = t.done + t.nsteps
+            plain = png_row(mut t, win, mut one, mut two, base, low, p + 1, p + 1 + row, row + 1)
+            cost = plain * 18 + (t.done + t.nsteps - steps) * 16
+        }
+        p += need
+        y += many
+    }
+    t.block(true)
+    let packed = t.out[2..t.at]
+    let out = std.bytes.Bytes.with_capacity(packed.len() + 64)
+    out.push_bytes([0x89, 'P', 'N', 'G', 13, 10, 26, 10])
+    let head = std.bytes.Bytes.with_capacity(13)
+    head.push_u32_be(width)
+    head.push_u32_be(height)
+    head.push_bytes([8u8, 6, 0, 0, 0])
+    png_page_chunk(mut out, ['I', 'H', 'D', 'R'], [], head.into_vec(), [])
+    png_page_chunk(mut out, ['I', 'D', 'A', 'T'], [0x78, 0x9c], packed, [(sum >> 24).to_u8(), ((sum >> 16) & 255).to_u8(), ((sum >> 8) & 255).to_u8(), (sum & 255).to_u8()])
+    png_page_chunk(mut out, ['I', 'E', 'N', 'D'], [], [], [])
+    out.into_vec()
+}
+priv fn png_page_chunk(mut out: std.bytes.Bytes, name: [u8; 4], a: [u8], b: [u8], c: [u8]) {
+    out.push_u32_be((a.len() + b.len() + c.len()).to_u32())
+    let from = out.len()
+    out.push_bytes(name)
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.push_bytes(c)
+    let crc = std.hash.crc32(out.view_of()[from..])
+    out.push_u32_be(crc)
+}

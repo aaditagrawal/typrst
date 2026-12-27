@@ -392,7 +392,7 @@ fn Vp8.read_coefs(mut s: Vp8, d: [u8], p: u64, at: u64, plane: u64, start: u32, 
 }
 
 // read_residual_data
-fn Vp8.read_residuals(mut s: Vp8, d: [u8], mut m: Vp8Block, x: u64, p: u64) fails { Error } {
+fn Vp8.read_residuals(mut s: Vp8, d: [u8], mut m: Vp8Block, x: u64, p: u64, draws: bool) fails { Error } {
     let g = s.segments[m.segment]
     for i in 0..384 { s.coefs[i] = 0 }
     let plane: u64 = 3
@@ -414,7 +414,7 @@ fn Vp8.read_residuals(mut s: Vp8, d: [u8], mut m: Vp8Block, x: u64, p: u64) fail
         let n = s.read_coefs(d, p, i * 16, if is_luma { plane } else { 2 }, s.top_flags[x * 9 + f + bx] + s.left_flags[f + by], dc, ac)?
         if s.coefs[i * 16] != 0 || n != 0 {
             m.used = m.used | (1u32 << i.to_u32())
-            vp8_idct(mut s.coefs, i * 16)
+            if draws { vp8_idct(mut s.coefs, i * 16) }
         }
         s.left_flags[f + by] = n
         s.top_flags[x * 9 + f + bx] = n
@@ -460,7 +460,46 @@ fn vp8_idct_step(mut c: [i32], at: u64, step: u64, round: i64, shift: i64) {
     c[at + 2 * step] = ((b - e) >> shift).to_i32()
     c[at + 3 * step] = ((a - f) >> shift).to_i32()
 }
+@inline(always)
+priv fn four(v: i32) -> simd<i32, 4> { std.simd.i32x4.splat(v) }
+// Four of vp8_idct_step at once, for coefficients that are small enough for 32 bits.
+@inline(always) @overflow(wrap)
+fn vp8_idct_steps(mut c: [i32; 16], round: i32, shift: i32) {
+    let v0 = std.simd.i32x4.from_array([c[0], c[1], c[2], c[3]])
+    let v1 = std.simd.i32x4.from_array([c[4], c[5], c[6], c[7]])
+    let v2 = std.simd.i32x4.from_array([c[8], c[9], c[10], c[11]])
+    let v3 = std.simd.i32x4.from_array([c[12], c[13], c[14], c[15]])
+    let a = v0 + v2 + four(round)
+    let b = v0 - v2 + four(round)
+    let e = ((v1 * four(35468)) >> four(16)) - (v3 + ((v3 * four(20091)) >> four(16)))
+    let f = v1 + ((v1 * four(20091)) >> four(16)) + ((v3 * four(35468)) >> four(16))
+    // The rows become columns.
+    let r0 = std.simd.i32x4.to_array((a + f) >> four(shift))
+    let r1 = std.simd.i32x4.to_array((b + e) >> four(shift))
+    let r2 = std.simd.i32x4.to_array((b - e) >> four(shift))
+    let r3 = std.simd.i32x4.to_array((a - f) >> four(shift))
+    for i in 0..4 { c[4 * i] = r0[i]; c[4 * i + 1] = r1[i]; c[4 * i + 2] = r2[i]; c[4 * i + 3] = r3[i] }
+}
 fn vp8_idct(mut c: [i32], at: u64) {
+    let v = [0i32; 16]
+    let rest: i32 = 0
+    let is_small = true
+    for i in 0..16 {
+        v[i] = c[at + i]
+        if i > 0 { rest = rest | v[i] }
+        is_small = is_small && v[i] >= -8192 && v[i] <= 8192
+    }
+    if is_small {
+        if rest == 0 {
+            let all = (v[0] + 4) >> 3
+            for i in 0..16 { c[at + i] = all }
+            return
+        }
+        vp8_idct_steps(mut v, 0, 0)
+        vp8_idct_steps(mut v, 4, 3)
+        for i in 0..16 { c[at + i] = v[i] }
+        return
+    }
     for i in 0..4 { vp8_idct_step(mut c, at + i, 4, 0, 0) }
     for i in 0..4 { vp8_idct_step(mut c, at + 4 * i, 1, 4, 3) }
 }
@@ -694,9 +733,19 @@ fn vp8_chroma_row(a: [u8], b: [u8], w: u64, mut out: Vec<i32>) {
     }
 }
 fn vp8_sample(v: i32) -> u32 { let c = v >> 6; (if c < 0 { 0 } else if c > 255 { 255 } else { c }).to_u32() }
+// The same for four pixels, red in the lowest byte.
+@inline(always) @overflow(wrap)
+fn vp8_colors(luma: simd<i32, 4>, u: simd<i32, 4>, v: simd<i32, 4>) -> [i32; 4] {
+    let l = (luma * four(19077)) >> four(8)
+    let r = std.simd.i32x4.clamp((l + ((v * four(26149)) >> four(8)) - four(14234)) >> four(6), 0, 255)
+    let g = std.simd.i32x4.clamp((l - ((u * four(6419)) >> four(8)) - ((v * four(13320)) >> four(8)) + four(8708)) >> four(6), 0, 255)
+    let b = std.simd.i32x4.clamp((l + ((u * four(33050)) >> four(8)) - four(17685)) >> four(6), 0, 255)
+    std.simd.i32x4.to_array(r | (g << four(8)) | (b << four(16)))
+}
 @overflow(wrap)
 fn Vp8.to_rgba(s: Vp8, is_opaque: bool) -> Vec<u8> {
     let out = Vec.zeroed_u8(s.w * s.h * 4)
+    let alpha: u32 = if is_opaque { 255 << 24 } else { 0 }
     let cw = s.mw * 8
     let us: Vec<i32> = Vec.filled(s.w, 0i32)
     let vs: Vec<i32> = Vec.filled(s.w, 0i32)
@@ -707,22 +756,31 @@ fn Vp8.to_rgba(s: Vp8, is_opaque: bool) -> Vec<u8> {
         vp8_chroma_row(s.v[cy * cw..(cy + 1) * cw], s.v[cy2 * cw..(cy2 + 1) * cw], s.w, mut vs)
         let line: [u8] = s.y[y * s.mw * 16..y * s.mw * 16 + s.w]
         let row = out.slice_mut(y * s.w * 4, (y + 1) * s.w * 4)
-        for x in 0..s.w {
+        let x: u64 = 0
+        while x + 4 <= s.w {
+            let u = std.simd.i32x4.load_slice(us, x)
+            let v = std.simd.i32x4.load_slice(vs, x)
+            let y4 = std.bytes.load_u32_le(line, x)
+            let l = std.simd.i32x4.from_array([(y4 & 255).to_i32(), (y4 >> 8 & 255).to_i32(), (y4 >> 16 & 255).to_i32(), (y4 >> 24).to_i32()])
+            let c = vp8_colors(l, u, v)
+            for i in 0..4 { std.bytes.store_u32_le_slice(mut row, (x + i) * 4, c[i].to_u32() | alpha) }
+            x += 4
+        }
+        for x in x..s.w {
             let u = us[x]
             let v = vs[x]
             let l = (line[x].to_i32() * 19077) >> 8
             let r = vp8_sample(l + ((v * 26149) >> 8) - 14234)
             let g = vp8_sample(l - ((u * 6419) >> 8) - ((v * 13320) >> 8) + 8708)
             let b = vp8_sample(l + ((u * 33050) >> 8) - 17685)
-            std.bytes.store_u32_le_slice(mut row, x * 4, webp_pixel(r, g, b, if is_opaque { 255 } else { 0 }))
+            std.bytes.store_u32_le_slice(mut row, x * 4, r | (g << 8) | (b << 16) | alpha)
         }
     }
     out
 }
 
-/// The VP8 frame `d` of an image that should have the given size, as RGBA with an alpha of 255 or 0.
-fn webp_lossy(d: [u8], w: u64, h: u64, is_opaque: bool) -> Vec<u8> fails { Error } {
-    let s = read_vp8(d)?
+// Reads all blocks and draws them unless only the errors count.
+fn Vp8.read_blocks(mut s: Vp8, d: [u8], draws: bool) fails { Error } {
     let blocks: Vec<Vp8Block> = Vec.new()
     for y in 0..s.mh {
         s.left_modes = [0u8; 4]
@@ -733,14 +791,26 @@ fn webp_lossy(d: [u8], w: u64, h: u64, is_opaque: bool) -> Vec<u8> fails { Error
             let m = s.read_block(d, x)?
             if m.is_skipped {
                 for i in (if m.luma == 4 { 1u64 } else { 0 })..9 { s.left_flags[i] = 0; s.top_flags[x * 9 + i] = 0 }
-            } else { s.read_residuals(d, mut m, x, y % s.parts.len())? }
+            } else { s.read_residuals(d, mut m, x, y % s.parts.len(), draws)? }
+            if !draws { continue }
             s.predict_luma(m, x, y)
             vp8_predict_chroma(mut s.u, mut s.top_u, mut s.left_u, s.mw, m, x, y, s.coefs, 256)
             vp8_predict_chroma(mut s.v, mut s.top_v, mut s.left_v, s.mw, m, x, y, s.coefs, 320)
             blocks.push(m)
         }
     }
-    for y in 0..s.mh { for x in 0..s.mw { s.filter(blocks[y * s.mw + x], x, y) } }
+    if draws { for y in 0..s.mh { for x in 0..s.mw { s.filter(blocks[y * s.mw + x], x, y) } } }
+}
+/// The VP8 frame `d` of an image that should have the given size, as RGBA with an alpha of 255 or 0.
+fn webp_lossy(d: [u8], w: u64, h: u64, is_opaque: bool) -> Vec<u8> fails { Error } {
+    let s = read_vp8(d)?
+    s.read_blocks(d, true)?
     if s.w != w || s.h != h { fail webp_sizes() }
     s.to_rgba(is_opaque)
+}
+// Whether webp_lossy has no complaint, for about a third of the work.
+fn vp8_is_sound(d: [u8], w: u64, h: u64) -> bool {
+    let s = read_vp8(d) catch { _ => return false }
+    s.read_blocks(d, false) catch { _ => return false }
+    s.w == w && s.h == h
 }

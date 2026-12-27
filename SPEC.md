@@ -52,9 +52,6 @@ make corpus    # templates, documentation and package examples
 
 Layout and export:
 
-- In lines of mixed directions with more than 20 items, the parts of a space
-  that is split by a change of direction can be written in another order.
-  Nothing visible changes.
 - Sine, powers and similar functions come from the system's C library, as in
   Typst. Last bits, and with them single pixels, can differ between systems.
 - Some damaged JBIG2 data and some JPEG 2000 images, mostly sub-sampled ones
@@ -63,20 +60,20 @@ Layout and export:
 - In a PDF image with wrong offsets to its objects, Typst reads the glyphs of
   a Type 3 font in the order of a hash table and can lose those it reads before
   it repairs the offsets. Here each glyph is read when it is drawn.
-- A PNG image that is damaged although all its checksums are right is an
-  error in PDF and PNG output only, not in SVG output.
 - Some SVG images stop Typst with a crash: lighting filters at the edge of
-  the image when it draws PNG files, and damaged images of an extreme size
-  inside of them in all formats. A gradient whose references end in a loop
-  that it is not part of keeps Typst busy forever, and a color glyph in SVG
-  text whose characters belong to several `tspan` elements crashes it. This
-  compiler goes on.
+  the image when it draws PNG files, shapes of an extreme size that have a
+  filter, and damaged images of an extreme size inside of them in all formats.
+  A gradient whose references end in a loop that it is not part of keeps Typst
+  busy forever, and a color glyph in SVG text whose characters belong to
+  several `tspan` elements crashes it. This compiler goes on.
 - A pattern, mask, clip path or `feImage` in an SVG image that contains itself
-  through another element needs all memory; Typst stops with a stack overflow.
+  through another element is an error, and so is a CSL style whose macros call
+  each other without end. Typst stops with a stack overflow.
 - For a few fonts without fitting glyphs, Typst crashes while it shapes marks
-  or Arabic letters. This compiler goes on.
-- A CSL style whose macros call each other without end needs all memory;
-  Typst stops with a stack overflow.
+  or Arabic letters, and also for some right-to-left text without kerning.
+  This compiler goes on.
+- A plugin whose functions have hundreds of local variables each can call a
+  few levels deeper than in Typst before its call stack is exhausted.
 - Values that a script makes in a turn of a loop that also measures or lays
   out something are not freed before the compilation ends. Such a loop needs
   more memory than in Typst if it makes large arrays or texts.

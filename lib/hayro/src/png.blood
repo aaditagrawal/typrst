@@ -24,20 +24,38 @@ priv const FD_HEADER: [u8; 53] = [
     182, 109, 105, 140, 158, 150, 74, 175, 158, 50, 51, 34, 238, 249, 118, 183, 106, 122, 166, 135, 59, 107, 213,
 ]
 
-priv struct FdWriter { out: Vec<u8>, buffer: u64 = 0, nbits: u64 = 0 }
-// At most 48 bits at a time.
-priv fn FdWriter.bits(mut f: FdWriter, bits: u64, n: u64) {
-    f.buffer |= bits << f.nbits
-    f.nbits += n
-    while f.nbits >= 8 { f.out.push((f.buffer & 255).to_u8()); f.buffer >>= 8; f.nbits -= 8 }
+priv struct FdWriter { out: Vec<u8>, at: u64 = 0, buffer: u64 = 0, nbits: u64 = 0 }
+// Makes room for `n` more bytes and what `flush` writes ahead.
+priv fn FdWriter.reserve(mut f: FdWriter, n: u64) {
+    if f.at + n + 8 <= f.out.len() { return }
+    let more: Vec<u8> = Vec.zeroed_u8((f.at + n) * 2 + 64)
+    std.Vec.copy_from_slice(mut more, 0, f.out, 0, f.at)
+    f.out = move more
 }
-priv fn FdWriter.symbol(mut f: FdWriter, k: u64) { let c = FD_CODES[k].to_u64(); f.bits(c >> 4, c & 15) }
+@inline(always) @overflow(wrap)
+priv fn FdWriter.put(mut f: FdWriter, bits: u64, n: u64) {
+    f.buffer = f.buffer | (bits << f.nbits)
+    f.nbits += n
+}
+@inline(always) @overflow(wrap)
+priv fn FdWriter.flush(mut f: FdWriter) {
+    std.bytes.store_u64_le_slice(mut f.out, f.at, f.buffer)
+    f.at += f.nbits >> 3
+    f.buffer = f.buffer >> (f.nbits & 56)
+    f.nbits = f.nbits & 7
+}
+// No symbol has more than 12 bits, so that four of them fit between two calls of `flush`.
+@inline(always)
+priv fn FdWriter.symbol(mut f: FdWriter, k: u64) { let c = FD_CODES[k].to_u64(); f.put(c >> 4, c & 15) }
+@overflow(wrap)
 priv fn FdWriter.run(mut f: FdWriter, n: u64) {
     f.symbol(0)
+    f.flush()
     let run = n - 1
     while run >= 258 {
         f.symbol(285)
-        f.bits(0, 1)
+        f.put(0, 1)
+        f.flush()
         run -= 258
     }
     if run > 4 {
@@ -46,131 +64,95 @@ priv fn FdWriter.run(mut f: FdWriter, n: u64) {
         let extra: u64 = 0
         while (x >> extra) >= 8 { extra += 1 }
         f.symbol(257 + extra * 4 + (x >> extra))
-        f.bits(x & ((1u64 << extra) - 1), extra + 1)
+        f.put(x & ((1u64 << extra) - 1), extra + 1)
     } else { for _ in 0..run { f.symbol(0) } }
+    f.flush()
 }
 // Compressor::write_data: runs are found in groups of eight bytes only.
+@overflow(wrap)
 priv fn FdWriter.data(mut f: FdWriter, d: [u8]) {
+    f.reserve(d.len() * 2)
     let run: u64 = 0
     let whole = d.len() / 8 * 8
     let i: u64 = 0
     while i < whole {
-        let lead: u64 = 0
-        while lead < 8 && d[i + lead] == 0 { lead += 1 }
-        if lead == 8 { run += 8; i += 8; continue }
-        let trail: u64 = 0
-        while d[i + 7 - trail] == 0 { trail += 1 }
+        let v = std.bytes.load_u64_le(d, i)
+        if v == 0 { run += 8; i += 8; continue }
         let from: u64 = 0
         if run > 0 {
-            f.run(run + lead)
-            run = 0
-            from = lead
+            from = v.trailing_zeros() >> 3
+            f.run(run + from)
         }
-        for k in from..8 - trail { f.symbol(d[i + k].to_u64()) }
-        run = trail
+        run = v.leading_zeros() >> 3
+        if from == 0 && run == 0 {
+            for k in 0u64..4 { f.symbol((v >> (k * 8)) & 255) }
+            f.flush()
+            for k in 4u64..8 { f.symbol((v >> (k * 8)) & 255) }
+            f.flush()
+        } else {
+            for k in from..8 - run {
+                f.symbol((v >> (k * 8)) & 255)
+                f.flush()
+            }
+        }
         i += 8
     }
     if run > 0 { f.run(run) }
-    for k in whole..d.len() { f.symbol(d[k].to_u64()) }
-}
-priv fn fd_adler(mut a: u32, mut b: u32, d: [u8]) {
-    let i: u64 = 0
-    while i < d.len() {
-        let end = if d.len() - i > 5000 { i + 5000 } else { d.len() }
-        for k in i..end { a += d[k].to_u32(); b += a }
-        a %= 65521
-        b %= 65521
-        i = end
+    for k in whole..d.len() {
+        f.symbol(d[k].to_u64())
+        f.flush()
     }
 }
-priv fn fd_stored(d: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(d.len() + d.len() / 65535 * 5 + 11)
-    out.push(0x78)
-    out.push(0x01)
+// The rows without a filter, in blocks that are not compressed.
+priv fn fd_stored(data: [u8], row: u64, raw: u64, mut sum: u32) -> Vec<u8> {
+    let plain: Vec<u8> = Vec.zeroed_u8(raw)
+    for y in 0..raw / (row + 1) { std.Vec.copy_from_slice(mut plain, y * (row + 1) + 1, data, y * row, row) }
+    sum = std.compress.deflate.adler32_from(1, plain)
+    let out = std.bytes.Bytes.with_capacity(raw + raw / 65535 * 5 + 11)
+    out.push_bytes([0x78, 0x01])
     let i: u64 = 0
     loop {
-        let n = if d.len() - i > 65535 { 65535u64 } else { d.len() - i }
-        out.push(if i + n == d.len() { 1 } else { 0 })
-        out.push((n & 255).to_u8())
-        out.push((n >> 8).to_u8())
-        out.push(255 - (n & 255).to_u8())
-        out.push(255 - (n >> 8).to_u8())
-        for k in i..i + n { out.push(d[k]) }
+        let n = if raw - i > 65535 { 65535u64 } else { raw - i }
+        out.push_byte(if i + n == raw { 1 } else { 0 })
+        out.push_byte((n & 255).to_u8())
+        out.push_byte((n >> 8).to_u8())
+        out.push_byte(255 - (n & 255).to_u8())
+        out.push_byte(255 - (n >> 8).to_u8())
+        out.push_bytes(plain[i..i + n])
         i += n
-        if i == d.len() { break }
+        if i == raw { break }
     }
-    out
-}
-priv fn png_cost(b: u8) -> u64 { let x = b.to_u64(); if x < 128 { x } else { 256 - x } }
-priv fn png_sub(a: u8, b: u8) -> u8 { ((a.to_u32() + 256 - b.to_u32()) & 255).to_u8() }
-priv fn png_dist(a: i64, b: i64) -> i64 { if a > b { a - b } else { b - a } }
-// filter_paeth: which of the left, upper and upper left byte is closest to left + upper - upper left.
-priv fn png_paeth(a: u8, b: u8, c: u8) -> u8 {
-    let (x, y, z) = (a.to_i64(), b.to_i64(), c.to_i64())
-    let p = x + y - z
-    let (pa, pb, pc) = (png_dist(p, x), png_dist(p, y), png_dist(p, z))
-    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
-}
-priv fn png_filter(kind: u8, bpp: u64, prev: [u8], cur: [u8], mut out: Vec<u8>) -> u64 {
-    out.clear()
-    out.push(kind)
-    let cost: u64 = 0
-    for i in 0..cur.len() {
-        let left: u8 = if i >= bpp { cur[i - bpp] } else { 0 }
-        let up: u8 = if prev.len() > 0 { prev[i] } else { 0 }
-        let b = match kind {
-            1 => png_sub(cur[i], left),
-            2 => png_sub(cur[i], up),
-            3 => png_sub(cur[i], ((left.to_u32() + up.to_u32()) / 2).to_u8()),
-            _ => png_sub(cur[i], png_paeth(left, up, if i >= bpp && prev.len() > 0 { prev[i - bpp] } else { 0 })),
-        }
-        cost += png_cost(b)
-        out.push(b)
-    }
-    cost
+    out.into_vec()
 }
 // `channels`: 1 gray, 2 gray and alpha, 3 RGB, 4 RGBA, with 8 bits each. `packed_icc`: a zlib stream.
 pub fn png_encode_fast(width: u32, height: u32, channels: u64, data: [u8], packed_icc: Option<[u8]>) -> Vec<u8> {
     let row = width.to_u64() * channels
-    let f = FdWriter { out: [] }
-    for b in FD_HEADER { f.out.push(b) }
-    f.bits(15, 5)
-    let (a, b) = (1u32, 0u32)
-    let best: Vec<u8> = []
-    let line: Vec<u8> = []
+    let f = FdWriter { out: Vec.zeroed_u8(data.len() / 2 + 1024) }
+    std.Vec.copy_from_slice(mut f.out, 0, FD_HEADER, 0, 53)
+    f.at = 53
+    f.put(15, 5)
+    let sum: u32 = 1
+    let zeros: Vec<u8> = Vec.zeroed_u8(row)
+    let line: Vec<u8> = Vec.zeroed_u8(row + 1)
     for y in 0..height.to_u64() {
         let cur = data[y * row..(y + 1) * row]
-        let prev: [u8] = if y > 0 { data[(y - 1) * row..y * row] } else { data[0..0] }
-        let min: u64 = 0xffffffffffffffff
-        for kind in [2u8, 1, 3, 4] {
-            let cost = png_filter(kind, channels, prev, cur, mut line)
-            if cost <= min {
-                min = cost
-                let old = std.mem.replace(mut best, std.mem.take(mut line))
-                line = old
-                if cost == 0 { break }
-            }
-        }
-        f.data(best)
-        fd_adler(mut a, mut b, best)
+        let prev: [u8] = if y > 0 { data[(y - 1) * row..y * row] } else { zeros }
+        line[0] = raster.png_filter_kind(prev, cur, channels)
+        raster.png_filter_row(line[0], prev, cur, channels, mut line.slice_mut(1, row + 1))
+        f.data(line)
+        sum = std.compress.deflate.adler32_from(sum, line)
     }
+    f.reserve(16)
     f.symbol(256)
-    if f.nbits > 0 { f.bits(0, 8 - f.nbits) }
+    if f.nbits & 7 != 0 { f.put(0, 8 - (f.nbits & 7)) }
+    f.flush()
     let packed = std.mem.take(mut f.out)
+    packed.truncate(f.at)
     let raw = (row + 1) * height.to_u64()
     // More space than uncompressed data?
     if packed.len() + 4 > (raw - 1) / 65535 * 65540 + raw % 65535 + 11 {
-        let plain: Vec<u8> = Vec.with_capacity(raw)
-        for y in 0..height.to_u64() {
-            plain.push(0)
-            for k in y * row..(y + 1) * row { plain.push(data[k]) }
-        }
-        packed = fd_stored(plain)
-        a = 1
-        b = 0
-        fd_adler(mut a, mut b, plain)
+        packed = fd_stored(data, row, raw, mut sum)
     }
-    let sum = b * 65536 + a
     for shift in [24u32, 16, 8, 0] { packed.push(((sum >> shift) & 255).to_u8()) }
 
     let out = std.bytes.Bytes.with_capacity(packed.len() + 64)
@@ -191,10 +173,10 @@ pub fn png_encode_fast(width: u32, height: u32, channels: u64, data: [u8], packe
     out.into_vec()
 }
 fn png_chunk(mut out: std.bytes.Bytes, name: [u8; 4], body: [u8]) {
-    let all: Vec<u8> = Vec.with_capacity(body.len() + 4)
-    for b in name { all.push(b) }
-    for b in body { all.push(b) }
     out.push_u32_be(body.len().to_u32())
-    out.push_bytes(all)
-    out.push_u32_be(std.hash.crc32(all))
+    let from = out.len()
+    out.push_bytes(name)
+    out.push_bytes(body)
+    let crc = std.hash.crc32(out.view_of()[from..])
+    out.push_u32_be(crc)
 }

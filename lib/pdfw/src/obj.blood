@@ -66,7 +66,7 @@ pub enum Filter {
     Raw,
 }
 
-/// `at` is where /Filter goes: a position in the object buffer. `away`: compressed as part of a `Batch`.
+/// `at` is where /Filter goes: a position in the object buffer. `away`: encoded as part of a `Batch` or `Share`.
 struct StreamData { data: Vec<u8>, filter: Filter, at: u64, flate: bool = false, hex: bool = false, away: bool = false }
 
 @derive(Copy)
@@ -87,6 +87,8 @@ pub struct Writer {
     /// The streams before this one went through `take_batch`; the bytes of the ones after.
     batched: u64,
     waiting: u64,
+    /// Streams that `take_batch` handed out and `put_batch` has not brought back.
+    missing: u64,
     stack: Vec<Ctx>,
     cur: Ctx,
     pad: bool,
@@ -103,7 +105,7 @@ pub fn Writer.new(pretty: bool) -> Writer {
         next: 1,
         fixes: [],
         objs: [],
-        streams: [], batched: 0, waiting: 0,
+        streams: [], batched: 0, waiting: 0, missing: 0,
         stack: [],
         cur: Ctx { dict: false, n: 0, indent: 0 },
         pad: false,
@@ -676,21 +678,54 @@ const PER_THREAD: u64 = 65536
 
 fn Writer.encode_all(mut w: Writer, o: EncodeOptions) { encode_some(mut w.streams, o) }
 
+/// How many bytes `encode` compresses.
+fn StreamData.work(s: StreamData, o: EncodeOptions) -> u64 {
+    if s.away { return 0 }
+    if s.filter == .Flate || s.filter == .Imported || s.filter == .Auto || (s.filter == .Content && o.compress) { s.data.len() } else { 0 }
+}
+
+/// Streams that one thread encodes, by their numbers.
+struct Share { work: u64 = 0, numbers: Vec<u64> = Vec.new(), streams: Vec<StreamData> = Vec.new() }
+
 /// On all cores: the result for a stream depends on its own bytes only.
 fn Writer.encode_all_parallel(mut w: Writer, o: EncodeOptions, jobs: u64) needs { std.tasks.Tasks } {
     let work: u64 = 0
-    for s in w.streams {
-        if s.away { continue }
-        if s.filter == .Flate || s.filter == .Imported || s.filter == .Auto || (s.filter == .Content && o.compress) { work += s.data.len() }
+    // Size and number of the streams to compress.
+    let order: Vec<(u64, u64)> = []
+    for i in 0..w.streams.len() {
+        let n = w.streams[i].work(o)
+        if n > 0 { order.push((n, i)) }
+        work += n
     }
-    let n = w.streams.len()
+    // There are at most as many threads as shares.
     let parts = std.num.min(work / PER_THREAD, if jobs == 0 { 64 } else { jobs })
-    if parts < 2 || n < 2 {
+    if parts < 2 || order.len() < 2 {
         encode_some(mut w.streams, o)
         return
     }
-    // There are at most as many threads as parts.
-    std.tasks.par_for_chunks_mut(mut w.streams, (n + parts - 1) / parts, |_, mut chunk| { encode_some(mut chunk, o) })
+    // The largest streams first, each to the share with the least work.
+    order.sort_by(|a, b| b.0.cmp(a.0).then(a.1.cmp(b.1)))
+    let shares: Vec<Share> = []
+    for _ in 0..std.num.min(parts, order.len()) { shares.push(Share { }) }
+    for (n, i) in order {
+        let least: u64 = 0
+        for k in 1..shares.len() { if shares[k].work < shares[least].work { least = k } }
+        shares[least].work += n
+        shares[least].numbers.push(i)
+        shares[least].streams.push(std.mem.replace(mut w.streams[i], StreamData { data: [], filter: .Raw, at: 0, away: true }))
+    }
+    std.tasks.par_for_chunks_mut(mut shares, 1, |_, mut some| {
+        for k in 0..some.len() { encode_some(mut some[k].streams, o) }
+    })
+    for k in 0..shares.len() {
+        for j in 0..shares[k].numbers.len() {
+            let i = shares[k].numbers[j]
+            std.mem.swap(mut w.streams[i], mut shares[k].streams[j])
+            w.streams[i].away = true
+        }
+    }
+    // The others are only written differently.
+    encode_some(mut w.streams, o)
 }
 
 /// Finished streams with their numbers, to be compressed on another thread while the document grows.
@@ -699,20 +734,24 @@ pub struct Batch { items: Vec<(u64, Vec<u8>)> }
 /// This many bytes make a batch: some milliseconds of work.
 const BATCH: u64 = 524288
 
-/// The streams since the last batch if they are many bytes. `put_batch` has to bring them back.
-fn Writer.take_batch(mut w: Writer, o: EncodeOptions) -> Option<Batch> {
+/// The next `enough` bytes of streams if there are as many. `put_batch` has to bring them back.
+fn Writer.take_batch(mut w: Writer, o: EncodeOptions, enough: u64) -> Option<Batch> {
     if o.ascii { return .None }
-    if w.waiting < BATCH { return .None }
-    w.waiting = 0
+    if w.waiting < enough { return .None }
     let b = Batch { items: [] }
-    for i in w.batched..w.streams.len() {
+    let size: u64 = 0
+    while w.batched < w.streams.len() && size < enough {
+        let i = w.batched
+        w.batched += 1
+        w.waiting -= w.streams[i].data.len()
         let f = w.streams[i].filter
         if f != .Flate && f != .Imported && (f != .Content || !o.compress) { continue }
+        size += w.streams[i].data.len()
         b.items.push((i, std.mem.take(mut w.streams[i].data)))
         w.streams[i].away = true
+        w.missing += 1
     }
-    w.batched = w.streams.len()
-    .Some(move b)
+    if size == 0 { .None } else { .Some(move b) }
 }
 
 pub fn Batch.compress(move b: Batch) -> Batch {
@@ -729,6 +768,7 @@ fn Writer.put_batch(mut w: Writer, move b: Batch) {
         let k = b.items[i].0
         w.streams[k].data = std.mem.take(mut b.items[i].1)
         w.streams[k].flate = true
+        w.missing -= 1
     }
 }
 

@@ -1,0 +1,213 @@
+namespace ty
+
+// The local time zone. The system's own lookup also registers for changes of the zone, which takes longer than the
+// layout of a small document. So /etc/localtime is read here (RFC 8536), and the system is asked for all that is not
+// plainly in its table: a zone chosen with TZ, a time after the last change in a zone with yearly rules, leap seconds.
+
+// Seconds east of UTC at `now`.
+pub fn local_offset(now: std.time.Timestamp) -> i64 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match if std.sys.Env.var("TZ") is .Some(tz) { tz_kind(tz) } else { TzKind.Unknown } {
+        .Fixed(east) => return east,
+        .Zone => (),
+        .Unknown => {
+            let table = std.sys.Fs.read("/etc/localtime") catch { _ => Vec.new() }
+            if tz_offset(table, now.ns / 1000000000) is .Some(east) { return east }
+        },
+    }
+    std.sys.Clock.zone_offset(now) catch { _ => 0 }
+}
+
+// What a value of TZ names: a zone, or a fixed offset. If it is unknown, the chrono crate looks for the zone as if TZ were
+// not set, the system's functions would take UTC.
+@derive(Copy) enum TzKind { Unknown, Zone, Fixed(i64) }
+fn tz_kind(tz: str) -> TzKind needs { std.sys.Fs } {
+    if tz.is_empty() || tz == "localtime" { return .Unknown }
+    let name = if tz.starts_with(":") { tz[1..tz.len()].clone() } else { tz.clone() }
+    for dir in ["/usr/share/zoneinfo/", "/share/zoneinfo/", "/etc/zoneinfo/"] {
+        let path = if name.starts_with("/") { name.clone() } else { "${dir}${name}" }
+        if !path_exists(path) { continue }
+        let d = std.sys.Fs.read(path) catch { _ => Vec.new() }
+        return if d.len() < 4 || d[0..4] != b"TZif" { .Unknown } else { .Zone }
+    }
+    if tz.starts_with(":") { .Unknown } else { tz_rule(tz) }
+}
+// TransitionRule::from_tz_string for a text like `EST5EDT,M3.2.0,M11.1.0` or `<+03>-3`: a name and an offset, and rules if
+// there is a second name.
+fn tz_rule(tz: str) -> TzKind {
+    let b: [u8] = tz
+    let i: u64 = 0
+    let n = b.len()
+    while i < n && tz_space(b[i]) { i += 1 }
+    while n > i && tz_space(b[n - 1]) { n -= 1 }
+    b = b[i..n]
+    n -= i
+    i = 0
+    if !tz_name(b, mut i) { return .Unknown }
+    let .Some(west) = tz_time(b, mut i, true) else { return .Unknown }
+    if i == n { return .Fixed(-west) }
+    if !tz_name(b, mut i) || i == n { return .Unknown }
+    if b[i] != ',' && tz_time(b, mut i, true) is .None { return .Unknown }
+    for _ in 0..2 {
+        if i == n || b[i] != ',' { return .Unknown }
+        i += 1
+        if !tz_day(b, mut i) { return .Unknown }
+    }
+    if i == n { .Zone } else { .Unknown }
+}
+priv fn tz_space(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 && c != 11 }
+// Three to seven characters.
+priv fn tz_name(b: [u8], mut i: u64) -> bool {
+    let quoted = i < b.len() && b[i] == '<'
+    if quoted { i += 1 }
+    let from = i
+    while i < b.len() && (b[i] >= 'a' && b[i] <= 'z' || b[i] >= 'A' && b[i] <= 'Z' || quoted && (b[i] >= '0' && b[i] <= '9' || b[i] == '+' || b[i] == '-')) { i += 1 }
+    let n = i - from
+    if quoted {
+        if i == b.len() || b[i] != '>' { return false }
+        i += 1
+    }
+    n >= 3 && n <= 7
+}
+priv fn tz_int(b: [u8], mut i: u64, low: i64, high: i64) -> Option<i64> {
+    let from = i
+    let x: i64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        x = std.num.min(x * 10 + (b[i] - '0').to_i64(), 1000)
+        i += 1
+    }
+    if i == from || x < low || x > high { .None } else { .Some(x) }
+}
+// Hours, minutes and seconds.
+priv fn tz_time(b: [u8], mut i: u64, signed: bool) -> Option<i64> {
+    let minus = signed && i < b.len() && b[i] == '-'
+    if minus || signed && i < b.len() && b[i] == '+' { i += 1 }
+    let .Some(x) = tz_int(b, mut i, 0, 24) else { return .None }
+    x *= 3600
+    for unit in [60i64, 1] {
+        if i == b.len() || b[i] != ':' { break }
+        i += 1
+        let .Some(more) = tz_int(b, mut i, 0, 59) else { return .None }
+        x += more * unit
+    }
+    .Some(if minus { -x } else { x })
+}
+// A day of the year on which a rule begins, and perhaps the time.
+priv fn tz_day(b: [u8], mut i: u64) -> bool {
+    if i < b.len() && b[i] == 'M' {
+        for part in [(1i64, 12i64), (1, 5), (0, 6)] {
+            // The `M`, or a point
+            if i == b.len() || (part.1 != 12 && b[i] != '.') { return false }
+            i += 1
+            if tz_int(b, mut i, part.0, part.1) is .None { return false }
+        }
+    } else {
+        let julian = i < b.len() && b[i] == 'J'
+        if julian { i += 1 }
+        if tz_int(b, mut i, if julian { 1 } else { 0 }, 365) is .None { return false }
+    }
+    if i == b.len() || b[i] != '/' { return true }
+    i += 1
+    tz_time(b, mut i, false) is .Some(_)
+}
+
+// A signed number of n bytes, the highest first.
+fn be_signed(d: [u8], at: u64, n: u64) -> i64 {
+    let v: i64 = if d[at] < 128 { 0 } else { -1 }
+    for b in d[at..at + n] { v = v * 256 + b.to_i64() }
+    v
+}
+// The counts of a header: UT indicators, standard indicators, leap seconds, times, types, characters.
+fn tz_counts(d: [u8], at: u64) -> Option<Vec<u64>> {
+    if d.len() < at + 44 || d[at..at + 4] != b"TZif" || d[at + 4] < '2' { return .None }
+    let out: Vec<u64> = Vec.new()
+    for i in 0u64..6 {
+        let n = be_signed(d, at + 20 + 4 * i, 4)
+        if n < 0 { return .None }
+        out.push(n.to_u64())
+    }
+    .Some(out)
+}
+// The offset at `secs` in a TZif file, if its table alone tells.
+fn tz_offset(d: [u8], secs: i64) -> Option<i64> {
+    // First comes a table with 32-bit times.
+    let .Some(old) = tz_counts(d, 0) else { return .None }
+    let at = 44 + old[0] + old[1] + old[2] * 8 + old[3] * 5 + old[4] * 6 + old[5]
+    let .Some(c) = tz_counts(d, at) else { return .None }
+    let n = c[3]
+    let times = at + 44
+    let kinds = times + 8 * n
+    let types = kinds + n
+    let rule = types + 6 * c[4] + c[5] + c[1] + c[0]
+    if c[2] != 0 || d.len() < rule + 3 { return .None }
+    let i = n
+    while i > 0 && be_signed(d, times + 8 * (i - 1), 8) > secs { i -= 1 }
+    // UTC and the like have one type and no changes.
+    if i == 0 && (n > 0 || c[4] != 1) { return .None }
+    if i == n { for b in d[rule..d.len()] { if b == ',' { return .None } } }
+    let kind: u64 = if i == 0 { 0 } else { d[kinds + i - 1].to_u64() }
+    if kind >= c[4] { return .None }
+    .Some(be_signed(d, types + 6 * kind, 4))
+}
+
+test "values of TZ without a zone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/usr")?
+        std.sys.Fs.create_dir("/usr/share")?
+        std.sys.Fs.create_dir("/usr/share/zoneinfo")?
+        std.sys.Fs.write("/usr/share/zoneinfo/Zone", b"TZif2")?
+        std.sys.Fs.write("/usr/share/zoneinfo/list", b"some text")?
+        for tz in ["Zone", ":Zone", "/usr/share/zoneinfo/Zone", "EST5EDT,M3.2.0,M11.1.0", " ABC1<+02>-2:30:59,J1/24,365/0:59 "] { assert tz_kind(tz) is .Zone }
+        for (tz, east) in [("<+03>-3", 10800i64), ("UTC0", 0), ("ABC-05:30", 19800), ("ABCDEFG+5:0:01", -18001), ("ABC-5 ", 18000), ("\tABC1\n", -3600)] {
+            assert tz_kind(tz) is .Fixed(x) && x == east
+        }
+        for tz in ["", ":", "localtime", "list", "No/Zone", ":UTC0", "EST5EDT", "XYZ", "ABC+25", "-3", "<a>3", "é",
+            "ABC5:", "ABC5:60", "ABC--5", "<ABC-5", "<ABCDEFGH>5", "ABCDEFGH5", "EST5EDT,", "EST5EDT,M3.2.0", "EST5,M3.2.0,M11.1.0", "ABC1DE,M3.2.0,M11.1.0", "ABC1DEF25,M3.2.0,M11.1.0",
+            "ABC1DEF,M13.2.0,M11.1.0", "ABC1DEF,M3.2,M11.1.0", "ABC1DEF,M3.2.0/25,M11.1.0", "ABC1DEF,M3.2.0/-1,M11.1.0", "ABC1DEF,J0,J5", "ABC1DEF,0,366", "ABC1DEF,M3.2.0,M11.1.0x"] {
+            assert tz_kind(tz) is .Unknown
+        }
+    }
+}
+fn put(mut d: Vec<u8>, bytes: [u8]) { for b in bytes { d.push(b) } }
+test "the offset in a table of time zone changes" {
+    // One header, times -10 and 1000 (east 3600, then -60) and a rule, behind an empty old table.
+    let d: Vec<u8> = Vec.new()
+    put(mut d, b"TZif2")
+    for _ in 0..39 { d.push(0) }
+    put(mut d, b"TZif2")
+    for _ in 0..15 { d.push(0) }
+    for n in [0u8, 0, 0, 2, 2, 4] { put(mut d, [0u8, 0, 0, n]) }
+    put(mut d, [255u8, 255, 255, 255, 255, 255, 255, 246, 0, 0, 0, 0, 0, 0, 3, 232, 0, 1])
+    put(mut d, [0u8, 0, 14, 16, 0, 0, 255, 255, 255, 196, 0, 0])
+    put(mut d, b"ABC\x00")
+    let fixed = d.clone()
+    put(mut fixed, b"\nABC0\n")
+    assert tz_offset(fixed, -11) is .None
+    std.testing.assert_eq("first", tz_offset(fixed, -10) ?? 1, 3600)
+    std.testing.assert_eq("before", tz_offset(fixed, 999) ?? 1, 3600)
+    std.testing.assert_eq("last", tz_offset(fixed, 1000) ?? 1, -60)
+    put(mut d, b"\nABC0DEF,M3.5.0,M10.5.0\n")
+    std.testing.assert_eq("table", tz_offset(d, 999) ?? 1, 3600)
+    assert tz_offset(d, 1000) is .None
+    assert tz_offset(d[0..60], 5) is .None
+    assert tz_offset([], 5) is .None
+}
+test "the time zone is looked up once" {
+    let w = World.new()
+    w.x.data.has_clock = true
+    w.x.data.clock_utc = 1700000000
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test } {
+        // One type, 9 hours, and no changes.
+        let d: Vec<u8> = []
+        put(mut d, b"TZif2")
+        for _ in 0..39 { d.push(0) }
+        put(mut d, b"TZif2")
+        for _ in 0..31 { d.push(0) }
+        put(mut d, [0u8, 0, 0, 1, 0, 0, 0, 4, 0, 0, 126, 144, 0, 0])
+        put(mut d, b"ABC\x00\nABC-9\n")
+        std.sys.Fs.create_dir("/etc")?
+        std.sys.Fs.write("/etc/localtime", d)?
+        assert w.today(.None) is .Some(a) && a.day == 15 && w.x.data.clock_local is .Some(32400)
+        std.sys.Fs.write("/etc/localtime", b"")?
+        assert w.today(.None) is .Some(b) && b.day == 15
+    }
+}

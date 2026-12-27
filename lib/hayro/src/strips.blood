@@ -560,6 +560,11 @@ fn Cover.meet(mut c: Cover, o: Cover) {
         s.data[i + k] = least255(v)
     }
 }
+// `put` of an opaque pixel, red in the lowest byte.
+@inline(always) fn Sheet.cover_with(mut s: Sheet, x: u32, y: u32, c: u32) {
+    let i = ((y - s.y0).to_u64() * (s.x1 - s.x0).to_u64() + (x - s.x0).to_u64()) * 4
+    std.bytes.store_u32_le_slice(mut s.data, i, c)
+}
 @inline(always) priv fn least255(v: u32) -> u8 { if v > 255 { 255 } else { v.to_u8() } }
 fn Sheet.use_box(mut s: Sheet, b: [u32; 4]) {
     let u = s.used
@@ -784,8 +789,41 @@ priv fn precision(from: u32, to: u32) -> Sum {
     if from.to_f32() / to.to_f32() < 8.0 { Sum { rounded: true, bias: 32, shift: 6 } } else { Sum { rounded: false, bias: 16384, shift: 15 } }
 }
 @inline(always) priv fn narrow(v: i32) -> u8 { if v <= 0 { 0 } else if v >= 255 { 255 } else { v.to_u8() } }
-@inline(always) priv fn wide14(v: u8) -> i32 { (v.to_i32() * 257) >> 2 }
-// Samples with `n` channels; 4 channels are premultiplied in between unless their alpha is the same everywhere.
+@inline(always) @overflow(wrap) priv fn wide14(v: u8) -> i32 { (v.to_i32() * 257) >> 2 }
+// One row times its weight.
+@overflow(wrap)
+priv fn add_row(mut sums: [i32], line: [u8], f: i32, rounded: bool) {
+    let n = sums.len()
+    if line.len() != n { return }
+    if rounded { for x in 0..n { sums[x] = sums[x] + ((f * wide14(line[x]) + 16384) >> 15) } } else { for x in 0..n { sums[x] = sums[x] + f * line[x].to_i32() } }
+}
+// The weighted sum of pixels next to each other; `n` channels, of which three or four are added up.
+@inline(always) @overflow(wrap)
+priv fn sum_pixels(px: [u8], w: [i32], how: Sum, n: u64) -> [i32; 4] {
+    let (a, b, c, d) = (how.bias, how.bias, how.bias, how.bias)
+    if px.len() != w.len() * n { return [a, b, c, d] }
+    for k in 0..w.len() {
+        let f = w[k]
+        if how.rounded {
+            a += (f * wide14(px[k * n]) + 16384) >> 15
+            if n > 1 {
+                b += (f * wide14(px[k * n + 1]) + 16384) >> 15
+                c += (f * wide14(px[k * n + 2]) + 16384) >> 15
+            }
+            if n > 3 { d += (f * wide14(px[k * n + 3]) + 16384) >> 15 }
+        } else {
+            a += f * px[k * n].to_i32()
+            if n > 1 {
+                b += f * px[k * n + 1].to_i32()
+                c += f * px[k * n + 2].to_i32()
+            }
+            if n > 3 { d += f * px[k * n + 3].to_i32() }
+        }
+    }
+    [a, b, c, d]
+}
+// Samples with 1, 3 or 4 channels; 4 channels are premultiplied in between unless their alpha is the same everywhere.
+@overflow(wrap)
 fn resample(move d: Vec<u8>, w: u32, h: u32, nw: u32, nh: u32, n: u64) -> Vec<u8> {
     if w == nw && h == nh { return move d }
     let varies = false
@@ -796,13 +834,10 @@ fn resample(move d: Vec<u8>, w: u32, h: u32, nw: u32, nh: u32, n: u64) -> Vec<u8
     if h != nh {
         let out: Vec<u8> = Vec.with_capacity(row * nh.to_u64())
         let how = precision(h, nh)
+        let sums: Vec<i32> = Vec.filled(row, 0)
         for t in taps(h, nh) {
-            let sums: Vec<i32> = Vec.filled(row, how.bias)
-            for k in 0..t.w.len() {
-                let line = cur[(t.start + k) * row..(t.start + k + 1) * row]
-                let f = t.w[k]
-                if how.rounded { for x in 0..row { sums[x] += (f * wide14(line[x]) + 16384) >> 15 } } else { for x in 0..row { sums[x] += f * line[x].to_i32() } }
-            }
+            for x in 0..row { sums[x] = how.bias }
+            for k in 0..t.w.len() { add_row(mut sums, cur[(t.start + k) * row..(t.start + k + 1) * row], t.w[k], how.rounded) }
             for v in sums { out.push(narrow(v >> how.shift)) }
         }
         cur = move out
@@ -813,12 +848,10 @@ fn resample(move d: Vec<u8>, w: u32, h: u32, nw: u32, nh: u32, n: u64) -> Vec<u8
         let out: Vec<u8> = Vec.with_capacity(nw.to_u64() * nh.to_u64() * n)
         for y in 0..nh.to_u64() {
             for t in list {
-                for c in 0..n {
-                    let sum = how.bias
-                    let at = y * row + t.start * n + c
-                    if how.rounded { for k in 0..t.w.len() { sum += (t.w[k] * wide14(cur[at + k * n]) + 16384) >> 15 } } else { for k in 0..t.w.len() { sum += t.w[k] * cur[at + k * n].to_i32() } }
-                    out.push(narrow(sum >> how.shift))
-                }
+                let at = y * row + t.start * n
+                let px = cur[at..at + t.w.len() * n]
+                let sums = if n == 1 { sum_pixels(px, t.w, how, 1) } else if n == 3 { sum_pixels(px, t.w, how, 3) } else { sum_pixels(px, t.w, how, 4) }
+                for c in 0..n { out.push(narrow(sums[c] >> how.shift)) }
             }
         }
         cur = move out

@@ -4,7 +4,9 @@ namespace ty
 
 // CompileConfig
 pub struct CliJob {
-    args: CliArgs, term: Term, workdir: str,
+    args: CliArgs, term: Term,
+    // "" until something needs it, see `here`.
+    workdir: str = "",
     input: str, output: str, to_stdout: bool = false,
     format: str = "pdf", pretty: bool = false,
     pages: Option<Vec<(u64, u64)>> = Option.None,
@@ -24,7 +26,7 @@ pub struct CliJob {
 }
 
 pub fn new_job(args: CliArgs, t: Term, watch: bool) -> CliJob needs { CliIo } fails { CliErr } {
-    let j = CliJob { args: args.clone(), term: t, workdir: work_dir(), input: args.get("input"), output: args.get("output") }
+    let j = CliJob { args: args.clone(), term: t, input: args.get("input"), output: args.get("output") }
     let given = args.has("output")
     if args.has("format") { j.format = args.get("format") } else if given && j.output != "-" {
         let ext = std.text.ascii_lower_str(path_extension(j.output))
@@ -93,10 +95,16 @@ pub fn new_job(args: CliArgs, t: Term, watch: bool) -> CliJob needs { CliIo } fa
     j
 }
 
+// The working directory. Only messages with positions, dependency files and `watch` show paths relative to it.
+fn CliJob.here(mut j: CliJob) -> str needs { std.sys.Fs } {
+    if j.workdir.is_empty() { j.workdir = work_dir() }
+    j.workdir.clone()
+}
+
 // `typst compile`: true if the document compiled.
 pub fn run_compile(args: CliArgs, t: Term) -> bool needs { CliIo } fails { CliErr } {
     let j = new_job(args, t, false)?
-    let p = open_project(args, j.input, j.workdir) catch { CliGone { msg, .. } => fail CliErr { msg: msg }, e => fail e }
+    let p = open_project(args, j.input, "") catch { CliGone { msg, .. } => fail CliErr { msg: msg }, e => fail e }
     let fonts = cli_fonts()
     let kept: Vec<World> = Vec.new()
     let done = j.compile_once(mut p, mut fonts, mut kept)?
@@ -132,12 +140,20 @@ pub fn CliJob.compile_once(mut j: CliJob, mut p: Project, mut fonts: TextState, 
             continue
         }
         ok = done
-        break
-    }
-    if ok && w.reads_one_of(j.args.guard) { fail CliErr { msg: "an output would replace an input file", code: 2 } }
-    if ok {
-        ok = try { outputs = j.export(mut w)?; true } catch { Err { .. } => false }
-        if j.closed { return Compiled { ok: false, deps: Vec.new() } }
+        if ok && w.reads_one_of(j.args.guard) { fail CliErr { msg: "an output would replace an input file", code: 2 } }
+        let decoded: Vec<FrameId> = Vec.new()
+        if ok { decoded = j.decoded_frames(w) }
+        let is_damaged = !w.images_are_sound(j.jobs, decoded)
+        if ok && !is_damaged {
+            ok = try { outputs = j.export(mut w)?; true } catch { Err { .. } => false }
+            if j.closed { return Compiled { ok: false, deps: Vec.new() } }
+            is_damaged = !ok && w.x.image.damaged
+        }
+        if !is_damaged || w.opts.check_images { break }
+        let timing = std.mem.take(mut w.x.timing)
+        w = p.world(j.args, std.mem.replace(mut w.x.text, TextState.new()))
+        w.x.timing = move timing
+        w.opts.check_images = true
     }
     let warnings = std.mem.take(mut w.warnings)
     for x in j.warnings { warnings.push(x.clone()) }
@@ -147,7 +163,7 @@ pub fn CliJob.compile_once(mut j: CliJob, mut p: Project, mut fonts: TextState, 
         else if warnings.is_empty() { j.status("compiled successfully in ${duration_text(ms)}", 0) }
         else { j.status("compiled with warnings in ${duration_text(ms)}", 1) }
     }
-    w.print_diags(j.term, j.workdir, w.errs[0..(if ok { 0 } else { w.errs.len() })], warnings, j.short)
+    if !ok || !warnings.is_empty() { w.print_diags(j.term, j.here(), w.errs[0..(if ok { 0 } else { w.errs.len() })], warnings, j.short) }
     let failed: Option<CliErr> = .None
     if ok { j.open_output() catch { e => { failed = .Some(e) } } }
     let deps = w.dependencies()
@@ -214,6 +230,18 @@ pub fn World.dependencies(w: World) -> Vec<str> {
 }
 
 // ---------------------------------------------------------------------------- export
+// The pages whose images need no check, as the exporter decodes them before it writes anything. So none of several PNG
+// files, and none of a huge one, as damage may be what makes it huge.
+fn CliJob.decoded_frames(j: CliJob, w: World) -> Vec<FrameId> {
+    let out: Vec<FrameId> = Vec.new()
+    if w.x.image.unchecked.is_empty() || (j.format != "pdf" && j.format != "png") { return out }
+    for i in 0..w.doc.pages.len() { if j.wants_page(i + 1) { out.push(w.doc.pages[i].frame) } }
+    if j.format == "png" && !out.is_empty() {
+        let size = w.fsize(out[0])
+        if out.len() > 1 || size.x / INCH * j.ppi * (size.y / INCH * j.ppi) > 64000000.0 { out.clear() }
+    }
+    out
+}
 fn CliJob.put(mut j: CliJob, path: str, stdout: bool, data: [u8]) needs { CliIo } fails { std.sys.IoError } {
     if stdout { std.sys.Stdio.write_out(data) catch { e => { j.closed = e.kind == .BrokenPipe; fail e } } } else { write_file(path, data)? }
 }
@@ -264,7 +292,7 @@ fn CliJob.pdf_opts(j: CliJob, mut w: World) -> PdfOpts needs { CliIo } fails { E
         if Datetime.from_timestamp(s) is .Some(d) { o.timestamp = .Some(PdfTimestamp { at: d }) }
     } else {
         let now = std.sys.Clock.wall()
-        let east = std.sys.Clock.zone_offset(now) catch { _ => 0 }
+        let east = local_offset(now)
         let minutes = east / 60
         if Datetime.from_timestamp(now.ns / 1000000000 + east) is .Some(d) {
             let part = minutes % 60
@@ -377,7 +405,7 @@ pub fn CliJob.open_output(mut j: CliJob) needs { CliIo } fails { CliErr } {
     if !j.viewer.is_empty() {
         if mac { tries.push(["/usr/bin/open", target.clone(), "-a", j.viewer.clone()]) } else { tries.push([j.viewer.clone(), target.clone()]) }
     } else if mac { tries.push(["/usr/bin/open", target.clone()]) } else {
-        if in_wsl() { tries.push(["wslview", if target.starts_with("/") { path_diff(target, j.workdir) } else { target.clone() }]) }
+        if in_wsl() { tries.push(["wslview", if target.starts_with("/") { path_diff(target, j.here()) } else { target.clone() }]) }
         for p in ["xdg-open", "gio", "gnome-open", "kde-open"] { tries.push(if p == "gio" { [p.clone(), "open", target.clone()] } else { [p.clone(), target.clone()] }) }
     }
     let last = ""
@@ -415,14 +443,20 @@ fn start_detached(args: [str]) needs { Detached } fails { std.sys.IoError } {
 }
 
 // ---------------------------------------------------------------------------- --deps
+// `base`: the root as seen from the working directory.
+fn dep_path(f: str, root: str, base: str) -> str {
+    let n = if root == "/" { 1 } else { root.len() + 1 }
+    if f.starts_with(if root == "/" { "/" } else { "${root}/" }) { path_join(base, f[n..f.len()].clone()) } else { f.clone() }
+}
 fn CliJob.write_deps(mut j: CliJob, w: World, files: [str], ok: bool, outputs: [str]) needs { CliIo } fails { CliErr } {
     // Inputs relative to the working directory.
     let root = w.opts.root.clone()
-    let base = path_diff(root, j.workdir)
+    let here = j.here()
+    if !here.starts_with("/") { fail CliErr { msg: "No such file or directory (os error 2)" } }
+    let base = path_diff(root, here)
     let inputs: Vec<str> = Vec.new()
     for i in hash_order(files.len(), j.input == "-") {
-        let f = files[i]
-        if root != "/" && f.starts_with("${root}/") { inputs.push(path_join(base, f[root.len() + 1..f.len()].clone())) } else { inputs.push(f.clone()) }
+        inputs.push(dep_path(files[i], root, base))
     }
     let out = ""
     match j.deps_format {

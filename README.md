@@ -69,24 +69,28 @@ the measurements.
 ## Speed
 
 Median wall times on an Apple Silicon Mac with 10 cores, measured on
-2026-12-25. Fonts of the system are ignored.
+2026-12-27. Fonts of the system are ignored.
 
 | Document | Typst 0.15.1 | typrst |
 | --- | ---: | ---: |
-| One page to PDF | 10 ms | 4 ms |
-| 25 pages to PDF | 45 ms | 16 ms |
-| 223 pages to PDF | 593 ms | 139 ms |
-| 223 pages to SVG | 604 ms | 134 ms |
-| 25 pages to PNG | 165 ms | 94 ms |
-| 223 pages to PNG | 1349 ms | 747 ms |
-| 223 pages, `watch` after changing a word | 203 ms | 111 ms |
+| `Hello, world!` to PDF | 7 ms | 3 ms |
+| One page with a formula, a table and code to PDF | 23 ms | 5 ms |
+| 25 pages to PDF | 44 ms | 14 ms |
+| 223 pages to PDF | 586 ms | 132 ms |
+| 223 pages to SVG | 603 ms | 125 ms |
+| 25 pages to PNG | 166 ms | 48 ms |
+| 223 pages to PNG | 1363 ms | 387 ms |
+| 223 pages, `watch` after changing a word | 197 ms | 105 ms |
 
-Over 28 documents to PDF, among them templates and documents with
-WebAssembly plugins, typrst needs 69% fewer CPU cycles than Typst.
-Documents with plugins gain the least, 33% to 43%.
+Over random samples of real documents (papers, theses, slides, manuals),
+compiled with `--jobs 1`, typrst executes 70% fewer instructions than Typst
+for PDF (100 documents), 72% fewer for SVG (80) and 82% fewer for PNG (50),
+as geometric means, and needs about 40% less memory. Documents with
+WebAssembly plugins gain less: 59% over 53 of them to PDF, 23% in the worst
+case.
 
 The small renderer (`--engine native`) is still faster on the simple
-documents it supports: 4 ms instead of 16 ms for the 25 pages of
+documents it supports: 4 ms instead of 14 ms for the 25 pages of
 `fixtures/large.typ`.
 
 `make optimized` builds `./typrst-pgo` with profile-guided optimization,

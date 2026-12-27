@@ -35,14 +35,15 @@ fn Target.bounds(t: Target) -> [u32; 4] {
 }
 
 /// Draws a page with `w` x `h` pixels: premultiplied RGBA.
-pub fn page_to_pixels(move f: PdfFile, move standard: Vec<Vec<u8>>, page: u32, w: u32, h: u32, x_scale: f32, y_scale: f32) -> Vec<u8> needs { sysmath.Math } {
+pub fn page_to_pixels(mut f: PdfFile, mut standard: Vec<Vec<u8>>, page: u32, w: u32, h: u32, x_scale: f32, y_scale: f32) -> Vec<u8> needs { sysmath.Math } {
     let p = f.pages[page.to_u64()]
     let size = p.size()
     let root = Affine { a: x_scale.to_f64(), d: y_scale.to_f64() }.mul(p.root())
     let c = p.crop.intersect(p.media)
     let crop = root.path(rect_path(raster.kurbo.Rect { x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 }))
-    let data = f.page_content(page)
-    let r = Run.new(move f, move standard, page, root)
+    let own = f.lend()
+    let data = own.page_content(page)
+    let r = Run.new(move own, std.mem.take(mut standard), page, root)
     r.c.boxes = [raster.kurbo.Rect { x0: 0.0, y0: 0.0, x1: w.to_f64(), y1: h.to_f64() }]
     r.t = Target.sized(w, h)
     r.push_clip(crop, false)
@@ -50,6 +51,8 @@ pub fn page_to_pixels(move f: PdfFile, move standard: Vec<Vec<u8>>, page: u32, w
     r.interpret(move data)
     r.close_group()
     r.pop_clip()
+    f.data = std.mem.take(mut r.f.data)
+    standard = std.mem.take(mut r.standard)
     std.mem.take(mut r.t.sheets[0].data)
 }
 
@@ -86,17 +89,24 @@ fn Run.target_pop_group(mut r: Run) {
     let .Some(s) = r.t.sheets.try_pop() else { return }
     let w = r.t.w.to_u64()
     let last = r.t.sheets.len() - 1
-    let opacity = (s.opacity * 255.0 + 0.5).to_u32()
+    // vello_cpu keeps the lowest eight bits of an opacity above 1.
+    let opacity = (s.opacity * 255.0 + 0.5).to_u32() & 255
     let b = s.used
     if b[0] >= b[2] { r.t.keep(std.mem.take(mut s.data)); return }
     r.t.sheets[last].use_box(b)
+    let is_plain = s.opacity == 1.0 && s.mask < 0 && s.blend == 0
     for y in b[1]..b[3] {
         for x in b[0]..b[2] {
             let i = ((y - s.y0).to_u64() * (s.x1 - s.x0).to_u64() + (x - s.x0).to_u64()) * 4
             if s.data[i + 3] == 0 { continue }
+            if is_plain && s.data[i + 3] == 255 {
+                r.t.sheets[last].cover_with(x, y, std.bytes.load_u32_le(s.data, i))
+                continue
+            }
             let c: [u32; 4] = [s.data[i].to_u32(), s.data[i + 1].to_u32(), s.data[i + 2].to_u32(), s.data[i + 3].to_u32()]
-            if s.opacity != 1.0 { for k in 0..4 { c[k] = div255(c[k] * opacity) } }
+            // The mask comes first, both are rounded.
             if s.mask >= 0 { let m = r.t.masks[s.mask.to_u64()][y.to_u64() * w + x.to_u64()].to_u32(); for k in 0..4 { c[k] = div255(c[k] * m) } }
+            if s.opacity != 1.0 { for k in 0..4 { c[k] = div255(c[k] * opacity) } }
             r.t.sheets[last].put(x, y, c, 255, false, 256, s.blend)
         }
         let row = (y - s.y0).to_u64() * (s.x1 - s.x0).to_u64()
@@ -294,13 +304,12 @@ priv fn Run.draw_bits(mut r: Run, move d: Bits, n: u64, ts: Affine, sharp: bool 
     }
     if n == 4 {
         for i in 0..d.data.len() / 4 {
+            if d.data[i * 4 + 3] == 255 { continue }
             let a = d.data[i * 4 + 3].to_f32() / 255.0
             for k in 0..3 { d.data[i * 4 + k] = byte_of(d.data[i * 4 + k].to_f32() / 255.0 * a) }
         }
     } else {
-        let out: Vec<u8> = Vec.with_capacity(d.data.len() / n * 4)
-        for i in 0..d.data.len() / n { for k in 0..3 { out.push(d.data[if n == 1 { i } else { i * 3 + k }]) }; out.push(255) }
-        d.data = move out
+        d.data = with_alpha(d.data, n, [])
     }
     if r.t.in_type3 {
         let row = d.w.to_u64() * 4
@@ -314,6 +323,21 @@ priv fn Run.draw_bits(mut r: Run, move d: Bits, n: u64, ts: Affine, sharp: bool 
     }
     let c = r.cover_box(d.w, d.h, m, sharp)
     r.fill_cover(move c, Ink.Image(texture(move d.data, d.w, d.h, quality, false, m)))
+}
+// Gray or RGB samples with this alpha channel; opaque without one.
+@overflow(wrap)
+priv fn with_alpha(d: [u8], n: u64, alpha: [u8]) -> Vec<u8> {
+    let count = d.len() / n
+    let is_opaque = alpha.len() == 0
+    if !is_opaque && alpha.len() < count { count = alpha.len() }
+    let out = Vec.zeroed_u8(count * 4)
+    for i in 0..count {
+        let c: u32 = if n == 1 { d[i].to_u32() * 0x010101 } else if i * 3 + 4 <= d.len() { std.bytes.load_u32_le(d, i * 3) & 0xffffff } else {
+            d[i * 3].to_u32() | (d[i * 3 + 1].to_u32() << 8) | (d[i * 3 + 2].to_u32() << 16)
+        }
+        std.bytes.store_u32_le_slice(mut out, i * 4, c | ((if is_opaque { 255u32 } else { alpha[i].to_u32() }) << 24))
+    }
+    out
 }
 // RenderContext::fill_rect
 priv fn Run.cover_box(r: Run, w: u32, h: u32, m: Affine, sharp: bool) -> Cover {
@@ -338,9 +362,7 @@ fn Run.target_image(mut r: Run, move p: Picture, ts: Affine) needs { sysmath.Mat
     let n: u64 = if p.gray { 1 } else { 3 }
     if p.alpha is .Some(a) {
         if a.w == p.w && a.h == p.h && a.smooth == p.smooth {
-            let data: Vec<u8> = Vec.with_capacity(a.data.len() * 4)
-            for i in 0..a.data.len() { for k in 0..3 { data.push(p.data[if n == 1 { i } else { i * 3 + k }]) }; data.push(a.data[i]) }
-            r.draw_bits(Bits { data: move data, w: p.w, h: p.h, smooth: p.smooth }, 4, ts)
+            r.draw_bits(Bits { data: with_alpha(p.data, n, a.data), w: p.w, h: p.h, smooth: p.smooth }, 4, ts)
             return
         }
         let alone = r.draw_alone(a, 0, ts.mul(Affine.scale(p.w.to_f64() / a.w.to_f64(), p.h.to_f64() / a.h.to_f64())))

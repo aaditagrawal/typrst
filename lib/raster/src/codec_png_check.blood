@@ -1,0 +1,260 @@
+// Whether the picture of a PNG file can be decoded, without keeping it: SVG and HTML get the file as it is, but Typst
+// decodes every image that it loads and refuses damaged ones.
+namespace raster.codec
+
+// Up to this size the decompressor of the standard library is faster, but it needs memory for the whole picture.
+const PNG_WHOLE: u64 = 33554432
+const PNG_PIECE: u64 = 262144
+
+/// Whether nothing is wrong with the chunks up to the one after the picture, and there may be enough data for the
+/// picture. The picture itself is not decoded.
+pub fn png_is_sound(d: [u8]) -> bool {
+    let info = read_png_info(d) catch { _ => return false }
+    if info.width.to_u64() * info.height.to_u64() > MAX_ALLOC { return false }
+    let expected = png_rows_size(info.rows())
+    let at: u64 = 8
+    let size: u64 = 0
+    let has_data = false
+    while true {
+        let c = png_chunk(d, at) catch { _ => return false }
+        if has_data && c.kind != IDAT { return expected / DEFLATE_MOST <= size }
+        if c.kind == IDAT { has_data = true; size += c.len }
+        at = c.next
+    }
+    false
+}
+
+/// For a file with `png_is_sound`: whether its picture can be decoded, too. `false` for everything that upstream may refuse.
+pub fn png_data_is_sound(d: [u8]) -> bool {
+    let info = read_png_info(d) catch { _ => return false }
+    if info.color == 3 && info.palette.is_empty() { return false }
+    let rows = info.rows()
+    let expected = png_rows_size(rows)
+    if expected <= PNG_WHOLE { return sound_png_rows(d, info, rows).is_some() }
+    if !png_rows_are_real(rows) { return false }
+    let z = collect_idat(d, info.idat) catch { _ => return false }
+    inflate_in_pieces(z, rows, expected)
+}
+
+// The last 32768 bytes and the current piece of what was inflated. `next`: where in `out` the next row begins.
+struct PngPieces { out: Vec<u8>, at: u64, total: u64, next: u64, group: u64, row: u64 }
+
+const PNG_FULL: u64 = PNG_WINDOW + PNG_PIECE
+
+// Checks the filters of the rows that begin in this piece and makes room for another one.
+fn PngPieces.shift(mut p: PngPieces, rows: [PngRows]) -> bool {
+    while p.next < p.at && p.group < rows.len() {
+        if p.out[p.next] > 4 { return false }
+        p.next += rows[p.group].len
+        p.row += 1
+        while p.group < rows.len() && p.row == rows[p.group].count { p.group += 1; p.row = 0 }
+    }
+    // More data than rows.
+    if p.next < p.at { return false }
+    let n = p.at - PNG_WINDOW
+    p.total += n
+    p.out.copy_within(0, n, PNG_WINDOW)
+    p.at = PNG_WINDOW
+    p.next -= n
+    true
+}
+
+// A match of up to 258 bytes. There are 64 bytes of `out` behind its end.
+@inline(always)
+fn copy_match(mut out: [u8], at: u64, far: u64, n: u64) {
+    let from = at - far
+    let step = far
+    // Repeats a short pattern until it is as long as a register.
+    while step < 32 {
+        std.simd.u8x32.store(std.simd.u8x32.load(out, from), mut out, from + step)
+        step = step * 2
+    }
+    let to = from + step
+    let end = at + n
+    while to < end {
+        std.simd.u8x32.store(std.simd.u8x32.load(out, to - step), mut out, to)
+        to += 32
+    }
+}
+
+struct PngBits { hold: u64, count: u64, at: u64 }
+@inline(always)
+fn PngBits.fill(mut b: PngBits, z: [u8]) {
+    if b.at + 8 <= z.len() {
+        b.hold = b.hold | std.bytes.load_u64_le(z, b.at) << b.count
+        b.at += (63 - b.count) / 8
+        b.count = b.count | 56
+        return
+    }
+    while b.count <= 55 && b.at < z.len() {
+        b.hold = b.hold | z[b.at].to_u64() << b.count
+        b.at += 1
+        b.count += 8
+    }
+}
+@inline(always)
+fn PngBits.take(mut b: PngBits, n: u64) -> u64 {
+    let v = b.hold & ((1u64 << n) - 1)
+    b.hold = b.hold >> n
+    b.count -= n
+    v
+}
+
+// Whether `z` holds exactly the rows, all with known filters, without any error.
+fn inflate_in_pieces(z: [u8], rows: [PngRows], expected: u64) -> bool {
+    if z.len() < 2 { return false }
+    let head = z[0].to_u32() * 256 + z[1].to_u32()
+    if (head >> 8) & 15 != 8 || head >> 12 > 7 || head & 32 != 0 || head % 31 != 0 { return false }
+    let p = PngPieces { out: Vec.zeroed_u8(PNG_FULL + 512), at: PNG_WINDOW, total: 0, next: PNG_WINDOW, group: 0, row: 0 }
+    let b = PngBits { hold: 0, count: 0, at: 2 }
+    while true {
+        b.fill(z)
+        if b.count < 3 { return false }
+        let is_last = b.take(1) == 1
+        let kind = b.take(2)
+        if kind == 3 { return false }
+        if kind == 0 {
+            let _ = b.take(b.count % 8)
+            b.fill(z)
+            if b.count < 32 { return false }
+            let n = b.take(16)
+            if b.take(16) != 65535 - n { return false }
+            let from = b.at - b.count / 8
+            if from + n > z.len() { return false }
+            let at = from
+            while at < from + n {
+                if p.at >= PNG_FULL { if !p.shift(rows) { return false } }
+                let k = std.num.min(from + n - at, PNG_FULL - p.at)
+                let here = p.out.slice_mut(p.at, p.at + k)
+                let _ = here.copy_from(z[at..at + k])
+                p.at += k
+                at += k
+            }
+            b = PngBits { hold: 0, count: 0, at }
+        } else {
+            let lengths: Vec<u8> = Vec.new()
+            let split: u64 = 288
+            if kind == 1 {
+                lengths = Vec.filled(320, 8u8)
+                for i in 144..256 { lengths[i] = 9 }
+                for i in 256..280 { lengths[i] = 7 }
+                for i in 288..320 { lengths[i] = 5 }
+            } else {
+                split = read_png_lengths(z, mut b, mut lengths)
+                if split == 0 { return false }
+            }
+            let .Some(lit) = InflateCode.build(lengths[0..split], false) else { return false }
+            let .Some(dist) = InflateCode.build(lengths[split..lengths.len()], true) else { return false }
+            if !inflate_piece_block(z, mut b, lit.table, dist.table, mut p, rows) { return false }
+        }
+        if p.total > expected { return false }
+        if is_last { break }
+    }
+    p.shift(rows) && p.total == expected
+}
+
+// The code lengths of a dynamic block; returns the number of those for literals and lengths, 0 if something is wrong.
+fn read_png_lengths(z: [u8], mut b: PngBits, mut lengths: Vec<u8>) -> u64 {
+    if b.count < 14 { return 0 }
+    let hlit = b.take(5) + 257
+    let hdist = b.take(5) + 1
+    let hclen = b.take(4) + 4
+    if hlit > 286 || hdist > 30 { return 0 }
+    let order: Vec<u8> = Vec.filled(19, 0u8)
+    for i in 0..hclen {
+        if b.count < 3 { b.fill(z) }
+        if b.count < 3 { return 0 }
+        order[DEFLATE_ORDER[i].to_u64()] = b.take(3).to_u8()
+    }
+    let .Some(t) = InflateCode.build(order, false) else { return 0 }
+    while lengths.len() < hlit + hdist {
+        b.fill(z)
+        let e = t.table[b.hold & 32767].to_u64()
+        let v = e & 511
+        let more: u64 = if v == 16 { 2 } else if v == 17 { 3 } else if v == 18 { 7 } else { 0 }
+        if b.count < (e >> 9) + more { return 0 }
+        let _ = b.take(e >> 9)
+        if v < 16 { lengths.push(v.to_u8()); continue }
+        if v == 16 && lengths.is_empty() { return 0 }
+        let what: u8 = if v == 16 { lengths[lengths.len() - 1] } else { 0 }
+        let n = b.take(more) + (if v == 18 { 11 } else { 3 })
+        if lengths.len() + n > hlit + hdist { return 0 }
+        for _k in 0..n { lengths.push(what) }
+    }
+    if lengths[256] == 0 { 0 } else { hlit }
+}
+
+fn inflate_piece_block(z: [u8], mut b: PngBits, lit: [u16], dist: [u16], mut p: PngPieces, rows: [PngRows]) -> bool {
+    while true {
+        if p.at >= PNG_FULL { if !p.shift(rows) { return false } }
+        // A literal and a match take at most 63 bits, two literals 30.
+        b.fill(z)
+        let e = lit[b.hold & 32767].to_u64()
+        if (e & 511) < 256 {
+            if b.count < 15 && b.count < e >> 9 { return false }
+            let _ = b.take(e >> 9)
+            p.out[p.at] = (e & 255).to_u8()
+            p.at += 1
+            e = lit[b.hold & 32767].to_u64()
+            if (e & 511) < 256 && b.count >= 15 {
+                let _ = b.take(e >> 9)
+                p.out[p.at] = (e & 255).to_u8()
+                p.at += 1
+            }
+            continue
+        }
+        let v = e & 511
+        if b.count < e >> 9 || v > 285 { return false }
+        let _ = b.take(e >> 9)
+        if v == 256 { return true }
+        let more = DEFLATE_LENGTH_BITS[v - 257].to_u64()
+        if b.count < more { return false }
+        let n = DEFLATE_LENGTHS[v - 257].to_u64() + b.take(more)
+        let f = dist[b.hold & 32767].to_u64()
+        let k = f & 511
+        if f == 0 || k > 29 || b.count < f >> 9 { return false }
+        let _ = b.take(f >> 9)
+        let bits: u64 = if k < 4 { 0 } else { k / 2 - 1 }
+        if b.count < bits { return false }
+        let far = DEFLATE_DISTANCES[k].to_u64() + b.take(bits)
+        if p.total + p.at - PNG_WINDOW < far { return false }
+        copy_match(mut p.out, p.at, far, n)
+        p.at += n
+    }
+    false
+}
+
+test "damaged pictures are found in pieces, too" {
+    let raw: Vec<u8> = Vec.new()
+    let seed: u64 = 7
+    let rows = [PngRows { count: 300, len: 1201 }, PngRows { count: 1, len: 400000 }, PngRows { count: 0, len: 5 }, PngRows { count: 7, len: 2 }]
+    for r in rows {
+        for y in 0..r.count {
+            raw.push((y % 5).to_u8())
+            for x in 1..r.len {
+                seed = (seed * 48271) % 2147483647
+                raw.push(if y % 3 == 0 { (x / 9 % 256).to_u8() } else if y % 3 == 1 { (seed % 7).to_u8() } else { (seed % 256).to_u8() })
+            }
+        }
+    }
+    let n = png_rows_size(rows)
+    assert raw.len() == n
+    for level in [0u8, 1, 6, 9] {
+        let z = std.compress.deflate.deflate_zlib_level(raw, level)
+        assert rows_are_sound(z, rows, n) && inflate_in_pieces(z, rows, n)
+        assert !inflate_in_pieces(z[0..z.len() / 2], rows, n) && !inflate_in_pieces(z, rows[0..3], n - 14)
+        for _ in 0..8 {
+            seed = (seed * 48271) % 2147483647
+            let bad = z.clone()
+            let i = seed % bad.len()
+            bad[i] = bad[i] ^ [1u8, 2, 4, 8, 16, 32, 64, 128][seed / 7 % 8]
+            if i + 4 < bad.len() { assert inflate_in_pieces(bad, rows, n) == rows_are_sound(bad, rows, n) }
+        }
+    }
+    raw[1201 * 299] = 5
+    assert !inflate_in_pieces(std.compress.deflate.deflate_zlib_level(raw, 6), rows, n)
+}
+priv fn rows_are_sound(z: [u8], rows: [PngRows], n: u64) -> bool {
+    let .Some(raw) = inflate_png(z, n) else { return false }
+    (try check_png_filters(raw, rows, n)).is_ok()
+}

@@ -211,18 +211,48 @@ pub fn png_icc(d: [u8]) -> Vec<u8> {
     info.icc(d)
 }
 
-/// Whether nothing is wrong with the chunks up to the one after the picture. The picture itself is not decoded.
-pub fn png_is_sound(d: [u8]) -> bool {
-    if (try read_png_info(d)).is_err() { return false }
-    let at: u64 = 8
-    let has_data = false
-    while true {
-        let c = png_chunk(d, at) catch { _ => return false }
-        if has_data && c.kind != IDAT { return true }
-        if c.kind == IDAT { has_data = true }
-        at = c.next
+fn PngInfo.bits(info: PngInfo) -> u64 {
+    let samples: u64 = if info.color == 2 { 3 } else if info.color == 4 { 2 } else if info.color == 6 { 4 } else { 1 }
+    samples * info.depth.to_u64()
+}
+// The rows in the order of the file. A pass without columns has none, but upstream expects their filters, so there is a
+// `PngRows` for it with `len` 1.
+fn PngInfo.rows(info: PngInfo) -> Vec<PngRows> {
+    let w = info.width.to_u64()
+    let h = info.height.to_u64()
+    let rows: Vec<PngRows> = Vec.new()
+    if !info.is_interlaced { return [PngRows { count: h, len: 1 + (w * info.bits() + 7) / 8 }] }
+    for p in 0..7 {
+        let pw = (w + ADAM7_DX[p] - 1 - ADAM7_X0[p]) / ADAM7_DX[p]
+        let ph = (h + ADAM7_DY[p] - 1 - ADAM7_Y0[p]) / ADAM7_DY[p]
+        rows.push(PngRows { count: ph, len: 1 + (pw * info.bits() + 7) / 8 })
     }
-    false
+    rows
+}
+
+fn png_rows_size(rows: [PngRows]) -> u64 {
+    let n: u64 = 0
+    for r in rows { n += r.count * r.len }
+    n
+}
+fn png_rows_are_real(rows: [PngRows]) -> bool {
+    for r in rows { if r.len == 1 && r.count > 0 { return false } }
+    true
+}
+
+// Deflate makes at most 258 bytes of two bits.
+const DEFLATE_MOST: u64 = 1032
+
+// The rows, still filtered, or `.None` if anything is unusual about the data.
+fn sound_png_rows(d: [u8], info: PngInfo, rows: [PngRows]) -> Option<Vec<u8>> {
+    if !png_rows_are_real(rows) { return .None }
+    let expected = png_rows_size(rows)
+    let z = collect_idat(d, info.idat) catch { _ => return .None }
+    if expected / DEFLATE_MOST > z.len() { return .None }
+    let raw = inflate_png(z, expected)?
+    if raw.len() != expected { return .None }
+    let _ = check_png_filters(raw, rows, expected) catch { _ => return .None }
+    .Some(raw)
 }
 
 // Concatenates the IDAT run; the chunk after it must be readable, as upstream looks for it.
@@ -442,34 +472,14 @@ fn decode_png_bytes(d: [u8], mut icc: Vec<u8>, mut dpi: Option<f64>) -> Pixels f
     let h = info.height.to_u64()
     let out_px = color.channels() * (if color.is_wide() { 2 } else { 1 })
     if w * h > std.u64.MAX / 2 / out_px { fail Error.Limits }
-    let samples: u64 = if info.color == 2 { 3 } else if info.color == 4 { 2 } else if info.color == 6 { 4 } else { 1 }
-    let bits = samples * info.depth.to_u64()
-    let expected: u64 = 0
-    let rows: Vec<PngRows> = Vec.new()
-    if info.is_interlaced {
-        for p in 0..7 {
-            let pw = (w + ADAM7_DX[p] - 1 - ADAM7_X0[p]) / ADAM7_DX[p]
-            let ph = (h + ADAM7_DY[p] - 1 - ADAM7_Y0[p]) / ADAM7_DY[p]
-            if pw > 0 && ph > 0 { rows.push(PngRows { count: ph, len: 1 + (pw * bits + 7) / 8 }) }
-        }
-    } else {
-        rows.push(PngRows { count: h, len: 1 + (w * bits + 7) / 8 })
-    }
-    for r in rows { expected += r.count * r.len }
+    let bits = info.bits()
+    let rows = info.rows()
     if w * h > MAX_ALLOC / out_px {
         // Such a size usually is damage, and then something else is wrong, too.
         let _ = read_damaged_png(d, info.idat, rows)?
         fail Error.Limits
     }
-    let raw: Vec<u8> = Vec.new()
-    let is_ok = try {
-        if inflate_png(collect_idat(d, info.idat)?, expected) is .Some(v) {
-            raw = v
-            check_png_filters(raw, rows, expected)?
-        }
-        raw.len() == expected
-    } catch { _ => false }
-    if !is_ok { raw = read_damaged_png(d, info.idat, rows)? }
+    let raw = match sound_png_rows(d, info, rows) { .Some(v) => v, .None => read_damaged_png(d, info.idat, rows)? }
     let table = expansion_table(info)
     let bpp = (bits + 7) / 8
     let out = Vec.zeroed_u8(w * h * out_px)

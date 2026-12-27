@@ -74,6 +74,12 @@ pub struct Translator {
     /// Use far targets for forward compare-and-branch instructions.
     far: bool = false,
     too_far: bool = false,
+    /// The first slot that is no local.
+    temps: u32 = 0,
+    /// For `combine`: where the instructions start, their first words, and what combining saves from each on.
+    starts: Vec<u32> = Vec.new(),
+    firsts: Vec<u64> = Vec.new(),
+    best: Vec<u32> = Vec.new(),
     dead: bool = false,
     dead_depth: u32 = 0,
 }
@@ -327,13 +333,13 @@ priv fn Translator.binary(mut t: Translator, code: u64) {
             let w: u64 = t.take(y, OP_SHLI32)
             if w != 0 {
                 let r: u64 = t.src(x)
-                return t.emit_dst(enc(OP_ADDSHL, t.push_temp(false), r, field_b(w)) | ((w >> 48) & 31) << 9)
+                return t.emit_dst(enc(OP_ADDSHL, t.push_temp(false), r, field_b(w)) | ((w >> 48) & 31) << SMALL)
             }
             if y.tag == LOCAL {
                 w = t.take(x, OP_SHLI32)
                 if w != 0 {
                     let r: u64 = t.src(y)
-                    return t.emit_dst(enc(OP_ADDSHL, t.push_temp(false), r, field_b(w)) | ((w >> 48) & 31) << 9)
+                    return t.emit_dst(enc(OP_ADDSHL, t.push_temp(false), r, field_b(w)) | ((w >> 48) & 31) << SMALL)
                 }
             }
         }
@@ -716,9 +722,9 @@ priv fn Translator.load(mut t: Translator, m: Module, a: MemArg, op: u64) {
     if !far && op <= OP_LOAD8 && o.tag == CONST && a.offset + o.v <= 0xFFFF_FFFF {
         return t.emit_dst((op + OP_LOAD32A - OP_LOAD32) | (t.push_temp(false) << 16) | ((a.offset + o.v) << 32))
     }
-    if !far && op <= OP_LOAD8S32 && a.offset <= 0x7F {
+    if !far && op <= OP_LOAD8S32 && a.offset <= SMALL_MAX {
         let w: u64 = t.take(o, OP_ADD32)
-        if w != 0 { return t.emit_dst(enc(op + OP_LOAD32X - OP_LOAD32, t.push_temp(false), field_b(w), w >> 48) | (a.offset << 9)) }
+        if w != 0 { return t.emit_dst(enc(op + OP_LOAD32X - OP_LOAD32, t.push_temp(false), field_b(w), w >> 48) | (a.offset << SMALL)) }
     }
     let addr: u64 = t.src(o)
     let dst: u64 = t.push_temp(false)
@@ -824,9 +830,9 @@ priv fn Translator.call(mut t: Translator, m: Module, ty: u32, f: u64, tail: boo
     }
     if m.params(ty).len() == 1 && t.at1 != NONE && t.at1 + 1 == t.out.len() {
         let w: u64 = t.out[t.at1]
-        if w & 0xFFFF == OP_COPY && field_a(w) == at && field_b(w) < 128 {
+        if w & 0xFFFF == OP_COPY && field_a(w) == at && field_b(w) <= SMALL_MAX {
             t.unemit(1)
-            t.emit(OP_CALL1 | (field_b(w) << 9) | (at << 16) | (f << 32))
+            t.emit(OP_CALL1 | (field_b(w) << SMALL) | (at << 16) | (f << 32))
             t.push_types(m.results(ty))
             return
         }
@@ -864,6 +870,9 @@ priv fn Translator.skip_dead(mut t: Translator, m: Module, d: [u8], mut p: u64, 
     }
 }
 
+/// The most parameters and locals wasmi's `LocalsRegistry` takes, whose message this is. They need at most 60000 slots.
+priv const MAX_LOCALS: u64 = 30000
+
 priv fn too_many_slots() -> WasmError { WasmError { msg: "translation requires more registers for a function than available" } }
 
 /// Translates the body of defined function `f` (counted without imports) into `t.out`, for placement at `base`.
@@ -881,7 +890,7 @@ pub fn translate(m: Module, mut t: Translator, f: u64, base: u64) fails { WasmEr
 /// How many words the instruction at `i` takes. The targets of a `br_table` count as instructions.
 priv fn Translator.words_at(t: Translator, i: u64) -> u64 {
     let w: u64 = t.out[i]
-    let op: u64 = w & 0x1FF
+    let op: u64 = w & OP_MASK
     if op == OP_MISC { return if field_b(w) == M_MEMORY { 1 } else if field_b(w) == M_TAIL_CALL_INDIRECT { 3 } else { 2 } }
     if op == OP_SIMD {
         let c: u64 = t.out[i + 1] & 0xFFFF
@@ -890,23 +899,105 @@ priv fn Translator.words_at(t: Translator, i: u64) -> u64 {
     if op == OP_CONSTW || op == OP_SELECT || op == OP_SELECTV || op == OP_CALL_INDIRECT || (op >= OP_LOAD32W && op <= OP_STORE16W) || (op >= OP_ANDK && op <= OP_MULK64) { 2 } else { 1 }
 }
 
-/// Gives every instruction the op that also runs the ones behind it, if there is one. Later instructions keep theirs until their
-/// own turn, and a combined instruction never looks at the ops of the words it takes along.
+/// Gives every instruction the op that also runs the ones behind it, choosing what saves the most up to the end of the code. A
+/// combined instruction never looks at the ops of the words it takes along, so these keep their own choice for branches to them.
 priv fn Translator.combine(mut t: Translator) {
+    t.starts.clear()
+    t.firsts.clear()
+    // Entry k is what the instructions from the k-th on save.
+    t.best.clear()
+    t.best.push(0)
     let i: u64 = 1
     while i < t.out.len() {
-        let next: u64 = i + t.words_at(i)
-        let op: u64 = t.out[i] & 0x1FF
-        let j: u64 = next
-        while j < t.out.len() {
-            let both: u64 = combined(op, t.out[j] & 0x1FF)
-            if both == 0 { break }
-            op = both
-            j += t.words_at(j)
-        }
-        t.out[i] = (t.out[i] & ~0x1FFu64) | op
-        i = next
+        let w: u64 = t.out[i]
+        t.starts.push(i.to_u32())
+        t.firsts.push(w)
+        t.best.push(0)
+        i += t.words_at(i)
+        // The driver runs the instruction after this one by its op.
+        if w & 0xFFFF == OP_MISC && field_b(w) == M_MEMORY { i += t.words_at(i) }
     }
+    let k: u64 = t.starts.len()
+    while k > 0 {
+        k -= 1
+        let op: u64 = t.pick(k)
+        let at: u64 = t.starts[k].to_u64()
+        t.out[at] = (t.out[at] & ~0x3FFu64) | op
+    }
+}
+
+/// Chooses between instruction `k` alone and the runs that start with it.
+priv fn Translator.pick(mut t: Translator, k: u64) -> u64 {
+    let first: u64 = t.firsts[k]
+    let op: u64 = first & OP_MASK
+    let most: u32 = t.best[k + 1]
+    let best: u64 = op
+    // The beginnings of runs that fit so far.
+    let states: [u64; 8] = [op, 0, 0, 0, 0, 0, 0, 0]
+    let live: u64 = 1
+    // The registers that hold the results of the instructions so far.
+    let results: [u64; 8] = [NONE; 8]
+    let branch: u64 = 0
+    let end: u64 = if t.firsts.len() - k < MAX_RUN { t.firsts.len() - k } else { MAX_RUN }
+    let w: u64 = first
+    for n in 1..end {
+        let next: u64 = t.firsts[k + n]
+        let follow: u64 = 0
+        for s in states[0..live] { follow = follow | FOLLOW[s] }
+        if (follow >> (next & 63)) & 1 == 0 { break }
+        // What the instruction before leaves behind.
+        let about: u16 = OPERANDS[w & OP_MASK]
+        let a: u64 = field_a(w)
+        if about & (RESULT_A | WRITES_A | WRITES_A1 | WRITES_B) != 0 {
+            for i in 0..n - 1 {
+                let r: u64 = results[i]
+                if (r == a && about & (RESULT_A | WRITES_A) != 0) || (r == a + 1 && about & WRITES_A1 != 0) || (r == field_b(w) && about & WRITES_B != 0) { results[i] = NONE }
+            }
+            if about & RESULT_A != 0 { results[n - 1] = a }
+        }
+        if about & BRANCHES != 0 { branch = n - 1 }
+        w = next
+        // Which of them this one takes.
+        about = OPERANDS[w & OP_MASK]
+        let used: u64 = 0
+        let dropped: u64 = 0
+        let fields: u64 = (w >> 16) | ((if about & READS_D != 0 { t.out[t.starts[k + n].to_u64() + 1] } else { 0 }) << 48)
+        for f in 0..4 {
+            if about & (READS_A << f.to_u16()) == 0 { continue }
+            let r: u64 = (fields >> (16 * f).to_u32()) & 0xFFFF
+            for i in 0..n {
+                if results[i] != r { continue }
+                used = used | ((i + 1) << (10 + 4 * f).to_u32())
+                // Only one instruction takes a temporary off the stack, and it is this one unless it copies. After a branch the
+                // taken side may do so as well.
+                if r >= t.temps.to_u64() && about & COPIES == 0 && i >= branch { dropped = dropped | (8u64 << (10 + 4 * f).to_u32()) }
+            }
+        }
+        let after: [u64; 8] = [0; 8]
+        let count: u64 = 0
+        let saved: u32 = t.best[k + n + 1]
+        for s in states[0..live] {
+            for form in 0..3 {
+                if (form == 0 && dropped == 0) || (form == 1 && used == 0) || count == 8 { continue }
+                let x: u64 = combined(s, (w & OP_MASK) | (if form == 0 { used | dropped } else if form == 1 { used } else { 0 }))
+                if x == 0 { continue }
+                after[count] = x
+                count += 1
+                if x < OP_COUNT {
+                    let all: u32 = saved + SAVED[x - SINGLE_COUNT].to_u32()
+                    if all > most {
+                        most = all
+                        best = x
+                    }
+                }
+            }
+        }
+        if count == 0 { break }
+        states = after
+        live = count
+    }
+    t.best[k] = most
+    best
 }
 
 priv fn translate_body(m: Module, mut t: Translator, f: u64, base: u64) fails { WasmError } {
@@ -941,15 +1032,16 @@ priv fn translate_body(m: Module, mut t: Translator, f: u64, base: u64) fails { 
     for i in 0..rd_u32(d, mut p, end)? {
         let n: u32 = rd_u32(d, mut p, end)?
         let x: u32 = rd_val_type(d, mut p, end)?
+        if n > 0 && t.local_slot.len() + n.to_u64() > MAX_LOCALS { fail WasmError { msg: "encountered function with too many function parameters" } }
         for k in 0..n {
             t.local_slot.push(slot)
             t.local_wide.push(x == V128.to_u32())
             slot += slots(x.to_u8())
         }
     }
-    if slot > 60000 { fail too_many_slots() }
     for i in 0..t.local_slot.len() { t.pending.push(0) }
     t.top = slot
+    t.temps = slot
     t.max = slot
     t.out.push(0)
     let clear: u64 = (slot - sig.sp - 1).to_u64()
