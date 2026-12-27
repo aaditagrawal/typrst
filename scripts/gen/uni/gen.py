@@ -248,6 +248,40 @@ def case_and_norm():
 LANGS = "af sq be bg ca hr cs da nl en et fi fr ka de el hu is it ku la lt mn no pl pt ru sr sk sl es sv tr tk uk".split()
 
 
+def idna():
+    f = File("data_idna.blood", "uni.data", "The mapping of UTS 46 with the properties that its checks need (Unicode 17, icu 2.2).")
+    kinds = raw("uts46.bin")
+    changed, special = {}, []
+    for l in lines("uts46.txt"):
+        how, c, *to = l.split()
+        c, to = int(c, 16), [int(x, 16) for x in to]
+        changed[c] = 0xFF if 0xFFFD in to else 0xFE if not to else None
+        if to == [c] and c != 0xFFFD:
+            changed.pop(c)
+        if how == "M" and to and 0xFFFD not in to and c >= 0x80:
+            special.append((c, to))
+    # The class of a character that is replaced does not matter, as long as it is allowed.
+    runs, replaced = [], None
+    for c in range(0x80, N):
+        k = 0xFF if 0xD800 <= c < 0xE000 else changed.get(c, kinds[c])
+        if k is None:
+            if runs[-1][1] >= 0xFE and replaced is None:
+                replaced = c
+            continue
+        if replaced is not None:
+            runs.append((replaced, 0 if k >= 0xFE else k))
+            replaced = None
+        if k != runs[-1][1] if runs else True:
+            runs.append((c, k))
+    assert replaced is None
+    f.u32("IDNA", [c << 8 | k for c, k in runs], "First character of a run << 8 | its class: 0xff not allowed, 0xfe left out, else the bits listed in idna.blood.")
+    f.parts.append("/// Where the mapping differs from nfkc(lowercase(nfkc(c))): a line for each, the character and its replacement.\n")
+    text = "\n" + "".join(chr(c) + "".join(map(chr, to)) + "\n" for c, to in special)
+    f.parts.append("pub const IDNA_MAP: str = \"" + "".join("\\n" if x == "\n" else "\\u{%x}" % ord(x) for x in text) + "\"\n")
+    f.size += len(text.encode())
+    f.write()
+
+
 def hyphens():
     src = (VENDOR / "hypher/src/lang.rs").read_text()
     names = re.findall(r"b\"(\w\w)\" => Some\(Self::(\w+)\)", src)
@@ -346,5 +380,6 @@ properties()
 scripts()
 breaks()
 case_and_norm()
+idna()
 hyphens()
 lstm()

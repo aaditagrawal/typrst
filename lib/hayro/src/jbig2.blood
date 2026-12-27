@@ -1,0 +1,242 @@
+namespace hayro
+
+// JBIG2Decode: hayro-syntax/src/filter/jbig2.rs with lib.rs, file.rs, segment.rs and page_info.rs of hayro-jbig2.
+
+// The segment types that are used
+priv const JB_SYMBOLS: u32 = 0
+priv const JB_TEXT: u32 = 4          // 6 and 7 are drawn at once
+priv const JB_PATTERNS: u32 = 16
+priv const JB_HALFTONE: u32 = 20     // 22, 23
+priv const JB_GENERIC: u32 = 36      // 38, 39
+priv const JB_REFINEMENT: u32 = 40   // 42, 43
+priv const JB_PAGE: u32 = 48
+priv const JB_END_OF_PAGE: u32 = 49
+priv const JB_END_OF_STRIPE: u32 = 50
+priv const JB_END_OF_FILE: u32 = 51
+priv const JB_TABLES: u32 = 53
+// The bits of the types there are, 0 to 62.
+priv const JB_TYPES: u64 = 1u64 << 0 | 1u64 << 4 | 1u64 << 6 | 1u64 << 7 | 1u64 << 16 | 1u64 << 20 | 1u64 << 22 | 1u64 << 23 | 1u64 << 36 | 1u64 << 38 |
+    1u64 << 39 | 1u64 << 40 | 1u64 << 42 | 1u64 << 43 | 1u64 << 48 | 1u64 << 49 | 1u64 << 50 | 1u64 << 51 | 1u64 << 52 | 1u64 << 53 | 1u64 << 54 | 1u64 << 62
+
+// The data are the bytes `from..to`, of the globals or the image.
+struct JbSegment { num: u32, kind: u32, refs: Vec<u32>, unknown: bool, global: bool, from: u64, to: u64 }
+
+fn jb_segment_header(mut r: JbReader, d: [u8]) -> (JbSegment, u32) fails { BadJbig2 } {
+    let num = r.word(d)?
+    let flags = r.byte(d)?
+    let kind = flags & 63
+    if JB_TYPES >> kind.to_u64() & 1 == 0 { fail BadJbig2 {} }
+    let first = r.byte(d)?
+    let count = first >> 5
+    if count == 5 || count == 6 { fail BadJbig2 {} }
+    if count == 7 {
+        count = (first & 31) << 24 | r.byte(d)? << 16 | r.short(d)?
+        let _ = r.take(d, (count.to_u64() + 8) / 8)?
+    }
+    let refs: Vec<u32> = []
+    for _ in 0..count {
+        let v = if num <= 256 { r.byte(d)? } else if num <= 65536 { r.short(d)? } else { r.word(d)? }
+        if v >= num { fail BadJbig2 {} }
+        refs.push(v)
+    }
+    if flags & 64 != 0 { let _ = r.word(d)? } else { let _ = r.byte(d)? }
+    let len = r.word(d)?
+    (JbSegment { num, kind, refs, unknown: len == 4294967295, global: false, from: 0, to: 0 }, len)
+}
+// parse_segments_sequential
+priv fn jb_segments(d: [u8], global: bool, mut out: Vec<JbSegment>) fails { BadJbig2 } {
+    let r = JbReader {}
+    while r.pos() < d.len() {
+        let (s, len) = jb_segment_header(mut r, d)?
+        s.global = global
+        let n = len.to_u64()
+        if s.unknown {
+            // scan_for_immediate_generic_region_size: two bytes mark the end, then comes the number of rows.
+            if d.len() - r.pos() < 18 { fail BadJbig2 {} }
+            let mmr = d[r.pos() + 17] & 1 != 0
+            let i = r.pos() + 18
+            loop {
+                if i + 6 > d.len() { fail BadJbig2 {} }
+                if if mmr { d[i] == 0 && d[i + 1] == 0 } else { d[i] == 255 && d[i + 1] == 172 } { break }
+                i += 1
+            }
+            n = i + 6 - r.pos()
+        }
+        s.from = r.take(d, n)?
+        s.to = s.from + n
+        let end = s.kind == JB_END_OF_FILE
+        out.push(move s)
+        if end { break }
+    }
+}
+
+// PageState and the scratch buffers. Each list is ordered by the number of the segment.
+priv struct JbPage {
+    page: JbBitmap, black: bool, pristine: bool = true, cx: Vec<u8>, regions: Vec<JbBitmap>, region_nums: Vec<u32>, patterns: Vec<JbPatterns>,
+    dicts: Vec<JbSymbols>, symbols: Vec<JbBitmap>, tables: Vec<JbTable>, table_nums: Vec<u32>,
+}
+// The place of `num` as binary_search_by_key of Rust finds it if it is there more than once.
+priv fn jb_find(len: u64, num: u32, at: u64 -> u32) -> Option<u64> {
+    if len == 0 { return .None }
+    let base: u64 = 0
+    let n = len
+    while n > 1 {
+        let half = n / 2
+        if at(base + half) <= num { base += half }
+        n -= half
+    }
+    if at(base) == num { .Some(base) } else { .None }
+}
+priv fn JbPage.direct(p: JbPage, g: JbRegion, black: bool) -> bool {
+    p.pristine && g.x == 0 && g.y == 0 && g.w == p.page.w && g.h == p.page.h && black == p.black &&
+        (match g.op { .Replace => true, .Or | .Xor => !p.black, .And | .Xnor => p.black })
+}
+// An immediate region is drawn, the others are kept.
+priv fn JbPage.finish(mut p: JbPage, s: JbSegment, first: u32, move b: JbBitmap, op: JbOp) {
+    if s.kind == first { p.region_nums.push(s.num); p.regions.push(move b); return }
+    p.page.combine(b, b.x.cast_signed(), b.y.cast_signed(), op)
+    p.pristine = false
+}
+priv fn JbPage.symbols_of(p: JbPage, s: JbSegment) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for v in s.refs { if jb_find(p.dicts.len(), v, { i => p.dicts[i].num }) is .Some(i) { for k in p.dicts[i].list { out.push(k) } } }
+    out
+}
+priv fn JbPage.tables_of(p: JbPage, s: JbSegment) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for v in s.refs { if jb_find(p.table_nums.len(), v, { i => p.table_nums[i] }) is .Some(i) { out.push(i.to_u32() + 15) } }
+    out
+}
+// decode_segments for one of them
+priv fn JbPage.segment(mut p: JbPage, s: JbSegment, d: [u8]) fails { BadJbig2 } {
+    let kind = s.kind
+    if kind == JB_SYMBOLS {
+        let list = p.symbols_of(s)
+        let custom = p.tables_of(s)
+        let from: Option<u64> = if s.refs.is_empty() { .None } else { jb_find(p.dicts.len(), s.refs[s.refs.len() - 1], { i => p.dicts[i].num }) }
+        let k = jb_symbols(d, s.num, mut list, mut p.symbols, p.tables, custom, p.dicts, from)?
+        p.dicts.push(move k)
+    } else if kind == JB_TEXT || kind == JB_TEXT + 2 || kind == JB_TEXT + 3 {
+        let list = p.symbols_of(s)
+        let h = jb_text_header(d, list.len().to_u32(), p.tables_of(s))?
+        if kind != JB_TEXT && p.direct(h.g, h.black) {
+            h.decode(d, list, p.symbols, p.tables, mut p.page)?
+            p.pristine = false
+        } else {
+            let b = h.g.bitmap(h.black)?
+            h.decode(d, list, p.symbols, p.tables, mut b)?
+            p.finish(s, JB_TEXT, move b, h.g.op)
+        }
+    } else if kind == JB_PATTERNS {
+        let k = jb_patterns(d, s.num, mut p.cx)?
+        p.patterns.push(move k)
+    } else if kind == JB_HALFTONE || kind == JB_HALFTONE + 2 || kind == JB_HALFTONE + 3 {
+        if s.refs.is_empty() { fail BadJbig2 {} }
+        let .Some(i) = jb_find(p.patterns.len(), s.refs[0], { i => p.patterns[i].num }) else { fail BadJbig2 {} }
+        let h = jb_halftone_header(d)?
+        if kind != JB_HALFTONE && p.direct(h.g, h.black) {
+            h.decode(d, p.patterns[i], mut p.cx, mut p.page)?
+            p.pristine = false
+        } else {
+            let b = h.g.bitmap(h.black)?
+            h.decode(d, p.patterns[i], mut p.cx, mut b)?
+            p.finish(s, JB_HALFTONE, move b, h.g.op)
+        }
+    } else if kind == JB_GENERIC || kind == JB_GENERIC + 2 || kind == JB_GENERIC + 3 {
+        let h = jb_generic_header(d, s.unknown && kind != JB_GENERIC)?
+        if kind != JB_GENERIC && p.direct(h.g, false) {
+            h.decode(d, mut p.cx, mut p.page)?
+            p.pristine = false
+        } else {
+            let b = h.g.bitmap(false)?
+            h.decode(d, mut p.cx, mut b)?
+            p.finish(s, JB_GENERIC, move b, h.g.op)
+        }
+    } else if kind == JB_REFINEMENT || kind == JB_REFINEMENT + 2 || kind == JB_REFINEMENT + 3 {
+        let from: Option<u64> = if s.refs.is_empty() { .None } else { jb_find(p.region_nums.len(), s.refs[0], { i => p.region_nums[i] }) }
+        let h = jb_refinement_header(d)?
+        let b = h.g.bitmap(false)?
+        if from is .Some(i) { h.decode(d, mut p.cx, p.regions[i], mut b)? } else { h.decode(d, mut p.cx, p.page, mut b)? }
+        p.finish(s, JB_REFINEMENT, move b, h.g.op)
+    } else if kind == JB_TABLES {
+        p.tables.push(jb_custom_table(d)?)
+        p.table_nums.push(s.num)
+    }
+}
+// Image::new_embedded and Image::decode
+fn jb_decode(d: [u8], globals: [u8]) -> JbBitmap fails { BadJbig2 } {
+    let segments: Vec<JbSegment> = []
+    jb_segments(globals, true, mut segments)?
+    jb_segments(d, false, mut segments)?
+    // By number; the first one stays the first.
+    let order: Vec<u64> = []
+    for i in 0..segments.len() { order.push(segments[i].num.to_u64() << 32 | i) }
+    order.sort()
+    let rows: u64 = 0
+    let page: Option<u64> = .None
+    for k in order {
+        let i = k & 4294967295
+        let kind = segments[i].kind
+        let at = segments[i].from
+        if kind == JB_PAGE && page.is_none() { page = .Some(i) }
+        if kind == JB_END_OF_STRIPE && segments[i].to - at == 4 {
+            let last = if segments[i].global { jb_word(globals, at) } else { jb_word(d, at) }
+            if last < 4294967295 { rows = std.num.max(rows, last.to_u64() + 1) }
+        }
+    }
+    // parse_page_information
+    let .Some(i) = page else { fail BadJbig2 {} }
+    let info = if segments[i].global { globals[segments[i].from..segments[i].to] } else { d[segments[i].from..segments[i].to] }
+    if info.len() < 19 { fail BadJbig2 {} }
+    let w = jb_word(info, 0)
+    let h = jb_word(info, 4)
+    if h == 4294967295 {
+        if rows > JB_MAX.to_u64() { fail BadJbig2 {} }
+        h = rows.to_u32()
+    }
+    if w == 0 || h == 0 { fail BadJbig2 {} }
+    let black = info[16] & 4 != 0
+    let p = JbPage {
+        page: jb_bitmap(w, h, black)?, black, cx: [], regions: [], region_nums: [], patterns: [], dicts: [], symbols: [], tables: jb_standard_tables(), table_nums: [],
+    }
+    for k in order {
+        let i = k & 4294967295
+        let kind = segments[i].kind
+        if kind == JB_END_OF_PAGE || kind == JB_END_OF_FILE { break }
+        let (from, to) = (segments[i].from, segments[i].to)
+        p.segment(segments[i], if segments[i].global { globals[from..to] } else { d[from..to] })?
+    }
+    std.mem.replace(mut p.page, JbBitmap { w: 0, h: 0, stride: 0, data: [] })
+}
+
+// The pixels as bytes 0 and 255, the width and the height. With `pack` they are bits.
+fn PdfFile.jbig2(mut f: PdfFile, d: [u8], p: PdfObj, pack: bool) -> Option<(Vec<u8>, u32, u32)> {
+    let globals: Vec<u8> = f.decoded(f.look(p, "JBIG2Globals")) ?? []
+    let b = jb_decode(d, globals) catch { _ => return .None }
+    if !pack {
+        // White, then the black pixels.
+        let out: Vec<u8> = Vec.filled(b.w.to_u64() * b.h.to_u64(), 255u8)
+        for y in 0..b.h {
+            let row = (y * b.stride).to_u64()
+            let at = y.to_u64() * b.w.to_u64()
+            for i in 0..(b.w + 31) / 32 {
+                let v = b.data[row + i.to_u64()]
+                if v == 0 { continue }
+                let x = i * 32
+                for k in 0..std.num.min(b.w - x, 32) { if v >> (31 - k) & 1 != 0 { out[at + (x + k).to_u64()] = 0 } }
+            }
+        }
+        return .Some((out, b.w, b.h))
+    }
+    let out: Vec<u8> = Vec.with_capacity((b.w.to_u64() + 7) / 8 * b.h.to_u64())
+    for y in 0..b.h {
+        let row = (y * b.stride).to_u64()
+        for i in 0..(b.w + 7) / 8 {
+            let v = 255 - (b.data[row + (i / 4).to_u64()] >> (24 - i % 4 * 8) & 255)
+            // The rest of the last byte is 0.
+            if i == b.w / 8 { v &= 255u32 << (8 - b.w % 8) & 255 }
+            out.push(v.to_u8())
+        }
+    }
+    .Some((out, b.w, b.h))
+}

@@ -1,6 +1,6 @@
 namespace hayro
 
-// hayro-interpret/src/color.rs. RGB profiles with lookup tables count as DeviceRGB.
+// hayro-interpret/src/color.rs
 
 enum Space {
     Gray, Rgb, Cmyk
@@ -8,7 +8,7 @@ enum Space {
     Indexed { base: u32, hival: u32, values: Vec<f32> }
     CalGray { white: f32, gamma: f32 }
     CalRgb { white: Vec<f32>, black: Vec<f32>, matrix: Vec<f32>, gamma: Vec<f32> }
-    Lab { white: Vec<f32>, range: Vec<f32> }
+    Lab { cms: Cms, range: Vec<f32> }
     Profile { icc: Icc }
     Tint { base: u32, func: u32, n: u32, none: bool, single: bool }
 }
@@ -35,10 +35,23 @@ fn Run.space(mut r: Run, o: PdfObj) -> Option<u32> {
     let v = r.f.resolve(o)
     if v is .Name { .. } { return r.space_named(r.f.text_of(v)) }
     if !(v is .Arr { .. }) { return .None }
-    let key = ""
+    let key = "${cx_of(v)} "
     r.f.key_of(v, mut key)
     if r.space_of.lookup(key) is .Some(i) { return if i >= 0 { .Some(i.to_u32()) } else { .None } }
+    // A space within itself, in an object stream.
+    if r.nesting > 100 { return .None }
+    r.nesting += 1
     let made = r.make_space(v)
+    r.nesting -= 1
+    let _ = r.space_of.insert(key, match made { .Some(i) => i.to_i64(), .None => -1 })
+    made
+}
+// Context::get_color_space: spaces with names are shared by the text of their array.
+fn Run.space_shared(mut r: Run, o: PdfObj) -> Option<u32> {
+    let key = "="
+    r.f.key_of(r.f.resolve(o), mut key)
+    if r.space_of.lookup(key) is .Some(i) { return if i >= 0 { .Some(i.to_u32()) } else { .None } }
+    let made = r.space(o)
     let _ = r.space_of.insert(key, match made { .Some(i) => i.to_i64(), .None => -1 })
     made
 }
@@ -48,36 +61,49 @@ priv fn Run.make_space(mut r: Run, o: PdfObj) -> Option<u32> {
     if a.is_empty() { return .None }
     let name = r.f.text_of(a[0])
     if name == "Pattern" {
-        let base = if a.len() > 1 { r.space(a[1]) ?? RGB } else { RGB }
+        // hayro reads a name before the underlying space, or skips a reference.
+        let raw = r.f.raw_list(o)
+        let i: u64 = if raw.len() > 1 && (raw[1] is .Name { .. } || raw[1] is .Ref { .. }) { 2 } else { 1 }
+        let base = if i < a.len() { r.space(a[i]) ?? RGB } else { RGB }
         return r.add_space(.Pattern { base })
     }
     if name == "DeviceRGB" || name == "RGB" || name == "DeviceGray" || name == "G" || name == "DeviceCMYK" || name == "CMYK" || name == "CalCMYK" { return r.space_named(name) }
     if a.len() < 2 { return .None }
     let d = a[1]
     if name == "ICCBased" {
+        d = r.f.stream_of_ref(r.f.raw_list(o)[1])
         if !(d is .Stream { .. }) { return .None }
         let .Some(n) = r.f.look_int(d, "N") else { return .None }
-        let .Some(data) = r.f.decoded(d) else { return .None }
-        if data.len() >= 56 && data[52..56] == b"sRGB" && n == 3 { return .Some(RGB) }
-        if data.len() < 128 { if r.space(r.f.look(d, "Alternate")) is .Some(i) { return .Some(i) } }
-        if n == 1 || n == 3 || n == 4 { if Icc.open(data, n.to_u32()) is .Some(icc) { return r.add_space(.Profile { icc: move icc }) } }
-        return match n { 1 => .Some(GRAY), 3 => .Some(RGB), 4 => .Some(CMYK), _ => .None }
+        if n < 0 { return .None }
+        // Profiles are shared by the text of their dictionary.
+        let key = "I"
+        r.f.key_of(d, mut key)
+        if r.space_of.lookup(key) is .Some(i) { return if i >= 0 { .Some(i.to_u32()) } else { .None } }
+        let made = r.profile_space(d, n)
+        let _ = r.space_of.insert(key, match made { .Some(i) => i.to_i64(), .None => -1 })
+        return made
     }
-    if name == "CalGray" { return r.add_space(.CalGray { white: (r.f.look_nums(d, "WhitePoint") ?? [1.0, 1.0, 1.0])[1], gamma: r.f.look_f32(d, "Gamma") ?? 1.0 }) }
-    if name == "CalRGB" {
+    if name == "CalGray" || name == "CalRGB" || name == "Lab" {
+        if !(d is .Dict { .. } || d is .Stream { .. }) { return .None }
+        let one: Vec<f32> = [1.0, 1.0, 1.0]
+        let zero: Vec<f32> = [0.0, 0.0, 0.0]
+        if name == "CalGray" { return r.add_space(.CalGray { white: r.f.look_some(d, "WhitePoint", one)[1], gamma: r.f.look_f32(d, "Gamma") ?? 1.0 }) }
+        if name == "Lab" { return r.add_space(.Lab { cms: Cms.lab(), range: r.f.look_some(d, "Range", [-100.0, 100.0, -100.0, 100.0]) }) }
         let made: Space = .CalRgb {
-            white: r.f.look_nums(d, "WhitePoint") ?? [1.0, 1.0, 1.0], black: r.f.look_nums(d, "BlackPoint") ?? [0.0, 0.0, 0.0],
-            matrix: r.f.look_nums(d, "Matrix") ?? [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], gamma: r.f.look_nums(d, "Gamma") ?? [1.0, 1.0, 1.0],
+            white: r.f.look_some(d, "WhitePoint", one), black: r.f.look_some(d, "BlackPoint", zero),
+            matrix: r.f.look_some(d, "Matrix", [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]), gamma: r.f.look_some(d, "Gamma", one),
         }
         return r.add_space(move made)
     }
-    if name == "Lab" { return r.add_space(.Lab { white: r.f.look_nums(d, "WhitePoint") ?? [1.0, 1.0, 1.0], range: r.f.look_nums(d, "Range") ?? [-100.0, 100.0, -100.0, 100.0] }) }
     if name == "Indexed" || name == "I" {
         if a.len() < 4 { return .None }
         let .Some(base) = r.space(d) else { return .None }
         let hi = int_of(a[2])
-        let hival: u32 = if hi < 0 { 0 } else if hi > 255 { 255 } else { hi.to_u32() }
-        let data: Vec<u8> = if a[3] is .Stream { .. } { r.f.decoded(a[3]) ?? [] } else { r.f.bytes_of(a[3]) }
+        if num_of(a[2]) is .None || hi < 0 || hi > 4294967295 { return .None }
+        let hival: u32 = if hi > 255 { 255 } else { hi.to_u32() }
+        // A string has to be in the array itself.
+        a[3] = r.f.stream_of_ref(r.f.raw_list(o)[3])
+        let data: Vec<u8> = if a[3] is .Stream { .. } { r.f.decoded(a[3]) ?? [] } else if r.f.raw_list(o)[3] is .Str { .. } { r.f.bytes_of(a[3]) } else { return .None }
         let want = (hival + 1).to_u64() * r.space_size(base).to_u64()
         if data.len() < want { return .None }
         let values: Vec<f32> = []
@@ -89,17 +115,25 @@ priv fn Run.make_space(mut r: Run, o: PdfObj) -> Option<u32> {
         let single = name == "Separation"
         let n: u32 = 1
         let none = true
-        if single { none = r.f.text_of(d) == "None" } else {
-            let names = r.f.list(d)
-            n = names.len().to_u32()
+        if single {
+            if !(d is .Name { .. }) { return .None }
+            none = r.f.text_of(d) == "None"
+        } else {
+            n = 0
+            for x in r.f.list(d) { if !(x is .Name { .. }) { break }; n += 1; if r.f.text_of(x) != "None" { none = false } }
             if n == 0 || n > 255 { return .None }
-            for x in names { if r.f.text_of(x) != "None" { none = false } }
         }
         let .Some(base) = r.space(a[2]) else { return .None }
         let .Some(func) = r.func(a[3]) else { return .None }
         return r.add_space(.Tint { base, func, n, none, single })
     }
     .None
+}
+priv fn Run.profile_space(mut r: Run, d: PdfObj, n: i64) -> Option<u32> {
+    let .Some(data) = r.f.decoded(d) else { return .None }
+    if n > 0 && n < 5 { if Icc.open(data, n.to_u32()) is .Some(icc) { return if data[52..56] == b"sRGB" { .Some(RGB) } else { r.add_space(.Profile { icc: move icc }) } } }
+    if r.space(r.f.look(d, "Alternate")) is .Some(i) { return .Some(i) }
+    match n { 1 => .Some(GRAY), 3 => .Some(RGB), 4 => .Some(CMYK), _ => .None }
 }
 fn Run.space_size(r: Run, i: u32) -> u32 {
     match r.spaces[i.to_u64()] {
@@ -130,18 +164,11 @@ fn Run.default_decode(r: Run, i: u32, bits: u32) -> Vec<f32> {
     }
 }
 // ToRgb::convert_f32: pixels of `space_size` values to RGB bytes.
-fn Run.to_rgb(r: Run, i: u32, v: Vec<f32>, wide: bool, mut out: Vec<u8>) {
+fn Run.to_rgb(r: Run, i: u32, v: Vec<f32>, wide: bool, mut out: Vec<u8>) needs { sysmath.Math } {
     match r.spaces[i.to_u64()] {
         .Gray => for x in v { let g = to_u8(x); out.push(g); out.push(g); out.push(g) },
         .Rgb => for x in v { out.push(to_u8(x)) },
-        .Cmyk => {
-            let k: u64 = 0
-            while k + 4 <= v.len() {
-                let c = cmyk_rgb([v[k], v[k + 1], v[k + 2], v[k + 3]])
-                for x in c { out.push(to_u8(x)) }
-                k += 4
-            }
-        },
+        .Cmyk => if v.len() % 4 == 0 { cmyk_pixels(v, mut out) },
         .Pattern { base } => r.to_rgb(base, v, wide, mut out),
         .Profile { icc } => icc.convert(v, mut out),
         .Indexed { base, hival, values } => {
@@ -155,20 +182,16 @@ fn Run.to_rgb(r: Run, i: u32, v: Vec<f32>, wide: bool, mut out: Vec<u8>) {
             r.to_rgb(base, all, true, mut out)
         },
         .CalGray { white, gamma } => for x in v {
-            let l = white * powf(x, gamma)
-            let t = 295.8 * powf(l, 0.33333334) - 40.8
+            let l = white * sysmath.Math.powf(x, gamma)
+            let t = 295.8 * sysmath.Math.powf(l, 0.33333334) - 40.8
             let g = if !(t > 0.0) { 0 } else if t >= 254.5 { 255 } else { (t + 0.5).to_u8() }
             out.push(g); out.push(g); out.push(g)
         },
         .CalRgb { white, black, matrix, gamma } => { let k: u64 = 0; while k + 3 <= v.len() { let c = cal_rgb([v[k], v[k + 1], v[k + 2]], white, black, matrix, gamma); for x in c { out.push(to_u8(x)) }; k += 3 } },
-        .Lab { white, .. } => {
-            let k: u64 = 0
-            while k + 3 <= v.len() {
-                let c: [f32; 3] = [v[k], v[k + 1], v[k + 2]]
-                if wide { c = [c[0] * 100.0, c[1] * 255.0 - 128.0, c[2] * 255.0 - 128.0] }
-                for x in lab_rgb(c, white) { out.push(to_u8(x)) }
-                k += 3
-            }
+        .Lab { cms, .. } => {
+            let all: Vec<u8> = Vec.with_capacity(v.len())
+            for i in 0..v.len() / 3 * 3 { all.push(bin_of(if wide { v[i] } else if i % 3 == 0 { v[i] / 100.0 } else { (v[i] + 128.0) / 255.0 })) }
+            cms.convert(all, 3, true, mut out)
         },
         .Tint { base, func, n, .. } => {
             let all: Vec<f32> = []
@@ -182,18 +205,32 @@ fn Run.to_rgb(r: Run, i: u32, v: Vec<f32>, wide: bool, mut out: Vec<u8>) {
         },
     }
 }
+// The space whose conversion comes last.
+priv fn Run.last_space(r: Run, i: u32) -> u32 {
+    match r.spaces[i.to_u64()] { .Pattern { base } => r.last_space(base), .Indexed { base, .. } => r.last_space(base), .Tint { base, .. } => r.last_space(base), _ => i }
+}
+// Whether `to_rgb` made `n` bytes. Profiles take whole pixels only; missing bytes of the others are 0.
+fn Run.is_filled(r: Run, space: u32, mut out: Vec<u8>, n: u64) -> bool {
+    let i = r.last_space(space)
+    if i == CMYK || r.spaces[i.to_u64()] is .Profile { .. } || r.spaces[i.to_u64()] is .Lab { .. } { return out.len() == n }
+    out.truncate(n)
+    while out.len() < n { out.push(0) }
+    true
+}
 // Color::to_rgba
-fn Run.rgba(r: Run, space: u32, c: Vec<f32>, alpha: f32) -> [f32; 4] {
+fn Run.rgba(r: Run, space: u32, c: Vec<f32>, alpha: f32) -> [f32; 4] needs { sysmath.Math } {
     let out: Vec<u8> = []
     // ToRgb::convert_sample goes through bytes where a space can.
-    let base = if r.spaces[space.to_u64()] is .Pattern { base } { base } else { space }
-    if r.spaces[base.to_u64()] is .Profile { icc } { let v: Vec<u8> = []; for x in c { v.push(to_u8(x)) }; icc.convert_bytes(v, mut out) } else { r.to_rgb(space, c, false, mut out) }
-    let a = alpha
-    if r.spaces[space.to_u64()] is .Tint { none: true, .. } { a = 0.0 }
-    let v: [f32; 4] = [0.0, 0.0, 0.0, a]
+    let base = space
+    while r.spaces[base.to_u64()] is .Pattern { base: b } { base = b }
+    if r.spaces[base.to_u64()] is .Profile { icc } { let v: Vec<u8> = []; for x in c { v.push(to_u8(x)) }; icc.convert_bytes(v, mut out) }
+    // Lab ignores the values that are too many, bytes do not.
+    if out.len() == 0 { r.to_rgb(space, c, false, mut out) }
+    if !r.is_filled(space, mut out, 3) { return [0.0, 0.0, 0.0, 1.0] }
+    let a = to_u8(alpha)
+    if r.spaces[space.to_u64()] is .Tint { none: true, .. } { a = 0 }
     let s: f32 = 1.0 / 255.0
-    for i in 0..3 { if i < out.len() { v[i] = out[i].to_f32() * s } }
-    v
+    [out[0].to_f32() * s, out[1].to_f32() * s, out[2].to_f32() * s, a.to_f32() * s]
 }
 fn rgba8(c: [f32; 4]) -> [u8; 4] { [to_u8(c[0]), to_u8(c[1]), to_u8(c[2]), to_u8(c[3])] }
 
@@ -203,15 +240,15 @@ fn mul3(a: [f32], b: [f32; 3]) -> [f32; 3] {
 const BRADFORD: [f32; 9] = [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296]
 const BRADFORD_INVERSE: [f32; 9] = [0.9869929, -0.1470543, 0.1599627, 0.4323053, 0.5183603, 0.0492912, -0.0085287, 0.0400428, 0.9684867]
 const D65_TO_RGB: [f32; 9] = [3.2404542, -1.5371385, -0.4985314, -0.969266, 1.8760108, 0.0415560, 0.0556434, -0.2040259, 1.0572252]
-fn srgb_curve(v: f32) -> f32 {
-    if v <= 0.0031308 { unit(12.92 * v) } else if v >= 0.99554525 { 1.0 } else { unit(1.055 * powf(v, 0.41666666) - 0.055) }
+fn srgb_curve(v: f32) -> f32 needs { sysmath.Math } {
+    if v <= 0.0031308 { unit(12.92 * v) } else if v >= 0.99554525 { 1.0 } else { unit(1.055 * sysmath.Math.powf(v, 0.41666666) - 0.055) }
 }
 fn decode_l(l: f32) -> f32 {
     if l < 0.0 { -decode_l(-l) } else if l > 8.0 { let t = (l + 16.0) / 116.0; t * t * t } else { let t: f32 = 24.0 / 116.0; l * (t * t * t / 8.0) }
 }
-fn cal_rgb(input: [f32; 3], white: Vec<f32>, black: Vec<f32>, m: Vec<f32>, gamma: Vec<f32>) -> [f32; 3] {
+fn cal_rgb(input: [f32; 3], white: Vec<f32>, black: Vec<f32>, m: Vec<f32>, gamma: Vec<f32>) -> [f32; 3] needs { sysmath.Math } {
     let p: [f32; 3] = [0.0; 3]
-    for i in 0..3 { let x = unit(input[i]); p[i] = if x == 1.0 { 1.0 } else { powf(x, gamma[i]) } }
+    for i in 0..3 { let x = unit(input[i]); p[i] = if x == 1.0 { 1.0 } else { sysmath.Math.powf(x, gamma[i]) } }
     let xyz: [f32; 3] = [m[0] * p[0] + m[3] * p[1] + m[6] * p[2], m[1] * p[0] + m[4] * p[1] + m[7] * p[2], m[2] * p[0] + m[5] * p[1] + m[8] * p[2]]
     if !(white[0] == 1.0 && white[2] == 1.0) {
         let l = mul3(BRADFORD, xyz)
@@ -224,13 +261,4 @@ fn cal_rgb(input: [f32; 3], white: Vec<f32>, black: Vec<f32>, m: Vec<f32>, gamma
     let d65 = mul3(BRADFORD_INVERSE, [l[0] * 0.95047, l[1], l[2] * 1.08883])
     let c = mul3(D65_TO_RGB, d65)
     [srgb_curve(c[0]), srgb_curve(c[1]), srgb_curve(c[2])]
-}
-// Lab with the white point adapted to D65.
-fn lab_rgb(c: [f32; 3], white: Vec<f32>) -> [f32; 3] {
-    let m = (c[0] + 16.0) / 116.0
-    let g: [f32; 3] = [m + c[1] / 500.0, m, m - c[2] / 200.0]
-    let xyz: [f32; 3] = [0.0; 3]
-    for i in 0..3 { let t = g[i]; xyz[i] = if t >= 0.20689656 { t * t * t } else { 0.12841855 * (t - 0.13793103) } }
-    let s = mul3(D65_TO_RGB, [xyz[0] * 0.95047, xyz[1], xyz[2] * 1.08883])
-    [srgb_curve(s[0]), srgb_curve(s[1]), srgb_curve(s[2])]
 }

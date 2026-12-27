@@ -5,7 +5,15 @@ Every file names the Rust file it ports. This page is the contract between the a
 
 ## State
 
-There is one `mut w: World`. Everything lives in its arenas and is addressed by small Copy handles; nothing is freed.
+There is one `mut w: World`. Everything lives in its arenas and is addressed by small Copy handles. Layout results stay until the next
+compilation. What evaluation leaves behind is freed when a function returns, between the turns of a loop, and between the items of functions
+like `map` (`core/reclaim.blood`): everything made since then that nothing refers to, through arrays, content, styles, functions and so on.
+- Whatever keeps a value or the number of one outside of `World.sweep_roots`, for example in the state of an area, has to change
+  `World.arena_other` or increase `w.x.memo.pins`. Otherwise the value is freed too early.
+- A new kind of value that contains others has to be followed in `World.sweep_items` and, if it can hold a `Str`, in `World.sweep_fix`.
+- A native function that calls a function for many items calls `w.item_over(mut m, mut out)` after each one. Everything it still needs that was
+  made since `w.item_mark()` must be in `out`.
+- Nothing is freed around a layout, an introspection or an import, because their results are kept.
 
 - **Read first, then write.** A view (`w.s(x)`, `w.items(a)`, `w.fr(f)`) blocks mutation of `w`. Copy the small thing out
   (`w.aget(a, i)`, `w.node(c)`, `w.owned(s)`) and then call the mutating function.
@@ -60,7 +68,7 @@ push more. `external` parameters are `.Unset`; parse them yourself from `a`. A f
 ## Canonical field values
 
 Elements store the result of the cast, users see `w.expose(v)`. Read a field with `w.field(c, X_FIELD, st)` (own value, style chain, folding,
-default) and a style with `w.prop(st, X_FIELD)`. Conventions by Rust type:
+default) and a style with `w.prop(st, X_FIELD)`. Absolute lengths are raw units everywhere (`PT` = 127, see `core/geom`), as in Typst's `Abs`. Conventions by Rust type:
 
 | Rust | Value |
 |---|---|

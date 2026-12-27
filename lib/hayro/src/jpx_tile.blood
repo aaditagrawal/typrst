@@ -1,0 +1,346 @@
+// Ports hayro-jpeg2000 0.3.5: j2c/rect.rs, tile.rs, build.rs and progression.rs.
+namespace hayro.jpx
+
+@derive(Copy, Eq) struct Rect { x0: u32, y0: u32, x1: u32, y1: u32 }
+@overflow(wrap)
+fn Rect.w(r: Rect) -> u32 { r.x1 - r.x0 }
+@overflow(wrap)
+fn Rect.h(r: Rect) -> u32 { r.y1 - r.y0 }
+fn Rect.area(r: Rect) -> u64 { r.w().to_u64() * r.h().to_u64() }
+fn Rect.meet(a: Rect, b: Rect) -> Rect {
+    if a.x1 < b.x0 || b.x1 < a.x0 || a.y1 < b.y0 || b.y1 < a.y0 { return Rect { x0: 0, y0: 0, x1: 0, y1: 0 } }
+    Rect { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) }
+}
+
+// ------------------------------------------------------------ tile-parts
+// Without separate headers the packet headers are in the body.
+struct Part { heads: Vec<Reader>, active: u64 = 0, body: Reader }
+// `comps` is an index into Tiles.own, or -1 for the ones of the main header.
+struct Tile { rect: Rect, parts: Vec<Part>, comps: i32 = -1, order: u32, layers: u32, mct: bool }
+struct Tiles { list: Vec<Tile>, own: Vec<Vec<Comp>> }
+
+fn Tiles.comps(t: Tiles, h: Header, i: u64) -> [Comp] { if t.list[i].comps < 0 { h.comps } else { t.own[t.list[i].comps.to_u64()] } }
+priv fn Tiles.edit(mut t: Tiles, h: Header, i: u64) -> u64 {
+    if t.list[i].comps < 0 {
+        t.list[i].comps = t.own.len().to_i32()
+        t.own.push(h.comps.clone())
+    }
+    t.list[i].comps.to_u64()
+}
+@overflow(wrap)
+priv fn tile_rect(h: Header, i: u32) -> Rect {
+    let n = h.tiles_x()
+    let (x, y) = (i % n, i / n)
+    Rect {
+        x0: std.num.max(h.txo + x * h.tw, h.xo), y0: std.num.max(h.tyo + y * h.th, h.yo),
+        x1: std.num.min(h.txo + (x + 1) * h.tw, h.xsiz), y1: std.num.min(h.tyo + (y + 1) * h.th, h.ysiz),
+    }
+}
+fn parse_tiles(mut r: Reader, d: [u8], h: Header) -> Tiles fails { Stop } {
+    let n = h.tiles()
+    if n == 0 || n > 1048576 { fail Stop.Bad }
+    let t = Tiles { list: [], own: [] }
+    for i in 0..n {
+        let rect = tile_rect(h, i)
+        if rect.x1 < rect.x0 || rect.y1 < rect.y0 { fail Stop.Crash }
+        t.list.push(Tile { rect, parts: [], order: h.order, layers: h.layers, mct: h.mct })
+    }
+    let i: u64 = 0
+    loop {
+        t.tile_part(mut r, d, h, i)?
+        i += 1
+        if r.peek_marker(d) != SOT { return t }
+    }
+}
+priv fn Tiles.tile_part(mut t: Tiles, mut r: Reader, d: [u8], h: Header, number: u64) fails { Stop } {
+    if r.marker(d)? != SOT { fail Stop.Bad }
+    let _ = r.u16(d)?
+    let i = r.num(d, 2)?
+    let len = r.num(d, 4)?
+    let _ = r.u16(d)?
+    if i >= t.list.len() { fail Stop.Bad }
+    if len == 0 { len = r.left() } else if len < 12 { fail Stop.Bad } else { len -= 12 }
+    let start = r.pos()
+    let n = h.comps.len()
+    let ppt: Vec<Packed> = []
+    loop {
+        let m = r.peek_marker(d)
+        if m == 256 { return }
+        if m == EOC { break }
+        if m == PPT && !h.ppm.is_empty() { fail Stop.Bad }
+        let _ = r.marker(d)?
+        if m == SOD { break }
+        if m == COD {
+            let c = cod_marker(mut r, d)?
+            t.list[i].mct = c.mct
+            t.list[i].layers = c.layers
+            t.list[i].order = c.order
+            let k = t.edit(h, i)
+            for j in 0..n { t.own[k][j].flags |= c.flags; t.own[k][j].p = c.p.clone() }
+        } else if m == COC {
+            let (j, flags, p) = coc_marker(mut r, d, n)?
+            let k = t.edit(h, i)
+            t.own[k][j].flags |= flags
+            t.own[k][j].p = move p
+        } else if m == QCD {
+            let q = qcd_marker(mut r, d)?
+            let k = t.edit(h, i)
+            for j in 0..n { t.own[k][j].q = q.clone() }
+        } else if m == QCC {
+            let (j, q) = qcc_marker(mut r, d, n)?
+            let k = t.edit(h, i)
+            t.own[k][j].q = move q
+        } else if m == PPT {
+            let size = r.num(d, 2)?
+            if size < 3 { fail Stop.Bad }
+            let order = r.byte(d)?
+            ppt.push(Packed { order, data: r.part(size - 3)? })
+        } else if m == PLT || m == COM { r.skip_segment(d)? } else if m < 0x30 || m > 0x3F { fail Stop.Bad }
+    }
+    let used = r.pos() - start
+    if used > len { return }
+    sort_packed(mut ppt)
+    let heads: Vec<Reader> = []
+    for p in ppt { heads.push(p.data) }
+    if number < h.ppm.len() { heads.push(h.ppm[number]) }
+    t.list[i].parts.push(Part { heads: move heads, body: r.part(len - used)? })
+}
+fn Part.head(mut p: Part) -> Reader {
+    if p.heads.is_empty() { return p.body }
+    if p.heads[p.active].at_end() && p.active + 1 < p.heads.len() { p.active += 1 }
+    p.heads[p.active]
+}
+fn Part.set_head(mut p: Part, r: Reader) { if p.heads.is_empty() { p.body = r } else { p.heads[p.active] = r } }
+
+// ------------------------------------------- component and resolution tiles
+fn component_rect(t: Rect, c: Comp) -> Rect { Rect { x0: div_up(t.x0, c.hres), y0: div_up(t.y0, c.vres), x1: div_up(t.x1, c.hres), y1: div_up(t.y1, c.vres) } }
+fn shift_up(v: u32, minus: u64, n: u32) -> u32 {
+    let x = v.to_u64()
+    let y = if x > minus { x - minus } else { 0 }
+    ((y + (1u64 << n) - 1) >> n).to_u32()
+}
+fn resolution_rect(r: Rect, c: Comp, resolution: u32) -> Rect {
+    let n = c.p.levels - resolution
+    Rect { x0: shift_up(r.x0, 0, n), y0: shift_up(r.y0, 0, n), x1: shift_up(r.x1, 0, n), y1: shift_up(r.y1, 0, n) }
+}
+// The sub-bands
+const LL: u32 = 0
+const HL: u32 = 1
+const LH: u32 = 2
+const HH: u32 = 3
+fn band_rect(r: Rect, c: Comp, resolution: u32, kind: u32) -> Rect {
+    let n = if resolution == 0 { c.p.levels } else { c.p.levels - (resolution - 1) }
+    let half: u64 = if n > 0 { 1u64 << (n - 1) } else { 0 }
+    let dx: u64 = if kind & 1 != 0 { half } else { 0 }
+    let dy: u64 = if kind & 2 != 0 { half } else { 0 }
+    Rect { x0: shift_up(r.x0, dx, n), y0: shift_up(r.y0, dy, n), x1: shift_up(r.x1, dx, n), y1: shift_up(r.y1, dy, n) }
+}
+priv fn count_between(a: u32, b: u32, e: u32) -> u32 { if a == b { 0 } else { shift_up(b, 0, e) - (a >> e) } }
+
+// The precincts of a resolution: their number, the place and the size of the first one in the sub-bands,
+// and where they are on the reference grid.
+struct Precincts { nx: u32, ny: u32, x: u32, y: u32, w: u32, h: u32, rx: u32, ry: u32, step_x: u32, step_y: u32 }
+fn Precincts.count(p: Precincts) -> u64 { p.nx.to_u64() * p.ny.to_u64() }
+@overflow(wrap)
+priv fn next_multiple(v: u32, n: u32) -> u32 { if v % n == 0 { v } else { v + (n - v % n) } }
+@overflow(wrap)
+fn precincts(tile: Rect, r: Rect, c: Comp, resolution: u32) -> Precincts fails { Stop } {
+    let res = resolution_rect(r, c, resolution)
+    let px = c.p.precincts[resolution.to_u64()] & 15
+    let py = c.p.precincts[resolution.to_u64()] >> 4
+    let p = Precincts {
+        nx: count_between(res.x0, res.x1, px), ny: count_between(res.y0, res.y1, py), x: res.x0 >> px << px, y: res.y0 >> py << py,
+        w: 1u32 << px, h: 1u32 << py, rx: tile.x0, ry: tile.y0, step_x: 0, step_y: 0,
+    }
+    if resolution > 0 {
+        if px == 0 || py == 0 { fail Stop.Bad }
+        p.w /= 2
+        p.h /= 2
+        p.x /= 2
+        p.y /= 2
+    }
+    let n = c.p.levels - resolution
+    if px + n > 31 || py + n > 31 { fail Stop.Bad }
+    let sx = c.hres.to_u64() << (px + n)
+    let sy = c.vres.to_u64() << (py + n)
+    if sx > 4294967295 || sy > 4294967295 { fail Stop.Bad }
+    p.step_x = sx.to_u32()
+    p.step_y = sy.to_u32()
+    if p.rx % p.step_x != 0 && (res.x0 << n) % p.step_x == 0 {
+        p.rx = next_multiple(p.rx, p.step_x)
+        if p.rx < tile.x0 { fail Stop.Bad }
+    }
+    if p.ry % p.step_y != 0 && (res.y0 << n) % p.step_y == 0 {
+        p.ry = next_multiple(p.ry, p.step_y)
+        if p.ry < tile.y0 { fail Stop.Bad }
+    }
+    p
+}
+
+// ------------------------------------------------------------- the blocks
+struct Band { kind: u32, rect: Rect, first: u64, precincts: u64, at: u64 }
+// A resolution above the lowest one; its sub-bands are `bands`, `bands + 1` and `bands + 2`.
+@derive(Copy) struct Split { bands: u64, rect: Rect }
+// The sub-band of the lowest resolution and the decompositions of a component.
+@derive(Copy) struct TileComp { low: u64, splits: u64, count: u64 }
+@derive(Copy) struct Tree { base: u64, w: u32, h: u32, level: u32 }
+struct Precinct { first: u64, count: u64, seen: Tree, zero: Tree }
+struct Block { rect: Rect, x: u32, y: u32, layers: u64, seen: bool = false, missing: u32 = 0, passes: u32 = 0, len_bits: u32 = 3, used_layers: u32 = 0 }
+// A part of a code-block's data in one layer; the data is d[from..to].
+struct Segment { idx: u32, passes: u32, len: u32, from: u64 = 0, to: u64 = 0 }
+@derive(Copy) struct Span { from: u32 = 0, to: u32 = 0 }
+struct Storage {
+    segments: Vec<Segment>, layers: Vec<Span>, blocks: Vec<Block>, precincts: Vec<Precinct>, nodes: Vec<u32>, bands: Vec<Band>, splits: Vec<Split>,
+    comps: Vec<TileComp>, coefficients: Vec<f32>,
+}
+fn Storage.new() -> Storage { Storage { segments: [], layers: [], blocks: [], precincts: [], nodes: [], bands: [], splits: [], comps: [], coefficients: [] } }
+// The sub-bands of a resolution: the first one and their number.
+fn Storage.bands_of(s: Storage, comp: u64, resolution: u32) -> (u64, u64) {
+    let c = s.comps[comp]
+    if resolution == 0 { (c.low, 1) } else { (s.splits[c.splits + resolution.to_u64() - 1].bands, 3) }
+}
+fn build(tile: Rect, layers: u32, comps: [Comp], mut s: Storage) fails { Stop } {
+    s.segments.clear()
+    s.layers.clear()
+    s.blocks.clear()
+    s.precincts.clear()
+    s.nodes.clear()
+    s.bands.clear()
+    s.splits.clear()
+    s.comps.clear()
+    let total: u64 = 0
+    for c in comps { total += component_rect(tile, c).area() }
+    if total > MOST_SAMPLES { fail Stop.Bad }
+    fit(mut s.coefficients, total)
+    let at: u64 = 0
+    for c in comps {
+        let r = component_rect(tile, c)
+        let low = s.bands.len()
+        let splits = s.splits.len()
+        band(tile, r, layers, c, 0, LL, mut at, mut s)?
+        for k in 1..c.levels() {
+            s.splits.push(Split { bands: s.bands.len(), rect: resolution_rect(r, c, k) })
+            band(tile, r, layers, c, k, HL, mut at, mut s)?
+            band(tile, r, layers, c, k, LH, mut at, mut s)?
+            band(tile, r, layers, c, k, HH, mut at, mut s)?
+        }
+        s.comps.push(TileComp { low, splits, count: c.p.levels.to_u64() })
+    }
+    if at != total { fail Stop.Crash }
+}
+// What was in it stays.
+fn fit(mut v: Vec<f32>, n: u64) {
+    if v.is_empty() { v = Vec.filled(n, 0.0f32) } else if v.len() > n { v.truncate(n) } else { v.reserve(n - v.len()); while v.len() < n { v.push(0.0) } }
+}
+@overflow(wrap)
+priv fn band(tile: Rect, r: Rect, layers: u32, c: Comp, resolution: u32, kind: u32, mut at: u64, mut s: Storage) fails { Stop } {
+    let rect = band_rect(r, c, resolution, kind)
+    let p = precincts(tile, r, c, resolution)?
+    let first = s.precincts.len()
+    if first + p.count() > MOST_PARTS { fail Stop.Bad }
+    // The code-blocks are not larger than the precincts.
+    let cw = std.num.min(if c.p.width > 31 { p.w } else { 1u32 << c.p.width }, p.w)
+    let ch = std.num.min(if c.p.height > 31 { p.h } else { 1u32 << c.p.height }, p.h)
+    for j in 0..p.ny { for i in 0..p.nx {
+        let (x0, y0) = (p.x + i * p.w, p.y + j * p.h)
+        let x = std.num.max(x0, rect.x0) / cw * cw
+        let y = std.num.max(y0, rect.y0) / ch * ch
+        let nx = if rect.w() == 0 { 0 } else { (div_up(std.num.min(x0 + p.w, rect.x1), cw) * cw - x) / cw }
+        let ny = if rect.h() == 0 { 0 } else { (div_up(std.num.min(y0 + p.h, rect.y1), ch) * ch - y) / ch }
+        let count = nx.to_u64() * ny.to_u64()
+        let from = s.blocks.len()
+        if count > MOST_PARTS || (from + count) * layers.to_u64() > MOST_PARTS * 4 { fail Stop.Bad }
+        for by in 0..ny { for bx in 0..nx {
+            let q = Rect { x0: x + bx * cw, y0: y + by * ch, x1: x + bx * cw + cw, y1: y + by * ch + ch }
+            s.blocks.push(Block { rect: q.meet(rect), x: bx, y: by, layers: s.layers.len() })
+            for _ in 0..layers { s.layers.push(Span { }) }
+        } }
+        s.precincts.push(Precinct { first: from, count, seen: tree(nx, ny, mut s.nodes), zero: tree(nx, ny, mut s.nodes) })
+    } }
+    s.bands.push(Band { kind, rect, first, precincts: s.precincts.len() - first, at })
+    at += rect.area()
+}
+
+// ----------------------------------------------------------- progressions
+struct Step { layer: u32, resolution: u32, comp: u64, precinct: u64 }
+priv struct Place { k1: u64, k2: u64, resolution: u32, comp: u32, idx: u32 }
+// `counts` has the numbers of precincts, 33 for each component. The orders by position use `places`.
+struct Walk {
+    order: u32, layers: u32, comps: u64, most: u32, levels: Vec<u32>, counts: Vec<u64>, places: Vec<Place>,
+    layer: u32 = 0, resolution: u32 = 0, comp: u64 = 0, precinct: u64 = 0, count: u64 = 0,
+}
+fn walk(tile: Tile, comps: [Comp]) -> Walk fails { Stop } {
+    let w = Walk { order: tile.order, layers: tile.layers, comps: comps.len(), most: 0, levels: [], counts: Vec.filled(comps.len() * 33, 0u64), places: [] }
+    for i in 0..comps.len() {
+        let r = component_rect(tile.rect, comps[i])
+        w.levels.push(comps[i].levels())
+        w.most = std.num.max(w.most, comps[i].levels())
+        for k in 0..comps[i].levels() {
+            if w.order < 2 {
+                // Without the errors of `precincts`, which `build` has found.
+                w.counts[i * 33 + k.to_u64()] = precincts(tile.rect, r, comps[i], k)?.count()
+            } else { w.add_places(i, k, precincts(tile.rect, r, comps[i], k)?)? }
+        }
+    }
+    w.count = w.counts[0]
+    w.places.sort_by { (a: Place, b: Place) -> Ordering => if a.k1 == b.k1 { a.k2.cmp(b.k2) } else { a.k1.cmp(b.k1) } }
+    w
+}
+@overflow(wrap)
+priv fn Walk.add_places(mut w: Walk, comp: u64, resolution: u32, p: Precincts) fails { Stop } {
+    if w.places.len() + p.count() > MOST_PARTS { fail Stop.Bad }
+    let r = resolution.to_u64()
+    let idx: u32 = 0
+    let y = p.ry
+    for _ in 0..p.ny {
+        let x = p.rx
+        for _ in 0..p.nx {
+            let (x64, y64) = (x.to_u64(), y.to_u64())
+            // The index is the last part of the key: 24 bits.
+            let (k1, k2) = if w.order == 2 { (r << 32 | y64, x64 << 32 | comp << 24) } else if w.order == 3 { (y64 << 32 | x64, comp << 40 | r << 32) } else { (comp << 32 | y64, x64 << 32 | r << 24) }
+            w.places.push(Place { k1, k2: k2 | idx.to_u64(), resolution, comp: comp.to_u32(), idx })
+            idx += 1
+            x = next_multiple(x + 1, p.step_x)
+        }
+        y = next_multiple(y + 1, p.step_y)
+    }
+}
+fn Walk.next(mut w: Walk) -> Option<Step> fails { Stop } {
+    if w.order >= 2 {
+        if w.precinct >= w.places.len() { return .None }
+        let p = w.places[w.precinct]
+        let s = Step { layer: w.layer, resolution: p.resolution, comp: p.comp.to_u64(), precinct: p.idx.to_u64() }
+        w.layer += 1
+        if w.layer == w.layers { w.layer = 0; w.precinct += 1 }
+        return .Some(s)
+    }
+    if w.layer == w.layers || w.resolution == w.most { return .None }
+    while w.precinct == w.count {
+        w.precinct = 0
+        w.count = 0
+        w.comp += 1
+        if w.comp == w.comps {
+            w.comp = 0
+            if w.order == 0 {
+                w.resolution += 1
+                if w.resolution == w.levels[0] {
+                    w.resolution = 0
+                    w.layer += 1
+                    if w.layer == w.layers { return .None }
+                }
+            } else {
+                w.layer += 1
+                if w.layer == w.layers {
+                    w.layer = 0
+                    w.resolution += 1
+                    if w.resolution == w.most { return .None }
+                }
+            }
+        }
+        if w.resolution >= w.levels[w.comp] { if w.order == 0 { fail Stop.Crash } else { continue } }
+        w.count = w.counts[w.comp * 33 + w.resolution.to_u64()]
+    }
+    let s = Step { layer: w.layer, resolution: w.resolution, comp: w.comp, precinct: w.precinct }
+    w.precinct += 1
+    .Some(s)
+}

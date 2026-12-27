@@ -27,6 +27,7 @@ const IEND: u32 = 0x49454E44
 const TRNS: u32 = 0x74524E53
 const PHYS: u32 = 0x70485973
 const ICCP: u32 = 0x69434350
+const BKGD: u32 = 0x624B4744
 const FDAT: u32 = 0x66644154
 
 fn hex_digits(v: u32) -> str {
@@ -60,10 +61,11 @@ fn chunk_debug(k: u32) -> str {
 /// What precedes the image data of a PNG.
 struct PngInfo {
     width: u32, height: u32, depth: u32, color: u32, is_interlaced: bool,
-    palette: Vec<u8>, trns: Vec<u8>, has_trns: bool, icc: Vec<u8>, has_iccp: bool,
+    palette: Vec<u8>, trns: Vec<u8>, has_trns: bool, iccp: PngChunk, has_iccp: bool,
     ppu_x: u32, ppu_y: u32, unit: u32, has_phys: bool, idat: u64,
 }
 
+@derive(Copy)
 struct PngChunk { kind: u32, at: u64, len: u64, next: u64 }
 
 // The chunk at `at`, its checksum verified unless it holds unknown ancillary data.
@@ -91,13 +93,14 @@ fn depth_name(d: u32) -> str {
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
 
 fn read_png_info(d: [u8]) -> PngInfo fails { Error } {
-    if d.len() < 8 {
-        fail eof()
+    // The signature is read as two numbers.
+    for i in 0..8 {
+        if i % 4 == 0 && d.len() < i + 4 { fail eof() }
+        if d[i] != PNG_SIGNATURE[i] { fail png_err("Invalid PNG signature.") }
     }
-    for i in 0..8 { if d[i] != PNG_SIGNATURE[i] { fail png_err("Invalid PNG signature.") } }
     let info = PngInfo {
         width: 0, height: 0, depth: 0, color: 0, is_interlaced: false, palette: Vec.new(), trns: Vec.new(), has_trns: false,
-        icc: Vec.new(), has_iccp: false, ppu_x: 0, ppu_y: 0, unit: 0, has_phys: false, idat: 0,
+        iccp: PngChunk { kind: 0, at: 0, len: 0, next: 0 }, has_iccp: false, ppu_x: 0, ppu_y: 0, unit: 0, has_phys: false, idat: 0,
     }
     let at: u64 = 8
     let has_header = false
@@ -134,9 +137,12 @@ fn read_png_info(d: [u8]) -> PngInfo fails { Error } {
             info.ppu_x = be32(d, c.at)
             info.ppu_y = be32(d, c.at + 4)
             info.unit = d[c.at + 8].to_u32()
+        } else if c.kind == BKGD && info.color == 3 && info.palette.is_empty() {
+            // Other errors in chunks like this one are ignored.
+            fail Error.Failed { msg: "invalid data" }
         } else if c.kind == ICCP && !info.has_iccp {
             info.has_iccp = true
-            info.icc = read_iccp(d[c.at..c.at + c.len])
+            info.iccp = c
         }
     }
     info
@@ -186,6 +192,39 @@ fn read_iccp(d: [u8]) -> Vec<u8> {
     try { std.compress.deflate.inflate_zlib(d[n + 2..d.len()], options)? } catch { _ => Vec.new() }
 }
 
+fn PngInfo.icc(info: PngInfo, d: [u8]) -> Vec<u8> {
+    if !info.has_iccp { return Vec.new() }
+    read_iccp(d[info.iccp.at..info.iccp.at + info.iccp.len])
+}
+fn PngInfo.dpi(info: PngInfo) -> Option<f64> {
+    if !info.has_phys || info.unit != 1 { return .None }
+    .Some((if info.ppu_x > info.ppu_y { info.ppu_x } else { info.ppu_y }).to_f64() * 0.0254)
+}
+/// The pixel density of a PNG file.
+pub fn png_dpi(d: [u8]) -> Option<f64> {
+    let info = read_png_info(d) catch { _ => return .None }
+    info.dpi()
+}
+/// The color profile of a PNG file, empty if there is none.
+pub fn png_icc(d: [u8]) -> Vec<u8> {
+    let info = read_png_info(d) catch { _ => return Vec.new() }
+    info.icc(d)
+}
+
+/// Whether nothing is wrong with the chunks up to the one after the picture. The picture itself is not decoded.
+pub fn png_is_sound(d: [u8]) -> bool {
+    if (try read_png_info(d)).is_err() { return false }
+    let at: u64 = 8
+    let has_data = false
+    while true {
+        let c = png_chunk(d, at) catch { _ => return false }
+        if has_data && c.kind != IDAT { return true }
+        if c.kind == IDAT { has_data = true }
+        at = c.next
+    }
+    false
+}
+
 // Concatenates the IDAT run; the chunk after it must be readable, as upstream looks for it.
 fn collect_idat(d: [u8], first: u64) -> Vec<u8> fails { Error } {
     let out: Vec<u8> = Vec.new()
@@ -200,23 +239,16 @@ fn collect_idat(d: [u8], first: u64) -> Vec<u8> fails { Error } {
     out
 }
 
-fn inflate_png(z: [u8], expected: u64) -> Vec<u8> fails { Error } {
-    if z.len() < 2 { fail png_err("Corrupt deflate stream. InsufficientInput") }
-    let cmf = z[0].to_u32()
-    let flg = z[1].to_u32()
-    if cmf & 15 != 8 || cmf >> 4 > 7 || flg & 32 != 0 || (cmf * 256 + flg) % 31 != 0 { fail png_err("Corrupt deflate stream. BadZlibHeader") }
-    if image.png.try_fast_zlib_inflate(z, expected, std.u64.MAX) is .Some(v) { return v }
-    // Damaged, oversized or badly summed streams.
+// The filtered rows, `.None` for damaged or oversized data; see codec_png_damaged.blood for that.
+fn inflate_png(z: [u8], expected: u64) -> Option<Vec<u8>> {
+    if z.len() < 2 { return .None }
+    let head = z[0].to_u32() * 256 + z[1].to_u32()
+    if (head >> 8) & 15 != 8 || head >> 12 > 7 || head & 32 != 0 || head % 31 != 0 { return .None }
+    if image.png.try_fast_zlib_inflate(z, expected, std.u64.MAX) is .Some(v) { return .Some(v) }
     let out: Vec<u8> = Vec.with_capacity(expected)
     let options = std.compress.deflate.Options { max_out: expected, max_blocks: std.u64.MAX, size_hint: expected }
-    let status = try { std.compress.deflate.inflate_prefix_into(z[2..z.len()], options, 32768, mut out)? } catch { e => fail png_err("Corrupt deflate stream. ${e}") }
-    if out.len() < expected {
-        match status {
-            .NeedInput { .. } => fail png_err("Corrupt deflate stream. InsufficientInput"),
-            _ => fail png_err("IDAT or fDAT chunk does not have enough data for image."),
-        }
-    }
-    out
+    let end = (try std.compress.deflate.inflate_prefix_into(z[2..z.len()], options, 32768, mut out)).ok()
+    if end is .Some(.Complete { .. }) && out.len() == expected { .Some(out) } else { .None }
 }
 
 @inline(always) @overflow(wrap)
@@ -273,7 +305,7 @@ fn unfilter_paeth(mut d: [u8], prev: u64, cur: u64, n: u64, bpp: u64) -> u64 {
 
 // Undoes the filter of the row at `cur`; `prev` is the row above, or the same index when there is none.
 @overflow(wrap)
-fn unfilter(mut d: [u8], filter: u8, prev: u64, cur: u64, n: u64, bpp: u64, has_prev: bool) {
+pub fn png_unfilter(mut d: [u8], filter: u8, prev: u64, cur: u64, n: u64, bpp: u64, has_prev: bool) {
     if filter == 1 {
         for i in bpp..n { d[cur + i] = d[cur + i] + d[cur + i - bpp] }
     } else if filter == 2 {
@@ -378,27 +410,66 @@ const ADAM7_Y0: [u64; 7] = [0, 0, 4, 0, 2, 0, 1]
 const ADAM7_DX: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
 const ADAM7_DY: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
 
+/// Pixmap::decode_png of tiny-skia before it premultiplies: 8-bit RGBA. Of 16-bit samples the high byte is kept.
+pub fn decode_png_rgba(d: [u8]) -> Pixels fails { Error } {
+    let icc: Vec<u8> = Vec.new()
+    let dpi: Option<f64> = .None
+    let p = decode_png(d, mut icc, mut dpi)?
+    if p.color.is_wide() {
+        let data = Vec.zeroed_u8(p.wide.len())
+        for i in 0..data.len() { data[i] = (p.wide[i] >> 8).to_u8() }
+        p.data = move data
+        p.wide = Vec.new()
+        p.color = match p.color { .L16 => .L8, .La16 => .La8, .Rgb16 => .Rgb8, _ => .Rgba8 }
+    }
+    if p.color == ColorType.Rgba8 { return p }
+    Pixels.from_u8(p.width, p.height, ColorType.Rgba8, p.to_rgba8())
+}
+
 fn decode_png(d: [u8], mut icc: Vec<u8>, mut dpi: Option<f64>) -> Pixels fails { Error } {
+    let p = decode_png_bytes(d, mut icc, mut dpi)?
+    if !p.color.is_wide() { return p }
+    let wide: Vec<u16> = Vec.filled(p.data.len() / 2, 0u16)
+    for i in 0..wide.len() { wide[i] = be16(p.data, i * 2).to_u16() }
+    Pixels.from_u16(p.width, p.height, p.color, move wide)
+}
+// 16 bit samples stay big-endian bytes in `data`.
+fn decode_png_bytes(d: [u8], mut icc: Vec<u8>, mut dpi: Option<f64>) -> Pixels fails { Error } {
     let info = read_png_info(d)?
     if info.color == 3 && info.palette.is_empty() { fail png_err("Missing palette of indexed image.") }
     let color = info.output_color()
     let w = info.width.to_u64()
     let h = info.height.to_u64()
     let out_px = color.channels() * (if color.is_wide() { 2 } else { 1 })
-    if w * h > MAX_ALLOC / out_px { fail Error.Limits }
+    if w * h > std.u64.MAX / 2 / out_px { fail Error.Limits }
     let samples: u64 = if info.color == 2 { 3 } else if info.color == 4 { 2 } else if info.color == 6 { 4 } else { 1 }
     let bits = samples * info.depth.to_u64()
     let expected: u64 = 0
+    let rows: Vec<PngRows> = Vec.new()
     if info.is_interlaced {
         for p in 0..7 {
             let pw = (w + ADAM7_DX[p] - 1 - ADAM7_X0[p]) / ADAM7_DX[p]
             let ph = (h + ADAM7_DY[p] - 1 - ADAM7_Y0[p]) / ADAM7_DY[p]
-            if pw > 0 && ph > 0 { expected += ph * (1 + (pw * bits + 7) / 8) }
+            if pw > 0 && ph > 0 { rows.push(PngRows { count: ph, len: 1 + (pw * bits + 7) / 8 }) }
         }
     } else {
-        expected = h * (1 + (w * bits + 7) / 8)
+        rows.push(PngRows { count: h, len: 1 + (w * bits + 7) / 8 })
     }
-    let raw = inflate_png(collect_idat(d, info.idat)?, expected)?
+    for r in rows { expected += r.count * r.len }
+    if w * h > MAX_ALLOC / out_px {
+        // Such a size usually is damage, and then something else is wrong, too.
+        let _ = read_damaged_png(d, info.idat, rows)?
+        fail Error.Limits
+    }
+    let raw: Vec<u8> = Vec.new()
+    let is_ok = try {
+        if inflate_png(collect_idat(d, info.idat)?, expected) is .Some(v) {
+            raw = v
+            check_png_filters(raw, rows, expected)?
+        }
+        raw.len() == expected
+    } catch { _ => false }
+    if !is_ok { raw = read_damaged_png(d, info.idat, rows)? }
     let table = expansion_table(info)
     let bpp = (bits + 7) / 8
     let out = Vec.zeroed_u8(w * h * out_px)
@@ -416,9 +487,8 @@ fn decode_png(d: [u8], mut icc: Vec<u8>, mut dpi: Option<f64>) -> Pixels fails {
         let n = (pw * bits + 7) / 8
         for y in 0..ph {
             let filter = raw[at]
-            if filter > 4 { fail png_err("Unknown filter method ${filter}.") }
             let cur = at + 1
-            unfilter(mut raw, filter, if y > 0 { cur - n - 1 } else { cur }, cur, n, bpp, y > 0)
+            png_unfilter(mut raw, filter, if y > 0 { cur - n - 1 } else { cur }, cur, n, bpp, y > 0)
             if !info.is_interlaced {
                 expand_row(info, table, raw[cur..cur + n], w, mut out.slice_mut(y * w * out_px, (y + 1) * w * out_px))
             } else {
@@ -431,14 +501,9 @@ fn decode_png(d: [u8], mut icc: Vec<u8>, mut dpi: Option<f64>) -> Pixels fails {
             at = cur + n
         }
     }
-    icc = std.mem.take(mut info.icc)
-    if info.has_phys && info.unit == 1 {
-        dpi = .Some((if info.ppu_x > info.ppu_y { info.ppu_x } else { info.ppu_y }).to_f64() * 0.0254)
-    }
-    if !color.is_wide() { return Pixels.from_u8(info.width, info.height, color, move out) }
-    let wide: Vec<u16> = Vec.filled(w * h * color.channels(), 0u16)
-    for i in 0..wide.len() { wide[i] = be16(out, i * 2).to_u16() }
-    Pixels.from_u16(info.width, info.height, color, move wide)
+    icc = info.icc(d)
+    dpi = info.dpi()
+    Pixels.from_u8(info.width, info.height, color, move out)
 }
 
 // Upstream has no cap on decoded bytes; beyond this the allocation could not succeed anyway.

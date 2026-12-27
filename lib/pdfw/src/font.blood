@@ -54,21 +54,17 @@ struct Type3 {
 
 struct FontRec {
     face: sfnt.Face
-    /// Draws outlines; made when the first one is needed, empty before.
-    scaler: Vec<sfnt.Scaler> = []
+    scaler: sfnt.Scaler
     index: u32
     coords: Vec<sfnt.Variation>
     upem: f32
     name: Option<str>
     last_resort: bool
-    has_glyf: bool
     has_cff: bool
     /// glyf, CFF or CFF2.
     outlines: bool
     has_svg: bool
-    ascent: f32
-    descent: f32
-    cap_height: Option<f32>
+    metrics: sfnt.PdfMetrics
     bbox: Rect
     /// By glyph: 0 = not seen, code + 1 for the CID font, TYPE3 = look in `colored`.
     slots: Vec<u32>
@@ -80,6 +76,7 @@ struct FontRec {
     advances: Vec<f32>
     texts: Vec<CodeText>
     used: bool
+    drawn: bool = false
     embedded: bool
     type3: Vec<Type3>
     /// Type 3 fonts written so far.
@@ -92,16 +89,38 @@ const NAN: f32 = std.f32.from_bits(0x7fc00000)
 
 fn font_fail(font: u32, m: str) -> PdfError { PdfError.Font { font: font, message: m.clone() } }
 
+/// Encodings that read-fonts doesn't know give an empty name.
 fn postscript_name(f: sfnt.Face, data: [u8]) -> Option<str> {
     for n in f.names(data) {
         if n.name_id != 6 { continue }
-        if n.platform_id == 1 {
-            // Mac Roman; PostScript names are ASCII.
-            return .Some(std.text.from_utf8_lossy(n.text.of(data)))
-        }
-        if n.decode(data) is .Some(s) { return .Some(s) }
+        return .Some(name_text(n, data))
     }
     .None
+}
+fn name_text(n: sfnt.Name, data: [u8]) -> str {
+    // Mac Roman; PostScript names are ASCII.
+    if n.platform_id == 1 && n.encoding_id == 0 { return std.text.from_utf8_lossy(n.text.of(data)) }
+    if n.platform_id == 0 || (n.platform_id == 3 && (n.encoding_id == 0 || n.encoding_id == 1 || n.encoding_id == 10)) {
+        let u = n
+        u.platform_id = 0
+        return u.decode(data) ?? ""
+    }
+    ""
+}
+
+test "PostScript name encodings" {
+    // read-fonts 0.39 src/tables/name.rs, Encoding::new.
+    let d: [u8] = [0x41u8, 0x42u8, 0u8, 0x43u8, 0u8, 0x44u8]
+    let mac = sfnt.Name { platform_id: 1, encoding_id: 0, language_id: 0, name_id: 6, text: sfnt.Span { off: 0, len: 2 } }
+    assert name_text(mac, d) == "AB"
+    let wide = sfnt.Name { platform_id: 3, encoding_id: 1, language_id: 1033, name_id: 6, text: sfnt.Span { off: 2, len: 4 } }
+    assert name_text(wide, d) == "CD"
+    wide.encoding_id = 10
+    assert name_text(wide, d) == "CD"
+    wide.encoding_id = 4
+    assert name_text(wide, d) == ""
+    mac.encoding_id = 1
+    assert name_text(mac, d) == ""
 }
 
 /// Registers a font instance; ids count up from 0.
@@ -113,22 +132,15 @@ pub fn Doc.add_font(mut d: Doc, data: [u8], index: u32, coords: [sfnt.Variation]
     let name = postscript_name(f, data)
     let last = false
     if name is .Some(n) { last = n == "LastResort" }
-    let has_glyf = f.has_table(data, sfnt.tag("glyf"))
-    let has_cff = f.has_table(data, sfnt.tag("CFF "))
-    let has_cff2 = f.has_table(data, sfnt.tag("CFF2"))
     let svg = f.has_table(data, sfnt.tag("SVG "))
     let upem = f.units_per_em().to_f32()
-    let b = f.global_bounding_box()
-    let asc = f.typographic_ascender(data) ?? f.ascender(data)
-    let desc = f.typographic_descender(data) ?? f.descender(data)
-    let cap: Option<f32> = .None
-    if f.capital_height(data) is .Some(c) { cap = .Some(c.to_f32()) }
+    let scaler = sfnt.Scaler.new(data, index, coords) catch { _ => fail font_fail(id, "failed to parse font") }
+    let m = scaler.pdf_metrics(data)
     let n = f.number_of_glyphs().to_u64()
     let rec = FontRec {
-        face: move f, index: index, coords: coords.to_vec(), upem: upem, name: move name, last_resort: last,
-        has_glyf: has_glyf, has_cff: has_cff, outlines: has_glyf || has_cff || has_cff2, has_svg: svg,
-        ascent: asc.to_f32(), descent: desc.to_f32(), cap_height: cap,
-        bbox: Rect.ltrb(b.x_min.to_f32(), b.y_min.to_f32(), b.x_max.to_f32(), b.y_max.to_f32()),
+        index: index, coords: coords.to_vec(), upem: upem, name: move name, last_resort: last,
+        has_cff: scaler.has_cff(), outlines: scaler.has_outlines(), has_svg: svg,
+        metrics: m, face: move f, scaler: move scaler, bbox: Rect.ltrb(m.bbox.x_min, m.bbox.y_min, m.bbox.x_max, m.bbox.y_max),
         slots: std.Vec.filled(n, 0), colored: Map.new(), r: 0, gids: sfnt.Remapper.new(),
         widths: [], advances: [], texts: [CodeText {}], used: false, embedded: false, type3: [], t3_done: 0, arena: std.bytes.Bytes.new(),
     }
@@ -137,10 +149,13 @@ pub fn Doc.add_font(mut d: Doc, data: [u8], index: u32, coords: [sfnt.Variation]
     id
 }
 
+/// `GlyphMetrics::advance_width` of skrifa: deltas are rounded in another way than in layout.
+fn FontRec.advance_width(f: FontRec, data: [u8], glyph: u16) -> Option<f32> { f.scaler.advance_width(data, glyph) }
+
 fn FontRec.push_width(mut f: FontRec, data: [u8], glyph: u16) {
-    if f.face.glyph_hor_advance(data, glyph) is .Some(w) {
-        f.widths.push(w.to_f32())
-        f.advances.push(w.to_f32() / f.upem * 1000.0)
+    if f.advance_width(data, glyph) is .Some(w) {
+        f.widths.push(w)
+        f.advances.push(w / f.upem * 1000.0)
     } else {
         f.widths.push(0.0)
         f.advances.push(NAN)
@@ -149,9 +164,8 @@ fn FontRec.push_width(mut f: FontRec, data: [u8], glyph: u16) {
 
 /// krilla also uses Type 3 for every glyph of a font with an SVG table.
 fn FontRec.is_plain(f: FontRec, data: [u8], glyph: u16) -> bool {
-    if !f.outlines || f.has_svg || f.face.is_color_glyph(data, glyph) { return false }
-    if f.face.glyph_raster_image(data, glyph, 65535) is .Some(i) { return i.format != .Png }
-    true
+    if !f.outlines || f.has_svg || f.scaler.is_color_glyph(data, glyph) { return false }
+    f.scaler.png_strike(data, glyph) is .None
 }
 
 /// `add_glyph` for a glyph that mostly was there before.
@@ -167,17 +181,9 @@ fn FontRec.slot(mut f: FontRec, data: [u8], glyph: u16, color: u32) -> Slot {
 
 fn FontRec.add_glyph(mut f: FontRec, data: [u8], glyph: u16, color: u32) -> Slot {
     let g = glyph.to_u64()
-    if g >= f.slots.len() {
-        // Out of range ids stay out of the dense table.
-        let code = f.gids.remap(glyph)
-        if code.to_u64() >= f.widths.len() {
-            f.push_width(data, glyph)
-            f.texts.push(CodeText {})
-        }
-        f.used = true
-        return Slot { font: 0, code: code.to_u32() }
-    }
-    let s = f.slots[g]
+    // Out of range ids stay out of the dense table.
+    let dense = g < f.slots.len()
+    let s = if dense { f.slots[g] } else { 0 }
     if s != 0 && s != TYPE3 { return Slot { font: 0, code: s - 1 } }
     if s == 0 && f.is_plain(data, glyph) {
         let code = f.gids.remap(glyph)
@@ -186,17 +192,16 @@ fn FontRec.add_glyph(mut f: FontRec, data: [u8], glyph: u16, color: u32) -> Slot
             f.texts.push(CodeText {})
         }
         f.used = true
-        f.slots[g] = code.to_u32() + 1
+        if dense { f.slots[g] = code.to_u32() + 1 }
         return Slot { font: 0, code: code.to_u32() }
     }
-    f.slots[g] = TYPE3
+    if dense { f.slots[g] = TYPE3 }
     let key = (color.to_u64() << 16) | g
     if f.colored.lookup(key) is .Some(x) { return x }
     if f.type3.len() == 0 || f.type3[f.type3.len() - 1].glyphs.len() == 256 { f.type3.push(Type3 { bb: Rect.ltrb(0.0, 0.0, 1.0, 1.0), res: Res.new() }) }
     let i = f.type3.len() - 1
     let code = f.type3[i].glyphs.len().to_u32()
-    let w: f32 = 0.0
-    if f.face.glyph_hor_advance(data, glyph) is .Some(v) { w = v.to_f32() }
+    let w = f.advance_width(data, glyph) ?? 0.0
     f.type3[i].glyphs.push(Type3Glyph { id: glyph, color: color })
     f.type3[i].widths.push(w)
     f.type3[i].texts.push(CodeText {})
@@ -267,8 +272,8 @@ fn FontRec.flags(f: FontRec) -> i64 {
     if f.name is .Some(n) {
         if n.contains("Serif") { v += 2 }
     }
-    if f.face.is_monospaced() { v += 1 }
-    if f.face.italic_angle() != 0.0 { v += 64 }
+    if f.metrics.monospace { v += 1 }
+    if f.metrics.italic_angle != 0.0 { v += 64 }
     // Symbolic, small caps.
     v + 4 + 131072
 }
@@ -356,9 +361,12 @@ pub fn Doc.font_used(d: Doc, font: u32) -> bool {
     d.fonts[i].used || d.fonts[i].type3.len() > 0
 }
 
-/// Subsets and embeds a font. Call once per used font, in id order, after the last page and before `finish`;
+/// The fonts in the order of their first text, which is the order to embed them in.
+pub fn Doc.drawn_fonts(d: Doc) -> [u32] { d.font_order }
+
+/// Subsets and embeds a font. Call once per used font, in the order of `drawn_fonts`, after the last page and before `finish`;
 /// `data` is what `add_font` was given.
-pub fn Doc.embed_font(mut d: Doc, font: u32, data: [u8]) fails { PdfError } {
+pub fn Doc.embed_font(mut d: Doc, font: u32, data: [u8]) needs { sysmath.Math } fails { PdfError } {
     let i = font.to_u64()
     if d.fonts[i].embedded || !d.font_used(font) { return }
     d.fonts[i].embedded = true
@@ -366,7 +374,7 @@ pub fn Doc.embed_font(mut d: Doc, font: u32, data: [u8]) fails { PdfError } {
     if d.fonts[i].used { d.sc.write_cid(d.fonts[i], font, data)? }
 }
 
-fn Sc.write_cid(mut sc: Sc, f: FontRec, id: u32, data: [u8]) fails { PdfError } {
+fn Sc.write_cid(mut sc: Sc, f: FontRec, id: u32, data: [u8]) needs { sysmath.Math } fails { PdfError } {
     if f.r == 0 { return }
     let cid = sc.w.new_ref()
     let desc = sc.w.new_ref()
@@ -374,10 +382,8 @@ fn Sc.write_cid(mut sc: Sc, f: FontRec, id: u32, data: [u8]) fails { PdfError } 
     let cid_set = sc.w.new_ref()
     let file = sc.w.new_ref()
     if !f.outlines { fail font_fail(id, "font is missing an outline table") }
-    if f.face.embedding_type() is .Some(e) {
-        if e.1 & 0xf == 2 { sc.report(ValidationError { kind: .RestrictedLicense, font: id }) }
-    }
-    let sub = sfnt.subset_with_variations(data, f.index, f.coords, f.gids) catch { _ => fail font_fail(id, "failed to subset font") }
+    if f.metrics.restricted { sc.report(ValidationError { kind: .RestrictedLicense, font: id }) }
+    let sub = sfnt.subset_with_variations(data, f.index, f.coords, f.gids) catch { e => fail font_fail(id, "failed to subset font: ${e.reason}") }
     let sf = sfnt.parse(sub, 0) catch { _ => fail font_fail(id, "failed to subset font") }
     let glyphs = sf.number_of_glyphs()
     let bb = f.bbox
@@ -386,7 +392,7 @@ fn Sc.write_cid(mut sc: Sc, f: FontRec, id: u32, data: [u8]) fails { PdfError } 
     let scratch: Vec<sfnt.Seg> = []
     for g in 0u16..glyphs {
         if scaler.control_box(sub, g, mut scratch) is .Some(r) {
-            if r.x_min == r.x_max && r.y_min == r.y_max { continue }
+            if scratch.len() < 2 { continue }
             let q = Rect.ltrb(r.x_min, r.y_min, r.x_max, r.y_max)
             bb = if any { bb.expand(q) } else { q }
             any = true
@@ -452,20 +458,20 @@ fn Sc.write_cid(mut sc: Sc, f: FontRec, id: u32, data: [u8]) fails { PdfError } 
         sc.w.end_stream()
     }
 
-    let asc = f.ascent / k * 1000.0
+    let asc = f.metrics.ascent / k * 1000.0
     let cap = asc
-    if f.cap_height is .Some(c) { cap = c / k * 1000.0 }
+    if f.metrics.cap_height is .Some(c) { cap = c / k * 1000.0 }
     sc.w.obj(desc, CAT_FONTS)
     sc.w.dict()
     sc.w.kname("Type", "FontDescriptor")
     sc.w.kname("FontName", base)
     sc.w.kint("Flags", f.flags())
     sc.w.krect("FontBBox", Rect.ltrb(bb.l / k * 1000.0, bb.t / k * 1000.0, bb.r / k * 1000.0, bb.b / k * 1000.0))
-    sc.w.kreal("ItalicAngle", f.face.italic_angle())
+    sc.w.kreal("ItalicAngle", f.metrics.italic_angle)
     sc.w.kreal("Ascent", asc)
-    sc.w.kreal("Descent", f.descent / k * 1000.0)
+    sc.w.kreal("Descent", f.metrics.descent / k * 1000.0)
     sc.w.kreal("CapHeight", cap)
-    sc.w.kreal("StemV", 10.0 + 0.244 * (f.face.weight().to_f32() - 50.0))
+    sc.w.kreal("StemV", 10.0 + 0.244 * (f.metrics.weight - 50.0))
     if sets { sc.w.kref("CIDSet", cid_set) }
     sc.w.kref(if is_cff { "FontFile3" } else { "FontFile2" }, file)
     sc.w.end_dict()

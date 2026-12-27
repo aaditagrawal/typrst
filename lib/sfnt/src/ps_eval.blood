@@ -1,8 +1,8 @@
 namespace sfnt
 
 // The Type 2 charstring interpreter of `Scaler`, in 16.16 numbers like FreeType's.
-// Ports the evaluator of read-fonts 0.39 src/ps/cs.rs and src/ps/cff/stack.rs. Type 1
-// operators that only CallOtherSubr programs use are refused.
+// Ports the evaluator of read-fonts 0.39 src/ps/cs.rs and src/ps/cff/stack.rs. It also runs
+// the charstrings of Type 1 programs, for which `PsFont.type1` is set.
 
 const PS_STACK: u64 = 513
 const PS_DEPTH: u32 = 10
@@ -48,6 +48,13 @@ fn PsStack.push(mut s: PsStack, v: i32, fixed: bool) fails { Bad } {
 fn PsStack.at(s: PsStack, i: u64) -> i32 {
     if i >= PS_STACK { return 0 }
     if s.fixed[i] { s.v[i] } else { fx_from_int(s.v[i]) }
+}
+
+/// Swaps the top two entries.
+fn PsStack.exch(mut s: PsStack) fails { Bad } {
+    if s.top < 2 { fail Bad {} }
+    s.v.swap(s.top - 1, s.top - 2)
+    s.fixed.swap(s.top - 1, s.top - 2)
 }
 
 /// Entry `i`, 0 above the top.
@@ -100,6 +107,20 @@ fn PsStack.blend(mut s: PsStack, d: [u8], b: Blend, scalars: [i32]) fails { Bad 
     s.top = start + n
 }
 
+/// Drops the operands `a` and `b` and pushes `a / b`.
+fn PsStack.div(mut s: PsStack, type1: bool) fails { Bad } {
+    let j = s.pop_index()
+    let i = s.pop_index()
+    let a = s.at(i)
+    let b = s.at(j)
+    // FreeType divides integers above 32000 as they are.
+    if type1 && !s.fixed[i] && (s.v[i] > 32000 || s.v[i] < -32000) {
+        a = s.v[i]
+        b = s.int_at(j)?
+    }
+    s.push(fx_div(a, b), true)?
+}
+
 struct PsEval {
     st: PsStack = PsStack { v: Vec.new<i32>(), fixed: Vec.new<bool>() }
     /// Index of the next operand of curve operators.
@@ -107,8 +128,12 @@ struct PsEval {
     blend: Blend = Blend {}
     x: i32 = 0
     y: i32 = 0
+    /// The left side bearing of a Type 1 glyph.
+    side: i32 = 0
     stems: u64 = 0
     open: bool = false
+    /// Moves gather the vectors of a flex on the stack.
+    flexing: bool = false
     seen_width: bool = false
     in_seac: bool = false
     sink: PsSink = PsSink {}
@@ -121,16 +146,21 @@ fn PsEval.reset(mut e: PsEval, sub: PsSub) {
     e.blend = sub.blend
     e.x = 0
     e.y = 0
+    e.side = 0
     e.stems = 0
     e.open = false
+    e.flexing = false
     e.seen_width = false
     e.in_seac = false
     e.sink = PsSink { matrix: sub.matrix, has_matrix: sub.matrix != FxMatrix {}, scale: sub.scale }
 }
 
 fn PsEval.glyph(mut e: PsEval, c: PsFont, d: [u8], glyph: u16, sub: PsSub, mut out: Vec<Seg>) fails { Bad } {
-    let code = c.chars.at(d, glyph.to_u32())?
-    if !e.run(c, d, code, sub, 0, mut out)? { e.end_char(c, d, sub, 0, mut out)? }
+    e.program(c, d, c.chars.at(d, glyph.to_u32())?, sub, mut out)?
+}
+
+fn PsEval.program(mut e: PsEval, c: PsFont, d: [u8], code: Span, sub: PsSub, mut out: Vec<Seg>) fails { Bad } {
+    if !e.run(c, d, code, sub, 0, mut out)? && !c.type1 { e.end_char(c, d, sub, 0, mut out)? }
     if e.open { e.sink.close(mut out) }
     e.sink.close(mut out)
 }
@@ -253,7 +283,8 @@ fn PsEval.run(mut e: PsEval, c: PsFont, d: [u8], code: Span, sub: PsSub, depth: 
         if b >= 32 || b == 28 {
             if b == 255 {
                 if p + 4 > end { fail Bad {} }
-                e.st.push(std.bytes.load_u32_be(d, p).to_i32(), true)?
+                // A 16.16 number, in Type 1 an integer.
+                e.st.push(std.bytes.load_u32_be(d, p).to_i32(), !c.type1)?
                 p += 4
             } else {
                 e.st.push(ps_int(d, mut p, end, b)?, false)?
@@ -275,14 +306,21 @@ fn PsEval.run(mut e: PsEval, c: PsFont, d: [u8], code: Span, sub: PsSub, depth: 
             },
             4 | 22 => {
                 e.seen_width = true
-                let v = e.st.pop_fixed()
-                if op == 22 { e.move_by(v, 0, mut out) } else { e.move_by(0, v, mut out) }
+                if e.flexing {
+                    e.st.push(0, false)?
+                    if op == 4 { e.st.exch()? }
+                } else {
+                    let v = e.st.pop_fixed()
+                    if op == 22 { e.move_by(v, 0, mut out) } else { e.move_by(0, v, mut out) }
+                }
             },
             21 => {
                 e.seen_width = true
-                let dy = e.st.pop_fixed()
-                let dx = e.st.pop_fixed()
-                e.move_by(dx, dy, mut out)
+                if !e.flexing {
+                    let dy = e.st.pop_fixed()
+                    let dx = e.st.pop_fixed()
+                    e.move_by(dx, dy, mut out)
+                }
             },
             5 => {
                 let i: u64 = 0
@@ -345,7 +383,11 @@ fn PsEval.run(mut e: PsEval, c: PsFont, d: [u8], code: Span, sub: PsSub, depth: 
                 }
                 e.clear()
             },
-            10 | 29 => {
+            10 | 29 => if c.type1 {
+                if op == 29 { fail Bad {} }
+                let .Some(s) = c.parts.subrs.lookup(e.st.pop_int()?.to_u32()) else { fail Bad {} }
+                let _ = e.run(c, d, s, sub, depth + 1, mut out)?
+            } else {
                 let subrs = if op == 10 { sub.local } else { c.global }
                 let bias: i32 = if subrs.count < 1240 { 107 } else if subrs.count < 33900 { 1131 } else { 32768 }
                 let i = e.st.pop_int()?.to_i64() + bias.to_i64()
@@ -359,12 +401,12 @@ fn PsEval.run(mut e: PsEval, c: PsFont, d: [u8], code: Span, sub: PsSub, depth: 
                 e.end_char(c, d, sub, depth, mut out)?
                 break
             },
-            15 => {
+            15 => if !c.type1 {
                 let .Some(store) = c.store else { fail Bad {} }
                 let i = e.st.pop_int()?.to_u64() & 0xffff
                 if i != e.blend.index { e.blend = c.blend_at(d, store, i)? }
             },
-            16 => {
+            16 => if !c.type1 {
                 if c.store == .None { fail Bad {} }
                 e.st.blend(d, e.blend, c.scalars.view_of())?
             },
@@ -387,17 +429,81 @@ fn PsEval.run(mut e: PsEval, c: PsFont, d: [u8], code: Span, sub: PsSub, depth: 
             },
             1206 => e.seac(c, d, sub, true, depth, mut out)?,
             1212 => {
-                let v = e.st.pop_fixed()
-                let u = e.st.pop_fixed()
-                e.st.push(fx_div(u, v), true)?
+                e.st.div(c.type1)?
             },
-            1216 => fail Bad {},
-            // Type 1 operators without effect here.
-            13 | 1200 | 1207 | 1217 | 1233 => {},
+            1216 => e.other_subr(c, mut out)?,
+            13 | 1207 | 1233 => if c.type1 { e.metrics(op) },
+            1200 | 1217 => {},
             _ => e.clear(),
         }
     }
     seen_end
+}
+
+/// The Type 1 operators hsbw, sbw and setcurrentpoint.
+fn PsEval.metrics(mut e: PsEval, op: u32) {
+    let a = e.st.used(0)
+    let b = e.st.used(1)
+    if op == 1233 {
+        e.x = a
+        e.y = b
+    } else {
+        e.x = fx_add(e.x, a)
+        if op == 1207 { e.y = fx_add(e.y, b) }
+        e.side = fx_add(e.side, a)
+        e.seen_width = true
+    }
+    e.clear()
+}
+
+/// callothersubr: a call into the PostScript interpreter, of which a few programs are known.
+fn PsEval.other_subr(mut e: PsEval, c: PsFont, mut out: Vec<Seg>) fails { Bad } {
+    let which = e.st.pop_int()?
+    let n = e.st.pop_int()?
+    let weights: u64 = c.parts.weights.len()
+    if which == 0 && n == 3 {
+        e.flexing = false
+        e.start()
+        e.flex(mut out)?
+    } else if which == 1 && n == 0 { e.flexing = true } else if which == 12 || which == 13 { e.clear() } else if which >= 14 && which <= 18 && weights > 1 {
+        let points = (which - 13).to_u64() + (if which == 18 { 1u64 } else { 0u64 })
+        if n < 0 || n.to_u64() != points * weights || e.st.top < points * weights { fail Bad {} }
+        let base = e.st.top - points * weights
+        let delta = base + points
+        for i in 0..points {
+            let v = e.st.at(base + i)
+            for w in 1..weights {
+                v = fx_add(v, fx_mul(e.st.at(delta), c.parts.weights[w]))
+                delta += 1
+            }
+            e.st.v[base + i] = v
+            e.st.fixed[base + i] = true
+        }
+        e.st.top = delta - points * (weights - 1)
+    } else {
+        // An unknown program: its arguments are dropped.
+        e.st.top -= if n < 0 || n.to_u64() > e.st.top { e.st.top } else { n.to_u64() }
+    }
+}
+
+/// Two curves from the vectors that a flex has gathered.
+fn PsEval.flex(mut e: PsEval, mut out: Vec<Seg>) fails { Bad } {
+    let v: [i32; 17] = [0; 17]
+    let i: u64 = 17
+    while i > 0 {
+        i -= 1
+        v[i] = e.st.pop_fixed()
+    }
+    e.clear()
+    v[2] = fx_add(v[2], v[0])
+    v[3] = fx_add(v[3], v[1])
+    for half in 0u64..2u64 {
+        for k in 0u64..6u64 { e.st.push(v[2 + half * 6 + k], true)? }
+        e.curves(RR_CURVE[..], mut out)
+        e.clear()
+    }
+    e.st.push(v[15], true)?
+    e.st.push(v[16], true)?
 }
 
 fn PsEval.line_pair(mut e: PsEval, mut out: Vec<Seg>) {
@@ -418,11 +524,14 @@ fn PsEval.seac(mut e: PsEval, c: PsFont, d: [u8], sub: PsSub, explicit: bool, de
     e.in_seac = true
     let accent_code = e.st.pop_int()?
     let base_code = e.st.pop_int()?
-    let accent = c.standard_glyph(d, accent_code)?
     let base = c.standard_glyph(d, base_code)?
+    let accent = c.standard_glyph(d, accent_code)?
     let dy = e.st.pop_fixed()
     let dx = e.st.pop_fixed()
-    if e.st.top > 0 && !e.seen_width {
+    if c.type1 {
+        let bearing = e.st.pop_fixed()
+        dx = fx_sub(fx_add(dx, e.side), bearing)
+    } else if e.st.top > 0 && !e.seen_width {
         let _ = e.st.pop_index()
         e.seen_width = true
     }
@@ -449,17 +558,17 @@ fn PsEval.seac(mut e: PsEval, c: PsFont, d: [u8], sub: PsSub, explicit: bool, de
 
 /// The charstring for a code of the standard encoding.
 fn PsFont.standard_glyph(c: PsFont, d: [u8], code: i32) -> Span fails { Bad } {
+    if c.type1 {
+        if code < 0 || code > 255 { fail Bad {} }
+        let .Some(s) = c.parts.standard[code.to_u64()] else { fail Bad {} }
+        return s
+    }
     if c.two || code < 0 || code > 255 { fail Bad {} }
     let sid = STANDARD_ENCODING[code.to_u64()].to_u16()
-    let n = c.chars.count.to_u64()
-    if c.charset == 0 {
-        if sid > 228 { fail Bad {} }
-        return c.chars.at(d, sid.to_u32())?
-    }
-    let set = if c.charset <= 2 { Charset { format: c.charset.to_u32() + 3 } } else { read_charset(d, c.charset, n)? }
+    let .Some(set) = open_charset(d, c.charset) else { fail Bad {} }
     if set.format < 3 { return c.chars.at(d, set.sid_to_gid(d, sid)?.to_u32())? }
-    for g in 0..n {
-        if set.gid_to_sid(d, g.to_u16())? == sid { return c.chars.at(d, g.to_u32())? }
+    for g in 0..c.chars.count {
+        if set.gid_to_sid(d, g.to_u16())? == sid { return c.chars.at(d, g)? }
     }
     fail Bad {}
 }

@@ -4,10 +4,8 @@ namespace ty
 // FontStore of typst-kit/src/fonts.rs).
 //
 // Embedded faces come from the generated table EMB_FONTS, so nothing is parsed at startup. System faces are
-// only looked up (font_scan.blood) when a family is neither embedded nor in a --font-path directory, or when
-// fallback needs every face. The rank order is that of the official CLI: system, embedded, --font-path.
-// Families that exist without the system fonts never get system faces, so that results do not depend on when
-// the system fonts were loaded.
+// only looked up (font_scan.blood) when a family is not embedded, when an embedded family is also installed, or
+// when fallback needs every face. The rank order is that of the official CLI: system, embedded, --font-path.
 
 pub fn FontVariant.key(v: FontVariant) -> u64 { v.style.index().to_u64() | v.weight.to_u64() << 2 | v.stretch.to_u64() << 12 }
 
@@ -67,10 +65,14 @@ priv fn World.push_embedded(mut w: World) {
 priv fn World.book_ready(mut w: World) needs { Io } {
     if w.x.fonts_bound { return }
     w.x.fonts_bound = true
+    // The names lie in w.text, see core/reclaim.
+    w.x.memo.pins += 1
     if w.x.text.ready {
         w.rebind_book()
         if w.x.text.ready { return }
     }
+    w.time_in("discover fonts")
+    defer w.time_out()
     w.x.text.ready = true
     w.x.text.font_paths = w.opts.font_paths.clone()
     w.x.text.use_system = w.opts.system_fonts
@@ -83,12 +85,12 @@ priv fn World.book_ready(mut w: World) needs { Io } {
             w.push_face(FaceRec {
                 family, key, variant: FontVariant { style: font_style_of(EMB_FONTS[i].style), weight: EMB_FONTS[i].weight, stretch: EMB_FONTS[i].stretch },
                 flags: EMB_FONTS[i].flags, cov: i.to_u32(), file: i.to_u32(), index: 0,
-            }, true)
+            })
         }
     }
     for i in 0..w.x.text.font_paths.len() {
         let path = w.x.text.font_paths[i].clone()
-        let db = scan_fonts([path], false)
+        let db = scan_fonts([path], false, w.opts.fonts_by_name)
         w.add_scanned(db, .Path)
     }
 }
@@ -124,25 +126,22 @@ pub fn TextState.forget_world(mut t: TextState) {
     t.glyph_frames.clear()
     t.latin_in_cjk = 0
 }
-priv fn World.push_face(mut w: World, f: FaceRec, listed: bool) -> u32 {
+priv fn World.push_face(mut w: World, f: FaceRec) {
     let id = w.x.text.faces.len().to_u32()
     w.x.text.faces.push(f)
     w.x.text.names.push(w.owned(f.family))
     w.x.text.order.push(id)
-    if listed {
-        if w.x.text.families.lookup(f.key.i) is .Some(ids) { let v = move ids; v.push(id); w.x.text.families.insert(f.key.i, move v) }
-        else { w.x.text.families.insert(f.key.i, [id]) }
-    }
-    id
+    if w.x.text.families.lookup(f.key.i) is .Some(ids) { let v = move ids; v.push(id); w.x.text.families.insert(f.key.i, move v) }
+    else { w.x.text.families.insert(f.key.i, [id]) }
 }
 priv fn World.add_scanned(mut w: World, db: ScanDb, origin: FontOrigin) {
     let cov0 = w.x.text.covers.len().to_u32()
     let run0 = w.x.text.runs.len().to_u32()
     for c in db.covers { w.x.text.covers.push(Cover { lo: c.lo + run0, n: c.n }) }
     for r in db.runs { w.x.text.runs.push(r) }
-    // Families known so far stay as they are.
-    let known: Set<u32> = Set.new()
-    if origin == .System { for k in w.x.text.families.keys_view() { known.insert(k) } }
+    // System faces rank before those of the same family that are known already.
+    let after: Map<u32, Vec<u32>> = Map.new()
+    if origin == .System { after = std.mem.take(mut w.x.text.families) }
     for i in 0..db.files.len() {
         if db.files[i].n == 0 { continue }
         let file = w.x.text.files.len().to_u32()
@@ -155,8 +154,13 @@ priv fn World.add_scanned(mut w: World, db: ScanDb, origin: FontOrigin) {
             w.push_face(FaceRec {
                 family, key, variant: db.faces[k].variant, flags: db.faces[k].flags, axes, axis_n: db.faces[k].axes.len().to_u32(),
                 cov: db.faces[k].cov + cov0, file, index: db.faces[k].index,
-            }, !known.contains(key.i))
+            })
         }
+    }
+    for k in after.keys_view() {
+        let ids: Vec<u32> = if w.x.text.families.lookup(k) is .Some(v) { v } else { [] }
+        if after.get_view(k) is .Some(old) { for i in 0..old.len() { ids.push(old[i]) } }
+        w.x.text.families.insert(k, move ids)
     }
 }
 // Make the system fonts part of the book.
@@ -165,6 +169,8 @@ pub fn World.load_system_fonts(mut w: World) needs { Io } {
     if w.x.text.system { return }
     w.x.text.system = true
     if !w.x.text.use_system { return }
+    w.time_in("scan system fonts")
+    defer w.time_out()
     let before = w.x.text.order.len()
     let db = scan_fonts(system_font_dirs(), true)
     w.add_scanned(db, .System)
@@ -174,6 +180,12 @@ pub fn World.load_system_fonts(mut w: World) needs { Io } {
     for i in 0..before { order.push(w.x.text.order[i]) }
     w.x.text.order = move order
     w.x.text.selected.clear()
+    w.x.text.embedded_installed = .Some(false)
+    for i in 0..EMB_FONTS.len() {
+        let key = ascii_lower(EMB_FONTS[i].family)
+        for f in db.faces { if f.family.len() == key.len() && uni.case.to_lower(f.family) == key { w.x.text.embedded_installed = .Some(true); break } }
+    }
+    save_embedded_installed(db, w.x.text.embedded_installed == .Some(true))
 }
 
 // All families for `typst fonts`: sorted by lowercase name, each with its book ids.
@@ -197,8 +209,17 @@ pub fn World.face_path(w: World, book: u32) -> view str { w.x.text.files[w.x.tex
 pub fn World.has_family(mut w: World, family: str) -> bool needs { Io } { let k = w.sym(family); w.family_loaded(k) }
 priv fn World.family_loaded(mut w: World, key: Sym) -> bool needs { Io } {
     w.book_ready()
-    if w.x.text.families.contains(key.i) { return true }
-    if w.x.text.system { return false }
+    if w.x.text.system { return w.x.text.families.contains(key.i) }
+    if w.x.text.families.get_view(key.i) is .Some(ids) {
+        if !w.x.text.use_system { return true }
+        // An installed version of the family ranks first.
+        let from_path = false
+        for i in 0..ids.len() { if w.x.text.files[w.x.text.faces[ids[i].to_u64()].file.to_u64()].origin == .Path { from_path = true } }
+        if !from_path {
+            if w.x.text.embedded_installed is .None { w.x.text.embedded_installed = load_embedded_installed() }
+            if w.x.text.embedded_installed == .Some(false) { return true }
+        }
+    }
     w.load_system_fonts()
     w.x.text.families.contains(key.i)
 }

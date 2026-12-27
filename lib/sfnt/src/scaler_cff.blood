@@ -54,6 +54,17 @@ struct PsFont {
     subs: Vec<PsSub> = Vec.new<PsSub>()
     /// 16.16 factor from font units to 26.6 pixels, 0 to stay in font units.
     size: i32 = 0
+    /// What the charstrings of a Type 1 program refer to.
+    type1: bool = false
+    parts: Type1Parts = Type1Parts {}
+}
+
+struct Type1Parts {
+    subrs: Map<u32, Span> = Map.new()
+    /// The glyphs of the standard encoding.
+    standard: Vec<Option<Span>> = Vec.new<Option<Span>>()
+    /// The WeightVector of a multiple master font.
+    weights: Vec<i32> = Vec.new<i32>()
 }
 
 @derive(Copy)
@@ -66,21 +77,128 @@ struct PsTop {
     private_at: i32 = 0
     private_len: i32 = 0
     has_private: bool = false
+    /// Some private DICT lies outside of the table.
+    private_out: bool = false
+    has_chars: bool = false
+    has_dicts: bool = false
+    has_ros: bool = false
+    encoding: u64 = 0
     subrs: i32 = 0
     has_subrs: bool = false
     matrix: Option<ScaledMatrix> = .None
 }
 
+/// The charset that accented glyphs refer to; that of a CID font has no names.
+fn PsTop.names(t: PsTop) -> u64 { if t.has_ros { 0 } else { t.charset } }
+
 /// An INDEX as read-fonts sees it: damage shows only when an item is read (`size` is 0 then).
 fn open_index(d: [u8], p: u64, count_size: u64) -> CffIndex fails { Bad } {
     need(d, p, count_size)?
     let count = load_be(d, p, count_size)
-    if count == 0 { return CffIndex {} }
+    if count == 0 && p + count_size == d.len() { return CffIndex {} }
     let size = u8_at(d, p + count_size)?.to_u64()
+    if count == 0 { return CffIndex {} }
     let offsets = p + count_size + 1
     let at = offsets + (count.to_u64() + 1) * size
     if size < 1 || size > 4 || at > d.len() { return CffIndex { count: count, size: 0 } }
     CffIndex { count: count, size: size, offsets: offsets, data: at, data_len: d.len() - at }
+}
+
+/// Reads the INDEX at `p` and moves behind it.
+fn next_index(d: [u8], mut p: u64) -> CffIndex fails { Bad } {
+    let count = u16_at(d, p)?
+    let x = read_index(d, mut p, 2)?
+    if count != 0 && x.count == 0 { fail Bad {} }
+    x
+}
+
+/// The start of the name INDEX.
+fn cff_header(d: [u8]) -> u64 fails { Bad } {
+    need(d, 0, 4)?
+    if d[2] < 4 { 4 } else { d[2].to_u64() }
+}
+
+/// Skips the name INDEX and returns the top DICTs; `p` ends at the global subroutines.
+fn cff_tops(d: [u8], mut p: u64, mut strings: CffIndex) -> CffIndex fails { Bad } {
+    let _ = next_index(d, mut p)?
+    let tops = next_index(d, mut p)?
+    strings = next_index(d, mut p)?
+    need(d, p, 3)?
+    tops
+}
+
+/// `Cff::read` of read-fonts.
+fn is_cff(d: [u8]) -> bool {
+    let p = cff_header(d) catch { _ => return false }
+    let strings = CffIndex {}
+    let _ = cff_tops(d, mut p, mut strings) catch { _ => return false }
+    let _ = open_index(d, p, 2) catch { _ => return false }
+    true
+}
+
+/// `Cff2::read`.
+fn is_cff2(d: [u8]) -> bool {
+    if d.len() < 5 { return false }
+    let p = std.num.max(d[2].to_u64(), 5) + std.bytes.load_u16_be(d, 3).to_u64()
+    let _ = open_index(d, p, 4) catch { _ => return false }
+    true
+}
+
+/// Whether read-fonts accepts the start of the FDSelect at `at`.
+fn is_fd_select(d: [u8], at: u64) -> bool {
+    if at >= d.len() { return false }
+    match d[at] { 0 => true, 3 => at + 5 <= d.len(), 4 => at + 9 <= d.len(), _ => false }
+}
+
+/// A CFF table without an OpenType font around it, as `CffFontRef` reads it: damaged entries of the
+/// top and private DICTs are skipped, but every font DICT must be readable.
+fn PsFont.open_bare(d: [u8], ppem: i32, mut strings: CffIndex, mut t: PsTop) -> PsFont fails { Bad } {
+    if u8_at(d, 0)? != 1 { fail Bad {} }
+    let p = cff_header(d)?
+    let top = cff_tops(d, mut p, mut strings)?.at(d, 0)?
+    let c = PsFont { table: Span { off: 0, len: d.len() }, global: open_index(d, p, 2)? }
+    let st = PsStack.new()
+    let _ = c.read_dict(d, top, true, mut st, .None, mut t)?
+    if t.private_out || !t.has_chars { fail Bad {} }
+    c.charset = t.names()
+    c.chars = open_index(d, t.chars, 2)?
+    let is_cid = t.has_dicts
+    if is_cid { c.dicts = open_index(d, t.dicts, 2) catch { _ => { is_cid = false; CffIndex {} } } }
+    if t.has_ros && !is_cid { fail Bad {} }
+    t.has_dicts = is_cid
+    if is_cid && is_fd_select(d, t.fd_select) { c.fd_select = t.fd_select }
+    let top_matrix: Option<ScaledMatrix> = if t.matrix is .Some(m) { .Some(m.normalize()) } else { .None }
+    let upem: i32 = if top_matrix is .Some(m) { m.scale } else { 1000 }
+    c.size = fx_div(ppem * 64, if upem < 1 { 1 } else { upem })
+    if !is_cid {
+        c.subs.push(c.bare_sub(d, t, top_matrix, .None, upem)?)
+        return c
+    }
+    for i in 0..c.dicts.count {
+        let f = PsTop {}
+        st = PsStack.new()
+        let _ = c.read_dict(d, c.dicts.at(d, i)?, false, mut st, .None, mut f)?
+        if !f.has_private { fail Bad {} }
+        c.subs.push(c.bare_sub(d, f, top_matrix, f.matrix, upem)?)
+    }
+    c
+}
+
+fn PsFont.bare_sub(c: PsFont, d: [u8], f: PsTop, top_matrix: Option<ScaledMatrix>, own: Option<ScaledMatrix>, units: i32) -> PsSub fails { Bad } {
+    if f.private_out { fail Bad {} }
+    let r = PsSub { ok: true, scale: c.size }
+    let at = f.private_at.to_u64()
+    let q = PsTop {}
+    let st = PsStack.new()
+    let _ = c.read_dict(d, Span { off: at, len: f.private_len.to_u64() }, true, mut st, .None, mut q)?
+    if q.has_subrs {
+        let p = at.to_i64() + q.subrs.to_i64()
+        if q.subrs < 0 && p >= 0 { fail Bad {} }
+        // Without its subroutines the font loads, but draws nothing.
+        if p != 0 { r.local = open_index(d, if p < 0 { d.len() } else { p.to_u64() }, 2) catch { _ => { r.ok = false; CffIndex {} } } }
+    }
+    r.set_matrix(c.size, units, top_matrix, own)
+    r
 }
 
 fn PsFont.parse(data: [u8], table: Span, two: bool, upem: u16, coords: [i16]) -> PsFont fails { Bad } {
@@ -90,7 +208,7 @@ fn PsFont.parse(data: [u8], table: Span, two: bool, upem: u16, coords: [i16]) ->
 /// `units` of 0 takes the units per em from the FontMatrix. `ppem` is a size, or 0 for font units.
 fn PsFont.parse_at(data: [u8], table: Span, two: bool, units: i32, ppem: i32, coords: [i16]) -> PsFont fails { Bad } {
     let d = table.of(data)
-    let p = u8_at(d, 2)?.to_u64()
+    let p = if two { u8_at(d, 2)?.to_u64() } else { cff_header(d)? }
     let c = PsFont { table: table, two: two }
     let top = Span {}
     if two {
@@ -100,24 +218,23 @@ fn PsFont.parse_at(data: [u8], table: Span, two: bool, units: i32, ppem: i32, co
         p += len
         c.global = open_index(d, p, 4)?
     } else {
-        let _ = read_index(d, mut p, 2)?
-        let tops = read_index(d, mut p, 2)?
-        top = tops.at(d, 0)?
-        let _ = read_index(d, mut p, 2)?
+        let strings = CffIndex {}
+        top = cff_tops(d, mut p, mut strings)?.at(d, 0)?
         c.global = open_index(d, p, 2)?
     }
     let size: u64 = if two { 4 } else { 2 }
     let st = PsStack.new()
     let t = PsTop {}
-    c.read_dict(d, top, mut st, .None, mut t)?
+    c.read_dict(d, top, false, mut st, .None, mut t)?
     if t.chars > 0 {
         c.chars = open_index(d, t.chars, size)?
     }
     if t.dicts > 0 {
         c.dicts = open_index(d, t.dicts, size)?
     }
+    if t.fd_select > 0 && !is_fd_select(d, t.fd_select) { fail Bad {} }
     c.fd_select = t.fd_select
-    c.charset = t.charset
+    c.charset = t.names()
     let usable = true
     if two && t.store > 0 {
         need(d, t.store + 2, 8)?
@@ -142,7 +259,7 @@ fn PsFont.read_sub(c: PsFont, d: [u8], i: u64, top: PsTop, top_matrix: Option<Sc
     let f = PsTop { private_at: top.private_at, private_len: top.private_len }
     if c.dicts.count != 0 {
         f = PsTop {}
-        c.read_dict(d, c.dicts.at(d, i.to_u32())?, mut st, .None, mut f)?
+        c.read_dict(d, c.dicts.at(d, i.to_u32())?, false, mut st, .None, mut f)?
         if !f.has_private { fail Bad {} }
     }
     let r = PsSub { ok: true, scale: c.size }
@@ -157,30 +274,34 @@ fn PsFont.read_sub(c: PsFont, d: [u8], i: u64, top: PsTop, top_matrix: Option<Sc
     need(d, at, len)?
     let q = PsTop {}
     st = PsStack.new()
-    let index = c.read_dict(d, Span { off: at, len: len }, mut st, blend, mut q)?
+    let index = c.read_dict(d, Span { off: at, len: len }, false, mut st, blend, mut q)?
     if c.store is .Some(s) { r.blend = c.blend_at(d, s, index)? }
     if q.has_subrs {
         if q.subrs < 0 { fail Bad {} }
         let p = at + q.subrs.to_u64()
         r.local = open_index(d, p, if c.two { 4u64 } else { 2u64 })?
     }
+    r.set_matrix(c.size, units, top_matrix, f.matrix)
+    r
+}
 
+/// Combines the matrices of the top and font DICTs.
+fn PsSub.set_matrix(mut r: PsSub, size: i32, units: i32, top_matrix: Option<ScaledMatrix>, own: Option<ScaledMatrix>) {
     let matrix: Option<ScaledMatrix> = .None
     if top_matrix is .Some(a) {
         matrix = .Some(a)
-        if f.matrix is .Some(b) {
+        if own is .Some(b) {
             let scaling: i32 = if a.scale > 1 && b.scale > 1 { if a.scale < b.scale { a.scale } else { b.scale } } else { 1 }
             let m = combine_fixed(a.m, b.m, fx_from_int(scaling))
             matrix = .Some((ScaledMatrix { m: m, scale: fx_mul_div(b.scale, a.scale, scaling) }).normalize())
         }
-    } else if f.matrix is .Some(b) {
+    } else if own is .Some(b) {
         matrix = .Some(b.normalize())
     }
     if matrix is .Some(m) {
         r.matrix = m.m
-        if m.scale != units { r.scale = fx_mul_div(if c.size != 0 { c.size } else { fx_from_int(64) }, units, m.scale) }
+        if m.scale != units { r.scale = fx_mul_div(if size != 0 { size } else { fx_from_int(64) }, units, m.scale) }
     }
-    r
 }
 
 fn PsFont.blend_at(c: PsFont, d: [u8], s: FixedStore, index: u64) -> Blend fails { Bad } {
@@ -194,9 +315,10 @@ fn PsFont.blend_at(c: PsFont, d: [u8], s: FixedStore, index: u64) -> Blend fails
     Blend { index: index, regions: at + 6, count: n }
 }
 
-fn PsFont.sub_index(c: PsFont, d: [u8], glyph: u16) -> u64 {
+/// `missing` is the result when the FDSelect says nothing about the glyph.
+fn PsFont.sub_index(c: PsFont, d: [u8], glyph: u16, missing: u64) -> u64 {
     if c.fd_select == 0 { return 0 }
-    let v: u64 = c.sub_index_in(d, glyph.to_u64()) catch { _ => return 0 }
+    let v: u64 = c.sub_index_in(d, glyph.to_u64()) catch { _ => return missing }
     v
 }
 
@@ -211,12 +333,19 @@ fn PsFont.sub_index_in(c: PsFont, d: [u8], g: u64) -> u64 fails { Bad } {
     let size: u64 = if wide { 6 } else { 3 }
     need(d, at, n * size)?
     if n == 0 { fail Bad {} }
+    // As the binary search of Rust, which matters for unordered ranges.
     let lo: u64 = 0
-    let hi = n
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2
-        let first: u64 = if wide { std.bytes.load_u32_be(d, at + mid * 6).to_u64() } else { std.bytes.load_u16_be(d, at + mid * 3).to_u64() }
-        if first <= g { lo = mid } else { hi = mid }
+    let left = n
+    loop {
+        let half = left / 2
+        let i = lo + half
+        let first: u64 = if wide { std.bytes.load_u32_be(d, at + i * 6).to_u64() } else { std.bytes.load_u16_be(d, at + i * 3).to_u64() }
+        if left == 1 {
+            if first > g && lo > 0 { lo -= 1 }
+            break
+        }
+        if first <= g { lo = i }
+        left -= half
     }
     if wide { off16_at(d, at + lo * 6 + 4)? } else { d[at + lo * 3 + 2].to_u64() }
 }
@@ -233,7 +362,8 @@ fn is_int_entry(op: u32) -> bool {
 fn is_known_entry(op: u32) -> bool { op <= 11 || (op >= 13 && op <= 24) || (op >= 1200 && op <= 1214) || (op >= 1217 && op <= 1223) || (op >= 1230 && op <= 1238) }
 
 /// Reads the entries of a DICT that matter for outlines. Returns the variation data index.
-fn PsFont.read_dict(c: PsFont, d: [u8], dict: Span, mut st: PsStack, blend: Option<Blend>, mut t: PsTop) -> u64 fails { Bad } {
+/// Damaged entries are skipped when `lenient`, else they are errors.
+fn PsFont.read_dict(c: PsFont, d: [u8], dict: Span, lenient: bool, mut st: PsStack, blend: Option<Blend>, mut t: PsTop) -> u64 fails { Bad } {
     let p = dict.off
     let end = dict.off + dict.len
     let state = blend
@@ -244,18 +374,22 @@ fn PsFont.read_dict(c: PsFont, d: [u8], dict: Span, mut st: PsStack, blend: Opti
         let b = d[p]
         p += 1
         if b == 28 || b == 29 || (b >= 32 && b != 255) {
-            st.push(ps_int(d, mut p, end, b)?, false)?
+            let v: i32 = ps_int(d, mut p, end, b) catch { _ => { if lenient { break }; fail Bad {} } }
+            st.push(v, false) catch { _ => { if !lenient { fail Bad {} } } }
             continue
         }
         if b == 30 {
-            let _ = Bcd.read(d, mut p, end)?
+            let _ = Bcd.read(d, mut p, end) catch { _ => { if lenient { break }; fail Bad {} } }
             // Only FontMatrix needs the value, and it reads its operands again.
-            st.push(0, true)?
+            st.push(0, true) catch { _ => { if !lenient { fail Bad {} } } }
             continue
         }
         let op = b.to_u32()
         if b == 12 {
-            if p >= end { fail Bad {} }
+            if p >= end {
+                if lenient { break }
+                fail Bad {}
+            }
             op = 1200u32 + d[p].to_u32()
             p += 1
         }
@@ -264,7 +398,10 @@ fn PsFont.read_dict(c: PsFont, d: [u8], dict: Span, mut st: PsStack, blend: Opti
             continue
         }
         if op == 22 || op == 23 {
-            let .Some(s) = state else { fail Bad {} }
+            let .Some(s) = state else {
+                if lenient { continue }
+                fail Bad {}
+            }
             if op == 23 {
                 st.blend(d, s, c.scalars.view_of())?
                 continue
@@ -278,39 +415,57 @@ fn PsFont.read_dict(c: PsFont, d: [u8], dict: Span, mut st: PsStack, blend: Opti
             if read_matrix(d, from, end) is .Some(m) { t.matrix = .Some(m) }
             continue
         }
-        if op == 18 {
-            t.private_len = st.int_at(0)?
-            t.private_at = st.int_at(1)?
-            t.has_private = true
-        } else if op == 1230 {
-            let _ = st.int_at(0)?
-            let _ = st.int_at(1)?
-        } else if is_int_entry(op) {
-            let v = st.pop_int()?
-            // Offsets that do not fit point behind the data.
-            let at: u64 = if v < 0 { 0xffffffff } else { v.to_u64() }
-            match op {
-                15 => { t.charset = at },
-                17 => { t.chars = at },
-                19 => {
-                    t.subrs = v
-                    t.has_subrs = true
-                },
-                22 => { index = at & 0xffff },
-                24 => { t.store = at },
-                1236 => { t.dicts = at },
-                1237 => { t.fd_select = at },
-                _ => {},
-            }
-        } else if (op >= 6 && op <= 9) || op == 1212 || op == 1213 {
-            if st.top > 1 {
-                for i in 0..st.top { st.fixed[i] = true }
-            }
-        }
+        read_entry(op, d.len(), mut st, mut t, mut index) catch { _ => { if !lenient { fail Bad {} } } }
         st.top = 0
         from = p
     }
     index
+}
+
+fn read_entry(op: u32, size: u64, mut st: PsStack, mut t: PsTop, mut index: u64) fails { Bad } {
+    if op == 18 {
+        let len = st.int_at(0)?
+        let at = st.int_at(1)?
+        // The numbers are used as 64 bit addresses, whose sum must fit.
+        if (len < 0 && at < 0) || ((len < 0 || at < 0) && len.to_i64() + at.to_i64() >= 0) { fail Bad {} }
+        t.private_len = len
+        t.private_at = at
+        t.has_private = true
+        if len < 0 || at < 0 || len.to_u64() + at.to_u64() > size { t.private_out = true }
+    } else if op == 1230 {
+        let _ = st.int_at(0)?
+        let _ = st.int_at(1)?
+        if st.top < 3 { fail Bad {} }
+        t.has_ros = true
+    } else if is_int_entry(op) {
+        let v = st.pop_int()?
+        // Offsets that do not fit point behind the data.
+        let at: u64 = if v < 0 { 0xffffffff } else { v.to_u64() }
+        match op {
+            15 => { t.charset = at },
+            16 => { t.encoding = at },
+            17 => {
+                t.chars = at
+                t.has_chars = true
+            },
+            19 => {
+                t.subrs = v
+                t.has_subrs = true
+            },
+            22 => { index = at & 0xffff },
+            24 => { t.store = at },
+            1236 => {
+                t.dicts = at
+                t.has_dicts = true
+            },
+            1237 => { t.fd_select = at },
+            _ => {},
+        }
+    } else if (op >= 6 && op <= 9) || op == 1212 || op == 1213 {
+        if st.top > 1 {
+            for i in 0..st.top { st.fixed[i] = true }
+        }
+    }
 }
 
 fn ps_int(d: [u8], mut p: u64, end: u64, b: u8) -> i32 fails { Bad } {
@@ -531,7 +686,7 @@ fn combine_fixed(a: FxMatrix, b: FxMatrix, v: i32) -> FxMatrix {
 
 fn Scaler.draw_cff(mut s: Scaler, data: [u8], glyph: u16, mut out: Vec<Seg>) -> Drawn {
     let d = s.cff.table.of(data)
-    let i = s.cff.sub_index(d, glyph)
+    let i = s.cff.sub_index(d, glyph, 0)
     if i >= s.cff.subs.len() || !s.cff.subs[i].ok { return .Failed }
     let sub = s.cff.subs[i]
     let ok = true

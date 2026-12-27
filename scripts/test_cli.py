@@ -151,7 +151,9 @@ class NativeCli(CliCase):
         self.assertEqual([arg for arg in seen if arg.startswith("--input=")], flags)
 
     def test_usage_and_bench(self):
-        self.assertIn(b"--engine", self.invoke("compile", "--help").stdout)
+        # typrst's own commands document its options, those of Typst print Typst's help.
+        self.assertIn(b"--engine", self.invoke("build", "--help").stdout)
+        self.assertIn(b"--pdf-standard", self.invoke("compile", "--help").stdout)
         self.assertIn(b"Blood", self.invoke("--version").stdout)
         self.assertIn(b"Typst", self.invoke("supported").stdout)
         info = json.loads(self.invoke("bench", "source.typ", "-n", "2", "--json").stdout)

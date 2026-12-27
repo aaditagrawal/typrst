@@ -1,0 +1,473 @@
+// Ports gif 0.14 (reader/{mod,decoder,converter}.rs), the decoder of weezl 0.1.12 for the bit order of GIF
+// (decode.rs) and image's codecs/gif.rs. Only the first frame is decoded.
+namespace raster.codec
+
+fn gif_err(m: str) -> Error { Error.Failed { msg: "Format error decoding Gif: ${m}" } }
+fn gif_eof() -> Error { gif_err("Unexpected End of File") }
+
+const LZW_ENTRIES: u64 = 4096
+const LZW_BURST: u64 = 6
+
+@derive(Copy, Eq)
+enum LzwStatus { Working, Stuck, Done }
+@derive(Copy)
+struct LzwStep { read: u64, wrote: u64, status: LzwStatus }
+
+// The state between two calls. `bytes` holds the last sequence, `mark..filled` is what was not written yet.
+struct Lzw {
+    min_size: u32, clear: u32, end: u32, next: u32, size: u32, bits: u32, buffer: u64, has_ended: bool,
+    len: u64, prev: Vec<u16>, byte: Vec<u8>, first: Vec<u8>, depth: Vec<u16>,
+    bytes: Vec<u8>, mark: u64, filled: u64, has_last: bool, last: u32, last_first: u8,
+}
+
+fn Lzw.new(min_size: u32) -> Lzw {
+    Lzw {
+        min_size, clear: 1u32 << min_size, end: (1u32 << min_size) + 1, next: (1u32 << min_size) + 2, size: min_size + 1, bits: 0, buffer: 0,
+        has_ended: false, len: 0, prev: Vec.filled(LZW_ENTRIES, 0u16), byte: Vec.zeroed_u8(LZW_ENTRIES), first: Vec.zeroed_u8(LZW_ENTRIES),
+        depth: Vec.filled(LZW_ENTRIES, 0u16), bytes: Vec.zeroed_u8(LZW_ENTRIES), mark: 0, filled: 0, has_last: false, last: 0, last_first: 0,
+    }
+}
+
+fn Lzw.reset_tables(mut z: Lzw) {
+    z.size = z.min_size + 1
+    z.next = z.clear + 2
+    if z.len == 0 {
+        for i in 0..z.clear.to_u64() {
+            z.byte[i] = (i & 255).to_u8()
+            z.first[i] = (i & 255).to_u8()
+            z.depth[i] = 1
+        }
+    }
+    z.len = z.clear.to_u64() + 2
+}
+
+@inline(always)
+fn Lzw.refill(mut z: Lzw, d: [u8], mut at: u64, end: u64) {
+    let wish = ((64 - z.bits) / 8).to_u64()
+    if wish == 0 { return }
+    if at + 8 <= d.len() && at + wish <= end {
+        let w = std.bytes.load_u64_le(d, at)
+        if wish < 8 { w = w & ((1u64 << (wish * 8)) - 1) }
+        z.buffer = z.buffer | (w << z.bits.to_u64())
+        z.bits += (wish * 8).to_u32()
+        at += wish
+        return
+    }
+    let k: u64 = 0
+    while k < wish && at < end {
+        z.buffer = z.buffer | (d[at].to_u64() << z.bits.to_u64())
+        z.bits += 8
+        at += 1
+        k += 1
+    }
+}
+
+// The sequence of `code` at out[to..to + its length]; returns its first byte.
+@inline(always)
+fn Lzw.write(z: Lzw, code: u32, mut out: [u8], to: u64) -> u8 {
+    let c = code.to_u64()
+    let i = to + z.depth[c].to_u64()
+    while i > to {
+        i -= 1
+        out[i] = z.byte[c]
+        c = z.prev[c].to_u64()
+    }
+    z.first[code.to_u64()]
+}
+
+fn Lzw.keep(mut z: Lzw, code: u32) -> u8 {
+    let c = code.to_u64()
+    let n = z.depth[c].to_u64()
+    z.mark = 0
+    z.filled = n
+    let i = n
+    while i > 0 {
+        i -= 1
+        z.bytes[i] = z.byte[c]
+        c = z.prev[c].to_u64()
+    }
+    z.first[code.to_u64()]
+}
+
+@inline(always)
+fn Lzw.derive(mut z: Lzw, from: u32, first: u8, byte: u8) {
+    if z.len >= LZW_ENTRIES { return }
+    z.prev[z.len] = from.to_u16()
+    z.byte[z.len] = byte
+    z.first[z.len] = first
+    z.depth[z.len] = z.depth[from.to_u64()] + 1
+    z.len += 1
+}
+
+fn bad_code() -> Error { gif_err("invalid code in LZW stream") }
+
+// DecodeState::advance: reads d[from..end] and writes out[to..limit]. Where it stops decides whether a wrong code
+// behind the last pixel is noticed, so codes are taken in bursts like there.
+fn Lzw.advance(mut z: Lzw, d: [u8], from: u64, end: u64, mut out: [u8], to: u64, limit: u64) -> LzwStep fails { Error } {
+    if z.has_ended { return LzwStep { read: 0, wrote: 0, status: .Done } }
+    let at = from
+    let o = to
+    let status: LzwStatus = .Working
+    let has_link = z.has_last
+    let link = z.last
+    let link_first = z.last_first
+    z.has_last = false
+    if !has_link {
+        if z.bits < z.size { z.refill(d, mut at, end) }
+        if z.bits < z.size { status = .Stuck } else {
+            let code = (z.buffer & ((1u64 << z.size.to_u64()) - 1)).to_u32()
+            z.buffer = z.buffer >> z.size.to_u64()
+            z.bits -= z.size
+            if code >= z.next { fail bad_code() }
+            if code == z.clear { z.reset_tables() } else if code == z.end {
+                z.has_ended = true
+                status = .Done
+            } else {
+                if z.len == 0 { z.reset_tables() }
+                let _ = z.keep(code)
+                has_link = true
+                link = code
+                link_first = z.first[code.to_u64()]
+            }
+        }
+    }
+    let is_waiting = false
+    if has_link {
+        let left = z.filled - z.mark
+        if left > limit - o {
+            if o == limit { status = .Stuck } else {
+                while o < limit { out[o] = z.bytes[z.mark]; o += 1; z.mark += 1 }
+            }
+        } else if left == 0 {
+            status = .Stuck
+            is_waiting = true
+        } else {
+            while z.mark < z.filled { out[o] = z.bytes[z.mark]; o += 1; z.mark += 1 }
+        }
+    }
+    // The last sequence, if it is only in `out` yet.
+    let seq: u64 = 0
+    let seq_len: u64 = 0
+    if z.mark == z.filled {
+        let codes = [0u32; 6]
+        while has_link {
+            z.refill(d, mut at, end)
+            let count: u64 = 0
+            let rest = z.buffer
+            let mask = (1u64 << z.size.to_u64()) - 1
+            while count < LZW_BURST && (count.to_u32() + 1) * z.size <= z.bits {
+                codes[count] = (rest & mask).to_u32()
+                rest = rest >> z.size.to_u64()
+                count += 1
+            }
+            if count == 0 {
+                if is_waiting { status = .Stuck }
+                break
+            }
+            has_link = false
+            is_waiting = false
+            let max = mask.to_u32()
+            let room = if max > z.next { (max - z.next).to_u64() } else { 0 }
+            // All but the last code of a burst are known ones that leave the code size as it is and fit into `out`.
+            let known = z.next
+            let k: u64 = 0
+            let code: u32 = 0
+            while true {
+                code = codes[k]
+                k += 1
+                if k > room || code == z.clear || code == z.end || code >= known { break }
+                let n = z.depth[code.to_u64()].to_u64()
+                if limit - o < n || k == count { break }
+                let c = z.write(code, mut out, o)
+                z.derive(link, link_first, c)
+                link = code
+                link_first = c
+                seq = o
+                seq_len = n
+                o += n
+                z.next += 1
+            }
+            let used = k.to_u32() * z.size
+            z.buffer = if used >= 64 { 0 } else { z.buffer >> used.to_u64() }
+            z.bits -= used
+            if code == z.clear {
+                z.reset_tables()
+                seq_len = 0
+                break
+            }
+            if code == z.end {
+                z.has_ended = true
+                status = .Done
+                seq_len = 0
+                break
+            }
+            if code > z.next { fail bad_code() }
+            let is_new = code == z.next
+            let n = if is_new { z.depth[link.to_u64()].to_u64() + 1 } else { z.depth[code.to_u64()].to_u64() }
+            let first: u8 = 0
+            let is_kept = n > limit - o
+            if is_kept {
+                if is_new {
+                    if seq_len > 0 {
+                        for i in 0..seq_len { z.bytes[i] = out[seq + i] }
+                        z.filled = seq_len
+                    }
+                    first = z.bytes[0]
+                    z.bytes[z.filled] = first
+                    z.filled += 1
+                    z.mark = 0
+                } else { first = z.keep(code) }
+                seq_len = 0
+            } else {
+                if is_new {
+                    if seq_len > 0 {
+                        first = out[seq]
+                        for i in 0..seq_len { out[o + i] = out[seq + i] }
+                        out[o + seq_len] = first
+                    } else {
+                        first = z.bytes[0]
+                        for i in 0..z.filled { out[o + i] = z.bytes[i] }
+                        out[o + z.filled] = first
+                    }
+                } else { first = z.write(code, mut out, o) }
+                seq = o
+                seq_len = n
+                o += n
+            }
+            if z.len < LZW_ENTRIES {
+                z.derive(link, link_first, first)
+                if z.next >= max && z.size < 12 { z.size += 1 }
+                z.next += 1
+            }
+            has_link = true
+            link = code
+            link_first = first
+            if is_kept || o == limit { break }
+        }
+    }
+    if seq_len > 0 {
+        for i in 0..seq_len { z.bytes[i] = out[seq + i] }
+        z.filled = seq_len
+        z.mark = seq_len
+    }
+    if at > from && status == .Stuck { status = .Working }
+    z.has_last = has_link
+    z.last = link
+    z.last_first = link_first
+    LzwStep { read: at - from, wrote: o - to, status }
+}
+
+/// What precedes the pixels of the first frame.
+struct Gif {
+    w: u64, h: u64, icc: Vec<u8>, at: u64, left: u64, top: u64, fw: u64, fh: u64, is_interlaced: bool,
+    palette: u64, colors: u64, kind: u8, is_empty: bool, transparent: Option<u8>, code_size: u32,
+}
+
+const GIF_MEMORY: u64 = 50000000
+
+// Decoder::init: everything up to the first block that is no extension. Most states look at a byte even if they do not use it.
+fn read_gif_head(d: [u8]) -> Gif fails { Error } {
+    if d.len() < 6 { fail gif_eof() }
+    if !starts(d, 0, b"GIF87a") && !starts(d, 0, b"GIF89a") { fail gif_err("malformed GIF header") }
+    if d.len() < 13 { fail gif_eof() }
+    let g = Gif {
+        w: le16(d, 6), h: le16(d, 8), icc: Vec.new(), at: 13, left: 0, top: 0, fw: 0, fh: 0, is_interlaced: false,
+        palette: 13, colors: 0, kind: 0, is_empty: false, transparent: .None, code_size: 0,
+    }
+    if d[10] >= 128 { g.colors = 2u64 << (d[10] & 7).to_u64() }
+    let at = 13 + 3 * g.colors
+    // Application extensions count until the first other block: 0 none, 1 XMP, 2 ICC, 3 skipped.
+    let is_header = true
+    let app: u32 = 0
+    let xmp: u64 = 0
+    if at >= d.len() { fail gif_eof() }
+    let kind = d[at]
+    at += 1
+    while true {
+        if at >= d.len() { fail gif_eof() }
+        if kind != 33 { is_header = false }
+        if kind == 59 { g.is_empty = true }
+        if kind != 33 {
+            g.at = at
+            g.kind = kind
+            return g
+        }
+        let label = d[at]
+        if label != 1 && label != 249 && label != 254 && label != 255 { fail gif_err("unknown extension block encountered") }
+        at += 1
+        if at >= d.len() { fail gif_eof() }
+        let is_last = false
+        while !is_last {
+            let n = d[at].to_u64()
+            let start = at + 1
+            at = start + n
+            if at >= d.len() { fail gif_eof() }
+            is_last = n == 0 || d[at] == 0
+            if is_last && label == 249 {
+                if n != 4 { fail gif_err("control extension has wrong length") }
+                g.transparent = if d[start] & 1 != 0 { .Some(d[start + 3]) } else { .None }
+            }
+            if label == 255 && is_header {
+                if app == 0 {
+                    app = 3
+                    if n == 11 && starts(d, start, b"XMP DataXMP") { app = 1; xmp = 0 }
+                    if n == 11 && starts(d, start, b"ICCRGBG1012") { app = 2; g.icc = Vec.new() }
+                } else if app == 1 {
+                    xmp += 1 + n
+                    if xmp > GIF_MEMORY { fail gif_err("Memory limit reached") }
+                } else if app == 2 {
+                    if g.icc.len() + n > GIF_MEMORY { fail gif_err("Memory limit reached") }
+                    g.icc.push_bytes(d[start..start + n])
+                }
+                if is_last { app = 0 }
+            }
+            if is_last && n > 0 { at += 1 }
+        }
+        if at >= d.len() { fail gif_eof() }
+        kind = d[at]
+        // The trailer is looked at twice, so nothing has to follow it.
+        if kind != 59 { at += 1 }
+    }
+    g
+}
+
+// Decoder::next_frame_info for the first frame.
+fn Gif.read_frame_head(mut g: Gif, d: [u8]) fails { Error } {
+    if g.is_empty { fail Error.Failed { msg: "The end of the image has been reached" } }
+    if g.kind != 44 { fail gif_err("unknown block type encountered") }
+    let at = g.at
+    if at + 9 >= d.len() { fail gif_eof() }
+    g.left = le16(d, at)
+    g.top = le16(d, at + 2)
+    g.fw = le16(d, at + 4)
+    g.fh = le16(d, at + 6)
+    let flags = d[at + 8]
+    g.is_interlaced = flags & 64 != 0
+    at += 9
+    if flags >= 128 {
+        g.palette = at
+        g.colors = 2u64 << (flags & 7).to_u64()
+        at += 3 * g.colors
+    }
+    if at + 1 >= d.len() { fail gif_eof() }
+    g.code_size = d[at].to_u32()
+    if g.code_size > 11 || g.code_size < 1 { fail gif_err("invalid minimal code size") }
+    if g.colors == 0 { fail gif_err("no color table available for current frame") }
+    g.at = at + 1
+}
+fn read_gif(d: [u8]) -> Gif fails { Error } {
+    let g = read_gif_head(d)?
+    g.read_frame_head(d)?
+    g
+}
+
+// The data sub-blocks of the frame: `left` bytes remain of the current one.
+struct GifData { z: Lzw, at: u64, left: u64 }
+
+// PixelConverter::fill_buffer with decode_next_bytes: false if the data ends first.
+fn GifData.fill(mut s: GifData, d: [u8], mut out: [u8], from: u64, to: u64) -> bool fails { Error } {
+    if from == to { fail gif_err("odd-sized buffer") }
+    let o = from
+    while o < to {
+        if s.at >= d.len() { fail gif_eof() }
+        if s.left == 0 && d[s.at] != 0 {
+            s.left = d[s.at].to_u64()
+            s.at += 1
+            continue
+        }
+        if s.left == 0 {
+            let r = s.z.advance(d, s.at, s.at, mut out, o, to)?
+            o += r.wrote
+            if r.wrote == 0 && r.status != .Working { return false }
+            continue
+        }
+        // The reader hands over 8 KiB at a time.
+        let n = 8192 - s.at % 8192
+        if n > s.left { n = s.left }
+        if n > d.len() - s.at { n = d.len() - s.at }
+        if !s.z.has_ended {
+            let r = s.z.advance(d, s.at, s.at + n, mut out, o, to)?
+            o += r.wrote
+            if r.status != .Stuck { n = r.read }
+        }
+        s.at += n
+        s.left -= n
+    }
+    true
+}
+
+/// The size of a GIF; the error of a damaged header.
+pub fn gif_size(d: [u8]) -> (u32, u32) fails { Error } {
+    let g = read_gif(d)?
+    (g.w.to_u32(), g.h.to_u32())
+}
+
+// The palette indices of the frame.
+fn Gif.indices(g: Gif, d: [u8]) -> Vec<u8> fails { Error } {
+    let s = GifData { z: Lzw.new(g.code_size), at: g.at, left: 0 }
+    s.left = d[s.at].to_u64()
+    s.at += 1
+    let index = Vec.zeroed_u8(g.fw * g.fh)
+    if g.is_interlaced {
+        for pass in 0..4 {
+            let step: u64 = match pass { 0 => 8, 1 => 8, 2 => 4, _ => 2 }
+            let y: u64 = match pass { 0 => 0, 1 => 4, 2 => 2, _ => 1 }
+            while y < g.fh {
+                if !s.fill(d, mut index, y * g.fw, (y + 1) * g.fw)? { fail gif_err("image truncated") }
+                y += step
+            }
+        }
+    } else if !s.fill(d, mut index, 0, g.fw * g.fh)? { fail gif_err("image truncated") }
+    index
+}
+// The RGBA values of the 256 indices; those outside the palette are transparent black.
+fn Gif.table(g: Gif, d: [u8]) -> Vec<u32> {
+    let table: Vec<u32> = Vec.filled(256, 0u32)
+    for i in 0..g.colors { table[i] = 4278190080 | le24(d, g.palette + 3 * i) }
+    if g.transparent is .Some(t) { table[t.to_u64()] = table[t.to_u64()] & 16777215 }
+    table
+}
+
+/// The first frame on the logical screen, like the image crate; transparent pixels keep their color.
+fn decode_gif(d: [u8], mut icc: Vec<u8>) -> Pixels fails { Error } {
+    let g = read_gif(d)?
+    icc = std.mem.take(mut g.icc)
+    // The frame needs its own buffer unless it is as wide as the image. The image crate allows that one 512 MiB.
+    let is_direct = g.left == 0 && g.fw == g.w && g.top + g.fh <= g.h
+    if (!is_direct && g.fw * g.fh > 134217728) || g.w * g.h > 134217728 { fail Error.Limits }
+    let index = g.indices(d)?
+    let table = g.table(d)
+    let out = Vec.zeroed_u8(g.w * g.h * 4)
+    for y in 0..g.fh {
+        if g.top + y >= g.h { break }
+        let from = y * g.fw
+        let to = (g.top + y) * g.w + g.left
+        let n = if g.left >= g.w { 0 } else if g.fw < g.w - g.left { g.fw } else { g.w - g.left }
+        for x in 0..n { std.bytes.store_u32_le_slice(mut out, (to + x) * 4, table[index[from + x].to_u64()]) }
+    }
+    Pixels.from_u8(g.w.to_u32(), g.h.to_u32(), ColorType.Rgba8, move out)
+}
+
+// Decoder::read_next_frame: the RGBA pixels of the first frame alone.
+fn Gif.frame(g: Gif, d: [u8]) -> Vec<u8> fails { Error } {
+    let n = g.fw * g.fh
+    if n * 4 > GIF_MEMORY { fail gif_err("Memory limit reached") }
+    let index = g.indices(d)?
+    let table = g.table(d)
+    let out = Vec.zeroed_u8(n * 4)
+    for i in 0..n { std.bytes.store_u32_le_slice(mut out, i * 4, table[index[i].to_u64()]) }
+    out
+}
+/// The first frame alone, like resvg.
+pub fn decode_gif_frame(d: [u8]) -> Pixels fails { Error } {
+    let g = read_gif(d)?
+    let px = g.frame(d)?
+    if px.is_empty() { fail gif_err("odd-sized buffer") }
+    Pixels.from_u8(g.fw.to_u32(), g.fh.to_u32(), ColorType.Rgba8, move px)
+}
+/// The color profile of a GIF file, empty if there is none.
+pub fn gif_icc(d: [u8]) -> Vec<u8> {
+    let g = read_gif_head(d) catch { _ => return Vec.new() }
+    std.mem.take(mut g.icc)
+}
+fn le24(d: [u8], at: u64) -> u32 { d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16) }

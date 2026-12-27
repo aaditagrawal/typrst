@@ -1,0 +1,295 @@
+// Ports hayro-jpeg2000 0.3.5: reader.rs and j2c/codestream.rs.
+namespace hayro.jpx
+
+// Bad is an error of the crate, Crash a place where the crate panics.
+@derive(Copy, Eq) enum Stop { Bad, Crash }
+
+// Tables that a damaged file could make huge.
+const MOST_SAMPLES: u64 = 268435456
+const MOST_PARTS: u64 = 8388608
+
+// ------------------------------------------------------------- BitReader
+// A part of the data. `at` counts bits from its start.
+@derive(Copy) struct Reader { base: u64, len: u64, at: u64 = 0 }
+
+fn Reader.pos(r: Reader) -> u64 { r.at / 8 }
+fn Reader.at_end(r: Reader) -> bool { r.at / 8 >= r.len }
+fn Reader.align(mut r: Reader) { r.at = (r.at + 7) / 8 * 8 }
+fn Reader.left(r: Reader) -> u64 { let p = r.at / 8; if p < r.len { r.len - p } else { 0 } }
+fn Reader.part(mut r: Reader, n: u64) -> Reader fails { Stop } {
+    if n > r.left() { fail Stop.Bad }
+    let p = Reader { base: r.base + r.at / 8, len: n }
+    r.at += n * 8
+    p
+}
+fn Reader.num(mut r: Reader, d: [u8], bytes: u64) -> u64 fails { Stop } {
+    let p = r.part(bytes)?
+    let v: u64 = 0
+    for i in 0..bytes { v = v << 8 | d[p.base + i].to_u64() }
+    v
+}
+fn Reader.byte(mut r: Reader, d: [u8]) -> u32 fails { Stop } { r.num(d, 1)?.to_u32() }
+fn Reader.u16(mut r: Reader, d: [u8]) -> u32 fails { Stop } { r.num(d, 2)?.to_u32() }
+fn Reader.u32(mut r: Reader, d: [u8]) -> u32 fails { Stop } { r.num(d, 4)?.to_u32() }
+fn Reader.bit(mut r: Reader, d: [u8]) -> u32 fails { Stop } {
+    let p = r.at / 8
+    if p >= r.len { fail Stop.Bad }
+    let v = d[r.base + p].to_u32() >> (7 - r.at % 8).to_u32() & 1
+    r.at += 1
+    v
+}
+// With a zero bit after each byte 255.
+@overflow(wrap)
+fn Reader.bits(mut r: Reader, d: [u8], n: u32) -> u32 fails { Stop } {
+    let v: u32 = 0
+    for _ in 0..n {
+        let stuffed = r.at % 8 == 7 && d[r.base + r.at / 8] == 255
+        v = v << 1 | r.bit(d)?
+        if stuffed && r.bit(d)? != 0 { fail Stop.Bad }
+    }
+    v
+}
+fn Reader.next_is(r: Reader, d: [u8], n: u32, want: u32) -> bool {
+    let c = r
+    let v = try { c.bits(d, n)? } catch { _ => return false }
+    v == want
+}
+fn Reader.marker(mut r: Reader, d: [u8]) -> u32 fails { Stop } {
+    let p = r.at / 8
+    if p >= r.len || d[r.base + p] != 255 { fail Stop.Bad }
+    r.at += 8
+    r.byte(d)?
+}
+// 256 if there is no marker.
+fn Reader.peek_marker(r: Reader, d: [u8]) -> u32 {
+    let c = r
+    try { c.marker(d)? } catch { _ => 256 }
+}
+fn Reader.skip_segment(mut r: Reader, d: [u8]) fails { Stop } {
+    let n = r.u16(d)?
+    if n < 2 { fail Stop.Bad }
+    let _ = r.part(n.to_u64() - 2)?
+}
+
+// ----------------------------------------------------------- codestream
+const SOC: u32 = 0x4F
+const SOT: u32 = 0x90
+const SOD: u32 = 0x93
+const EOC: u32 = 0xD9
+const SIZ: u32 = 0x51
+const COD: u32 = 0x52
+const COC: u32 = 0x53
+const RGN: u32 = 0x5E
+const QCD: u32 = 0x5C
+const QCC: u32 = 0x5D
+const TLM: u32 = 0x55
+const PLT: u32 = 0x58
+const PPM: u32 = 0x60
+const PPT: u32 = 0x61
+const SOP: u32 = 0x91
+const EPH: u32 = 0x92
+const CRG: u32 = 0x63
+const COM: u32 = 0x64
+
+// Code-block styles
+const BYPASS: u32 = 1
+const RESET: u32 = 2
+const TERMINATE: u32 = 4
+const CAUSAL: u32 = 8
+const SYMBOLS: u32 = 32
+
+// Quantization styles
+const NO_QUANT: u32 = 0
+const DERIVED: u32 = 1
+
+// `width` and `height` of the code-blocks are exponents, and so are the ones in `precincts` (height << 4 | width).
+struct Params { levels: u32, width: u32, height: u32, style: u32, reversible: bool, precincts: Vec<u32> }
+// A step is exponent << 11 | mantissa.
+struct Quant { style: u32, guard: u32, steps: Vec<u32> }
+struct Comp { precision: u32, hres: u32, vres: u32, flags: u32, p: Params, q: Quant }
+struct Style { order: u32, layers: u32, mct: bool, flags: u32, p: Params }
+struct Header {
+    xsiz: u32, ysiz: u32, xo: u32, yo: u32, tw: u32, th: u32, txo: u32, tyo: u32,
+    // Shrink factors: common sub-sampling of all components, and a lower resolution.
+    sx: u32, sy: u32, shrink: u32 = 1, skipped: u32 = 0,
+    comps: Vec<Comp>, order: u32 = 0, layers: u32 = 0, mct: bool = false, ppm: Vec<Reader>,
+}
+fn Comp.levels(c: Comp) -> u32 { c.p.levels + 1 }
+
+@overflow(wrap)
+fn div_up(a: u32, b: u32) -> u32 { if a % b == 0 { a / b } else { a / b + 1 } }
+@overflow(wrap)
+fn Header.width(h: Header) -> u32 { div_up(h.xsiz - h.xo, h.sx * h.shrink) }
+@overflow(wrap)
+fn Header.height(h: Header) -> u32 { div_up(h.ysiz - h.yo, h.sy * h.shrink) }
+@overflow(wrap)
+fn Header.tiles_x(h: Header) -> u32 { div_up(h.xsiz - h.txo, h.tw) }
+@overflow(wrap)
+fn Header.tiles(h: Header) -> u32 { h.tiles_x() * div_up(h.ysiz - h.tyo, h.th) }
+
+fn Comp.step(c: Comp, kind: u32, resolution: u32) -> u32 fails { Stop } {
+    let s = c.q.steps
+    if c.q.style != DERIVED {
+        let i = if resolution == 0 { 0 } else { (1 + (resolution - 1) * 3 + kind - 1).to_u64() }
+        if i >= s.len() { fail Stop.Bad }
+        return s[i]
+    }
+    if s.is_empty() { fail Stop.Bad }
+    let e = s[0] >> 11
+    if e < c.p.levels { fail Stop.Bad }
+    let exponent = e - c.p.levels + (if resolution == 0 { c.p.levels } else { c.p.levels + 1 - resolution })
+    exponent << 11 | s[0] & 2047
+}
+
+priv fn sizes(mut r: Reader, d: [u8]) -> Header fails { Stop } {
+    let _ = r.u32(d)?
+    let h = Header {
+        xsiz: r.u32(d)?, ysiz: r.u32(d)?, xo: r.u32(d)?, yo: r.u32(d)?, tw: r.u32(d)?, th: r.u32(d)?, txo: r.u32(d)?, tyo: r.u32(d)?, sx: 1, sy: 1,
+        comps: [], ppm: [],
+    }
+    let n = r.u16(d)?
+    if h.xo >= h.xsiz || h.yo >= h.ysiz || n == 0 { fail Stop.Bad }
+    let same = true
+    for _ in 0..n {
+        let precision = (r.byte(d)? & 127) + 1
+        let hres = r.byte(d)?
+        let vres = r.byte(d)?
+        if precision > 31 { fail Stop.Bad }
+        h.comps.push(Comp {
+            precision, hres, vres, flags: 0, p: Params { levels: 0, width: 0, height: 0, style: 0, reversible: false, precincts: [] },
+            q: Quant { style: 0, guard: 0, steps: [] },
+        })
+        if hres != h.comps[0].hres || vres != h.comps[0].vres { same = false }
+    }
+    if h.tw == 0 || h.th == 0 || h.txo >= h.xsiz || h.tyo >= h.ysiz || h.txo > h.xo || h.tyo > h.yo { fail Stop.Bad }
+    let (ex, ey) = (h.txo.to_u64() + h.tw.to_u64(), h.tyo.to_u64() + h.th.to_u64())
+    if ex > 4294967295 || ey > 4294967295 || ex <= h.xo.to_u64() || ey <= h.yo.to_u64() { fail Stop.Bad }
+    for c in h.comps { if c.hres == 0 || c.vres == 0 { fail Stop.Bad } }
+    if same { h.sx = h.comps[0].hres; h.sy = h.comps[0].vres }
+    if h.width() > 60000 || h.height() > 60000 { fail Stop.Bad }
+    h
+}
+priv fn params(mut r: Reader, d: [u8], flags: u32) -> Params fails { Stop } {
+    let p = Params { levels: r.byte(d)?, width: 0, height: 0, style: 0, reversible: false, precincts: [] }
+    if p.levels > 32 { fail Stop.Bad }
+    p.width = r.byte(d)? + 2
+    p.height = r.byte(d)? + 2
+    if p.width > 255 || p.height > 255 { fail Stop.Bad }
+    p.style = r.byte(d)?
+    let t = r.byte(d)?
+    if t > 1 { fail Stop.Bad }
+    p.reversible = t == 1
+    for _ in 0..p.levels + 1 { p.precincts.push(if flags & 1 != 0 { r.byte(d)? } else { 255 }) }
+    p
+}
+fn cod_marker(mut r: Reader, d: [u8]) -> Style fails { Stop } {
+    let _ = r.u16(d)?
+    let flags = r.byte(d)?
+    let order = r.byte(d)?
+    if order > 4 { fail Stop.Bad }
+    let layers = r.u16(d)?
+    if layers == 0 || layers > 32 { fail Stop.Bad }
+    let mct = r.byte(d)? == 1
+    Style { order, layers, mct, flags, p: params(mut r, d, flags)? }
+}
+// The component, its flags and its parameters.
+fn coc_marker(mut r: Reader, d: [u8], comps: u64) -> (u64, u32, Params) fails { Stop } {
+    let _ = r.u16(d)?
+    let i = r.num(d, if comps < 257 { 1 } else { 2 })?
+    let flags = r.byte(d)?
+    let p = params(mut r, d, flags)?
+    if i >= comps { fail Stop.Bad }
+    (i, flags, move p)
+}
+priv fn quant(mut r: Reader, d: [u8], head: u32, len: u32) -> Quant fails { Stop } {
+    let v = r.byte(d)?
+    let q = Quant { style: v & 31, guard: v >> 5, steps: [] }
+    if q.style > 2 || len < head { fail Stop.Bad }
+    let left = len - head
+    if q.style == NO_QUANT { for _ in 0..left { q.steps.push(r.byte(d)? >> 3 << 11) } } else {
+        for _ in 0..if q.style == DERIVED { 1 } else { left / 2 } { q.steps.push(r.u16(d)?) }
+    }
+    q
+}
+fn qcd_marker(mut r: Reader, d: [u8]) -> Quant fails { Stop } {
+    let len = r.u16(d)?
+    quant(mut r, d, 3, len)?
+}
+fn qcc_marker(mut r: Reader, d: [u8], comps: u64) -> (u64, Quant) fails { Stop } {
+    let len = r.u16(d)?
+    let wide: u64 = if comps < 257 { 1 } else { 2 }
+    let i = r.num(d, wide)?
+    let q = quant(mut r, d, 3 + wide.to_u32(), len)?
+    if i >= comps { fail Stop.Bad }
+    (i, move q)
+}
+struct Packed { order: u32, data: Reader }
+fn sort_packed(mut v: Vec<Packed>) { v.sort_by_key { p => p.order } }
+
+priv fn ppm_marker(mut r: Reader, d: [u8], mut to: Vec<Packed>) fails { Stop } {
+    let n = r.u16(d)?
+    if n < 2 { fail Stop.Bad }
+    let s = r.part(n.to_u64() - 2)?
+    let order = s.byte(d)?
+    while !s.at_end() {
+        let len = s.num(d, 2)?
+        let data = s.part(len)?
+        if len > 0 { to.push(Packed { order, data }) }
+    }
+}
+priv fn log2(v: u32) -> u32 { if v == 0 { 0 } else { 31 - v.leading_zeros() } }
+
+// `r` starts after SOC and ends before the first tile-part.
+fn read_header(mut r: Reader, d: [u8], target: Option<(u32, u32)>) -> Header fails { Stop } {
+    if r.marker(d)? != SIZ { fail Stop.Bad }
+    let h = sizes(mut r, d)?
+    let n = h.comps.len()
+    let cod: Option<Style> = .None
+    let qcd: Option<Quant> = .None
+    let own_p: Vec<bool> = Vec.filled(n, false)
+    let own_q: Vec<bool> = Vec.filled(n, false)
+    let ppm: Vec<Packed> = []
+    loop {
+        let m = r.peek_marker(d)
+        if m == SOT { break }
+        if m == 256 { fail Stop.Bad }
+        let _ = r.marker(d)?
+        if m == COD { cod = .Some(cod_marker(mut r, d)?) } else if m == COC {
+            let (i, flags, p) = coc_marker(mut r, d, n)?
+            h.comps[i].flags = flags
+            h.comps[i].p = move p
+            own_p[i] = true
+        } else if m == QCD { qcd = .Some(qcd_marker(mut r, d)?) } else if m == QCC {
+            let (i, q) = qcc_marker(mut r, d, n)?
+            h.comps[i].q = move q
+            own_q[i] = true
+        } else if m == RGN || m == TLM || m == COM { r.skip_segment(d)? } else if m == PPM { ppm_marker(mut r, d, mut ppm)? } else if m == CRG {
+            try { r.skip_segment(d)? } catch { _ => {} }
+        } else if m < 0x30 || m > 0x3F { fail Stop.Bad }
+    }
+    let .Some(c) = cod else { fail Stop.Bad }
+    let .Some(q) = qcd else { fail Stop.Bad }
+    let least: u32 = 255
+    for i in 0..n {
+        h.comps[i].flags |= c.flags
+        if !own_p[i] { h.comps[i].p = c.p.clone() }
+        if !own_q[i] { h.comps[i].q = q.clone() }
+        least = std.num.min(least, h.comps[i].levels())
+    }
+    if target is .Some(t) {
+        let (w, k) = t
+        if w == 0 || k == 0 { fail Stop.Crash }
+        h.skipped = std.num.min(std.num.min(log2(h.width() / w), log2(h.height() / k)), least - 1)
+        h.shrink = 1u32 << h.skipped
+    }
+    sort_packed(mut ppm)
+    for p in ppm { h.ppm.push(p.data) }
+    h.order = c.order
+    h.layers = c.layers
+    h.mct = c.mct
+    for x in h.comps {
+        let steps = x.q.steps.len()
+        if steps == 0 || (x.q.style != DERIVED && x.p.levels > 0 && (x.p.levels * 3).to_u64() >= steps) { fail Stop.Bad }
+    }
+    h
+}

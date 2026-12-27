@@ -8,12 +8,12 @@ struct Font {
     kind: FontKind
     // The key that glyphs are shared by; 0 is Helvetica without a dictionary.
     id: u32
-    data: Vec<u8>, program: Program
+    data: Vec<u8>, program: Program, hinted: Option<Hinted> = .None
     encoding: i32 = -1, differences: Map<u32, str>
     // Empty, or at least 257 entries; NaN for a missing one.
     widths: Vec<f32>, missing: f32 = 0.0
     standard: i32 = -1, fallback: bool = false
-    glyph_of: Vec<i64>, code_of: Map<u32, u32>, names: Map<str, u32>
+    glyph_of: Vec<i64>, code_of: Map<u32, u32>, outlines: Map<u32, raster.kurbo.BezPath>, names: Map<str, u32>
     symbolic: bool = true
     // Type 0
     cmap: CMap, to_unicode: Option<CMap>, vertical: bool = false
@@ -24,8 +24,8 @@ struct Font {
 }
 fn Font.new(move kind: FontKind, id: u32) -> Font {
     Font {
-        kind, id, data: [], program: .None, differences: Map.new(), widths: [], glyph_of: Vec.filled(256, -1i64), code_of: Map.new(), names: Map.new(),
-        cmap: CMap { cid: [], notdef: [], bf: [] }, to_unicode: .None, cid_widths: Map.new(), cid_widths2: Map.new(), gid_map: [], glyph_names: [],
+        kind, id, data: [], program: .None, differences: Map.new(), widths: [], glyph_of: Vec.filled(256, -1i64), code_of: Map.new(), outlines: Map.new(), names: Map.new(),
+        cmap: CMap.new(), to_unicode: .None, cid_widths: Map.new(), cid_widths2: Map.new(), gid_map: [], glyph_names: [],
     }
 }
 priv fn nan32() -> f32 { std.f32.NAN }
@@ -170,7 +170,7 @@ priv fn Run.load_type1(mut r: Run, d: PdfObj, id: u32) -> Option<Font> {
 }
 priv fn Run.load_embedded(mut r: Run, d: PdfObj, descriptor: PdfObj, id: u32, cff: bool) -> Option<Font> {
     let f = Font.new(if cff { FontKind.Cff } else { FontKind.Type1 }, id)
-    let .Some(data) = r.f.decoded(r.f.look(descriptor, if cff { "FontFile3" } else { "FontFile" })) else { return .None }
+    let .Some(data) = r.f.decoded(r.f.look_stream(descriptor, if cff { "FontFile3" } else { "FontFile" })) else { return .None }
     f.data = move data
     if cff {
         let c = sfnt.CffFont.open(f.data) catch { _ => return .None }
@@ -199,16 +199,20 @@ pub fn sort_tables(mut d: Vec<u8>) {
         }
     }
 }
+priv fn Font.set_sized(mut f: Font, move s: sfnt.SizedFont) {
+    if !s.has_cff() { f.hinted = Hinted.of(f.data) }
+    f.program = .Sized(move s)
+}
 priv fn Run.load_truetype(mut r: Run, d: PdfObj, id: u32) -> Option<Font> {
     let descriptor = r.f.look_dict(d, "FontDescriptor") ?? PdfObj.Null
     let f = Font.new(.TrueType, id)
-    if r.f.decoded(r.f.look(descriptor, "FontFile2")) is .Some(data) {
+    if r.f.decoded(r.f.look_stream(descriptor, "FontFile2")) is .Some(data) {
         f.data = move data
         sort_tables(mut f.data)
         let ok = true
         let s: Option<sfnt.SizedFont> = try { .Some(sfnt.SizedFont.open(f.data, 0)?) } catch { _ => .None }
         if move s is .Some(sized) {
-            f.program = .Sized(move sized)
+            f.set_sized(move sized)
             r.read_encoding(d, mut f)
             ok = r.read_widths(d, descriptor, mut f)
             let flags = r.f.look_int(descriptor, "Flags") ?? 0
@@ -224,9 +228,34 @@ priv fn Run.load_type3(mut r: Run, d: PdfObj, id: u32) -> Option<Font> {
     r.read_encoding(d, mut f)
     if !r.read_widths(d, d, mut f) { return .None }
     f.dict = d
-    f.matrix = if r.f.look(d, "FontMatrix") is .Arr { .. } { r.f.look_matrix(d, "FontMatrix") } else { Affine.scale(0.001, 0.001) }
+    f.matrix = r.f.look_matrix(d, "FontMatrix", Affine.scale(0.001, 0.001))
     f.glyph_names.push("notdef")
     .Some(f)
+}
+// cid.rs, read_widths and read_widths2: ranges of codes with their `n` values.
+priv fn Run.cid_ranges(mut r: Run, kid: PdfObj, key: str, n: u64) -> Vec<(u32, u32, [f32; 3])> {
+    let out: Vec<(u32, u32, [f32; 3])> = []
+    let v = r.f.list(r.f.look(kid, key))
+    let i: u64 = 0
+    while i + 1 < v.len() {
+        let .Some(first) = u32_of(v[i]) else { break }
+        if v[i + 1] is .Arr { .. } {
+            let x = r.f.nums(v[i + 1])
+            // An incomplete entry makes the whole array invalid.
+            if x.len() % n != 0 || first.to_u64() + x.len() / n > 4294967295 { return [] }
+            for k in 0..x.len() / n { out.push((first + k.to_u32(), first + k.to_u32() + 1, [x[k * n], x[k * n + n / 2], x[k * n + n - 1]])) }
+            i += 2
+            continue
+        }
+        let .Some(last) = u32_of(v[i + 1]) else { break }
+        let x: Vec<f32> = []
+        while x.len() < n && i + 2 + x.len() < v.len() { let .Some(y) = f32_of(v[i + 2 + x.len()]) else { break }; x.push(y) }
+        if x.len() < n { break }
+        // No code is larger.
+        if first <= last { out.push((first, std.num.min(last, 1114111) + 1, [x[0], x[n / 2], x[n - 1]])) }
+        i += 2 + n
+    }
+    out
 }
 priv fn Run.load_type0(mut r: Run, d: PdfObj, id: u32) -> Option<Font> {
     let f = Font.new(.Type0, id)
@@ -237,7 +266,7 @@ priv fn Run.load_type0(mut r: Run, d: PdfObj, id: u32) -> Option<Font> {
             if name != "Identity-H" && name != "Identity-V" { return .None }
             f.cmap = CMap.identity(name == "Identity-V")
         },
-        .Stream { .. } => { let .Some(data) = r.f.decoded(e) else { return .None }; f.cmap = CMap.parse(data) },
+        .Stream { .. } => { let .Some(data) = r.f.decoded(e) else { return .None }; let .Some(m) = CMap.parse(data) else { return .None }; f.cmap = move m },
         _ => return .None,
     }
     f.vertical = f.cmap.vertical
@@ -245,14 +274,14 @@ priv fn Run.load_type0(mut r: Run, d: PdfObj, id: u32) -> Option<Font> {
     if kids.is_empty() || !(kids[0] is .Dict { .. }) { return .None }
     let kid = kids[0]
     let descriptor = r.f.look_dict(kid, "FontDescriptor") ?? PdfObj.Null
-    let file = r.f.look(descriptor, "FontFile2")
-    if !(file is .Stream { .. }) { file = r.f.look(descriptor, "FontFile3") }
-    if !(file is .Stream { .. }) { file = r.f.look(descriptor, "FontFile") }
+    let file = r.f.look_stream(descriptor, "FontFile2")
+    if !(file is .Stream { .. }) { file = r.f.look_stream(descriptor, "FontFile3") }
+    if !(file is .Stream { .. }) { file = r.f.look_stream(descriptor, "FontFile") }
     if r.f.decoded(file) is .Some(data) {
         f.data = move data
         sort_tables(mut f.data)
         let s: Option<sfnt.SizedFont> = try { .Some(sfnt.SizedFont.open(f.data, 0)?) } catch { _ => .None }
-        if move s is .Some(sized) { f.program = .Sized(move sized) } else {
+        if move s is .Some(sized) { f.set_sized(move sized) } else {
             let c: Option<sfnt.CffFont> = try { .Some(sfnt.CffFont.open(f.data)?) } catch { _ => .None }
             if move c is .Some(cff) { f.program = .Cff(move cff) } else if Type1.open(f.data) is .Some(t) { f.program = .Type1(move t) }
         }
@@ -264,46 +293,12 @@ priv fn Run.load_type0(mut r: Run, d: PdfObj, id: u32) -> Option<Font> {
         f.standard = -1
     }
     f.dw = r.f.look_f32(kid, "DW") ?? 1000.0
-    let dw2 = r.f.look_nums(kid, "DW2") ?? []
-    if dw2.len() >= 2 { f.dw2 = [dw2[0], dw2[1]] }
-    let w = r.f.list(r.f.look(kid, "W"))
-    let i: u64 = 0
-    while i + 1 < w.len() {
-        let .Some(first) = num_of(w[i]) else { break }
-        let c = int_of(w[i]).to_u32()
-        if w[i + 1] is .Arr { .. } {
-            for x in r.f.nums(w[i + 1]) { let _ = f.cid_widths.insert(c, x); c += 1 }
-            i += 2
-        } else {
-            if i + 2 >= w.len() || first < 0.0 { break }
-            let .Some(x) = f32_of(w[i + 2]) else { break }
-            let last = int_of(w[i + 1])
-            let k = c.to_i64()
-            while k <= last && k < 1114112 { let _ = f.cid_widths.insert(k.to_u32(), x); k += 1 }
-            i += 3
-        }
-    }
-    let w2 = r.f.list(r.f.look(kid, "W2"))
-    i = 0
-    while i + 1 < w2.len() {
-        let c = int_of(w2[i]).to_u32()
-        if w2[i + 1] is .Arr { .. } {
-            let v = r.f.nums(w2[i + 1])
-            let k: u64 = 0
-            while k + 3 <= v.len() { let _ = f.cid_widths2.insert(c, [v[k], v[k + 1], v[k + 2]]); c += 1; k += 3 }
-            i += 2
-        } else {
-            if i + 4 >= w2.len() { break }
-            let v: [f32; 3] = [f32_of(w2[i + 2]) ?? 0.0, f32_of(w2[i + 3]) ?? 0.0, f32_of(w2[i + 4]) ?? 0.0]
-            let last = int_of(w2[i + 1])
-            let k = c.to_i64()
-            while k <= last && k < 1114112 { let _ = f.cid_widths2.insert(k.to_u32(), v); k += 1 }
-            i += 5
-        }
-    }
-    let map = r.f.look(kid, "CIDToGIDMap")
+    if r.f.look_exact(kid, "DW2", 2) is .Some(v) { f.dw2 = [v[0], v[1]] }
+    for w in r.cid_ranges(kid, "W", 1) { for c in w.0..w.1 { let _ = f.cid_widths.insert(c, w.2[0]) } }
+    for w in r.cid_ranges(kid, "W2", 3) { for c in w.0..w.1 { let _ = f.cid_widths2.insert(c, w.2) } }
+    let map = r.f.look_stream(kid, "CIDToGIDMap")
     if map is .Stream { .. } { if r.f.decoded(map) is .Some(b) { f.has_gid_map = true; f.gid_map = move b } }
-    if f.fallback { if r.f.decoded(r.f.look(d, "ToUnicode")) is .Some(b) { f.to_unicode = .Some(CMap.parse(b)) } }
+    if f.fallback { if r.f.decoded(r.f.look_stream(d, "ToUnicode")) is .Some(b) { f.to_unicode = CMap.parse(b) } }
     .Some(f)
 }
 
@@ -407,12 +402,12 @@ fn Font.read_code(f: Font, b: [u8], at: u64) -> (u32, u64) {
 }
 priv fn Font.type0_glyph(f: Font, code: u32) -> u32 {
     let .Some(cid) = f.cid(code) else { return 0 }
-    if f.fallback { if f.to_unicode is .Some(u) { if u.char_of(code) is .Some(c) { if char_name(c) is .Some(name) { if f.program is .Cff(p) { if p.glyph_by_name(f.data, name) is .Some(g) { return g } } } } } }
+    if f.fallback { if f.to_unicode is .Some(u) { if u.unicode(code) is .Some(c) { if char_name(c) is .Some(name) { if f.program is .Cff(p) { if p.glyph_by_name(f.data, name) is .Some(g) { return g } } } } } }
     let low = cid & 65535
     match f.program {
         .Cff(c) => {
             if c.is_cid() {
-                if !f.has_gid_map { return c.glyph_by_sid(low.to_u16()) ?? 0 }
+                if !f.has_gid_map { return c.glyph_by_sid(f.data, low.to_u16()) ?? 0 }
                 // The last entry of the map with this glyph.
                 let k = f.gid_map.len() / 2
                 while k > 0 { k -= 1; if be16(f.gid_map, k).to_u32() == cid { return k.to_u32() } }
@@ -460,16 +455,24 @@ fn Font.displacement(f: Font, code: u32) -> (f64, f64) {
     let w = f.cid_widths.lookup(cid) ?? f.dw
     (-w.to_f64() / 2.0, -f.dw2[0].to_f64())
 }
+// Renderer::cached_outline. A stretched glyph keeps the width of its first code.
+fn Font.cached_outline(mut f: Font, glyph: u32) -> raster.kurbo.BezPath {
+    if f.outlines.lookup(glyph) is .Some(p) { return p }
+    let p = f.outline(glyph)
+    let _ = f.outlines.insert(glyph, p.clone())
+    p
+}
 // OutlineGlyph::outline
 fn Font.outline(mut f: Font, glyph: u32) -> raster.kurbo.BezPath {
     if f.kind is .Standard && glyph == 0 { return raster.kurbo.BezPath.new() }
     let segs: Vec<sfnt.Seg> = []
     if f.program is .Cff(c) { c.draw(f.data, glyph, mut segs) }
-    if f.program is .Sized(_) {
+    let hinted = std.mem.replace(mut f.hinted, .None)
+    if move hinted is .Some(h) { h.draw(f.data, glyph, mut segs); f.hinted = .Some(move h) } else if f.program is .Sized(_) {
         let p = std.mem.replace(mut f.program, Program.None)
         if move p is .Sized(s) { s.draw(f.data, glyph, mut segs); f.program = .Sized(move s) }
     }
-    if f.program is .Type1(t) { t.draw(glyph, mut segs) }
+    if f.program is .Type1(t) { t.code.draw(glyph, mut segs) }
     let p = raster.kurbo.BezPath.new()
     for s in segs {
         if s is .Move { x, y } { p.move_to(wide(x, y)); continue }

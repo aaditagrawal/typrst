@@ -1,0 +1,230 @@
+namespace sfnt
+
+// The PNG images of glyphs as PDF export finds them. Ports skrifa 0.42 src/bitmap.rs and what it uses of
+// read-fonts 0.39 src/tables/{sbix,bitmap}.rs. `Face.glyph_raster_image` is the one of layout and SVG export.
+
+@derive(Copy, Eq)
+enum StrikeKind { None, Sbix, Cbdt, Ebdt }
+
+/// The tables with embedded bitmaps; the first pair that exists decides.
+@derive(Copy)
+struct StrikeTables {
+    kind: StrikeKind = .None
+    location: Span = Span {}
+    data: Span = Span {}
+}
+
+/// A PNG image of a glyph. The outer bearings are in font units, the inner ones in pixels.
+@derive(Copy)
+pub struct PngStrike {
+    pub data: Span = Span {}
+    pub ppem: u32 = 0
+    pub bearing_x: f32 = 0.0
+    pub bearing_y: f32 = 0.0
+    pub inner_x: f32 = 0.0
+    pub inner_y: f32 = 0.0
+    /// From an sbix table: the image is placed with its lower left corner instead of the upper left one.
+    pub is_sbix: bool = false
+    /// Bitmaps that are no PNG files count as images when strikes are compared.
+    is_png: bool = false
+}
+
+fn SubFace.strikes(f: SubFace, data: [u8], glyphs: bool) -> StrikeTables {
+    if glyphs {
+        let t = f.span(data, "sbix")
+        if t.len >= 8 { return StrikeTables { kind: .Sbix, location: t } }
+    }
+    let at = f.span(data, "CBLC")
+    let bits = f.span(data, "CBDT")
+    if at.len >= 8 && bits.len >= 4 { return StrikeTables { kind: .Cbdt, location: at, data: bits } }
+    StrikeTables {}
+}
+
+/// The PNG image of a glyph in the largest strike that has one.
+pub fn Scaler.png_strike(s: Scaler, data: [u8], glyph: u16) -> Option<PngStrike> {
+    let t = s.strikes
+    if t.kind == .None { return .None }
+    let d = t.location.of(data)
+    let best: Option<PngStrike> = .None
+    let n = std.bytes.load_u32_be(d, 4).to_u64()
+    let step: u64 = if t.kind == .Sbix { 4 } else { 48 }
+    if n * step > d.len() - 8 { return .None }
+    for i in 0..n {
+        let p = 8 + i * step
+        let at = p
+        let ppem: u32 = 0
+        if t.kind == .Sbix {
+            at = std.bytes.load_u32_be(d, p).to_u64()
+            if at == 0 || at + 4 > d.len() { continue }
+            ppem = std.bytes.load_u16_be(d, at).to_u32()
+        } else { ppem = d[p + 45].to_u32() }
+        if best is .Some(b) { if ppem <= b.ppem { continue } }
+        let found = PngStrike { ppem: ppem }
+        let ok = true
+        if t.kind == .Sbix { found.sbix(d, at, glyph, s.num_glyphs) catch { _ => { ok = false } } }
+        else { found.cbdt(d, p, t.data.of(data), glyph) catch { _ => { ok = false } } }
+        if ok { best = .Some(found) }
+    }
+    let .Some(b) = best else { return .None }
+    if !b.is_png { return .None }
+    b.data.off += if t.kind == .Sbix { t.location.off } else { t.data.off }
+    .Some(b)
+}
+
+/// Adds the outer bearings, which only fonts with an sbix table have.
+pub fn PngStrike.place(mut b: PngStrike, mut s: Scaler, data: [u8], index: u32, glyph: u16) {
+    if !b.is_sbix { return }
+    // The bearings are those of the default instance.
+    if s.coords.len() > 0 {
+        let plain = Scaler.new(data, index, []) catch { _ => return }
+        b.place(mut plain, data, index, glyph)
+        return
+    }
+    if glyph.to_u32() < s.num_glyphs { b.bearing_x = s.plain_bearing(data, glyph).to_f32() }
+    let scratch: Vec<Seg> = Vec.new<Seg>()
+    if s.bounds(data, glyph, mut scratch) is .Some(r) { b.bearing_y = r.y_min }
+}
+
+fn PngStrike.sbix(mut b: PngStrike, d: [u8], at: u64, glyph: u16, glyphs: u32) fails { Bad } {
+    need(d, at + 4, (glyphs.to_u64() + 1) * 4)?
+    if glyph.to_u32() >= glyphs { fail Bad {} }
+    let p = at + 4 + glyph.to_u64() * 4
+    let start = at + std.bytes.load_u32_be(d, p).to_u64()
+    let end = at + std.bytes.load_u32_be(d, p + 4).to_u64()
+    // The size of the image is read, too.
+    if end < start + 32 || end > d.len() || std.bytes.load_u32_be(d, start + 4) != 0x706e6720 { fail Bad {} }
+    b.inner_x = std.bytes.load_u16_be(d, start).to_i16().to_f32()
+    b.inner_y = std.bytes.load_u16_be(d, start + 2).to_i16().to_f32()
+    b.data = Span { off: start + 8, len: end - start - 8 }
+    b.is_sbix = true
+    b.is_png = true
+}
+
+/// `p` is the position of the BitmapSize record in CBLC, `bits` the CBDT table.
+fn PngStrike.cbdt(mut b: PngStrike, d: [u8], p: u64, bits: [u8], glyph: u16) fails { Bad } {
+    let g = glyph.to_u64()
+    if g < off16_at(d, p + 40)? || g > off16_at(d, p + 42)? { fail Bad {} }
+    let list = off32_at(d, p)?
+    let len = off32_at(d, p + 4)?
+    let n = off32_at(d, p + 8)?
+    need(d, list, len)?
+    if n * 8 > len { fail Bad {} }
+    for i in 0..n {
+        let r = list + i * 8
+        let first = std.bytes.load_u16_be(d, r).to_u64()
+        let last = std.bytes.load_u16_be(d, r + 2).to_u64()
+        let sub = std.bytes.load_u32_be(d, r + 4).to_u64()
+        // All subtables before the right one have to be readable.
+        if sub == 0 || sub + 2 > len { fail Bad {} }
+        let at = list + sub
+        let room = len - sub
+        let format = std.bytes.load_u16_be(d, at)
+        let least: u64 = match format { 1 | 3 => 8, 2 | 4 => 12, 5 => 16, _ => fail Bad {} }
+        if room < least { fail Bad {} }
+        if g < first || g > last { continue }
+        return b.cbdt_glyph(d[at..at + room], format, g, g - first, last - first + 2, bits, d[p + 46])?
+    }
+    fail Bad {}
+}
+
+/// `t` is the subtable, `k` the index of the glyph in it.
+fn PngStrike.cbdt_glyph(mut b: PngStrike, t: [u8], format: u16, g: u64, k: u64, offsets: u64, bits: [u8], depth: u8) fails { Bad } {
+    let kind = std.bytes.load_u16_be(t, 2)
+    let start = std.bytes.load_u32_be(t, 4).to_u64()
+    let size: u64 = 0
+    let metrics: Option<u64> = .None
+    let nth = k
+    match format {
+        1 => {
+            need(t, 8, offsets * 4)?
+            size = off32_at(t, 12 + k * 4)?
+            let a = off32_at(t, 8 + k * 4)?
+            if size < a { fail Bad {} }
+            size -= a
+            start += a
+        },
+        3 => {
+            need(t, 8, offsets * 2)?
+            size = off16_at(t, 10 + k * 2)?
+            let a = off16_at(t, 8 + k * 2)?
+            if size < a { fail Bad {} }
+            size -= a
+            start += a
+        },
+        4 => {
+            let n = off32_at(t, 8)? + 1
+            need(t, 12, n * 6)?
+            let i = find_u16(t, 12, 6, n, g)?
+            if i + 1 >= n { fail Bad {} }
+            // skrifa leaves out the offset of the subtable here. The other ends of ranges are 32 bit.
+            start = off32_at(t, 12 + i * 6 + 2)?
+            size = off32_at(t, 12 + i * 6 + 8)?
+            if size < start { fail Bad {} }
+            size -= start
+        },
+        _ => {
+            need(t, 12, 8)?
+            size = off32_at(t, 8)?
+            metrics = .Some(12)
+            if format == 5 {
+                let n = off32_at(t, 20)?
+                need(t, 24, n * 2)?
+                nth = find_u16(t, 24, 2, n, g)?
+            }
+            start += nth * size
+        },
+    }
+    need(bits, start, size)?
+    let end = start + size
+    let p = start
+    let d = bits
+    let m: u64 = 0
+    match kind {
+        1 | 2 | 8 | 17 => {
+            m = p
+            p += 5
+        },
+        6 | 7 | 9 | 18 => {
+            m = p
+            p += 8
+        },
+        5 | 19 => {
+            let .Some(x) = metrics else { fail Bad {} }
+            m = x
+            d = t
+        },
+        _ => fail Bad {},
+    }
+    if p > end { fail Bad {} }
+    if kind >= 17 {
+        if depth != 32 || p + 4 > end { fail Bad {} }
+        let len = std.bytes.load_u32_be(bits, p).to_u64()
+        if p + 4 + len > end { fail Bad {} }
+        b.data = Span { off: p + 4, len: len }
+        b.inner_x = d[m + 2].to_i8().to_f32()
+        b.inner_y = d[m + 3].to_i8().to_f32()
+        b.is_png = true
+        return
+    }
+    // Components are not drawn, and colors have to be aligned to bytes.
+    let is_packed = kind == 2 || kind == 5 || kind == 7
+    if kind == 8 || kind == 9 || !(depth == 1 || depth == 2 || depth == 4 || depth == 8 || (depth == 32 && !is_packed)) { fail Bad {} }
+    let row = d[m + 1].to_u64() * depth.to_u64()
+    let height = d[m].to_u64()
+    let len = if is_packed { (row * height + 7) / 8 } else { (row + 7) / 8 * height }
+    if p + len > end { fail Bad {} }
+}
+
+/// The index of `g` in `n` records that start with a glyph, in the order of Rust's binary search.
+fn find_u16(t: [u8], at: u64, step: u64, n: u64, g: u64) -> u64 fails { Bad } {
+    if n == 0 { fail Bad {} }
+    let lo: u64 = 0
+    let left = n
+    while left > 1 {
+        let half = left / 2
+        if std.bytes.load_u16_be(t, at + (lo + half) * step).to_u64() <= g { lo += half }
+        left -= half
+    }
+    if std.bytes.load_u16_be(t, at + lo * step).to_u64() != g { fail Bad {} }
+    lo
+}

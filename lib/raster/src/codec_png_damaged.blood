@@ -1,0 +1,240 @@
+// What png 0.18 (decoder/{mod,stream,zlib,unfiltering_buffer}.rs) and fdeflate 0.3 (decompress.rs) report for a
+// damaged PNG. They read, inflate and unfilter in small steps, so the first problem met is not always the first one in
+// the file. This runs only after the usual decoder has failed.
+namespace raster.codec
+
+const PNG_STEP: u64 = 8192
+const PNG_WINDOW: u64 = 32768
+
+const DEFLATE_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+const DEFLATE_LENGTHS: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const DEFLATE_LENGTH_BITS: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const DEFLATE_DISTANCES: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+]
+
+// Length of the code << 9 | symbol for all numbers of 15 bits; 0 without a code.
+struct InflateCode { table: Vec<u16> }
+
+// build_table: `.None` unless the codes are complete. A distance table may have a single code of one bit, or none.
+fn InflateCode.build(lengths: [u8], is_distance: bool) -> Option<InflateCode> {
+    let counts: [u32; 16] = [0; 16]
+    for l in lengths { counts[l.to_u64()] += 1 }
+    let max: u64 = 15
+    while max > 1 && counts[max] == 0 { max -= 1 }
+    let used: u32 = 0
+    for l in 1..max + 1 { used = (used << 1) + counts[l] }
+    let is_single = is_distance && max == 1 && counts[1] <= 1
+    if !is_single && used != 1u32 << max.to_u32() { return .None }
+    let t: Vec<u16> = Vec.filled(32768, 0u16)
+    let code: u64 = 0
+    for l in 1..max + 1 {
+        for s in 0..lengths.len() {
+            if lengths[s].to_u64() != l { continue }
+            let i: u64 = 0
+            for k in 0..l { i = i | ((code >> k) & 1) << (l - 1 - k) }
+            while i < 32768 { t[i] = (l << 9 | s).to_u16(); i += 1u64 << l }
+            code += 1
+        }
+        code = code << 1
+    }
+    .Some(InflateCode { table: move t })
+}
+
+@derive(Copy, Eq)
+enum InflateEnd { Full, Done, Hungry, Bad }
+
+// Inflates up to `limit` bytes into `out`. `starts` gets the length of `out` at which each of the `ends` of the
+// input chunks is reached.
+struct PngInflater { at: u64, limit: u64, out: Vec<u8>, starts: Vec<u64>, name: str }
+
+fn PngInflater.peek(s: PngInflater, z: [u8], n: u64) -> u64 {
+    let v: u64 = 0
+    let first = s.at / 8
+    for k in 0..4 { if first + k < z.len() { v = v | z[first + k].to_u64() << 8 * k } }
+    (v >> s.at % 8) & ((1u64 << n) - 1)
+}
+fn PngInflater.has(s: PngInflater, z: [u8], n: u64) -> bool { s.at + n <= z.len() * 8 }
+fn PngInflater.bits(mut s: PngInflater, z: [u8], n: u64) -> u64 {
+    let v = s.peek(z, n)
+    s.at += n
+    v
+}
+fn PngInflater.bad(mut s: PngInflater, name: str) -> InflateEnd { s.name = name.clone(); .Bad }
+fn PngInflater.mark(mut s: PngInflater, ends: [u64]) {
+    while s.starts.len() < ends.len() && s.at > ends[s.starts.len()] * 8 { s.starts.push(s.out.len()) }
+}
+
+fn PngInflater.run(mut s: PngInflater, z: [u8], ends: [u64]) -> InflateEnd {
+    let end = s.blocks(z, ends)
+    if end == .Hungry && s.out.len() == s.limit { .Full } else { end }
+}
+fn PngInflater.blocks(mut s: PngInflater, z: [u8], ends: [u64]) -> InflateEnd {
+    if !s.has(z, 16) { return .Hungry }
+    let head = s.bits(z, 8) << 8
+    head += s.bits(z, 8)
+    if (head >> 8) & 15 != 8 || head >> 12 > 7 || head & 32 != 0 || head % 31 != 0 { return s.bad("BadZlibHeader") }
+    // Upstream looks at the next block even if it has all data.
+    while true {
+        if !s.has(z, 10) { return .Hungry }
+        let is_last = s.bits(z, 1) == 1
+        let kind = s.bits(z, 2)
+        let end: InflateEnd = .Done
+        if kind == 3 { return s.bad("InvalidBlockType") }
+        if kind == 0 {
+            s.at = (s.at + 7) / 8 * 8
+            if !s.has(z, 32) { return .Hungry }
+            let n = s.bits(z, 16)
+            if s.bits(z, 16) != 65535 - n { return s.bad("InvalidUncompressedBlockLength") }
+            for _k in 0..n {
+                if s.out.len() == s.limit { return .Full }
+                if !s.has(z, 8) { return .Hungry }
+                let b = s.bits(z, 8)
+                s.mark(ends)
+                s.out.push(b.to_u8())
+            }
+        } else if kind == 1 {
+            let l: Vec<u8> = Vec.filled(288, 8u8)
+            for i in 144..256 { l[i] = 9 }
+            for i in 256..280 { l[i] = 7 }
+            let far: Vec<u8> = Vec.filled(32, 5u8)
+            let .Some(lit) = InflateCode.build(l, false) else { return .Hungry }
+            let .Some(dist) = InflateCode.build(far, true) else { return .Hungry }
+            end = s.block(z, ends, lit, dist)
+        } else { end = s.dynamic(z, ends) }
+        if end != .Done { return end }
+        if is_last {
+            s.at = (s.at + 7) / 8 * 8
+            return if s.has(z, 32) { .Done } else { .Hungry }
+        }
+    }
+    .Done
+}
+
+// read_block_header, read_code_length_codes, read_code_lengths and build_tables of a dynamic block
+fn PngInflater.dynamic(mut s: PngInflater, z: [u8], ends: [u64]) -> InflateEnd {
+    if !s.has(z, 14) { return .Hungry }
+    let hlit = s.bits(z, 5) + 257
+    let hdist = s.bits(z, 5) + 1
+    let hclen = s.bits(z, 4) + 4
+    if hlit > 286 { return s.bad("InvalidHlit") }
+    if hdist > 30 { return s.bad("InvalidHdist") }
+    if !s.has(z, 3 * hclen) { return .Hungry }
+    let order: Vec<u8> = Vec.filled(19, 0u8)
+    for i in 0..hclen { order[DEFLATE_ORDER[i].to_u64()] = s.bits(z, 3).to_u8() }
+    let .Some(t) = InflateCode.build(order, false) else { return s.bad("BadCodeLengthHuffmanTree") }
+    let lengths: Vec<u8> = Vec.new()
+    while lengths.len() < hlit + hdist {
+        if !s.has(z, 7) { return .Hungry }
+        let e = t.table[s.peek(z, 15)].to_u64()
+        let v = e & 511
+        let more: u64 = if v == 16 { 2 } else if v == 17 { 3 } else if v == 18 { 7 } else { 0 }
+        if !s.has(z, (e >> 9) + more) { return .Hungry }
+        s.at += e >> 9
+        if v < 16 { lengths.push(v.to_u8()); continue }
+        if v == 16 && lengths.len() == 0 { return s.bad("InvalidCodeLengthRepeat") }
+        let what: u8 = if v == 16 { lengths[lengths.len() - 1] } else { 0 }
+        let n = s.bits(z, more) + (if v == 18 { 11 } else { 3 })
+        if lengths.len() + n > hlit + hdist { return s.bad("InvalidCodeLengthRepeat") }
+        for _k in 0..n { lengths.push(what) }
+    }
+    if lengths[256] == 0 { return s.bad("BadLiteralLengthHuffmanTree") }
+    // The same name as for the code lengths, as upstream has it.
+    let .Some(lit) = InflateCode.build(lengths[0..hlit], false) else { return s.bad("BadCodeLengthHuffmanTree") }
+    let .Some(dist) = InflateCode.build(lengths[hlit..hlit + hdist], true) else { return s.bad("BadDistanceHuffmanTree") }
+    s.block(z, ends, lit, dist)
+}
+
+// read_compressed
+fn PngInflater.block(mut s: PngInflater, z: [u8], ends: [u64], lit: InflateCode, dist: InflateCode) -> InflateEnd {
+    while s.out.len() < s.limit {
+        let e = lit.table[s.peek(z, 15)].to_u64()
+        let v = e & 511
+        if !s.has(z, e >> 9) { return .Hungry }
+        if v < 256 {
+            s.at += e >> 9
+            s.mark(ends)
+            s.out.push(v.to_u8())
+            continue
+        }
+        if v == 256 || v > 285 { s.at += e >> 9; return .Done }
+        let from = s.at
+        s.at += e >> 9
+        let n = DEFLATE_LENGTHS[v - 257].to_u64() + s.bits(z, DEFLATE_LENGTH_BITS[v - 257].to_u64())
+        let f = dist.table[s.peek(z, 15)].to_u64()
+        let k = f & 511
+        if f == 0 || k > 29 {
+            // Upstream only looks at a damaged distance code when nine more bits are there.
+            if s.has(z, 10) { return s.bad("InvalidDistanceCode") }
+            s.at = from
+            return .Hungry
+        }
+        s.at += f >> 9
+        let far = DEFLATE_DISTANCES[k].to_u64() + s.bits(z, if k < 4 { 0 } else { k / 2 - 1 })
+        if !s.has(z, 0) { s.at = from; return .Hungry }
+        if far > s.out.len() { return s.bad("DistanceTooFarBack") }
+        s.mark(ends)
+        for _k in 0..n {
+            if s.out.len() == s.limit { return .Full }
+            let b = s.out[s.out.len() - far]
+            s.out.push(b)
+        }
+    }
+    let e = lit.table[s.peek(z, 15)].to_u64()
+    if !s.has(z, 15) || e & 511 != 256 { return .Full }
+    s.at += e >> 9
+    .Done
+}
+
+// Row lengths with the filter byte, in the order of the file: `count` rows of `len` bytes each.
+struct PngRows { count: u64, len: u64 }
+
+// The first row that ends within `end` bytes of `raw` and has an unknown filter is an error.
+fn check_png_filters(raw: [u8], rows: [PngRows], end: u64) fails { Error } {
+    let at: u64 = 0
+    for r in rows {
+        for _k in 0..r.count {
+            if at + r.len > end { return }
+            if raw[at] > 4 { fail png_err("Unknown filter method ${raw[at]}.") }
+            at += r.len
+        }
+    }
+}
+
+// The image data that starts with the IDAT chunk at `first`, still filtered, or the first error upstream meets.
+fn read_damaged_png(d: [u8], first: u64, rows: [PngRows]) -> Vec<u8> fails { Error } {
+    let limit: u64 = 0
+    for r in rows { limit += r.count * r.len }
+    let z: Vec<u8> = Vec.new()
+    let ends: Vec<u64> = Vec.new()
+    let at = first
+    let is_cut = false
+    let crc: Option<Error> = .None
+    while true {
+        if at + 8 > d.len() { is_cut = true; break }
+        if be32(d, at + 4) != IDAT { break }
+        let end = at + 8 + be32(d, at).to_u64()
+        z.push_bytes(d[at + 8..if end > d.len() { d.len() } else { end }])
+        ends.push(z.len())
+        if end + 4 > d.len() { is_cut = true; break }
+        let _ = png_chunk(d, at) catch { e => { crc = .Some(e); break } }
+        at = end + 4
+    }
+    let s = PngInflater { at: 0, limit, out: Vec.new(), starts: Vec.new(), name: "" }
+    let how = s.run(z, ends)
+    let have = s.out.len()
+    if how == .Bad {
+        let from = if s.starts.is_empty() { 0 } else { s.starts[s.starts.len() - 1] }
+        have = from + (have - from) / PNG_STEP * PNG_STEP
+    }
+    let is_all = how == .Full || how == .Done
+    // The last bytes stay untouched while later ones may refer to them, but for a file that just ends.
+    let seen = if is_all || (is_cut && how == .Hungry && crc is .None) { have } else if have > PNG_WINDOW { have - PNG_WINDOW } else { 0 }
+    check_png_filters(s.out, rows, seen)?
+    if how == .Bad { fail png_err("Corrupt deflate stream. ${s.name}") }
+    if crc is .Some(e) { fail e }
+    if is_cut { fail eof() }
+    if how == .Hungry { fail png_err("Corrupt deflate stream. InsufficientInput") }
+    if s.out.len() < limit { fail png_err("IDAT or fDAT chunk does not have enough data for image.") }
+    std.mem.take(mut s.out)
+}

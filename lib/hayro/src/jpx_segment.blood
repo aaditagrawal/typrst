@@ -1,0 +1,117 @@
+// Ports hayro-jpeg2000 0.3.5: j2c/tag_tree.rs and segment.rs.
+namespace hayro.jpx
+
+// ------------------------------------------------------------- tag trees
+// A node is value << 1 | whether the value is final. The levels follow each other, the leaves first.
+fn tree(w: u32, h: u32, mut nodes: Vec<u32>) -> Tree {
+    let t = Tree { base: nodes.len(), w, h, level: 0 }
+    if w == 0 || h == 0 { return t }
+    while (1u64 << t.level) < std.num.max(w, h).to_u64() { t.level += 1 }
+    for l in 0..t.level + 1 { for _ in 0..level_size(w, l) * level_size(h, l) { nodes.push(0) } }
+    t
+}
+priv fn level_size(n: u32, level: u32) -> u64 { ((n - 1) >> level).to_u64() + 1 }
+fn Tree.read(t: Tree, x: u32, y: u32, mut r: Reader, d: [u8], most: u32, mut nodes: Vec<u32>) -> u32 fails { Stop } {
+    let base = t.base
+    for l in 0..t.level { base += level_size(t.w, l) * level_size(t.h, l) }
+    let level = t.level
+    let least: u32 = 0
+    loop {
+        let i = base + (y >> level).to_u64() * level_size(t.w, level) + (x >> level).to_u64()
+        let node = nodes[i]
+        let v = node >> 1
+        if node & 1 == 0 {
+            v = std.num.max(v, least)
+            let done: u32 = 0
+            while v < most {
+                if r.bits(d, 1)? == 1 { done = 1; break }
+                v += 1
+            }
+            nodes[i] = v << 1 | done
+        }
+        if v >= most || level == 0 { return v }
+        least = v
+        level -= 1
+        base -= level_size(t.w, level) * level_size(t.h, level)
+    }
+}
+
+// --------------------------------------------------------------- packets
+fn parse_segments(mut parts: Vec<Part>, tile: Tile, comps: [Comp], d: [u8], mut s: Storage) fails { Stop } {
+    let w = walk(tile, comps)?
+    for i in 0..parts.len() { try { packets(mut parts[i], comps, d, mut w, mut s)? } catch { Stop.Bad => {}, Stop.Crash => fail Stop.Crash } }
+}
+priv fn packets(mut part: Part, comps: [Comp], d: [u8], mut w: Walk, mut s: Storage) fails { Stop } {
+    while !part.head().at_end() {
+        let .Some(step) = w.next()? else { return }
+        let c: view Comp = comps[step.comp]
+        let (first, count) = s.bands_of(step.comp, step.resolution)
+        if c.flags & 2 != 0 && part.body.peek_marker(d) == SOP { let _ = part.body.part(6)? }
+        let head = part.head()
+        let empty = head.bits(d, 1)? == 0
+        if !empty { for i in first..first + count { headers(i, step, mut head, d, c, mut s)? } }
+        head.align()
+        if c.flags & 4 != 0 && head.marker(d)? != EPH { return }
+        part.set_head(head)
+        if empty { continue }
+        for i in first..first + count {
+            let p = s.bands[i].first + step.precinct
+            let from = s.precincts[p].first
+            for b in from..from + s.precincts[p].count {
+                let span = s.layers[s.blocks[b].layers + step.layer.to_u64()]
+                for k in span.from.to_u64()..span.to.to_u64() {
+                    let data = part.body.part(s.segments[k].len.to_u64())?
+                    s.segments[k].from = data.base
+                    s.segments[k].to = data.base + data.len
+                }
+            }
+        }
+    }
+}
+// The number of coding passes, by the codewords of Table B.4.
+priv fn pass_count(mut r: Reader, d: [u8]) -> u32 fails { Stop } {
+    if r.next_is(d, 9, 511) { let _ = r.bits(d, 9)?; return r.bits(d, 7)? + 37 }
+    if r.next_is(d, 4, 15) { let _ = r.bits(d, 4)?; return r.bits(d, 5)? + 6 }
+    for k in 0..3u32 { if r.next_is(d, 4, 14 - k) { let _ = r.bits(d, 4)?; return 5 - k } }
+    if r.next_is(d, 2, 2) { let _ = r.bits(d, 2)?; return 2 }
+    if r.bits(d, 1)? == 0 { 1 } else { fail Stop.Bad }
+}
+// Segments of a code-block with bypass (Table D.9).
+priv fn bypass_segment(pass: u32) -> u32 { if pass < 10 { 0 } else { 1 + 2 * ((pass - 10) / 3) + (if (pass - 10) % 3 == 2 { 1 } else { 0 }) } }
+priv fn headers(i: u64, step: Step, mut r: Reader, d: [u8], c: Comp, mut s: Storage) fails { Stop } {
+    if step.precinct >= s.bands[i].precincts { fail Stop.Bad }
+    let p = s.bands[i].first + step.precinct
+    let seen = s.precincts[p].seen
+    let zero = s.precincts[p].zero
+    let from = s.precincts[p].first
+    for k in from..from + s.precincts[p].count {
+        let (x, y) = (s.blocks[k].x, s.blocks[k].y)
+        if s.blocks[k].seen {
+            if r.bits(d, 1)? == 0 { continue }
+        } else {
+            if seen.read(x, y, mut r, d, step.layer + 1, mut s.nodes)? > step.layer { continue }
+            s.blocks[k].missing = zero.read(x, y, mut r, d, 2147483647, mut s.nodes)? & 255
+            s.blocks[k].seen = true
+        }
+        let added = pass_count(mut r, d)?
+        let grow: u32 = 0
+        while r.bits(d, 1)? == 1 { grow += 1 }
+        s.blocks[k].len_bits += grow
+        let before = s.blocks[k].passes
+        // At most 32 bit-planes.
+        if before + added > 94 { fail Stop.Bad }
+        let start = s.segments.len().to_u32()
+        let pass = before
+        while pass < before + added {
+            let idx = if c.p.style & TERMINATE != 0 { pass } else if c.p.style & BYPASS != 0 { bypass_segment(pass) } else { s.blocks[k].used_layers }
+            let n: u32 = 1
+            if c.p.style & TERMINATE == 0 { while pass + n < before + added && (c.p.style & BYPASS == 0 || bypass_segment(pass + n) == idx) { n += 1 } }
+            let len = r.bits(d, (s.blocks[k].len_bits + 31 - n.leading_zeros()) & 255)?
+            s.segments.push(Segment { idx, passes: n, len })
+            pass += n
+        }
+        s.layers[s.blocks[k].layers + step.layer.to_u64()] = Span { from: start, to: s.segments.len().to_u32() }
+        s.blocks[k].passes += added
+        s.blocks[k].used_layers += 1
+    }
+}

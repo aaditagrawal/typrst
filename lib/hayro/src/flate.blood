@@ -1,0 +1,152 @@
+namespace hayro
+
+// FlateDecode of hayro-syntax/src/filter/lzw_flate.rs: flate2 as a zlib stream and as a raw one, then a lenient decoder.
+// A stream that ends early gives what there is; flate2 only fails for data that is wrong.
+
+pub fn pdf_flate(d: [u8]) -> Vec<u8> {
+    let all = std.compress.deflate.Options { max_out: 1073741824, max_blocks: std.u64.MAX }
+    if (try std.compress.deflate.inflate_zlib(d, all)).ok() is .Some(v) { return v }
+    let out: Vec<u8> = []
+    if (try std.compress.deflate.inflate_zlib_prefix_into(d, all, mut out)).is_ok() { return out }
+    out.clear()
+    if (try std.compress.deflate.inflate_prefix_into(d, all, 32768, mut out)).is_ok() { return out }
+    let from: u64 = if d.len() >= 2 && d[0] & 15 == 8 && (d[0].to_u32() << 8 | d[1].to_u32()) % 31 == 0 && d[1] & 32 == 0 { 2 } else { 0 }
+    let s = FlateStream { at: from, out: [] }
+    while !s.eof && s.at < d.len() { s.block(d) }
+    s.out
+}
+
+// `fallback`, a port of flate_stream.js of pdf.js
+priv struct FlateStream { at: u64, buf: u32 = 0, size: u32 = 0, out: Vec<u8>, eof: bool = false }
+// Length of the code << 16 | value for all numbers of `max` bits.
+priv struct Huffman { codes: Vec<u32>, max: u32 }
+
+priv const CODE_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+priv const LENGTHS: [u32; 29] = [
+    0x00003, 0x00004, 0x00005, 0x00006, 0x00007, 0x00008, 0x00009, 0x0000a, 0x1000b, 0x1000d, 0x1000f, 0x10011, 0x20013, 0x20017, 0x2001b, 0x2001f,
+    0x30023, 0x3002b, 0x30033, 0x3003b, 0x40043, 0x40053, 0x40063, 0x40073, 0x50083, 0x500a3, 0x500c3, 0x500e3, 0x00102
+]
+priv const DISTANCES: [u32; 30] = [
+    0x00001, 0x00002, 0x00003, 0x00004, 0x10005, 0x10007, 0x20009, 0x2000d, 0x30011, 0x30019, 0x40021, 0x40031, 0x50041, 0x50061, 0x60081, 0x600c1,
+    0x70101, 0x70181, 0x80201, 0x80301, 0x90401, 0x90601, 0xa0801, 0xa0c01, 0xb1001, 0xb1801, 0xc2001, 0xc3001, 0xd4001, 0xd6001
+]
+
+// generate_huffman_table
+priv fn Huffman.new(lengths: [u8]) -> Huffman {
+    let max: u32 = 0
+    for x in lengths { if x.to_u32() > max { max = x.to_u32() } }
+    if max == 0 { return Huffman { codes: [0], max: 1 } }
+    let size = 1u64 << max
+    let codes: Vec<u32> = Vec.filled(size, 0u32)
+    let code: u64 = 0
+    for len in 1u32..max + 1 {
+        for v in 0..lengths.len() {
+            if lengths[v].to_u32() != len { continue }
+            let i: u64 = 0
+            let t = code
+            for _ in 0..len { i = i << 1 | t & 1; t >>= 1 }
+            while i < size { codes[i] = len << 16 | v.to_u32(); i += 1u64 << len }
+            code += 1
+        }
+        code = (code << 1) & 4294967295
+    }
+    Huffman { codes: move codes, max }
+}
+priv fn fixed_table(dist: bool) -> Huffman {
+    let l: Vec<u8> = []
+    if dist { for _ in 0..32 { l.push(5) } } else { for i in 0..288 { l.push(if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }) } }
+    let t = Huffman.new(l)
+    // The two unused distances have no code.
+    if dist { t.codes[15] = 0; t.codes[31] = 0 }
+    t
+}
+priv fn FlateStream.byte(mut s: FlateStream, d: [u8]) -> Option<u32> {
+    if s.at >= d.len() { return .None }
+    s.at += 1
+    .Some(d[s.at - 1].to_u32())
+}
+priv fn FlateStream.bits(mut s: FlateStream, d: [u8], n: u32) -> Option<u32> {
+    while s.size < n {
+        let .Some(b) = s.byte(d) else { return .None }
+        s.buf = s.buf | b << s.size
+        s.size += 8
+    }
+    let v = s.buf & ((1u32 << n) - 1)
+    s.buf >>= n
+    s.size -= n
+    .Some(v)
+}
+priv fn FlateStream.code(mut s: FlateStream, d: [u8], t: Huffman) -> Option<u32> {
+    while s.size < t.max {
+        let .Some(b) = s.byte(d) else { break }
+        s.buf = s.buf | b << s.size
+        s.size += 8
+    }
+    let i = (s.buf & ((1u32 << t.max) - 1)).to_u64()
+    if i >= t.codes.len() { return .None }
+    let len = t.codes[i] >> 16
+    if len < 1 || s.size < len { return .None }
+    s.buf >>= len
+    s.size -= len
+    .Some(t.codes[i] & 65535)
+}
+priv fn FlateStream.block(mut s: FlateStream, d: [u8]) {
+    let .Some(head) = s.bits(d, 3) else { s.eof = true; return }
+    if head & 1 != 0 { s.eof = true }
+    match head >> 1 {
+        0 => {
+            s.buf = 0
+            s.size = 0
+            let v: [u32; 4] = [0; 4]
+            for i in 0..4 { let .Some(b) = s.byte(d) else { s.eof = true; return }; v[i] = b }
+            let n = (v[0] | v[1] << 8).to_u64()
+            if n == 0 { if s.at >= d.len() { s.eof = true }; return }
+            let end = if s.at + n > d.len() { s.eof = true; d.len() } else { s.at + n }
+            s.out.push_bytes(d[s.at..end])
+            s.at = end
+        },
+        1 => { if !s.compressed(d, fixed_table(false), fixed_table(true)) { s.eof = true } },
+        2 => { if !s.dynamic(d) { s.eof = true } },
+        _ => s.eof = true,
+    }
+}
+// False at the end of the data and after an error.
+priv fn FlateStream.compressed(mut s: FlateStream, d: [u8], lit: Huffman, dist: Huffman) -> bool {
+    loop {
+        let .Some(c) = s.code(d, lit) else { return false }
+        if c < 256 { s.out.push(c.to_u8()); continue }
+        if c == 256 { return true }
+        let info: u32 = if c - 257 < 29 { LENGTHS[(c - 257).to_u64()] } else { 0 }
+        let len = info & 65535
+        if info >> 16 > 0 { let .Some(x) = s.bits(d, info >> 16) else { return false }; len += x }
+        let .Some(k) = s.code(d, dist) else { return false }
+        if k >= 30 { return false }
+        let from = DISTANCES[k.to_u64()]
+        let back = from & 65535
+        if from >> 16 > 0 { let .Some(x) = s.bits(d, from >> 16) else { return false }; back += x }
+        // A distance that is too far copies nothing.
+        if back.to_u64() > s.out.len() { continue }
+        for _ in 0..len { let b = s.out[s.out.len() - back.to_u64()]; s.out.push(b) }
+    }
+}
+priv fn FlateStream.dynamic(mut s: FlateStream, d: [u8]) -> bool {
+    let .Some(a) = s.bits(d, 5) else { return false }
+    let .Some(b) = s.bits(d, 5) else { return false }
+    let .Some(c) = s.bits(d, 4) else { return false }
+    let order: Vec<u8> = Vec.filled(19, 0u8)
+    for i in 0..(c + 4).to_u64() { let .Some(x) = s.bits(d, 3) else { return false }; order[CODE_ORDER[i].to_u64()] = x.to_u8() }
+    let t = Huffman.new(order)
+    let split = (a + 257).to_u64()
+    let total = split + b.to_u64() + 1
+    let lengths: Vec<u8> = []
+    while lengths.len() < total {
+        let .Some(x) = s.code(d, t) else { return false }
+        if x < 16 { lengths.push(x.to_u8()); continue }
+        let (n, least, v) = if x == 16 { (2u32, 3u32, if lengths.len() > 0 { lengths[lengths.len() - 1] } else { 0u8 }) } else if x == 17 { (3u32, 3u32, 0u8) } else { (7u32, 11u32, 0u8) }
+        let .Some(more) = s.bits(d, n) else { return false }
+        for _ in 0..least + more { if lengths.len() < total { lengths.push(v) } }
+    }
+    let lit = Huffman.new(lengths[0..split])
+    let dist = Huffman.new(lengths[split..total])
+    s.compressed(d, lit, dist)
+}

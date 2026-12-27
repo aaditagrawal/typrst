@@ -1,0 +1,858 @@
+namespace hayro
+
+// The TrueType bytecode interpreter, for one-bit rendering without a pedantic mode. Ports skrifa
+// 0.42 src/outline/glyf/hint/{instance,graphics,projection,round,zone,math}.rs and its engine/.
+// Lengths are 26.6 and vectors 2.14 numbers.
+
+@inline @overflow(wrap) fn tt_add(a: i32, b: i32) -> i32 { a + b }
+@inline @overflow(wrap) fn tt_sub(a: i32, b: i32) -> i32 { a - b }
+@inline fn tt_neg(a: i32) -> i32 { tt_sub(0, a) }
+@inline fn tt_floor(v: i32) -> i32 { v & -64 }
+@inline fn tt_round(v: i32) -> i32 { tt_add(v, 32) & -64 }
+@inline fn tt_abs(v: i32) -> i32 { if v < 0 { tt_neg(v) } else { v } }
+@inline fn low32(v: i64) -> i32 { v.to_i32() }
+// 16.16 product and quotient
+@inline
+fn tt_mul(a: i32, b: i32) -> i32 {
+    let v = a.to_i64() * b.to_i64()
+    low32(v + 0x8000 - (if v < 0 { 1 } else { 0 }) >> 16)
+}
+priv fn size_of(v: i32) -> i64 { let w = v.to_i64(); if w < 0 { -w } else { w } }
+fn tt_div(a: i32, b: i32) -> i32 { tt_mul_div(a, 65536, b) }
+fn tt_mul_div(a: i32, b: i32, c: i32) -> i32 {
+    let d = size_of(c)
+    let q = if d > 0 { low32((size_of(a) * size_of(b) + (d >> 1)) / d) } else { 0x7fffffff }
+    if (a < 0) != (b < 0) != (c < 0) { tt_neg(q) } else { q }
+}
+priv fn mul_div_down(a: i32, b: i32, c: i32) -> i32 {
+    let q = low32(size_of(a) * size_of(b) / size_of(c))
+    if (a < 0) != (b < 0) != (c < 0) { tt_neg(q) } else { q }
+}
+priv fn dot14(ax: i32, ay: i32, bx: i32, by: i32) -> i32 {
+    let v = ax.to_i64() * bx.to_i64() + ay.to_i64() * by.to_i64()
+    low32(v + 0x2000 + (v >> 63) >> 14)
+}
+@inline priv fn mul14(a: i32, b: i32) -> i32 { dot14(a, 0, b, 0) }
+@overflow(wrap)
+priv fn normalize14(x: i32, y: i32) -> (i32, i32) {
+    let sx: i32 = if x < 0 { -1 } else { 1 }
+    let sy: i32 = if y < 0 { -1 } else { 1 }
+    let ux = (x * sx).to_u32()
+    let uy = (y * sy).to_u32()
+    if ux == 0 { return (0, if uy != 0 { sy * 0x4000 } else { 0 }) }
+    if uy == 0 { return (sx * 0x4000, 0) }
+    let len = if ux > uy { ux + (uy >> 1) } else { uy + (ux >> 1) }
+    let zeros = len.leading_zeros().to_i32()
+    let shift = zeros - 15 - (if len >= 0xaaaaaaaau32 >> zeros.to_u32() { 1 } else { 0 })
+    if shift > 0 {
+        ux = ux << shift.to_u32()
+        uy = uy << shift.to_u32()
+        len = if ux > uy { ux + (uy >> 1) } else { uy + (ux >> 1) }
+    } else {
+        ux = ux >> (-shift).to_u32()
+        uy = uy >> (-shift).to_u32()
+        len = len >> (-shift).to_u32()
+    }
+    let b: i32 = 0x10000 - len.to_i32()
+    let px = ux.to_i32()
+    let py = uy.to_i32()
+    loop {
+        let u = px + (px * b >> 16)
+        let v = py + (py * b >> 16)
+        let z = -(u * u + v * v) / 0x200
+        z = z * (0x10000 + b >> 8) / 0x10000
+        b += z
+        if z <= 0 { return (u * sx / 4, v * sy / 4) }
+    }
+}
+
+// The points of a glyph or the twilight zone: in font units, as scaled and as moved.
+struct TtZone { ux: Vec<i32>, uy: Vec<i32>, ox: Vec<i32>, oy: Vec<i32>, x: Vec<i32>, y: Vec<i32>, flags: Vec<u8>, ends: Vec<u64> }
+fn TtZone.new() -> TtZone { TtZone { ux: [], uy: [], ox: [], oy: [], x: [], y: [], flags: [], ends: [] } }
+priv fn TtZone.empty(n: u64) -> TtZone {
+    TtZone { ux: Vec.filled(n, 0i32), uy: Vec.filled(n, 0i32), ox: Vec.filled(n, 0i32), oy: Vec.filled(n, 0i32), x: Vec.filled(n, 0i32), y: Vec.filled(n, 0i32), flags: Vec.filled(n, 0u8), ends: [n] }
+}
+
+const BOTH: u8 = 48
+const ALONG_X: u8 = 16
+const ALONG_Y: u8 = 32
+@derive(Copy, Eq)
+enum TtRound { Grid, HalfGrid, DoubleGrid, Down, Up, Off, Super, Super45 }
+// What stays from the control value program to the glyphs.
+@derive(Copy)
+struct TtKept {
+    flip: bool = true, cutin: i32 = 68, delta_base: i32 = 9, delta_shift: u32 = 3, control: i32 = 0, min_distance: i32 = 64
+    single_cutin: i32 = 0, single: i32 = 0, scale: i32 = 0, ppem: i32 = 0
+}
+// The graphics state, new for each program.
+@derive(Copy)
+struct TtState {
+    proj: (i32, i32), dual: (i32, i32), free: (i32, i32)
+    // The axis of each vector.
+    along: u8 = ALONG_X, dual_along: u8 = ALONG_X, free_along: u8 = ALONG_X
+    fdotp: i32 = 0x4000
+    mode: TtRound = .Grid, threshold: i32 = 0, phase: i32 = 0, period: i32 = 64
+    rp0: i64 = 0, rp1: i64 = 0, rp2: i64 = 0, times: u32 = 1
+    zp0: u64 = 1, zp1: u64 = 1, zp2: u64 = 1
+    // Moves as ClearType does; the interpolations it has done.
+    smooth: bool = true, iup_x: bool = false, iup_y: bool = false
+}
+@derive(Copy)
+struct TtFunction { program: u64 = 0, start: i64 = 0, key: i32 = 0, active: bool = false }
+@derive(Copy)
+struct TtCall { program: u64, pc: i64, count: i32, callee: TtFunction }
+struct Hinter {
+    // The font program, the control value program and that of a glyph.
+    code: Vec<Vec<u8>>
+    initial: u64 = 0, program: u64 = 0, pc: i64 = 0
+    calls: Vec<TtCall>
+    functions: Vec<TtFunction>, instructions: Vec<TtFunction>
+    stack: Vec<i32>, depth: u64
+    // The values that each glyph starts with, and those of the running program.
+    cvt: Vec<i32>, storage: Vec<i32>, cvt_now: Vec<i32>, storage_now: Vec<i32>, cvt_changed: bool = false, storage_changed: bool = false
+    kept: TtKept = TtKept {}, twilight: TtZone
+    g: TtKept = TtKept {}, s: TtState
+    zones: Vec<TtZone>
+    composite: bool = false
+    limit: i64 = 0, jumps: i64 = 0, loops: i64 = 0
+    axes: u32 = 0
+}
+
+// The table has six bytes, or 32 with the fields that instructions need.
+priv fn field(maxp: [u8], p: u64) -> u64 { if maxp.len() >= 32 && maxp[0] == 0 && maxp[1] == 1 { std.bytes.load_u16_be(maxp, p).to_u64() } else { 0 } }
+fn Hinter.new(units: i32, maxp: [u8], cvt: [u8], fpgm: [u8], prep: [u8]) -> Hinter {
+    let scale = tt_div(64000, units)
+    let values: Vec<i32> = []
+    if cvt.len() % 2 == 0 { for i in 0..cvt.len() / 2 { values.push(tt_mul(std.bytes.load_u16_be(cvt, i * 2).to_i16().to_i32() * 64, scale >> 6)) } }
+    let none: Vec<u8> = []
+    let g = TtKept { scale, ppem: tt_add(tt_mul(scale, units), 32) >> 6 }
+    Hinter {
+        code: [fpgm.to_vec(), prep.to_vec(), none], calls: [], functions: Vec.filled(field(maxp, 20), TtFunction {}), instructions: Vec.filled(field(maxp, 22), TtFunction {})
+        stack: [], depth: if maxp.len() < 6 { 0 } else { std.num.min(field(maxp, 24) + 32, 65535) }
+        cvt: values.clone(), cvt_now: values, storage: Vec.filled(field(maxp, 18), 0i32), storage_now: Vec.filled(field(maxp, 18), 0i32)
+        kept: g, g, s: TtState { proj: (0x4000, 0), dual: (0x4000, 0), free: (0x4000, 0) }, twilight: TtZone.new(), zones: [TtZone.empty(if maxp.len() < 6 { 0 } else { std.num.min(field(maxp, 16) + 4, 65535) }), TtZone.new()]
+    }
+}
+// HintInstance::reconfigure
+fn Hinter.prepare(mut e: Hinter) fails { Halt } {
+    e.limit = 300 + 22 * e.cvt.len().to_i64()
+    e.run(0)?
+    e.run(1)?
+    e.kept = e.g
+    e.twilight = e.zones[0].clone()
+    e.cvt = e.cvt_now.clone()
+    e.storage = e.storage_now.clone()
+    e.cvt_changed = false
+    e.storage_changed = false
+}
+// Runs the program of a glyph; false if it broke off, with the points moved so far.
+fn Hinter.hint(mut e: Hinter, code: [u8], move glyph: TtZone, composite: bool) -> bool {
+    e.stack.clear()
+    if e.cvt_changed { e.cvt_now = e.cvt.clone(); e.cvt_changed = false }
+    if e.storage_changed { e.storage_now = e.storage.clone(); e.storage_changed = false }
+    e.g = e.kept
+    e.composite = composite
+    e.limit = std.num.max(glyph.x.len().to_i64() * 10, 50) + std.num.max(e.cvt.len().to_i64() / 10, 50)
+    e.zones = [e.twilight.clone(), move glyph]
+    e.code[2] = code.to_vec()
+    e.run(2) catch { Halt {} => return false }
+    // A glyph can turn on the ClearType mode, which leaves the widths alone.
+    !e.s.smooth
+}
+
+priv fn Hinter.run(mut e: Hinter, program: u64) fails { Halt } {
+    e.initial = program
+    e.program = program
+    e.pc = 0
+    e.calls.clear()
+    e.jumps = 0
+    e.loops = 0
+    e.s = TtState { proj: (0x4000, 0), dual: (0x4000, 0), free: (0x4000, 0), smooth: program == 0 }
+    if program == 2 && e.g.control & 2 != 0 { e.g = TtKept { scale: e.g.scale, ppem: e.g.ppem } }
+    let count: u32 = 0
+    while e.pc >= 0 && e.pc < e.code[e.program].len().to_i64() {
+        let op = e.next()?
+        e.step(op)?
+        count += 1
+        if count > 1000000 { fail Halt {} }
+    }
+}
+// Where the next instruction starts.
+priv fn Hinter.after(e: Hinter) -> i64 fails { Halt } {
+    let p = e.pc
+    let end = e.code[e.program].len().to_i64()
+    if p < 0 || p >= end { fail Halt {} }
+    let op = e.code[e.program][p.to_u64()].to_i64()
+    let size: i64 = 1
+    if op == 64 || op == 65 {
+        if p + 1 >= end { fail Halt {} }
+        size = 2 + e.code[e.program][p.to_u64() + 1].to_i64() * (op - 63)
+    } else if op >= 176 && op < 184 { size = op - 174 } else if op >= 184 && op < 192 { size = (op - 183) * 2 + 1 }
+    if p + size > end { fail Halt {} }
+    p + size
+}
+// Reads an instruction; pushes its operands.
+priv fn Hinter.next(mut e: Hinter) -> u8 fails { Halt } {
+    let to = e.after()?.to_u64()
+    let p = e.pc.to_u64()
+    e.pc = to.to_i64()
+    let op = e.code[e.program][p]
+    if op != 64 && op != 65 && (op < 176 || op > 191) { return op }
+    p += if op < 66 { 2 } else { 1 }
+    let words = op == 65 || op > 183
+    let n = if words { (to - p) / 2 } else { to - p }
+    if e.stack.len() + n > e.depth { fail Halt {} }
+    for i in 0..n { e.stack.push(if words { std.bytes.load_u16_be(e.code[e.program][..], p + i * 2).to_i16().to_i32() } else { e.code[e.program][p + i].to_i32() }) }
+    op
+}
+priv fn Hinter.push(mut e: Hinter, v: i32) fails { Halt } {
+    if e.stack.len() >= e.depth { fail Halt {} }
+    e.stack.push(v)
+}
+priv fn Hinter.pop(mut e: Hinter) -> i32 { e.stack.pop() ?? 0 }
+// A number of points, contours or values; no negative one exists.
+priv fn Hinter.index(mut e: Hinter) -> i64 { let v = e.pop(); if v < 0 { 0x7fffffffffffi64 } else { v.to_i64() } }
+priv fn flag(b: bool) -> i32 { if b { 1 } else { 0 } }
+
+// ------------------------------------------------------------------- points
+priv fn Hinter.check(e: Hinter, z: u64, i: i64) -> u64 fails { Halt } {
+    if i < 0 || i >= e.zones[z].x.len().to_i64() { fail Halt {} }
+    i.to_u64()
+}
+// GraphicsState::in_bounds, which lets one point too many pass.
+priv fn Hinter.has(e: Hinter, z: u64, i: i64) -> bool { i <= e.zones[z].x.len().to_i64() }
+priv fn Hinter.point(e: Hinter, z: u64, i: i64) -> (i32, i32) fails { Halt } { let k = e.check(z, i)?; (e.zones[z].x[k], e.zones[z].y[k]) }
+priv fn Hinter.original(e: Hinter, z: u64, i: i64) -> (i32, i32) fails { Halt } { let k = e.check(z, i)?; (e.zones[z].ox[k], e.zones[z].oy[k]) }
+// Zero for a point that does not exist.
+priv fn Hinter.unscaled(e: Hinter, z: u64, i: i64) -> (i32, i32) {
+    if i < 0 || i >= e.zones[z].ux.len().to_i64() { return (0, 0) }
+    (e.zones[z].ux[i.to_u64()], e.zones[z].uy[i.to_u64()])
+}
+priv fn along(a: (i32, i32), b: (i32, i32), axis: u8, v: (i32, i32)) -> i32 {
+    let x = tt_sub(a.0, b.0)
+    let y = tt_sub(a.1, b.1)
+    if axis == ALONG_X { x } else if axis == ALONG_Y { y } else { dot14(x, y, v.0, v.1) }
+}
+priv fn Hinter.project(e: Hinter, a: (i32, i32), b: (i32, i32)) -> i32 { along(a, b, e.s.along, e.s.proj) }
+priv fn Hinter.dual_project(e: Hinter, a: (i32, i32), b: (i32, i32)) -> i32 { along(a, b, e.s.dual_along, e.s.dual) }
+@overflow(wrap)
+priv fn Hinter.update(mut e: Hinter) {
+    let p = e.s.proj
+    let f = e.s.free
+    let dot = if f.0 == 0x4000 { p.0 } else if f.1 == 0x4000 { p.1 } else { p.0 * f.0 + p.1 * f.1 >> 14 }
+    e.s.along = axis_of(p)
+    e.s.dual_along = axis_of(e.s.dual)
+    e.s.free_along = if dot == 0x4000 { axis_of(f) } else { BOTH }
+    e.s.fdotp = if tt_abs(dot) < 0x400 { 0x4000 } else { dot }
+}
+priv fn axis_of(v: (i32, i32)) -> u8 { if v.0 == 0x4000 { ALONG_X } else if v.1 == 0x4000 { ALONG_Y } else { BOTH } }
+priv fn Hinter.move_original(mut e: Hinter, z: u64, i: i64, d: i32) fails { Halt } {
+    let k = e.check(z, i)?
+    let m = e.shift(d)
+    e.zones[z].ox[k] = tt_add(e.zones[z].ox[k], m.0)
+    e.zones[z].oy[k] = tt_add(e.zones[z].oy[k], m.1)
+}
+// A distance along the freedom vector.
+priv fn Hinter.shift(e: Hinter, d: i32) -> (i32, i32) {
+    if e.s.free_along == ALONG_X { return (d, 0) }
+    if e.s.free_along == ALONG_Y { return (0, d) }
+    (tt_mul_div(d, e.s.free.0, e.s.fdotp), tt_mul_div(d, e.s.free.1, e.s.fdotp))
+}
+priv fn Hinter.move_point(mut e: Hinter, z: u64, i: i64, d: i32) fails { Halt } {
+    let k = e.check(z, i)?
+    e.displace(z, k, e.shift(d), true, e.s.free_along)
+}
+// Moves a point where the freedom vector allows it.
+priv fn Hinter.displace(mut e: Hinter, z: u64, k: u64, m: (i32, i32), touch: bool, axes: u8) {
+    if e.s.free.0 != 0 && axes & ALONG_X != 0 {
+        if !e.s.smooth { e.zones[z].x[k] = tt_add(e.zones[z].x[k], m.0) }
+        if touch { e.zones[z].flags[k] = e.zones[z].flags[k] | ALONG_X }
+    }
+    if e.s.free.1 != 0 && axes & ALONG_Y != 0 {
+        if !(e.s.smooth && e.s.iup_x && e.s.iup_y) { e.zones[z].y[k] = tt_add(e.zones[z].y[k], m.1) }
+        if touch { e.zones[z].flags[k] = e.zones[z].flags[k] | ALONG_Y }
+    }
+}
+priv fn Hinter.displace_zp2(mut e: Hinter, i: i64, m: (i32, i32), touch: bool) fails { Halt } {
+    // Without a direction even a missing point is fine.
+    if e.s.free.0 == 0 && e.s.free.1 == 0 { return }
+    let k = e.check(e.s.zp2, i)?
+    e.displace(e.s.zp2, k, m, touch, BOTH)
+}
+// How far the reference point has moved, and which one it is.
+priv fn Hinter.reference(e: Hinter, op: u8) -> (u64, i64, (i32, i32)) fails { Halt } {
+    let z = if op & 1 != 0 { e.s.zp0 } else { e.s.zp1 }
+    let i = if op & 1 != 0 { e.s.rp1 } else { e.s.rp2 }
+    let d = e.project(e.point(z, i)?, e.original(z, i)?)
+    (z, i, (tt_mul_div(d, e.s.free.0, e.s.fdotp), tt_mul_div(d, e.s.free.1, e.s.fdotp)))
+}
+priv fn Hinter.repeats(mut e: Hinter) -> u32 { let n = e.s.times; e.s.times = 1; n }
+
+@overflow(wrap)
+priv fn Hinter.round(e: Hinter, d: i32) -> i32 {
+    let s = e.s
+    let v = tt_abs(d)
+    let r = match s.mode {
+        .Off => return d,
+        .HalfGrid => tt_floor(v) + 32,
+        .Grid => tt_round(v),
+        .DoubleGrid => v + 16 & -32,
+        .Down => tt_floor(v),
+        .Up => tt_floor(v + 63),
+        .Super => { let w = (v + (s.threshold - s.phase) & -s.period) + s.phase; return if d >= 0 { if w < 0 { s.phase } else { w } } else { if -w > 0 { -s.phase } else { -w } } },
+        .Super45 => { let w = (v + (s.threshold - s.phase)) / s.period * s.period + s.phase; return if d >= 0 { if w < 0 { s.phase } else { w } } else { if -w > 0 { -s.phase } else { -w } } },
+    }
+    if d >= 0 { std.num.max(r, 0) } else { std.num.min(-r, 0) }
+}
+priv fn Hinter.set_round(mut e: Hinter, grid: i32, v: i32) {
+    let period = match v & 192 { 0 => grid / 2, 128 => grid * 2, _ => grid }
+    let phase = match v & 48 { 0 => 0, 16 => period / 4, 32 => period / 2, _ => period * 3 / 4 }
+    let threshold = if v & 15 == 0 { period - 1 } else { ((v & 15) - 4) * period / 8 }
+    e.s.period = period >> 8
+    e.s.phase = phase >> 8
+    e.s.threshold = threshold >> 8
+}
+
+// ------------------------------------------------------------ instructions
+priv fn Hinter.step(mut e: Hinter, op: u8) fails { Halt } {
+    // The operands of a push are on the stack already.
+    if op >= 176 { if op >= 224 { e.move_indirect(op)? } else if op >= 192 { e.move_direct(op)? }; return }
+    match op {
+        0 | 1 | 2 | 3 | 4 | 5 => {
+            let v: (i32, i32) = if op & 1 != 0 { (0x4000, 0) } else { (0, 0x4000) }
+            if op < 4 { e.s.proj = v; e.s.dual = v }
+            if op & 2 == 0 { e.s.free = v }
+            e.update()
+        },
+        6 | 7 | 8 | 9 => {
+            let i = e.index()
+            let j = e.index()
+            let v = line_vector(e.point(e.s.zp1, j)?, e.point(e.s.zp2, i)?, op & 1 == 0)
+            if op < 8 { e.s.proj = v; e.s.dual = v } else { e.s.free = v }
+            e.update()
+        },
+        10 | 11 => {
+            let y = e.pop().to_i16().to_i32()
+            let x = e.pop().to_i16().to_i32()
+            let v = if x == 0 && y == 0 { if op == 10 { e.s.proj } else { e.s.free } } else { normalize14(x, y) }
+            if op == 10 { e.s.proj = v; e.s.dual = v } else { e.s.free = v }
+            e.update()
+        },
+        12 | 13 => { let v = if op == 12 { e.s.proj } else { e.s.free }; e.push(v.0)?; e.push(v.1)? },
+        14 => { e.s.free = e.s.proj; e.update() },
+        15 => e.intersect()?,
+        16 => { e.s.rp0 = e.index() },
+        17 => { e.s.rp1 = e.index() },
+        18 => { e.s.rp2 = e.index() },
+        19 | 20 | 21 | 22 => {
+            let v = e.pop()
+            if v != 0 && v != 1 { fail Halt {} }
+            let z = v.to_u64()
+            if op == 19 || op == 22 { e.s.zp0 = z }
+            if op == 20 || op == 22 { e.s.zp1 = z }
+            if op == 21 || op == 22 { e.s.zp2 = z }
+        },
+        23 => { let v = e.pop(); if v < 0 { fail Halt {} }; e.s.times = std.num.min(v, 65535).to_u32() },
+        24 => { e.s.mode = .Grid },
+        25 => { e.s.mode = .HalfGrid },
+        26 => { e.g.min_distance = e.pop() },
+        27 => e.skip(false)?,
+        28 => e.jump(true)?,
+        29 => { e.g.cutin = e.pop() },
+        30 => { e.g.single_cutin = e.pop() },
+        31 => { e.g.single = tt_mul(e.pop(), e.g.scale) },
+        32 => { let n = e.stack.len(); e.push(if n > 0 { e.stack[n - 1] } else { 0 })? },
+        33 | 79 | 126 | 141 | 133 => { let _ = e.pop() },
+        34 => e.stack.clear(),
+        35 => { let a = e.pop(); let b = e.pop(); e.push(a)?; e.push(b)? },
+        36 => e.push(e.stack.len().to_i32())?,
+        37 | 38 => {
+            let top = e.stack.len().to_i64() - 1
+            if top < 0 { fail Halt {} }
+            let at = top - e.stack[top.to_u64()].to_i64()
+            if at < 0 || at > top || op == 38 && top < 1 { fail Halt {} }
+            let v = e.stack[at.to_u64()]
+            if op == 37 { e.stack[top.to_u64()] = v } else {
+                for k in at.to_u64()..top.to_u64() { e.stack[k] = e.stack[k + 1] }
+                e.stack[top.to_u64() - 1] = v
+                e.stack.truncate(top.to_u64())
+            }
+        },
+        39 => {
+            let b = e.index()
+            let a = e.index()
+            let d = e.project(e.point(e.s.zp0, b)?, e.point(e.s.zp1, a)?) / 2
+            e.move_point(e.s.zp1, a, d)?
+            e.move_point(e.s.zp0, b, tt_neg(d))?
+        },
+        41 => {
+            let i = e.index()
+            let mask = (if e.s.free.0 != 0 { ALONG_X } else { 0 }) | (if e.s.free.1 != 0 { ALONG_Y } else { 0 })
+            if mask != 0 { let k = e.check(e.s.zp0, i)?; e.zones[e.s.zp0].flags[k] = e.zones[e.s.zp0].flags[k] & ~mask }
+        },
+        42 => {
+            let f = e.pop()
+            let n = e.pop()
+            if n > 0 {
+                e.loops += n.to_i64()
+                if e.loops > e.limit { fail Halt {} }
+                e.call(false, n, f)?
+            }
+        },
+        43 => { let f = e.pop(); e.call(false, 1, f)? },
+        44 | 137 => e.define(op == 137)?,
+        45 => e.leave()?,
+        46 | 47 => {
+            let i = e.index()
+            if e.has(e.s.zp0, i) {
+                let d: i32 = 0
+                if op & 1 != 0 { let v = e.project(e.point(e.s.zp0, i)?, (0, 0)); d = tt_sub(e.round(v), v) }
+                e.move_point(e.s.zp0, i, d)?
+            }
+            e.s.rp0 = i
+            e.s.rp1 = i
+        },
+        48 | 49 => {
+            let run = !(e.s.smooth && e.s.iup_x && e.s.iup_y)
+            if e.s.smooth { if op & 1 != 0 { e.s.iup_x = true } else { e.s.iup_y = true } }
+            if run { e.interpolate(if op & 1 != 0 { ALONG_X } else { ALONG_Y })? }
+        },
+        50 | 51 => {
+            let r = e.reference(op)?
+            for _ in 0..e.repeats() { let i = e.index(); e.displace_zp2(i, r.2, true)? }
+        },
+        52 | 53 | 54 | 55 => e.shift_many(op)?,
+        56 => {
+            let night = e.s.zp0 == 0 || e.s.zp1 == 0 || e.s.zp2 == 0
+            let v = e.pop()
+            let m = (mul14(v, e.s.free.0), mul14(v, e.s.free.1))
+            let done = e.s.iup_x && e.s.iup_y
+            for _ in 0..e.repeats() {
+                let i = e.index()
+                if e.s.smooth && !night {
+                    if done { continue }
+                    if !(e.composite && e.s.free.1 != 0) { let k = e.check(e.s.zp2, i)?; if e.zones[e.s.zp2].flags[k] & ALONG_Y == 0 { continue } }
+                }
+                e.displace_zp2(i, m, true)?
+            }
+        },
+        57 => e.interpolate_points()?,
+        58 | 59 => {
+            let d = e.pop()
+            let i = e.index()
+            if !e.has(e.s.zp1, i) || !e.has(e.s.zp0, e.s.rp0) { return }
+            if e.s.zp1 == 0 {
+                let p = e.original(e.s.zp0, e.s.rp0)?
+                e.put(0, i, p)?
+                e.move_original(0, i, d)?
+                e.put(0, i, e.original(0, i)?)?
+            }
+            let v = e.project(e.point(e.s.zp1, i)?, e.point(e.s.zp0, e.s.rp0)?)
+            e.move_point(e.s.zp1, i, tt_sub(d, v))?
+            e.s.rp1 = e.s.rp0
+            e.s.rp2 = i
+            if op & 1 != 0 { e.s.rp0 = i }
+        },
+        60 => for _ in 0..e.repeats() {
+            let i = e.index()
+            let d = e.project(e.point(e.s.zp1, i)?, e.point(e.s.zp0, e.s.rp0)?)
+            e.move_point(e.s.zp1, i, tt_neg(d))?
+        },
+        61 => { e.s.mode = .DoubleGrid },
+        62 | 63 => {
+            let n = e.index()
+            let i = e.index()
+            let d = e.control(n)?
+            if e.s.zp0 == 0 {
+                let k = e.check(0, i)?
+                let p = (mul14(d, e.s.free.0), mul14(d, e.s.free.1))
+                e.zones[0].ox[k] = p.0
+                e.zones[0].oy[k] = p.1
+                e.put(0, i, p)?
+            }
+            let v = e.project(e.point(e.s.zp0, i)?, (0, 0))
+            if op & 1 != 0 {
+                if tt_abs(tt_sub(d, v)) > e.g.cutin { d = v }
+                d = e.round(d)
+            }
+            e.move_point(e.s.zp0, i, tt_sub(d, v))?
+            e.s.rp0 = i
+            e.s.rp1 = i
+        },
+        64 | 65 | 89 | 108 | 109 | 110 | 111 | 127 => {},
+        66 => {
+            let v = e.pop()
+            let n = e.index()
+            if n < e.storage_now.len().to_i64() { e.storage_now[n.to_u64()] = v; e.storage_changed = true }
+        },
+        67 => { let n = e.index(); e.push(if n < e.storage_now.len().to_i64() { e.storage_now[n.to_u64()] } else { 0 })? },
+        68 | 112 => {
+            let v = e.pop()
+            let n = e.index()
+            if n < e.cvt_now.len().to_i64() { e.cvt_now[n.to_u64()] = if op == 68 { v } else { tt_mul(v, e.g.scale) }; e.cvt_changed = true }
+        },
+        69 => { let n = e.index(); e.push(if n < e.cvt_now.len().to_i64() { e.cvt_now[n.to_u64()] } else { 0 })? },
+        70 | 71 => {
+            let i = e.index()
+            let v: i32 = if !e.has(e.s.zp2, i) { 0 } else if op & 1 != 0 { e.dual_project(e.original(e.s.zp2, i)?, (0, 0)) } else { e.project(e.point(e.s.zp2, i)?, (0, 0)) }
+            e.push(v)?
+        },
+        72 => {
+            let v = e.pop()
+            let i = e.index()
+            e.move_point(e.s.zp2, i, tt_sub(v, e.project(e.point(e.s.zp2, i)?, (0, 0))))?
+            if e.s.zp2 == 0 { let k = e.check(0, i)?; let p = e.point(0, i)?; e.zones[0].ox[k] = p.0; e.zones[0].oy[k] = p.1 }
+        },
+        73 | 74 => {
+            let a = e.index()
+            let b = e.index()
+            let v: i32 = 0
+            if e.has(e.s.zp0, b) && e.has(e.s.zp1, a) {
+                v = if op & 1 != 0 { e.project(e.point(e.s.zp0, b)?, e.point(e.s.zp1, a)?) } else if e.s.zp0 == 0 || e.s.zp1 == 0 {
+                    e.dual_project(e.original(e.s.zp0, b)?, e.original(e.s.zp1, a)?)
+                } else { tt_mul(e.dual_project(e.unscaled(e.s.zp0, b), e.unscaled(e.s.zp1, a)), e.unit()) }
+            }
+            e.push(v)?
+        },
+        75 => e.push(e.g.ppem)?,
+        76 => e.push(e.g.ppem * 64)?,
+        77 => { e.g.flip = true },
+        78 => { e.g.flip = false },
+        80 | 81 | 82 | 83 | 84 | 85 | 90 | 91 | 96 | 97 | 98 | 99 | 139 | 140 => {
+            let b = e.pop()
+            let a = e.pop()
+            if op == 98 && b == 0 { fail Halt {} }
+            e.push(binary(op, a, b))?
+        },
+        86 | 87 => { let v = e.round(e.pop()); e.push(flag(v & 127 == (if op == 86 { 64 } else { 0 })))? },
+        88 => if e.pop() == 0 { e.skip(true)? },
+        92 => e.push(flag(e.pop() == 0))?,
+        93 | 113 | 114 => e.delta_points(op)?,
+        94 => { e.g.delta_base = e.pop() & 65535 },
+        95 => { let v = e.pop(); if v < 0 || v > 6 { fail Halt {} }; e.g.delta_shift = v.to_u32() },
+        100 => e.push(tt_abs(e.pop()))?,
+        101 => e.push(tt_neg(e.pop()))?,
+        102 => e.push(tt_floor(e.pop()))?,
+        103 => e.push(tt_floor(tt_add(e.pop(), 63)))?,
+        104 | 105 | 106 | 107 => { let v = e.pop(); e.push(e.round(v))? },
+        115 | 116 | 117 => {
+            let n = e.count_pairs()
+            for _ in 0..n {
+                let i = e.index()
+                let v = e.pop()
+                if e.delta_size(op, v) { let c = e.control(i)?; e.cvt_now[i.to_u64()] = tt_add(c, e.delta_of(v)); e.cvt_changed = true }
+            }
+        },
+        118 => { e.set_round(0x4000, e.pop()); e.s.mode = .Super },
+        119 => { e.set_round(0x2d41, e.pop()); e.s.mode = .Super45 },
+        120 => { let v = e.pop(); e.jump(v != 0)? },
+        121 => { let v = e.pop(); e.jump(v == 0)? },
+        122 => { e.s.mode = .Off },
+        124 => { e.s.mode = .Up },
+        125 => { e.s.mode = .Down },
+        128 => {
+            let done = e.s.smooth && e.s.iup_x && e.s.iup_y
+            for _ in 0..e.repeats() { let i = e.index(); if !done { let k = e.check(1, i)?; e.zones[1].flags[k] = e.zones[1].flags[k] ^ 1 } }
+        },
+        129 | 130 => {
+            let to = e.index()
+            let from = e.index()
+            if e.s.smooth && e.s.iup_x && e.s.iup_y { return }
+            if from > to + 1 || to + 1 > e.zones[1].flags.len().to_i64() { fail Halt {} }
+            for k in from.to_u64()..to.to_u64() + 1 { e.zones[1].flags[k] = if op == 129 { e.zones[1].flags[k] | 1 } else { e.zones[1].flags[k] & 254 } }
+        },
+        134 | 135 => {
+            let i = e.index()
+            let j = e.index()
+            e.s.dual = line_vector(e.original(e.s.zp1, j)?, e.original(e.s.zp2, i)?, op & 1 == 0)
+            e.s.proj = line_vector(e.point(e.s.zp1, j)?, e.point(e.s.zp2, i)?, op & 1 == 0)
+            e.update()
+        },
+        136 => { let v = e.pop(); e.push((if v & 1 != 0 { 40 } else { 0 }) | (if v & 8 != 0 && e.axes != 0 { 1024 } else { 0 }))? },
+        138 => { let a = e.pop(); let b = e.pop(); let c = e.pop(); e.push(b)?; e.push(a)?; e.push(c)? },
+        142 => {
+            let which = e.pop()
+            let v = e.pop()
+            if which < 1 || which > 3 { return }
+            let bit: i32 = match which { 1 => 1, 2 => 2, _ => 4 }
+            if v != 0 && v != bit { return }
+            if e.initial == 1 { e.g.control = e.g.control & ~bit | v } else if e.initial == 2 && which == 3 { e.s.smooth = v != 4 }
+        },
+        145 if e.axes != 0 => for _ in 0..e.axes { e.push(0)? },
+        146 if e.axes != 0 => e.push(17)?,
+        _ => e.call(true, 1, op.to_i32())?,
+    }
+}
+@overflow(wrap)
+priv fn binary(op: u8, a: i32, b: i32) -> i32 {
+    match op {
+        80 => flag(a < b), 81 => flag(a <= b), 82 => flag(a > b), 83 => flag(a >= b), 84 => flag(a == b), 85 => flag(a != b),
+        90 => flag(a != 0 && b != 0), 91 => flag(a != 0 || b != 0),
+        96 => a + b, 97 => a - b, 98 => mul_div_down(a, 64, b), 99 => tt_mul_div(a, b, 64),
+        139 => std.num.max(a, b), _ => std.num.min(a, b),
+    }
+}
+priv fn line_vector(a: (i32, i32), b: (i32, i32), parallel: bool) -> (i32, i32) {
+    let x = tt_sub(a.0, b.0)
+    let y = tt_sub(a.1, b.1)
+    if x == 0 && y == 0 { return (0x4000, 0) }
+    if parallel { normalize14(x, y) } else { normalize14(tt_neg(y), x) }
+}
+// From font units to pixels.
+priv fn Hinter.unit(e: Hinter) -> i32 { if e.composite { 65536 } else { e.g.scale } }
+priv fn Hinter.control(e: Hinter, n: i64) -> i32 fails { Halt } {
+    if n >= e.cvt_now.len().to_i64() { fail Halt {} }
+    e.cvt_now[n.to_u64()]
+}
+priv fn Hinter.put(mut e: Hinter, z: u64, i: i64, p: (i32, i32)) fails { Halt } {
+    let k = e.check(z, i)?
+    e.zones[z].x[k] = p.0
+    e.zones[z].y[k] = p.1
+}
+
+// Skips to the end of a condition, or to its other part.
+priv fn Hinter.skip(mut e: Hinter, other: bool) fails { Halt } {
+    let depth: u32 = 1
+    while depth > 0 {
+        let to = e.after()?
+        let op = e.code[e.program][e.pc.to_u64()]
+        e.pc = to
+        if op == 88 { depth += 1 } else if op == 89 { depth -= 1 } else if op == 27 && other && depth == 1 { return }
+    }
+}
+priv fn Hinter.jump(mut e: Hinter, go: bool) fails { Halt } {
+    let by = tt_sub(e.pop(), 1)
+    if !go { return }
+    if by < 0 {
+        if by == -1 { fail Halt {} }
+        e.jumps += 1
+        if e.jumps > e.limit { fail Halt {} }
+    }
+    e.pc += by.to_i64()
+}
+priv fn Hinter.define(mut e: Hinter, instruction: bool) fails { Halt } {
+    let key = e.pop()
+    if e.initial == 2 { fail Halt {} }
+    let defs = if instruction { e.instructions[..] } else { e.functions[..] }
+    let at: i64 = -1
+    if key >= 0 && key.to_u64() < defs.len() && (!defs[key.to_u64()].active || defs[key.to_u64()].key == key) { at = key.to_i64() } else {
+        let i = defs.len()
+        while i > 0 {
+            i -= 1
+            if defs[i].active { if defs[i].key == key { at = i.to_i64(); break } } else if at < 0 { at = i.to_i64() }
+        }
+        if at < 0 { fail Halt {} }
+    }
+    let f = TtFunction { program: e.program, start: e.pc, key, active: true }
+    loop {
+        let to = e.after()?
+        let op = e.code[e.program][e.pc.to_u64()]
+        e.pc = to
+        if op == 44 || op == 137 { fail Halt {} }
+        if op == 45 { break }
+    }
+    if instruction { e.instructions[at.to_u64()] = f } else { e.functions[at.to_u64()] = f }
+}
+priv fn find(defs: [TtFunction], key: i32) -> TtFunction fails { Halt } {
+    if key >= 0 && key.to_u64() < defs.len() { let f = defs[key.to_u64()]; if f.active && f.key == key { return f } }
+    let i = defs.len()
+    while i > 0 { i -= 1; if defs[i].active && defs[i].key == key { return defs[i] } }
+    fail Halt {}
+}
+priv fn Hinter.call(mut e: Hinter, instruction: bool, count: i32, key: i32) fails { Halt } {
+    let f = find(if instruction { e.instructions[..] } else { e.functions[..] }, key)?
+    if e.calls.len() >= 32 { fail Halt {} }
+    e.calls.push(TtCall { program: e.program, pc: e.pc, count, callee: f })
+    e.program = f.program
+    e.pc = f.start
+}
+priv fn Hinter.leave(mut e: Hinter) fails { Halt } {
+    let n = e.calls.len()
+    if n == 0 { fail Halt {} }
+    let c = e.calls[n - 1]
+    if c.count > 1 { e.calls[n - 1].count = c.count - 1; e.pc = c.callee.start; return }
+    e.calls.truncate(n - 1)
+    e.program = c.program
+    e.pc = c.pc
+}
+
+priv fn Hinter.count_pairs(mut e: Hinter) -> u64 { let n = e.pop(); std.num.min(std.num.max(n, 0).to_u64(), e.stack.len() / 2) }
+// Whether an exception is for this size.
+priv fn Hinter.delta_size(e: Hinter, op: u8, v: i32) -> bool {
+    let bias: i32 = match op { 113 | 116 => 16, 114 | 117 => 32, _ => 0 }
+    e.g.ppem == ((v & 240) >> 4) + bias + e.g.delta_base
+}
+priv fn Hinter.delta_of(e: Hinter, v: i32) -> i32 {
+    let n = (v & 15) - 8
+    (if n >= 0 { n + 1 } else { n }) * (1i32 << (6 - e.g.delta_shift).to_i32())
+}
+priv fn Hinter.delta_points(mut e: Hinter, op: u8) fails { Halt } {
+    let n = e.count_pairs()
+    for _ in 0..n {
+        let i = e.index()
+        let v = e.pop()
+        if i >= e.zones[e.s.zp0].x.len().to_i64() || !e.delta_size(op, v) { continue }
+        if e.s.smooth {
+            let touched = e.zones[e.s.zp0].flags[i.to_u64()] & ALONG_Y != 0
+            if e.s.iup_x && e.s.iup_y || !(e.composite && e.s.free.1 != 0 || touched) { continue }
+        }
+        e.move_point(e.s.zp0, i, e.delta_of(v))?
+    }
+}
+// SHC and SHZ
+priv fn Hinter.shift_many(mut e: Hinter, op: u8) fails { Halt } {
+    let n = e.index()
+    let z = e.s.zp2
+    let ends = e.zones[z].ends.len()
+    if op < 54 { if n >= ends.to_i64() { return } } else if n > 1 { fail Halt {} }
+    let r = e.reference(op)?
+    let start: u64 = if op < 54 && n > 0 { e.zones[z].ends[n.to_u64() - 1] + 1 } else { 0 }
+    let end: u64 = if z == 0 { e.zones[0].x.len() } else if op < 54 { e.zones[z].ends[n.to_u64()] + 1 } else if ends > 0 { e.zones[z].ends[ends - 1] + 1 } else { 0 }
+    let i = start
+    while i < end {
+        if r.0 != z || r.1 != i.to_i64() { e.displace_zp2(i.to_i64(), r.2, op < 54)? }
+        i += 1
+    }
+}
+@overflow(wrap)
+priv fn Hinter.intersect(mut e: Hinter) fails { Halt } {
+    let b1 = e.index()
+    let b0 = e.index()
+    let a1 = e.index()
+    let a0 = e.index()
+    let i = e.index()
+    let p = e.point(e.s.zp1, a0)?
+    let q = e.point(e.s.zp1, a1)?
+    let r = e.point(e.s.zp0, b0)?
+    let s = e.point(e.s.zp0, b1)?
+    let bx = s.0 - r.0
+    let by = s.1 - r.1
+    let ax = q.0 - p.0
+    let ay = q.1 - p.1
+    let dx = r.0 - p.0
+    let dy = r.1 - p.1
+    let cross = tt_mul_div(ax, -by, 64) + tt_mul_div(ay, bx, 64)
+    let dot = tt_mul_div(ax, bx, 64) + tt_mul_div(ay, by, 64)
+    let to: (i32, i32) = ((p.0 + q.0 + r.0 + s.0) / 4, (p.1 + q.1 + r.1 + s.1) / 4)
+    if tt_abs(cross) * 19 > tt_abs(dot) {
+        let v = tt_mul_div(dx, -by, 64) + tt_mul_div(dy, bx, 64)
+        to = (p.0 + tt_mul_div(v, ax, cross), p.1 + tt_mul_div(v, ay, cross))
+    }
+    let z = e.s.zp2
+    e.put(z, i, to)?
+    e.zones[z].flags[i.to_u64()] = e.zones[z].flags[i.to_u64()] | BOTH
+}
+// IP
+priv fn Hinter.interpolate_points(mut e: Hinter) fails { Halt } {
+    let count = e.repeats()
+    let s = e.s
+    if !e.has(s.zp0, s.rp1) || !e.has(s.zp1, s.rp2) { return }
+    let night = s.zp0 == 0 || s.zp1 == 0 || s.zp2 == 0
+    let base = if night { e.original(s.zp0, s.rp1)? } else { e.unscaled(s.zp0, s.rp1) }
+    let now = e.point(s.zp0, s.rp1)?
+    let old = e.dual_project(if night { e.original(s.zp1, s.rp2)? } else { e.unscaled(s.zp1, s.rp2) }, base)
+    let range = e.project(e.point(s.zp1, s.rp2)?, now)
+    for _ in 0..count {
+        let i = e.index()
+        if !e.has(s.zp2, i) { continue }
+        let d = e.dual_project(if night { e.original(s.zp2, i)? } else { e.unscaled(s.zp2, i) }, base)
+        let v = e.project(e.point(s.zp2, i)?, now)
+        e.move_point(s.zp2, i, tt_sub(if d != 0 && old != 0 { tt_mul_div(d, range, old) } else { d }, v))?
+    }
+}
+// The distance, not less than the smallest one.
+priv fn Hinter.at_least(e: Hinter, d: i32, original: i32) -> i32 {
+    let m = e.g.min_distance
+    if original >= 0 { if d < m { m } else { d } } else if d > tt_neg(m) { tt_neg(m) } else { d }
+}
+// MDRP
+priv fn Hinter.move_direct(mut e: Hinter, op: u8) fails { Halt } {
+    let i = e.index()
+    let s = e.s
+    if e.has(s.zp1, i) && e.has(s.zp0, s.rp0) {
+        let d = if s.zp0 == 0 || s.zp1 == 0 { e.dual_project(e.original(s.zp1, i)?, e.original(s.zp0, s.rp0)?) } else { tt_mul(e.dual_project(e.unscaled(s.zp1, i), e.unscaled(s.zp0, s.rp0)), e.unit()) }
+        let c = e.g.single_cutin
+        let w = e.g.single
+        if c > 0 && d < tt_add(w, c) && d > tt_sub(w, c) { d = if d >= 0 { w } else { tt_neg(w) } }
+        let to = if op & 4 != 0 { e.round(d) } else { d }
+        if op & 8 != 0 { to = e.at_least(to, d) }
+        let now = e.project(e.point(s.zp1, i)?, e.point(s.zp0, s.rp0)?)
+        e.move_point(s.zp1, i, tt_sub(to, now))?
+    }
+    e.s.rp1 = s.rp0
+    e.s.rp2 = i
+    if op & 16 != 0 { e.s.rp0 = i }
+}
+// MIRP
+priv fn Hinter.move_indirect(mut e: Hinter, op: u8) fails { Halt } {
+    // The entry of the control value table plus one; 0 for none.
+    let n = tt_add(e.pop(), 1)
+    let i = e.index()
+    let s = e.s
+    if e.has(s.zp1, i) && e.has(s.zp0, s.rp0) && n >= 0 && n.to_u64() <= e.cvt_now.len() {
+        let c: i32 = if n == 0 { 0 } else { e.control(n.to_i64() - 1)? }
+        let w = e.g.single
+        if tt_abs(tt_sub(c, w)) < e.g.single_cutin { c = if c >= 0 { w } else { tt_neg(w) } }
+        if s.zp1 == 0 {
+            let p = e.original(s.zp0, s.rp0)?
+            let k = e.check(0, i)?
+            let q = (tt_add(p.0, tt_mul(c, s.free.0)), tt_add(p.1, tt_mul(c, s.free.1)))
+            e.zones[0].ox[k] = q.0
+            e.zones[0].oy[k] = q.1
+            e.put(0, i, q)?
+        }
+        let d = e.dual_project(e.original(s.zp1, i)?, e.original(s.zp0, s.rp0)?)
+        let now = e.project(e.point(s.zp1, i)?, e.point(s.zp0, s.rp0)?)
+        if e.g.flip && (d ^ c) < 0 { c = tt_neg(c) }
+        if op & 4 != 0 {
+            if s.zp0 == s.zp1 && tt_abs(tt_sub(c, d)) > e.g.cutin { c = d }
+            c = e.round(c)
+        }
+        if op & 8 != 0 { c = e.at_least(c, d) }
+        e.move_point(s.zp1, i, tt_sub(c, now))?
+    }
+    e.s.rp1 = s.rp0
+    if op & 16 != 0 { e.s.rp0 = i }
+    e.s.rp2 = i
+}
+
+// ------------------------------------------------- interpolation of a glyph
+priv fn Hinter.interpolate(mut e: Hinter, axis: u8) fails { Halt } {
+    let p: u64 = 0
+    for c in 0..e.zones[1].ends.len() {
+        let end = std.num.min(e.zones[1].ends[c], e.zones[1].x.len() - 1)
+        let first = p
+        while p <= end && e.zones[1].flags[p] & axis == 0 { p += 1 }
+        if p > end { continue }
+        let start = p
+        let last = p
+        p += 1
+        while p <= end {
+            if e.zones[1].flags[p] & axis != 0 { e.between(axis, last + 1, p, last, p); last = p }
+            p += 1
+        }
+        if last == start {
+            let d = if axis == ALONG_X { tt_sub(e.zones[1].x[last], e.zones[1].ox[last]) } else { tt_sub(e.zones[1].y[last], e.zones[1].oy[last]) }
+            for k in first..end + 1 { if k != last { if axis == ALONG_X { e.zones[1].x[k] = tt_add(e.zones[1].x[k], d) } else { e.zones[1].y[k] = tt_add(e.zones[1].y[k], d) } } }
+        } else {
+            e.between(axis, last + 1, end + 1, last, start)
+            e.between(axis, first, start, last, start)
+        }
+    }
+}
+// Moves the points from..to like the two around them.
+priv fn Hinter.between(mut e: Hinter, axis: u8, from: u64, to: u64, a: u64, b: u64) {
+    if from >= to { return }
+    if axis == ALONG_X { follow(e.zones[1].ux[..], e.zones[1].ox[..], mut e.zones[1].x, from, to, a, b) } else { follow(e.zones[1].uy[..], e.zones[1].oy[..], mut e.zones[1].y, from, to, a, b) }
+}
+priv fn follow(u: [i32], o: [i32], mut v: Vec<i32>, from: u64, to: u64, a: u64, b: u64) {
+    let p = a
+    let q = b
+    if u[p] > u[q] { p = b; q = a }
+    let same = v[p] == v[q] || u[p] == u[q]
+    let low = v[p]
+    let da = tt_sub(low, o[p])
+    let db = tt_sub(v[q], o[q])
+    let scale = if same { 0i32 } else { tt_div(tt_sub(v[q], low), tt_sub(u[q], u[p])) }
+    for k in from..to { v[k] = if o[k] <= o[p] { tt_add(o[k], da) } else if o[k] >= o[q] { tt_add(o[k], db) } else if same { low } else { tt_add(low, tt_mul(tt_sub(u[k], u[p]), scale)) } }
+}

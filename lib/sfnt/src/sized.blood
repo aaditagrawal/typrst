@@ -11,52 +11,41 @@ pub const PDF_PPEM: i32 = 1000
 pub struct CffFont {
     ps: PsFont
     strings: CffIndex
+    charset: Option<Charset>
     /// The string (or character) identifier of each glyph.
     sids: Vec<u16>
-    has_charset: bool
     encoding: u64
     cid: bool
     glyphs: u32
 }
 
 pub fn CffFont.open(data: [u8]) -> CffFont fails { Bad } {
-    if u8_at(data, 0)? != 1 { fail Bad {} }
-    let table = Span { off: 0, len: data.len() }
-    let p = u8_at(data, 2)?.to_u64()
-    let _ = read_index(data, mut p, 2)?
-    let tops = read_index(data, mut p, 2)?
-    let top = tops.get(data, 0)?
-    let strings = open_index(data, p, 2)?
-    let charset_at: u64 = 0
-    let encoding: u64 = 0
-    let cid = false
-    let r = DictReader {}
-    loop {
-        let op = r.next(top)
-        if op == 0xffff { break }
-        match op {
-            15 => { charset_at = r.offset(top) },
-            16 => { encoding = r.offset(top) },
-            1230 => { cid = true },
-            _ => {},
-        }
-    }
-    let ps = PsFont.parse_at(data, table, false, 0, PDF_PPEM, [])?
-    for i in 0..ps.subs.len() { if !ps.subs[i].ok { fail Bad {} } }
+    let strings = CffIndex {}
+    let t = PsTop {}
+    let ps = PsFont.open_bare(data, PDF_PPEM, mut strings, mut t)?
     let n = ps.chars.count
-    if n == 0 || n > 65535 { fail Bad {} }
-    let ok = true
-    let set = if charset_at <= 2 { Charset { format: charset_at.to_u32() + 3 } } else {
-        read_charset(data, charset_at, n.to_u64()) catch { _ => { ok = false; Charset {} } }
-    }
+    let set = open_charset(data, t.charset)
     let sids: Vec<u16> = Vec.new<u16>()
-    if ok {
-        for g in 0..n {
-            let s: u16 = set.gid_to_sid(data, g.to_u16()) catch { _ => break }
-            sids.push(s)
+    if set is .Some(c) { c.list(data, n, mut sids) }
+    CffFont { ps: ps, strings: strings, charset: set, sids: sids, encoding: t.encoding, cid: t.has_dicts, glyphs: n }
+}
+
+/// The identifiers of the first `glyphs` glyphs, as far as the charset knows them.
+fn Charset.list(c: Charset, d: [u8], glyphs: u32, mut out: Vec<u16>) {
+    if c.format == 0 || c.format > 2 {
+        for g in 0..glyphs { out.push(c.gid_to_sid(d, g.to_u16()) catch { _ => return }) }
+        return
+    }
+    if glyphs > 0 { out.push(0) }
+    let step = c.format.to_u64() + 2
+    for i in 0..c.count {
+        let p = c.at + i * step
+        let first = std.bytes.load_u16_be(d, p).to_u32()
+        for k in 0..load_be(d, p + 2, step - 2) + 1 {
+            if out.len() >= glyphs.to_u64() || first + k > 0xffff { return }
+            out.push((first + k).to_u16())
         }
     }
-    CffFont { ps: ps, strings: strings, sids: sids, has_charset: ok, encoding: encoding, cid: cid, glyphs: n }
 }
 
 pub fn CffFont.is_cid(f: CffFont) -> bool { f.cid }
@@ -66,8 +55,8 @@ pub fn CffFont.glyph_count(f: CffFont) -> u32 { f.glyphs }
 pub fn CffFont.draw(f: CffFont, data: [u8], glyph: u32, mut out: Vec<Seg>) {
     if glyph >= f.glyphs { return }
     let g = glyph.to_u16()
-    let i = f.ps.sub_index(data, g)
-    if i >= f.ps.subs.len() { return }
+    let i = f.ps.sub_index(data, g, f.ps.subs.len())
+    if i >= f.ps.subs.len() || !f.ps.subs[i].ok { return }
     let sub = f.ps.subs[i]
     let ev = PsEval {}
     ev.reset(sub)
@@ -85,31 +74,68 @@ pub fn CffFont.glyph_name(f: CffFont, data: [u8], glyph: u32) -> Option<str> {
 
 /// The first glyph of a name.
 pub fn CffFont.glyph_by_name(f: CffFont, data: [u8], name: str) -> Option<u32> {
+    let standard = CFF_NAME_COUNT
     for i in 0..CFF_NAME_COUNT {
         if packed_name(CFF_NAME_OFFSETS, CFF_NAMES, i) == name {
-            if f.glyph_by_sid(i.to_u16()) is .Some(g) { return .Some(g) }
+            standard = i
+            break
         }
     }
     let want = std.bytes.of_str(name)
-    for i in 0..f.strings.count {
-        let t = f.strings.get(data, i) catch { _ => return .None }
-        if t == want.view_of() { if f.glyph_by_sid((i + 391).to_u16()) is .Some(g) { return .Some(g) } }
+    for g in 0..f.sids.len() {
+        let sid = f.sids[g].to_u64()
+        if sid < CFF_NAME_COUNT {
+            if sid == standard { return .Some(g.to_u32()) }
+            continue
+        }
+        let t = f.strings.get(data, (sid - CFF_NAME_COUNT).to_u32()) catch { _ => continue }
+        if t == want.view_of() { return .Some(g.to_u32()) }
     }
     .None
 }
 
-/// The glyph of a string identifier, or of a character identifier in a CID font.
-pub fn CffFont.glyph_by_sid(f: CffFont, sid: u16) -> Option<u32> {
+/// The glyph of a string identifier, or of a character identifier in a CID font. It may be behind
+/// the last glyph of the font.
+pub fn CffFont.glyph_by_sid(f: CffFont, data: [u8], sid: u16) -> Option<u32> {
+    let .Some(c) = f.charset else { return .None }
     if sid == 0 { return .Some(0) }
-    for g in 0..f.sids.len() { if f.sids[g] == sid { return .Some(g.to_u32()) } }
-    .None
+    match c.format {
+        3 => { if sid <= 228 { .Some(sid.to_u32()) } else { .None } },
+        4 | 5 => {
+            let t = if c.format == 4 { EXPERT_CHARSET[..] } else { EXPERT_SUBSET_CHARSET[..] }
+            for i in 0..t.len() / 2 { if std.bytes.load_u16_be(t, i * 2) == sid { return .Some(i.to_u32()) } }
+            .None
+        },
+        0 => {
+            for i in 0..c.count {
+                if std.bytes.load_u16_be(data, c.at + i * 2) == sid {
+                    let g = i.to_u32() & 0xffff
+                    return .Some(if g == 0xffff { g } else { g + 1 })
+                }
+            }
+            .None
+        },
+        _ => {
+            let gid: u32 = 1
+            let step = c.format.to_u64() + 2
+            let s = sid.to_u32()
+            for i in 0..c.count {
+                let p = c.at + i * step
+                let first = std.bytes.load_u16_be(data, p).to_u32()
+                let left = load_be(data, p + 2, step - 2)
+                if first <= s && s <= first + left { return .Some(gid + s - first) }
+                gid += left + 1
+            }
+            .None
+        },
+    }
 }
 
 /// The glyph of a character code in the encoding of the font.
 pub fn CffFont.glyph_by_code(f: CffFont, data: [u8], code: u8) -> Option<u32> {
-    if !f.has_charset || f.cid { return .None }
-    if f.encoding == 0 { return f.glyph_by_sid(STANDARD_ENCODING[code.to_u64()].to_u16()) }
-    if f.encoding == 1 { return f.glyph_by_sid(expert_sid(code)) }
+    if f.charset is .None { return .None }
+    if f.encoding == 0 { return f.glyph_by_sid(data, STANDARD_ENCODING[code.to_u64()].to_u16()) }
+    if f.encoding == 1 { return f.glyph_by_sid(data, expert_sid(code)) }
     f.custom_code(data, code) catch { _ => .None }
 }
 
@@ -121,10 +147,15 @@ fn CffFont.custom_code(f: CffFont, d: [u8], code: u8) -> Option<u32> fails { Bad
     let n = rd_u8(d, mut p)?.to_u64()
     let list = p
     p += n * (kind.to_u64() + 1)
+    need(d, p, 0)?
     if (head & 0x80u8) != 0 {
         let m = rd_u8(d, mut p)?.to_u64()
+        need(d, p, m * 3)?
         for i in 0..m {
-            if u8_at(d, p + i * 3)? == code { return f.glyph_by_sid(u16_at(d, p + i * 3 + 1)?) }
+            if d[p + i * 3] == code {
+                if f.glyph_by_sid(d, u16_at(d, p + i * 3 + 1)?) is .Some(g) { return .Some(g) }
+                break
+            }
         }
     }
     if kind == 0 {
@@ -144,6 +175,62 @@ fn CffFont.custom_code(f: CffFont, d: [u8], code: u8) -> Option<u32> fails { Bad
 /// The expert encoding, as string identifiers.
 fn expert_sid(code: u8) -> u16 { std.bytes.load_u16_be(EXPERT_ENCODING, code.to_u64() * 2) }
 
+/// The glyph name of a code in the ExpertEncoding of Type 1 programs.
+pub fn expert_name(code: u8) -> str { packed_name(CFF_NAME_OFFSETS, CFF_NAMES, expert_sid(code).to_u64()) }
+/// The same for the ISOLatin1Encoding, with the names that read-fonts has for the codes above 160.
+pub fn latin1_name(code: u8) -> str {
+    let c = code.to_u64()
+    if c == 160 { return "nonbreakingspace" }
+    if c == 173 { return "softhyphen" }
+    packed_name(CFF_NAME_OFFSETS, CFF_NAMES, if c == 39 { 104 } else if c >= 32 && c < 127 { c - 31 } else if c > 160 && c < 173 { c } else if c > 173 { c - 1 } else { 0 })
+}
+
+/// The decrypted charstrings of a Type 1 program.
+pub struct Type1Glyphs {
+    ps: PsFont = PsFont {}
+    sub: PsSub = PsSub {}
+    data: Vec<u8> = Vec.new<u8>()
+    glyphs: Vec<Span> = Vec.new<Span>()
+}
+
+pub fn Type1Glyphs.new() -> Type1Glyphs {
+    let t = Type1Glyphs { ps: PsFont { type1: true } }
+    for _ in 0..256 { t.ps.parts.standard.push(.None) }
+    t
+}
+fn Type1Glyphs.store(mut t: Type1Glyphs, code: [u8]) -> Span {
+    let at = t.data.len()
+    t.data.append_move(code.to_vec())
+    Span { off: at, len: code.len() }
+}
+pub fn Type1Glyphs.add_glyph(mut t: Type1Glyphs, code: [u8]) {
+    let s = t.store(code)
+    t.glyphs.push(s)
+}
+pub fn Type1Glyphs.add_subr(mut t: Type1Glyphs, number: u32, code: [u8]) {
+    let s = t.store(code)
+    let _ = t.ps.parts.subrs.insert(number, s)
+}
+/// A FontMatrix in 16.16 numbers with whole offsets, and the units per em.
+pub fn Type1Glyphs.set_matrix(mut t: Type1Glyphs, m: [i32; 6], units: i32) {
+    t.sub = PsSub { ok: true, matrix: FxMatrix { xx: m[0], yx: m[1], xy: m[2], yy: m[3], dx: m[4], dy: m[5] }, scale: fx_div(PDF_PPEM * 64, if units < 1 { 1 } else { units }) }
+}
+pub fn Type1Glyphs.set_weights(mut t: Type1Glyphs, weights: [i32]) {
+    t.ps.parts.weights = weights.to_vec()
+}
+/// The glyph of a code of the standard encoding.
+pub fn Type1Glyphs.set_standard(mut t: Type1Glyphs, code: u8, glyph: u32) {
+    let s = t.glyphs[glyph.to_u64()]
+    t.ps.parts.standard[code.to_u64()] = .Some(s)
+}
+/// Appends the outline; on damage, the part before it.
+pub fn Type1Glyphs.draw(t: Type1Glyphs, glyph: u32, mut out: Vec<Seg>) {
+    if glyph.to_u64() >= t.glyphs.len() { return }
+    let ev = PsEval {}
+    ev.reset(t.sub)
+    ev.program(t.ps, t.data[..], t.glyphs[glyph.to_u64()], t.sub, mut out) catch { _ => return }
+}
+
 /// One subtable of a cmap table with its identifiers.
 struct CmapRec { platform: u16, encoding: u16, sub: CmapSub }
 
@@ -160,9 +247,10 @@ pub struct SizedFont {
 pub fn SizedFont.open(data: [u8], index: u32) -> SizedFont fails { Bad } {
     let f = SubFace.parse(data, index)?
     let post = f.span(data, "post")
-    if post.len >= 4 {
-        let v = std.bytes.load_u32_be(data, post.off)
-        if v != 0x10000 && v != 0x20000 && v != 0x25000 && v != 0x30000 { fail Bad {} }
+    if post.len >= 32 {
+        // Version16Dot16::to_major_minor leaves out the last twelve bits.
+        let v = std.bytes.load_u32_be(data, post.off) >> 12
+        if v != 0x10 && v != 0x20 && v != 0x25 && v != 0x30 { fail Bad {} }
     }
     let s = SizedFont { scaler: Scaler.new(data, index, [])?, size: 0, maps: Vec.new<CmapRec>(), post: post, cff: .None, cff_at: f.span(data, "CFF ") }
     let head = f.span(data, "head")
@@ -173,7 +261,7 @@ pub fn SizedFont.open(data: [u8], index: u32) -> SizedFont fails { Bad } {
     if s.scaler.coords.len() == 0 { s.scaler.size = s.size }
     if s.cff_at.len > 0 {
         let ok = true
-        let c = CffFont.open(s.cff_at.of(data)) catch { _ => { ok = false; CffFont { ps: PsFont {}, strings: CffIndex {}, sids: Vec.new<u16>(), has_charset: false, encoding: 0, cid: false, glyphs: 0 } } }
+        let c = CffFont.open(s.cff_at.of(data)) catch { _ => { ok = false; CffFont { ps: PsFont {}, strings: CffIndex {}, charset: .None, sids: Vec.new<u16>(), encoding: 0, cid: false, glyphs: 0 } } }
         if ok { s.cff = .Some(c) }
     }
     let cmap = f.span(data, "cmap")
@@ -204,7 +292,8 @@ pub fn SizedFont.cff_glyph_by_name(s: SizedFont, data: [u8], name: str) -> Optio
 pub fn SizedFont.advance_width(s: SizedFont, data: [u8], glyph: u32) -> Option<f32> {
     if glyph >= s.scaler.num_glyphs { return .None }
     let w = s.scaler.plain_advance(data, glyph.to_u16())
-    .Some(fx_mul(w, s.size).to_f32() / 64.0f32)
+    // FixedScaleFactor::apply
+    .Some(fx_mul_div(s.size, w, 64).to_f32() / 65536.0f32)
 }
 pub fn SizedFont.draw(mut s: SizedFont, data: [u8], glyph: u32, mut out: Vec<Seg>) {
     if glyph > 65535 { return }
@@ -216,13 +305,13 @@ pub fn SizedFont.draw(mut s: SizedFont, data: [u8], glyph: u32, mut out: Vec<Seg
 pub fn SizedFont.glyph_by_name(s: SizedFont, data: [u8], name: str) -> Option<u32> {
     let d = s.post.of(data)
     if d.len() < 32 { return .None }
-    let v = std.bytes.load_u32_be(d, 0)
+    let v = std.bytes.load_u32_be(d, 0) >> 12
     let mac: u64 = MAC_NAME_COUNT
     for i in 0..MAC_NAME_COUNT { if packed_name(MAC_NAME_OFFSETS, MAC_NAMES, i) == name { mac = i; break } }
-    if v == 0x10000 { return if mac < MAC_NAME_COUNT { .Some(mac.to_u32()) } else { .None } }
-    if v != 0x20000 || d.len() < 34 { return .None }
+    if v == 0x10 { return if mac < MAC_NAME_COUNT { .Some(mac.to_u32()) } else { .None } }
+    if v != 0x20 || d.len() < 34 { return .None }
     let n = std.bytes.load_u16_be(d, 32).to_u64()
-    if 34 + n * 2 > d.len() { return .None }
+    if n == 0 || 34 + n * 2 >= d.len() { return .None }
     // Which of the custom names match?
     let want = std.bytes.of_str(name)
     let hit: Vec<bool> = Vec.new<bool>()

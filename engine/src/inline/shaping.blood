@@ -94,9 +94,9 @@ priv fn inl_sums(gs: [ShapedGlyph]) -> Estimate {
     let shrink: f64 = 0.0
     let just: u64 = 0
     for g in gs {
-        width += em_at_raw(g.adv, g.size * RAW)
-        stretch += em_at_raw(g.stretch, g.size * RAW)
-        shrink += em_at_raw(g.shl + g.shr, g.size * RAW)
+        width += em_at(g.adv, g.size)
+        stretch += em_at(g.stretch, g.size)
+        shrink += em_at(g.shl + g.shr, g.size)
         if g.justifiable { just += 1 }
     }
     Estimate { width, stretch, shrink, just }
@@ -199,7 +199,8 @@ fn InlineState.add_run(mut s: InlineState, e: RunEntry) {
 }
 // Bound the memory of the cache. Only called while no inline layout is active.
 fn InlineState.trim_cache(mut s: InlineState) {
-    if s.runs.len() < 2000000 { return }
+    if s.styles.len() >= 100000 { s.styles = []; s.style_of = [] }
+    if s.runs.len() < 500000 { return }
     s.runs = []; s.run_text = []; s.entries = []; s.table = []; s.words = []; s.word_table = []; s.sums = []
 }
 
@@ -311,16 +312,18 @@ priv fn inl_shape_words(mut w: World, mut p: Prep, sh: u32, lo: u32, hi: u32, te
     if !inl_only_words({ let b: [u8] = p.text; b[lo.to_u64()..hi.to_u64()] }) { return false }
     let font: i64 = -1
     for i in 0..w.x.inline.shapes[k].families.len() {
-        font = w.inline_font(sh, i)
-        if font >= 0 {
-            if !(w.x.inline.shapes[k].families[i].covers is .None) { return false }
-            break
-        }
+        // After a family with `covers`, inl_shape_segment (like Typst) forgets a font too many: whether missing
+        // characters become tofus then depends on the words before.
+        let whole = !(w.x.inline.shapes[k].families[i].covers is .None)
+        if font >= 0 && !whole { continue }
+        let f = w.inline_font(sh, i)
+        if f < 0 { continue }
+        if whole { return false }
+        font = f
     }
     if font < 0 { return false }
     let script = w.x.inline.shapes[k].script
     if script == 0 { script = shaper.guess_script(p.text[lo.to_u64()..hi.to_u64()]) }
-    if script == 0 { script = 0x5A7A7A7A }
     let key = PlanKey { font: font.to_u32(), script, features: w.x.inline.shapes[k].features, language: w.x.inline.shapes[k].language.i, rtl: false }
     let plan = w.inline_plan(key)
     if !w.inline_plan_splits(key, plan) { return false }
@@ -440,7 +443,6 @@ priv fn inl_shape_segment(mut w: World, mut p: Prep, sh: u32, rtl: bool, run: u3
     let size = w.x.inline.shapes[sh.to_u64()].size
     let script = if known != 0 { known } else { w.x.inline.shapes[sh.to_u64()].script }
     if script == 0 { script = shaper.guess_script(p.text[lo.to_u64()..hi.to_u64()]) }
-    if script == 0 { script = 0x5A7A7A7A }
 
     // The sub- or superscript transformation, if any.
     let features = w.x.inline.shapes[sh.to_u64()].features
@@ -553,11 +555,11 @@ priv fn inl_track_and_space(mut w: World, mut p: Prep, sh: u32) {
         // Make non-breaking space same width as normal space.
         if c == 0xA0 {
             let font = p.shaped[i].font
-            p.shaped[i].adv = p.shaped[i].adv - inl_nbsp_delta(w, font)
+            p.shaped[i].adv -= inl_nbsp_delta(w, font)
         }
         if plain { continue }
         if inl_is_space(c) { p.shaped[i].adv = rel_to(spacing, p.shaped[i].adv) }
-        if i + 1 < n && p.shaped[i].lo != p.shaped[i + 1].lo { p.shaped[i].adv = p.shaped[i].adv + tracking }
+        if i + 1 < n && p.shaped[i].lo != p.shaped[i + 1].lo { p.shaped[i].adv += tracking }
     }
 }
 // Difference between non-breaking and normal space.
@@ -635,6 +637,19 @@ pub fn inl_reshape(mut w: World, mut p: Prep, t: ShapedText, lo: u32, hi: u32) -
     }
     inl_shape(mut w, mut p, lo, hi, t.st, t.rtl)
 }
+// The steps of Rust's binary search over descending text indices: the position and whether it was found. With kerning turned
+// off, rustybuzz returns some words in reverse, and the glyphs aren't sorted.
+fn inl_search_rtl(gs: [ShapedGlyph], want: u32) -> (u32, bool) {
+    let lo: u32 = 0
+    let size = gs.len().to_u32()
+    while size > 1 {
+        let half = size / 2
+        if gs[(lo + half).to_u64()].lo >= want { lo += half }
+        size -= half
+    }
+    let at = gs[lo.to_u64()].lo
+    (if at > want { lo + 1 } else { lo }, at == want)
+}
 // Find the glyph offset matching the text index that is most towards the start of the text and safe-to-break.
 fn inl_safe_to_break(w: World, p: Prep, t: ShapedText, index: u32) -> u32 {
     let gs = inl_kept(w, p, t)
@@ -661,11 +676,17 @@ fn inl_safe_to_break(w: World, p: Prep, t: ShapedText, index: u32) -> u32 {
             if hi > step + 1 { lo = hi - 1 - step }
         }
     }
+    if t.rtl && len > 0 {
+        let (at, hit) = inl_search_rtl(gs, want)
+        if hit { found = at }
+        lo = at
+        hi = at
+    }
     while lo < hi {
         let mid = (lo + hi) / 2
         let at = gs[mid.to_u64()].lo
         if at == want { found = mid; break }
-        if (at < want) != t.rtl { lo = mid + 1 } else { hi = mid }
+        if at < want { lo = mid + 1 } else { hi = mid }
     }
     if found == NOT_FOUND {
         // Breaking before a '\n', which does not have a glyph, is safe.
@@ -712,6 +733,24 @@ pub fn inl_hyphen(mut w: World, mut p: Prep, base: ShapedText, pos: u32, soft: b
     })
     .Some(ShapedText {
         base: pos, len, lit: if soft { 1 } else { 2 }, rtl: base.rtl, st: base.st, own: true, g0: (p.glyphs.len() - 1).to_u32(), gn: 1, k0: 0, k1: 1, gbase: pos,
-        ready: true, width: em_at_raw(adv, size * RAW),
+        ready: true, width: em_at(adv, size),
     })
+}
+
+// The results of `binary_search_by(|g| g.cmp(&want).reverse())` in Rust 1.99, also for glyphs that aren't sorted.
+priv fn searched(starts: [u32], want: u32) -> str {
+    let gs: Vec<ShapedGlyph> = []
+    for s in starts { gs.push(ShapedGlyph { font: 0, id: 0, script: 0, safe: true, justifiable: false, c: 0, lo: s, hi: s, adv: 0.0, xoff: 0.0, yoff: 0.0, size: 0.0 }) }
+    let (at, found) = inl_search_rtl(gs, want)
+    if found { "ok ${at}" } else { "err ${at}" }
+}
+test "inline: search from right to left" {
+    let down: Vec<u32> = [8, 6, 4, 2, 0]
+    assert searched(down, 4) == "ok 2" && searched(down, 3) == "err 3" && searched(down, 9) == "err 0"
+    let up: Vec<u32> = [0, 2, 4, 6, 8]
+    assert searched(up, 2) == "err 5" && searched(up, 8) == "err 0" && searched(up, 0) == "err 5"
+    let mixed: Vec<u32> = [9, 8, 7, 0, 2, 4, 6]
+    assert searched(mixed, 2) == "err 3" && searched(mixed, 7) == "ok 2"
+    let two: Vec<u32> = [4, 6, 0, 2]
+    assert searched(two, 6) == "ok 1"
 }

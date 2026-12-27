@@ -69,102 +69,37 @@ fn jpeg_dpi(d: [u8]) -> Option<f64> {
     if d[13] == 1 { .Some(dpu) } else if d[13] == 2 { .Some(dpu * 2.54) } else { .None }
 }
 
-// pkg image caps rasters at 2^26 pixels.
-fn caps() -> image.Caps { image.Caps { max_pixels: 67108864, max_chunks: 1048576 } }
-
-fn package_error(e: image.Error, name: str) -> Error {
-    match e {
-        .PixelLimit { w: _, h: _ } => Error.Limits,
-        .Unsupported => Error.Failed { msg: "Format error decoding ${name}: unsupported feature" },
-        .Malformed => Error.Failed { msg: "Format error decoding ${name}: malformed data" },
-    }
-}
-
-fn decode_gif(d: [u8], mut icc: Vec<u8>) -> Pixels fails { Error } {
-    let img = try { image.decode(d, caps())? } catch { e => fail package_error(e, "Gif") }
-    icc = gif_icc(d)
-    clear_around_frame(d, img.w.to_u64(), img.h.to_u64(), mut img.pixels)
-    Pixels.from_u8(img.w, img.h, ColorType.Rgba8, move img.pixels)
-}
-
-// The image crate leaves everything outside the first frame transparent instead of using the background colour.
-fn clear_around_frame(d: [u8], w: u64, h: u64, mut px: [u8]) {
-    let at: u64 = 13
-    if d.len() > 10 && d[10] >= 128 { at += 3 * (2u64 << (d[10] & 7).to_u64()) }
-    while at + 2 < d.len() && d[at] == 33 {
-        at += 2
-        while at < d.len() && d[at] != 0 { at += 1 + d[at].to_u64() }
-        at += 1
-    }
-    if at + 9 > d.len() || d[at] != 44 { return }
-    let x0 = le16(d, at + 1)
-    let y0 = le16(d, at + 3)
-    let x1 = x0 + le16(d, at + 5)
-    let y1 = y0 + le16(d, at + 7)
-    if x0 == 0 && y0 == 0 && x1 >= w && y1 >= h { return }
-    for y in 0..h {
-        for x in 0..w {
-            if y >= y0 && y < y1 && x >= x0 && x < x1 { continue }
-            std.bytes.store_u32_le_slice(mut px, (y * w + x) * 4, 0)
-        }
-    }
-}
-
-// The ICCRGBG1012 application extension before the first frame.
-fn gif_icc(d: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.new()
-    if d.len() < 13 { return out }
-    let at: u64 = 13
-    if d[10] >= 128 { at += 3 * (2u64 << (d[10] & 7).to_u64()) }
-    while at + 2 < d.len() && d[at] == 33 {
-        let is_icc = d[at + 1] == 255 && starts(d, at + 2, b"\x0bICCRGBG1012")
-        if is_icc { out = Vec.new() }
-        at += 2
-        let block: u64 = 0
-        while at < d.len() && d[at] != 0 {
-            let end = at + 1 + d[at].to_u64()
-            if end > d.len() { return out }
-            if is_icc && block > 0 { out.push_bytes(d[at + 1..end]) }
-            block += 1
-            at = end
-        }
-        at += 1
-    }
-    out
-}
-
 fn le16(d: [u8], at: u64) -> u64 { d[at].to_u64() | (d[at + 1].to_u64() << 8) }
 fn le32(d: [u8], at: u64) -> u32 { d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16) | (d[at + 3].to_u32() << 24) }
 
-// The payload range of a RIFF chunk after the first one.
-fn webp_chunk(d: [u8], kind: [u8]) -> Option<(u64, u64)> {
-    let at: u64 = 12
-    while at + 8 <= d.len() {
-        let size = le32(d, at + 4).to_u64()
-        if starts(d, at, kind) { return if at + 8 + size <= d.len() { .Some((at + 8, at + 8 + size)) } else { .None } }
-        at += 8 + size + size % 2
-    }
-    .None
-}
-
 fn decode_webp(d: [u8], mut icc: Vec<u8>) -> Pixels fails { Error } {
-    // image-webp upsamples chroma like libwebp's fancy path.
-    let img = try { image.decode(d, caps())? } catch { e => fail package_error(e, "WebP") }
-    let has_alpha = if starts(d, 12, b"VP8X") {
-        if webp_chunk(d, b"ICCP") is .Some(r) { icc = d[r.0..r.1].to_vec() }
-        d[20] & 16 != 0
-    } else {
-        starts(d, 12, b"VP8L") && (d[24] >> 4) & 1 != 0
+    let n = webp_info(d)?
+    icc = webp_icc(d, n)
+    Pixels.from_u8(n.w, n.h, if n.has_alpha { ColorType.Rgba8 } else { ColorType.Rgb8 }, webp_pixels(d, n)?)
+}
+// WebPDecoder::read_image: RGB, or RGBA if the file has an alpha channel. Lossless files come from the
+// standard library, which is faster; its lossy transforms have 16 bits, too few for large coefficients. It accepts less,
+// blends the first frame of an animation differently, and also takes a file whose flag for an alpha channel has none to
+// go with it.
+fn webp_pixels(d: [u8], n: WebpInfo) -> Vec<u8> fails { Error } {
+    let count = n.w.to_u64() * n.h.to_u64()
+    let px: Vec<u8> = Vec.new()
+    if !n.is_animated && n.vp8l.is_set && count <= image.MAX_RASTER_PIXELS {
+        try {
+            let img = image.decode(d, image.Caps { max_pixels: image.MAX_RASTER_PIXELS, max_chunks: 1048576 })?
+            if img.w == n.w && img.h == n.h { px = std.mem.take(mut img.pixels) }
+        } catch { _ => {} }
     }
-    if has_alpha { return Pixels.from_u8(img.w, img.h, ColorType.Rgba8, move img.pixels) }
-    let n = img.w.to_u64() * img.h.to_u64()
-    let rgb = Vec.zeroed_u8(n * 3)
-    for i in 0..n {
-        rgb[i * 3] = img.pixels[i * 4]
-        rgb[i * 3 + 1] = img.pixels[i * 4 + 1]
-        rgb[i * 3 + 2] = img.pixels[i * 4 + 2]
-    }
-    Pixels.from_u8(img.w, img.h, ColorType.Rgb8, move rgb)
+    if px.is_empty() { px = decode_webp_slowly(d, n)? }
+    if n.has_alpha { return px }
+    narrow_rgba(mut px, count, 3)
+    px.truncate(count * 3)
+    px
+}
+/// The color profile of a WebP file, empty if there is none or its end is missing.
+pub fn webp_icc(d: [u8], n: WebpInfo) -> Vec<u8> {
+    if !n.iccp.is_set || n.iccp.end > d.len() { return Vec.new() }
+    d[n.iccp.at..n.iccp.end].to_vec()
 }
 
 @derive(Copy)

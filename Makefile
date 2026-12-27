@@ -70,7 +70,7 @@ lint: packages
 test: unit integration
 
 # One package after the other. The compiler can need more than 8 GB of memory for one.
-UNITS := typrst ty $(filter-out uni hayro,$(notdir $(wildcard lib/*))) raster.kurbo raster.codec uni.segment_tests uni.uni_tests
+UNITS := typrst ty $(filter-out uni,$(notdir $(wildcard lib/*))) raster.kurbo raster.codec uni.segment_tests uni.uni_tests
 unit: packages
 	@for unit in $(UNITS); do echo "$$unit"; $(BLOOD) test $$unit || exit 1; done
 

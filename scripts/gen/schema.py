@@ -131,8 +131,9 @@ def literal(r):
     num = r"-?\d+(?:\.\d+)?"
     # Reprs round; these two are written as fractions in Typst's source.
     r = r.replace("66.67%", "66.66666666666667%").replace("86.67%", "86.66667%")
-    r = {"595.28pt": "595.2755905511812pt", "841.89pt": "841.8897637795276pt"}.get(r, r)
+    r = {"595.28pt": "210mm", "841.89pt": "297mm"}.get(r, r)
     fl = lambda x: (x if "." in x else x + ".0")
+    pt = lambda x: x if float(x) == 0 else x + " * PT"
     if r in ("none", "auto"):
         return "Value." + r.capitalize()
     if r in ("true", "false"):
@@ -141,12 +142,12 @@ def literal(r):
         return f"Value.Int({r})"
     if re.fullmatch(num, r):
         return f"Value.Float({r})"
-    if m := re.fullmatch(f"({num})(pt|em|deg|%|fr)", r):
+    if m := re.fullmatch(f"({num})(pt|mm|em|deg|%|fr)", r):
         v = fl(m[1])
-        return {"pt": f"Value.Length(Length {{ abs: {v} }})", "em": f"Value.Length(Length {{ em: {v} }})",
+        return {"pt": f"Value.Length(Length {{ abs: {pt(v)} }})", "mm": f"Value.Length(Length {{ abs: {v} * MM }})", "em": f"Value.Length(Length {{ em: {v} }})",
                 "deg": f"Value.Angle({v} * 0.017453292519943295)", "%": f"Value.Ratio({fl(repr(float(v) / 100))})", "fr": f"Value.Fraction({v})"}[m[2]]
     if m := re.fullmatch(f"({num})% \\+ ({num})(pt|em)", r):
-        return f"Value.Relative(Rel {{ rel: {fl(repr(float(m[1]) / 100))}, {'abs' if m[3] == 'pt' else 'em'}: {fl(m[2])} }})"
+        return f"Value.Relative(Rel {{ rel: {fl(repr(float(m[1]) / 100))}, {'abs' if m[3] == 'pt' else 'em'}: {pt(fl(m[2])) if m[3] == 'pt' else fl(m[2])} }})"
     if re.fullmatch(r'"(?:[^"\\]|\\.)*"', r):
         return f"Value.Str(w.sym_str(Sym {{ i: {sym(json.loads(r))} }}))"
     al = {"start": "x: .Start", "left": "x: .Left", "center": "x: .Center", "right": "x: .Right", "end": "x: .End",
@@ -405,10 +406,8 @@ for f in flist:
         if ty == "Self":
             # The receiver is cast as well: `selector.or(emph, quote)`.
             ty = src.get("owner") or "Value"
-            if ty in ("Func", "OutlineEntry", "SpotColorant"):
-                ty = "Value"
-            elif ty not in known_info:
-                known_info[ty] = ([{"type": f["path"].split(".")[0]}], False)
+            if ty not in known_info:
+                known_info[ty] = ([{"type": "content" if ty == "OutlineEntry" else f["path"].split(".")[0]}], False)
         flags = (1 if p["required"] else 0) | (2 if p["positional"] else 0) | (4 if p["variadic"] else 0) | (8 if p["named"] else 0) | (16 if "external" in q["attrs"] else 0)
         d = None
         if p["default"] is not None:

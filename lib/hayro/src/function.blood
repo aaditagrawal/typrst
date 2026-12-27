@@ -6,24 +6,32 @@ enum FuncKind {
     Sampled { sizes: Vec<u32>, samples: Vec<u32>, bits: u32, encode: Vec<f32>, decode: Vec<f32> }
     Power { c0: Vec<f32>, c1: Vec<f32>, n: f32 }
     Stitch { parts: Vec<u32>, bounds: Vec<f32>, encode: Vec<f32> }
-    Calc { ops: Vec<CalcOp> }
+    Program { calc: Calc }
 }
 struct Func { domain: Vec<f32>, range: Vec<f32>, has_range: bool, kind: FuncKind }
 
 fn interpolate(x: f32, x_min: f32, x_max: f32, y_min: f32, y_max: f32) -> f32 { y_min + (x - x_min) * (y_max - y_min) / (x_max - x_min) }
-fn powf(x: f32, y: f32) -> f32 { std.f64.pow(x.to_f64(), y.to_f64()).to_f32() }
 
 // Function::new: an index into `funcs`.
 fn Run.func(mut r: Run, o: PdfObj) -> Option<u32> {
+    // A function within itself, in an object stream.
+    if r.nesting > 100 { return .None }
+    r.nesting += 1
+    let made = r.make_func(o)
+    r.nesting -= 1
+    made
+}
+priv fn Run.make_func(mut r: Run, o: PdfObj) -> Option<u32> {
     let d = r.f.resolve(o)
     if !(d is .Dict { .. } || d is .Stream { .. }) { return .None }
     let .Some(kind) = r.f.look_int(d, "FunctionType") else { return .None }
+    if (kind == 0 || kind == 4) && !(d is .Stream { .. }) { return .None }
     if kind == 4 {
         let .Some(domain) = r.f.look_nums(d, "Domain") else { return .None }
         let range = r.f.look_nums(d, "Range")
         let .Some(code) = r.f.decoded(d) else { return .None }
-        let .Some(ops) = calc_parse(code) else { return .None }
-        r.funcs.push(Func { domain: move domain, range: range.clone() ?? [], has_range: range is .Some(_), kind: .Calc { ops: move ops } })
+        let .Some(calc) = calc_parse(code) else { return .None }
+        r.funcs.push(Func { domain: move domain, range: range.clone() ?? [], has_range: range is .Some(_), kind: .Program { calc: move calc } })
         return .Some(r.funcs.len().to_u32() - 1)
     }
     let .Some(domain) = r.f.look_nums(d, "Domain") else { return .None }
@@ -37,9 +45,9 @@ fn Run.func(mut r: Run, o: PdfObj) -> Option<u32> {
             let .Some(size) = r.f.look_nums(d, "Size") else { return .None }
             let sizes: Vec<u32> = []
             let total: u64 = (rg.len() / 2)
-            for s in size { if s < 1.0 { return .None }; sizes.push(s.to_u32()); total *= s.to_u64(); if total > 16777216 { return .None } }
+            for s in size { let k = as_u32(s); sizes.push(k); total = if k == 0 { 0 } else if total > 4294967296 { total } else { total * k.to_u64() } }
             let encode: Vec<f32> = []
-            for s in sizes { encode.push(0.0); encode.push((s - 1).to_f32()) }
+            for s in sizes { encode.push(0.0); encode.push((s.to_i64() - 1).to_f32()) }
             if r.f.look_nums(d, "Encode") is .Some(e) { encode = e.clone() }
             let decode = r.f.look_nums(d, "Decode") ?? rg.clone()
             let .Some(data) = r.f.decoded(d) else { return .None }
@@ -47,7 +55,6 @@ fn Run.func(mut r: Run, o: PdfObj) -> Option<u32> {
             let bit: u64 = 0
             let width = bits.to_u64()
             while samples.len() < total && bit + width <= data.len() * 8 { samples.push(read_bits(data, bit, width)); bit += width }
-            if samples.len() < total { return .None }
             .Sampled { sizes: move sizes, samples: move samples, bits: bits.to_u32(), encode: move encode, decode: move decode }
         },
         2 => {
@@ -56,7 +63,9 @@ fn Run.func(mut r: Run, o: PdfObj) -> Option<u32> {
         },
         3 => {
             let parts: Vec<u32> = []
-            for x in r.f.list(r.f.look(d, "Functions")) { let .Some(i) = r.func(x) else { return .None }; parts.push(i) }
+            let all = r.f.look(d, "Functions")
+            if !(all is .Arr { .. }) { return .None }
+            for x in r.f.found(all) { let .Some(i) = r.func(x) else { return .None }; parts.push(i) }
             if domain.len() < 2 { return .None }
             let bounds: Vec<f32> = [domain[0] - 0.0001]
             for b in r.f.look_nums(d, "Bounds") ?? [] { bounds.push(b) }
@@ -87,23 +96,29 @@ fn clamp_pairs(pairs: Vec<f32>, mut v: Vec<f32>) {
     for i in 0..v.len() {
         if i * 2 + 1 >= pairs.len() { return }
         let x = v[i]
-        if x > pairs[i * 2 + 1] { x = pairs[i * 2 + 1] }
+        if !(x <= pairs[i * 2 + 1]) { x = pairs[i * 2 + 1] }
         if x < pairs[i * 2] { x = pairs[i * 2] }
         v[i] = x
     }
 }
 // Interpolator::interpolate_inner; `from` is the place of the coordinates before `step` in the table.
-priv fn between(samples: Vec<u32>, sizes: Vec<u32>, lo: Vec<u32>, hi: Vec<u32>, at: Vec<f32>, step: u64, from: u64, stride: u64, n: u64) -> Vec<f32> {
-    if step == sizes.len() { let out: Vec<f32> = []; for j in 0..n { out.push(samples[from * n + j].to_f32()) }; return out }
+priv fn between(samples: Vec<u32>, sizes: Vec<u32>, lo: Vec<u32>, hi: Vec<u32>, at: Vec<f32>, step: u64, from: u64, stride: u64, n: u64) -> Option<Vec<f32>> {
+    if step == sizes.len() {
+        let out: Vec<f32> = []
+        // Entries can be missing.
+        if (from + 1) * n > samples.len() { return .None }
+        for j in 0..n { out.push(samples[from * n + j].to_f32()) }
+        return .Some(out)
+    }
     let next = stride * sizes[step].to_u64()
-    let a = between(samples, sizes, lo, hi, at, step + 1, from + lo[step].to_u64() * stride, next, n)
-    if lo[step] == hi[step] { return a }
-    let b = between(samples, sizes, lo, hi, at, step + 1, from + hi[step].to_u64() * stride, next, n)
+    let .Some(a) = between(samples, sizes, lo, hi, at, step + 1, from + lo[step].to_u64() * stride, next, n) else { return .None }
+    if lo[step] == hi[step] { return .Some(a) }
+    let .Some(b) = between(samples, sizes, lo, hi, at, step + 1, from + hi[step].to_u64() * stride, next, n) else { return .None }
     let out: Vec<f32> = []
     for j in 0..n { out.push(interpolate(at[step], lo[step].to_f32(), hi[step].to_f32(), a[j], b[j])) }
-    out
+    .Some(out)
 }
-fn Run.eval(r: Run, i: u32, input: Vec<f32>) -> Option<Vec<f32>> {
+fn Run.eval(r: Run, i: u32, input: Vec<f32>) -> Option<Vec<f32>> needs { sysmath.Math } {
     if input.is_empty() { return .None }
     let f = r.funcs[i.to_u64()]
     let x = input.clone()
@@ -112,40 +127,50 @@ fn Run.eval(r: Run, i: u32, input: Vec<f32>) -> Option<Vec<f32>> {
         .Power { c0, c1, n } => {
             let v: Vec<f32> = []
             let k = if c0.len() < c1.len() { c0.len() } else { c1.len() }
-            let p = powf(x[0], n)
+            let p = sysmath.Math.powf(x[0], n)
             for j in 0..k { v.push(c0[j] + p * (c1[j] - c0[j])) }
             v
         },
         .Stitch { parts, bounds, encode } => {
             if x[0] < bounds[0] || x[0] >= bounds[bounds.len() - 1] { return .None }
+            // slice::binary_search_by, as the bounds need not be sorted
             let k: u64 = 0
-            while k + 1 < bounds.len() && bounds[k + 1] <= x[0] { k += 1 }
+            let size = bounds.len()
+            while size > 1 {
+                let half = size / 2
+                if bounds[k + half] <= x[0] { k += half }
+                size -= half
+            }
+            if !(bounds[k] <= x[0]) { return .None }
             if k + 1 >= bounds.len() || k * 2 + 1 >= encode.len() || k >= parts.len() { return .None }
             let e = interpolate(x[0], bounds[k], bounds[k + 1], encode[k * 2], encode[k * 2 + 1])
             let .Some(v) = r.eval(parts[k], [e]) else { return .None }
             v
         },
         .Sampled { sizes, samples, bits, encode, decode } => {
-            if x.len() != sizes.len() || encode.len() < sizes.len() * 2 { return .None }
+            if x.len() != sizes.len() { return .None }
             let n = f.range.len() / 2
             let lo: Vec<u32> = []
             let hi: Vec<u32> = []
             let at: Vec<f32> = []
             for j in 0..sizes.len() {
-                let e = interpolate(x[j], f.domain[j * 2], f.domain[j * 2 + 1], encode[j * 2], encode[j * 2 + 1])
-                let top = (sizes[j] - 1).to_f32()
-                if !(e > 0.0) { e = 0.0 }
-                if e > top { e = top }
-                lo.push(e.floor().to_u32())
-                hi.push(e.ceil().to_u32())
+                let e = x[j]
+                if j * 2 + 1 < f.domain.len() && j * 2 + 1 < encode.len() {
+                    e = interpolate(e, f.domain[j * 2], f.domain[j * 2 + 1], encode[j * 2], encode[j * 2 + 1])
+                    let top = sizes[j].to_f32() - 1.0
+                    if !(e > 0.0) { e = 0.0 }
+                    if e > top { e = top }
+                }
+                lo.push(e.floor().to_u32_sat())
+                hi.push(e.ceil().to_u32_sat())
                 at.push(e)
             }
-            let v = between(samples, sizes, lo, hi, at, 0, 0, 1, n)
+            let .Some(v) = between(samples, sizes, lo, hi, at, 0, 0, 1, n) else { return .None }
             let max = ((1u64 << bits) - 1).to_f32()
             for j in 0..n { if j * 2 + 1 < decode.len() { v[j] = interpolate(v[j], 0.0, max, decode[j * 2], decode[j * 2 + 1]) } }
             v
         },
-        .Calc { ops } => { let .Some(v) = calc_run(ops, x) else { return .None }; v },
+        .Program { calc } => { let .Some(v) = calc_run(calc, x) else { return .None }; v },
     }
     if f.has_range { clamp_pairs(f.range, mut out) }
     .Some(out)

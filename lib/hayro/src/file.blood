@@ -14,6 +14,10 @@ pub struct PdfFile {
     xref: Map<u64, PdfEntry>, repaired: bool = false,
     streams: Vec<ObjStream>, stream_of: Map<u32, u32>,
     pages: Vec<PdfPage>, has_ocgs: bool = false, root: PdfObj = PdfObj.Null,
+    // Chains of objects: the chain before the last object and that object. The first one is empty.
+    chains: Vec<(u32, u64)>, chain_of: Map<u64, Vec<u32>>,
+    // For encrypted files: the object of a stream, by the offset of its data.
+    crypt: Option<Decryptor> = Option.None, stream_ids: Map<u64, u64>,
 }
 pub struct PdfLoad { encrypted: bool }
 const PDF_A4: PdfRect = PdfRect { x0: 0.0, y0: 0.0, x1: 595.275590551181, y1: 841.88976377952758 }
@@ -27,31 +31,75 @@ pub fn PdfFile.key_is(f: PdfFile, e: PdfEnt, key: str) -> bool {
 }
 // The entry of a dictionary or stream dictionary, not resolved.
 pub fn PdfFile.raw(f: PdfFile, d: PdfObj, key: str) -> Option<PdfObj> {
-    let (lo, n) = match d { .Dict { lo, n } => (lo, n), .Stream { lo, n, .. } => (lo, n), _ => return .None }
-    for i in lo..lo + n { let e = f.a.ents[i.to_u64()]; if f.key_is(e, key) { return .Some(e.val) } }
+    let (lo, n, cx) = match d { .Dict { lo, n, cx } | .Stream { lo, n, cx, .. } => (lo, n, cx), _ => return .None }
+    for i in lo..lo + n { let e = f.a.ents[i.to_u64()]; if f.key_is(e, key) { return .Some(with_cx(e.val, cx)) } }
     .None
 }
-pub fn PdfFile.resolve(mut f: PdfFile, o: PdfObj) -> PdfObj {
-    let v = o
-    for _ in 0..16 {
-        let .Ref { num, gen } = v else { return v }
-        v = f.object(num, gen) ?? PdfObj.Null
+// Whether a reference leads to an object that led to it, which hayro does not read.
+priv fn PdfFile.is_cyclic(f: PdfFile, o: PdfObj) -> bool {
+    let .Ref { num, gen, cx } = o else { return false }
+    let k = pdf_key(num, gen)
+    let i = cx
+    while i != 0 {
+        let (before, id) = f.chains[i.to_u64()]
+        if id == k { return true }
+        i = before
     }
-    .Null
+    false
 }
+// The chain `cx` with one more object.
+priv fn PdfFile.chain(mut f: PdfFile, cx: u32, k: u64) -> u32 {
+    if f.chain_of.get_view(k) is .Some(all) { for j in 0..all.len() { if f.chains[all[j].to_u64()].0 == cx { return all[j] } } }
+    let i = f.chains.len().to_u32()
+    f.chains.push((cx, k))
+    let all = f.chain_of.remove(k) ?? []
+    all.push(i)
+    let _ = f.chain_of.insert(k, move all)
+    i
+}
+// XRef::get_with: nothing if there is no such object.
+pub fn PdfFile.find(mut f: PdfFile, o: PdfObj) -> Option<PdfObj> {
+    let .Ref { num, gen, cx } = o else { return .Some(o) }
+    if f.is_cyclic(o) { return .None }
+    let .Some(v) = f.object(num, gen, cx) else { return .None }
+    match v {
+        .Arr { cx: own, .. } | .Dict { cx: own, .. } | .Stream { cx: own, .. } => {
+            // The objects of object streams do not become a part of the chain.
+            let next = if own == PACKED { cx } else { f.chain(cx, pdf_key(num, gen)) }
+            .Some(with_cx(v, next))
+        },
+        _ => .Some(v),
+    }
+}
+pub fn PdfFile.resolve(mut f: PdfFile, o: PdfObj) -> PdfObj { f.find(o) ?? PdfObj.Null }
 pub fn PdfFile.look(mut f: PdfFile, d: PdfObj, key: str) -> PdfObj { match f.raw(d, key) { .Some(v) => f.resolve(v), .None => .Null } }
 pub fn PdfFile.look_dict(mut f: PdfFile, d: PdfObj, key: str) -> Option<PdfObj> {
-    let v = f.look(d, key)
-    if v is .Dict { .. } { .Some(v) } else { .None }
+    let .Some(v) = f.raw(d, key) else { return .None }
+    f.dict_of_ref(v)
+}
+// XRef::get::<Dict>: `raw` as a dictionary, also that of a stream, even if its data can't be found.
+pub fn PdfFile.dict_of_ref(mut f: PdfFile, raw: PdfObj) -> Option<PdfObj> {
+    match f.resolve(raw) { .Dict { lo, n, cx } | .Stream { lo, n, cx, .. } => return .Some(.Dict { lo, n, cx }), .Null => {}, _ => return .None }
+    let .Ref { num, gen, cx } = raw else { return .None }
+    if f.is_cyclic(raw) { return .None }
+    let .Some(e) = f.xref.lookup(pdf_key(num, gen)) else { return .None }
+    if e.kind != 1 { return .None }
+    let at = e.a
+    if pdf_obj_id(f.data, mut at) != Option.Some((num, gen)) { return .None }
+    pdf_skip(f.data, mut at)
+    let .Some(v) = pdf_dict(f.data, mut at, mut f.a, 0) else { return .None }
+    if f.crypt is .Some(_) { v = f.decrypt_strings(v, pdf_key(num, gen)) }
+    .Some(with_cx(v, f.chain(cx, pdf_key(num, gen))))
 }
 pub fn PdfFile.look_int(mut f: PdfFile, d: PdfObj, key: str) -> Option<i64> {
     match f.look(d, key) { .Int(i) => .Some(i), .Real(r) => if r > -2147483648.0 && r < 2147483648.0 { .Some(r.to_i64()) } else { .None }, _ => .None }
 }
+fn PdfFile.look_u8(mut f: PdfFile, d: PdfObj, key: str) -> Option<i64> { match f.look_int(d, key) { .Some(v) => if v >= 0 && v < 256 { .Some(v) } else { .None }, .None => .None } }
 pub fn PdfFile.name_is(f: PdfFile, o: PdfObj, name: str) -> bool {
     let .Name { lo, n } = o else { return false }
     f.key_is(PdfEnt { lo, n, val: .Null }, name)
 }
-pub fn PdfFile.object(mut f: PdfFile, num: u32, gen: u32) -> Option<PdfObj> {
+pub fn PdfFile.object(mut f: PdfFile, num: u32, gen: u32, cx: u32 = 0) -> Option<PdfObj> {
     let k = pdf_key(num, gen)
     if f.objs.lookup(k) is .Some(v) { return .Some(v) }
     if f.busy.lookup(k) is .Some(_) { return .None }
@@ -60,9 +108,8 @@ pub fn PdfFile.object(mut f: PdfFile, num: u32, gen: u32) -> Option<PdfObj> {
     let v: Option<PdfObj> = .None
     if e.kind == 1 {
         v = f.object_at(e.a, num, gen)
-        if v is .None && !f.repaired {
-            // The table is broken: rebuild it from the objects in the file.
-            let _ = f.scan()
+        if v is .None && !f.repaired && !f.readable_at(e.a, num, gen, cx) {
+            f.repair()
             if f.xref.lookup(k) is .Some(again) { v = if again.kind == 1 { f.object_at(again.a, num, gen) } else { f.packed(again.a.to_u32(), again.b) } }
         }
     } else if e.a != num.to_u64() { v = f.packed(e.a.to_u32(), e.b) }
@@ -70,47 +117,89 @@ pub fn PdfFile.object(mut f: PdfFile, num: u32, gen: u32) -> Option<PdfObj> {
     if v is .Some(x) { let _ = f.objs.insert(k, x) }
     v
 }
-// The indirect object at an offset of the file. `num` of 0xffffffff accepts any object.
-pub fn PdfFile.object_at(mut f: PdfFile, offset: u64, num: u32, gen: u32) -> Option<PdfObj> {
+// Whether there is an object that does not call for a repair of the file: another one only if it can't be read or is part of the chain.
+fn PdfFile.readable_at(mut f: PdfFile, offset: u64, num: u32, gen: u32, cx: u32) -> bool {
+    let at = offset
+    if at >= f.data.len() { return false }
+    let .Some((n, g)) = pdf_obj_id(f.data, mut at) else { return false }
+    pdf_skip(f.data, mut at)
+    pdf_skip_value(f.data, mut at) && (n == num && g == gen || f.is_cyclic(.Ref { num: n, gen: g, cx }) || f.object_at(offset, 0, 0, true) is .None)
+}
+// Decrypts the strings of a value that belongs to the object `k`.
+fn PdfFile.decrypt_strings(mut f: PdfFile, o: PdfObj, k: u64) -> PdfObj {
+    match o {
+        .Str { .. } => {
+            let .Some(c) = f.crypt else { return o }
+            let .Some(v) = c.decrypt((k >> 32).to_u32(), (k & 4294967295).to_u32(), f.bytes_of(o), c.strings) else { return o }
+            let lo = f.a.pool.len().to_u32()
+            f.a.pool.push_bytes(v)
+            .Str { lo, n: v.len().to_u32() }
+        },
+        .Arr { lo, n, .. } => { for i in lo.to_u64()..(lo + n).to_u64() { let x = f.a.items[i]; f.a.items[i] = f.decrypt_strings(x, k) }; o },
+        .Dict { lo, n, .. } => { for i in lo.to_u64()..(lo + n).to_u64() { let x = f.a.ents[i].val; f.a.ents[i].val = f.decrypt_strings(x, k) }; o },
+        _ => o,
+    }
+}
+// The indirect object at an offset of the file, whatever its number is with `any`.
+pub fn PdfFile.object_at(mut f: PdfFile, offset: u64, num: u32 = 0, gen: u32 = 0, any: bool = false) -> Option<PdfObj> {
     let at = offset
     if at >= f.data.len() { return .None }
-    pdf_skip(f.data, mut at)
     let .Some((n, g)) = pdf_obj_id(f.data, mut at) else { return .None }
-    if num != 4294967295 && (n != num || g != gen) { return .None }
+    if !any && (n != num || g != gen) { return .None }
     pdf_skip(f.data, mut at)
     let .Some(v) = pdf_value(f.data, mut at, mut f.a, 1) else { return .None }
-    let .Dict { lo, n: count } = v else { return .Some(v) }
+    if f.crypt is .Some(_) { v = f.decrypt_strings(v, pdf_key(n, g)) }
+    if !(v is .Dict { .. }) { return .Some(v) }
     pdf_skip(f.data, mut at)
     if !starts_at(f.data, at, b"stream") { return .Some(v) }
-    if f.raw(v, "F") is .Some(_) { return .None }
-    let .Some((from, to)) = f.stream_range(v, at + 6) else { return .None }
-    .Some(.Stream { lo, n: count, at: from, end: to })
+    f.stream_from(v, at, pdf_key(n, g))
+}
+// XRef::get::<Stream>: `raw` as a stream. If the keyword does not follow the dictionary, any later one in the file is taken.
+pub fn PdfFile.stream_of_ref(mut f: PdfFile, raw: PdfObj) -> PdfObj {
+    let o = f.resolve(raw)
+    let .Dict { lo, n, cx } = o else { return o }
+    let .Ref { num, gen, .. } = raw else { return .Null }
+    let k = pdf_key(num, gen)
+    let .Some(e) = f.xref.lookup(k) else { return .Null }
+    if e.kind != 1 || f.raw(o, "F") is .Some(_) { return .Null }
+    let at = e.a
+    let tmp = PdfArena.new()
+    if pdf_obj_id(f.data, mut at) is .None { return .Null }
+    pdf_skip(f.data, mut at)
+    if pdf_value(f.data, mut at, mut tmp, 1) is .None { return .Null }
+    while at < f.data.len() && !(f.data[at] == 115 && starts_at(f.data, at, b"stream")) { at += 1 }
+    let .Some((from, to)) = f.stream_range(.Null, at + 6) else { return .Null }
+    if f.crypt is .Some(_) { let _ = f.stream_ids.insert(from, k) }
+    .Stream { lo, n, cx, at: from, end: to }
+}
+pub fn PdfFile.look_stream(mut f: PdfFile, d: PdfObj, key: str) -> PdfObj { match f.raw(d, key) { .Some(v) => f.stream_of_ref(v), .None => .Null } }
+// The stream of the dictionary `d` in object `k`; `at` is the keyword.
+fn PdfFile.stream_from(mut f: PdfFile, d: PdfObj, at: u64, k: u64) -> Option<PdfObj> {
+    if f.raw(d, "F") is .Some(_) { return .None }
+    let .Some((from, to)) = f.stream_range(d, at + 6) else { return .None }
+    if f.crypt is .Some(_) { let _ = f.stream_ids.insert(from, k) }
+    let .Dict { lo, n, cx } = d else { return .None }
+    .Some(.Stream { lo, n, cx, at: from, end: to })
+}
+// Stream::raw_data: decrypted, with the filters still applied.
+pub fn PdfFile.raw_data(f: PdfFile, at: u64, end: u64) -> Vec<u8> {
+    let d = f.data[at..end]
+    let .Some(c) = f.crypt else { return d.to_vec() }
+    let .Some(k) = f.stream_ids.lookup(at) else { return d.to_vec() }
+    c.decrypt((k >> 32).to_u32(), (k & 4294967295).to_u32(), d, c.streams) ?? []
 }
 // `start` is after the keyword.
 pub fn PdfFile.stream_range(mut f: PdfFile, d: PdfObj, start: u64) -> Option<(u64, u64)> {
-    let at = start
-    if !(pdf_tag(f.data, mut at, b"\n") || pdf_tag(f.data, mut at, b"\r\n") || pdf_tag(f.data, mut at, b"\r")) { return .None }
-    if f.look_int(d, "Length") is .Some(len) {
-        if len >= 0 && at + len.to_u64() <= f.data.len() {
-            let end = at + len.to_u64()
-            let i = end
-            pdf_skip_space(f.data, mut i)
-            if starts_at(f.data, i, b"endstream") { return .Some((at, end)) }
-        }
-    }
-    let i = at
-    while i < f.data.len() && !(f.data[i] == 101 && starts_at(f.data, i, b"endstream")) { i += 1 }
-    if i >= f.data.len() { return .None }
-    while i > at && pdf_space(f.data[i - 1]) { i -= 1 }
-    .Some((at, i))
+    let len = f.look_int(d, "Length")
+    stream_bytes(f.data, start, len)
 }
 pub fn PdfFile.params(mut f: PdfFile, d: PdfObj) -> PdfParams {
     let p = PdfParams { }
-    if f.look_int(d, "Predictor") is .Some(v) { p.predictor = v }
-    if f.look_int(d, "Colors") is .Some(v) { p.colors = v }
-    if f.look_int(d, "BitsPerComponent") is .Some(v) { p.bits = v }
-    if f.look_int(d, "Columns") is .Some(v) { p.columns = v }
-    if f.look_int(d, "EarlyChange") is .Some(v) { p.early = v != 0 }
+    p.predictor = f.look_u8(d, "Predictor") ?? 1
+    p.colors = f.look_u8(d, "Colors") ?? 1
+    p.bits = f.look_u8(d, "BitsPerComponent") ?? 8
+    if f.look_int(d, "Columns") is .Some(v) { if v >= 0 { p.columns = v } }
+    p.early = f.look_u8(d, "EarlyChange") != Option.Some(0)
     p
 }
 // Stream::decoded. Image filters are not decoded.
@@ -123,26 +212,26 @@ pub fn PdfFile.decoded(mut f: PdfFile, s: PdfObj) -> Option<Vec<u8>> {
 // The data before the first image filter, whose name is stored in `image` and its parameters in `image_args`.
 fn PdfFile.decoded_image(mut f: PdfFile, s: PdfObj, mut image: str, mut image_args: PdfObj) -> Option<Vec<u8>> {
     let .Stream { at, end, .. } = s else { return .None }
-    let filter = f.look(s, "Filter")
-    if filter is .Null { filter = f.look(s, "F") }
-    let parms = f.look(s, "DecodeParms")
-    if parms is .Null { parms = f.look(s, "DP") }
+    let one = f.look(s, "F")
+    if !(one is .Name { .. }) { one = f.look(s, "Filter") }
+    let all = f.look(s, "F")
+    if !(all is .Arr { .. }) { all = f.look(s, "Filter") }
     let filters: Vec<PdfObj> = []
     let args: Vec<PdfObj> = []
-    match filter {
-        .Name { .. } => { filters.push(filter); args.push(parms) },
-        .Arr { lo, n } => {
-            for i in 0..n {
-                let x = f.a.items[(lo + i).to_u64()]
-                filters.push(f.resolve(x))
-                let y: PdfObj = .Null
-                if parms is .Arr { lo: plo, n: pn } { if i < pn { y = f.a.items[(plo + i).to_u64()]; y = f.resolve(y) } }
-                args.push(y)
-            }
-        },
-        _ => {},
+    if one is .Name { .. } {
+        filters.push(one)
+        args.push(f.look_dict(s, "DP") ?? f.look_dict(s, "DecodeParms") ?? PdfObj.Null)
+    } else {
+        let p = f.look(s, "DP")
+        if !(p is .Arr { .. }) { p = f.look(s, "DecodeParms") }
+        let given = f.list(p)
+        for x in f.list(all) {
+            if !(x is .Name { .. }) { break }
+            args.push(if filters.len() < given.len() { given[filters.len()] } else { PdfObj.Null })
+            filters.push(x)
+        }
     }
-    let cur: Vec<u8> = f.data[at..end].to_vec()
+    let cur = f.raw_data(at, end)
     for i in 0..filters.len() {
         let x = filters[i]
         let p = f.params(args[i])
@@ -153,7 +242,13 @@ fn PdfFile.decoded_image(mut f: PdfFile, s: PdfObj, mut image: str, mut image_ar
         } else if f.name_is(x, "ASCII85Decode") || f.name_is(x, "A85") { pdf_ascii85(cur)
         } else if f.name_is(x, "ASCIIHexDecode") || f.name_is(x, "AHx") { pdf_ascii_hex(cur)
         } else if f.name_is(x, "RunLengthDecode") || f.name_is(x, "RL") { pdf_run_length(cur)
-        } else if f.name_is(x, "Crypt") { Option.None } else { image = f.text_of(x); image_args = args[i]; return .Some(cur) }
+        } else if f.name_is(x, "Crypt") { Option.None } else {
+            let name = f.text_of(x)
+            if name != "DCTDecode" && name != "DCT" && name != "CCITTFaxDecode" && name != "CCF" && name != "JPXDecode" && name != "JBIG2Decode" { continue }
+            image = name
+            image_args = args[i]
+            return .Some(cur)
+        }
         let .Some(v) = out else { return .None }
         cur = move v
     }
@@ -175,7 +270,10 @@ pub fn PdfFile.packed(mut f: PdfFile, num: u32, index: u32) -> Option<PdfObj> {
     if index.to_u64() >= f.streams[k.to_u64()].at.len() { return .None }
     let at = f.streams[k.to_u64()].at[index.to_u64()]
     pdf_skip(f.streams[k.to_u64()].data, mut at)
-    pdf_value(f.streams[k.to_u64()].data, mut at, mut f.a, 1)
+    f.a.source = k + 1
+    let v = pdf_value(f.streams[k.to_u64()].data, mut at, mut f.a, 1)
+    f.a.source = 0
+    if v is .Some(x) { .Some(with_cx(x, PACKED)) } else { .None }
 }
 pub fn PdfFile.unpack(mut f: PdfFile, s: PdfObj) -> Option<(ObjStream, Vec<u32>)> {
     let .Some(n) = f.look_int(s, "N") else { return .None }
@@ -187,9 +285,9 @@ pub fn PdfFile.unpack(mut f: PdfFile, s: PdfObj) -> Option<(ObjStream, Vec<u32>)
     let i: u64 = 0
     for _ in 0..n {
         pdf_skip(out.data, mut i)
-        let .Some(num) = pdf_uint(out.data, mut i) else { return .None }
+        let .Some(num) = pdf_u32(out.data, mut i) else { return .None }
         pdf_skip(out.data, mut i)
-        let .Some(rel) = pdf_uint(out.data, mut i) else { return .None }
+        let .Some(rel) = pdf_u32(out.data, mut i) else { return .None }
         nums.push(num)
         out.at.push(first.to_u64() + rel.to_u64())
     }
@@ -198,7 +296,7 @@ pub fn PdfFile.unpack(mut f: PdfFile, s: PdfObj) -> Option<(ObjStream, Vec<u32>)
 
 // ---------------------------------------------------- cross references
 pub fn PdfFile.read_xref(mut f: PdfFile, pos: u64, mut seen: Vec<u64>) -> Option<PdfObj> {
-    if seen.contains(pos) || seen.len() > 1024 { return .None }
+    if seen.contains(pos) || seen.len() >= 256 { return .None }
     seen.push(pos)
     let at = pos
     pdf_skip(f.data, mut at)
@@ -206,7 +304,9 @@ pub fn PdfFile.read_xref(mut f: PdfFile, pos: u64, mut seen: Vec<u64>) -> Option
     if pdf_obj_id(f.data, mut probe) is .Some(_) { f.xref_stream(at, mut seen) } else { f.xref_table(at, mut seen) }
 }
 pub fn PdfFile.xref_prev(mut f: PdfFile, d: PdfObj, key: str, mut seen: Vec<u64>) -> bool {
-    let .Some(.Int(prev)) = f.raw(d, key) else { return true }
+    // References cannot be resolved yet.
+    let prev = match f.raw(d, key) { .Some(.Int(v)) => v, .Some(.Real(r)) => if r > -1.0e10 && r < 1.0e10 { r.to_i64() } else { return true }, _ => return true }
+    if prev < -2147483648 || prev > 2147483647 { return true }
     if prev < 0 { return false }
     f.read_xref(prev.to_u64(), mut seen) is .Some(_)
 }
@@ -216,9 +316,9 @@ pub fn PdfFile.xref_table(mut f: PdfFile, start: u64, mut seen: Vec<u64>) -> Opt
     let sections: Vec<(u32, u32, u64)> = []
     loop {
         pdf_skip_space(f.data, mut at)
-        let .Some(first) = pdf_uint(f.data, mut at) else { break }
+        let .Some(first) = pdf_u32(f.data, mut at) else { break }
         pdf_skip_space(f.data, mut at)
-        let .Some(n) = pdf_uint(f.data, mut at) else { return .None }
+        let .Some(n) = pdf_u32(f.data, mut at) else { return .None }
         pdf_skip_space(f.data, mut at)
         sections.push((first, n, at))
         at += n.to_u64() * 20
@@ -235,6 +335,7 @@ pub fn PdfFile.xref_table(mut f: PdfFile, start: u64, mut seen: Vec<u64>) -> Opt
             let p = from + i.to_u64() * 20
             let offset: u64 = 0
             for k in 0..10 { let b = f.data[p + k]; if !pdf_digit(b) { return .None }; offset = offset * 10 + (b - 48).to_u64() }
+            if offset > 4294967295 { return .None }
             let gen: u32 = 0
             for k in 11..16 { let b = f.data[p + k]; if !pdf_digit(b) { return .None }; gen = gen * 10 + (b - 48).to_u32() }
             if f.data[p + 17] == 110 { let _ = f.xref.insert(pdf_key(first + i, gen), PdfEntry { kind: 1, a: offset }) }
@@ -243,67 +344,68 @@ pub fn PdfFile.xref_table(mut f: PdfFile, start: u64, mut seen: Vec<u64>) -> Opt
     .Some(trailer)
 }
 pub fn PdfFile.xref_stream(mut f: PdfFile, start: u64, mut seen: Vec<u64>) -> Option<PdfObj> {
-    let .Some(s) = f.object_at(start, 4294967295, 0) else { return .None }
+    let .Some(s) = f.object_at(start, 0, 0, true) else { return .None }
     if !(s is .Stream { .. }) { return .None }
     if !f.xref_prev(s, "Prev", mut seen) { return .None }
     let .Some(size) = f.look_int(s, "Size") else { return .None }
-    let .Arr { lo, n } = f.look(s, "W") else { return .None }
-    if n < 3 { return .None }
+    let .Arr { lo, n, .. } = f.look(s, "W") else { return .None }
+    if n != 3 { return .None }
     let wd: [u64; 3] = [0, 0, 0]
     for i in 0..3 {
         let .Int(v) = f.a.items[lo.to_u64() + i] else { return .None }
-        if v < 0 || v > 8 { return .None }
+        if v < 0 || v > 255 { return .None }
         wd[i] = v.to_u64()
     }
     let .Some(data) = f.decoded(s) else { return .None }
     let index: Vec<(i64, i64)> = []
-    if f.look(s, "Index") is .Arr { lo: ilo, n: count } {
-        let i: u32 = 0
-        while i + 1 < count {
-            let x = f.a.items[(ilo + i).to_u64()]
-            let y = f.a.items[(ilo + i + 1).to_u64()]
-            if x is .Int(p) { if y is .Int(q) { index.push((p, q)) } }
-            i += 2
-        }
+    let given = f.look(s, "Index")
+    if given is .Arr { .. } {
+        let v = f.nums64(given)
+        for i in 0..v.len() / 2 { if v[i * 2] < 0 || v[i * 2 + 1] < 0 { break }; index.push((v[i * 2], v[i * 2 + 1])) }
     } else { index.push((0, size)) }
     let at: u64 = 0
-    let row = wd[0] + wd[1] + wd[2]
+    let row = (if wd[0] > 0 { 1 } else { 0 }) + wd[1] + wd[2]
     for sec in index {
         let (first, count) = sec
         if first < 0 || count < 0 { return .None }
         for i in 0..count {
-            if at + row > data.len() { return .None }
+            if row > 0 && at + row > data.len() { return .None }
             let kind: u64 = if wd[0] == 0 { 1 } else { data[at].to_u64() }
+            if kind > 2 { return .None }
             // The first field is read as a single byte.
             let p = at + (if wd[0] > 0 { 1 } else { 0 })
+            if kind != 0 && (!field_ok(wd[1]) || !field_ok(wd[2]) || kind == 2 && wd[1] == 0) { return .None }
             let x = be_uint(data, p, wd[1])
             let y = be_uint(data, p + wd[1], wd[2])
             at = p + wd[1] + wd[2]
             let num = (first + i).to_u32()
-            if x > 4294967295 || y > 4294967295 { return .None }
+            if kind != 0 && (x > 4294967295 || y > 4294967295) { return .None }
             if kind == 1 { let _ = f.xref.insert(pdf_key(num, y.to_u32()), PdfEntry { kind: 1, a: x }) } else if kind == 2 {
                 let _ = f.xref.insert(pdf_key(num, 0), PdfEntry { kind: 2, a: x, b: y.to_u32() })
-            } else if kind != 0 { return .None }
+            }
         }
     }
     .Some(s)
 }
+// xref_stream_num
+fn field_ok(n: u64) -> bool { n <= 4 || n == 8 }
 fn be_uint(d: [u8], at: u64, n: u64) -> u64 {
     let v: u64 = 0
     for k in 0..n { v = (v & 72057594037927935) << 8 | d[at + k].to_u64() }
     v
 }
 
-// fallback_xref_map: finds the objects by reading the whole file. Returns the trailers and the catalog.
-pub fn PdfFile.scan(mut f: PdfFile) -> (Vec<PdfObj>, Option<(u32, u32)>) {
-    f.repaired = true
-    let map: Map<u64, PdfEntry> = Map.new()
-    let trailers: Vec<PdfObj> = []
-    let root: Option<(u32, u32)> = .None
-    let last: Option<(u32, u32)> = .None
-    let packs: Vec<(u32, u64)> = []
+struct Scan { map: Map<u64, PdfEntry>, trailers: Vec<PdfObj>, root: Option<u64> }
+fn PdfFile.forget(mut f: PdfFile) {
+    f.objs = Map.new()
+    f.busy = Map.new()
+    f.stream_of = Map.new()
+}
+// fallback_xref_map_inner: finds the objects by reading the whole file.
+fn PdfFile.scan_pass(mut f: PdfFile) -> Scan {
+    let s = Scan { map: Map.new(), trailers: [], root: .None }
+    let last: Option<u64> = .None
     let i: u64 = 0
-    let tmp = PdfArena.new()
     while i < f.data.len() {
         let b = f.data[i]
         if pdf_digit(b) {
@@ -311,12 +413,9 @@ pub fn PdfFile.scan(mut f: PdfFile) -> (Vec<PdfObj>, Option<(u32, u32)>) {
             if pdf_obj_id(f.data, mut at) is .Some((num, gen)) {
                 let v = at
                 pdf_skip(f.data, mut v)
-                tmp.pool.clear()
-                tmp.items.clear()
-                tmp.ents.clear()
-                if pdf_value(f.data, mut v, mut tmp, 1) is .Some(_) {
-                    let _ = map.insert(pdf_key(num, gen), PdfEntry { kind: 1, a: i })
-                    last = .Some((num, gen))
+                if pdf_skip_value(f.data, mut v) {
+                    let _ = s.map.insert(pdf_key(num, gen), PdfEntry { kind: 1, a: i })
+                    last = .Some(pdf_key(num, gen))
                 }
                 i = at
             } else { while i < f.data.len() && !pdf_space(f.data[i]) { i += 1 } }
@@ -325,12 +424,21 @@ pub fn PdfFile.scan(mut f: PdfFile) -> (Vec<PdfObj>, Option<(u32, u32)>) {
         if starts_at(f.data, i, b"<<") {
             let at = i
             if pdf_dict(f.data, mut at, mut f.a, 0) is .Some(d) {
-                if f.raw(d, "Root") is .Some(_) { trailers.push(d) }
-                if f.raw(d, "Type") is .Some(t) {
-                    if f.name_is(t, "Catalog") { root = last }
-                    if f.name_is(t, "ObjStm") { if last is .Some((num, _)) { packs.push((num, i)) } }
-                }
                 i = at
+                if f.raw(d, "Root") is .Some(_) { s.trailers.push(d) }
+                let t = f.look(d, "Type")
+                if f.name_is(t, "Catalog") { s.root = last }
+                if !f.name_is(t, "ObjStm") { continue }
+                let .Some(id) = last else { continue }
+                pdf_skip(f.data, mut at)
+                if !starts_at(f.data, at, b"stream") { continue }
+                let .Some(stream) = f.stream_from(d, at, id) else { continue }
+                let .Some((_, nums)) = f.unpack(stream) else { continue }
+                for k in 0..nums.len() {
+                    let key = pdf_key(nums[k], 0)
+                    let plain = if s.map.lookup(key) is .Some(e) { e.kind == 1 } else { false }
+                    if !plain { let _ = s.map.insert(key, PdfEntry { kind: 2, a: id >> 32, b: k.to_u32() }) }
+                }
                 continue
             }
         }
@@ -338,57 +446,70 @@ pub fn PdfFile.scan(mut f: PdfFile) -> (Vec<PdfObj>, Option<(u32, u32)>) {
         while i < f.data.len() && !pdf_space(f.data[i]) { i += 1 }
         if i == from { i += 1 }
     }
-    f.xref = move map
-    f.objs = Map.new()
-    f.stream_of = Map.new()
-    for p in packs {
-        let (num, _) = p
-        let .Some(s) = f.object(num, 0) else { continue }
-        let .Some((_, nums)) = f.unpack(s) else { continue }
-        for k in 0..nums.len() {
-            let key = pdf_key(nums[k], 0)
-            let plain = if f.xref.lookup(key) is .Some(e) { e.kind == 1 } else { false }
-            if !plain { let _ = f.xref.insert(key, PdfEntry { kind: 2, a: num.to_u64(), b: k.to_u32() }) }
-        }
+    s
+}
+// fallback_xref_map. Fills `f.xref` and returns the trailer or the catalog.
+fn PdfFile.scan(mut f: PdfFile) -> (Option<PdfObj>, Option<u64>) {
+    f.repaired = true
+    f.crypt = .None
+    f.xref = Map.new()
+    f.forget()
+    let s = f.scan_pass()
+    f.xref = std.mem.take(mut s.map)
+    let trailer: Option<PdfObj> = .None
+    for t in s.trailers { if f.look_dict(t, "Root") is .Some(r) { if f.raw(r, "Pages") is .Some(_) { trailer = .Some(t) } } }
+    if trailer is .Some(t) {
+        // The first pass could not read encrypted object streams.
+        if f.raw(t, "Encrypt") is .Some(_) { if f.new_xref(.Some(t), .None) == Opened.Yes { f.xref = f.scan_pass().map } }
+        f.crypt = .None
     }
-    (trailers, root)
+    f.forget()
+    (trailer, s.root)
+}
+// XRef::repair
+fn PdfFile.repair(mut f: PdfFile) {
+    let crypt = std.mem.replace(mut f.crypt, .None)
+    let busy = std.mem.replace(mut f.busy, Map.new())
+    let root = f.root
+    let version = f.version
+    let has_ocgs = f.has_ocgs
+    let _ = f.scan()
+    f.crypt = move crypt
+    f.busy = move busy
+    f.root = root
+    f.version = version
+    f.has_ocgs = has_ocgs
 }
 
 // --------------------------------------------------------------- pages
 pub fn PdfFile.look_rect(mut f: PdfFile, d: PdfObj, key: str) -> Option<PdfRect> {
-    let .Arr { lo, n } = f.look(d, key) else { return .None }
+    let .Arr { lo, n, cx } = f.look(d, key) else { return .None }
     let v: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
-    let have: u64 = 0
-    for i in lo..lo + n {
-        let o = f.a.items[i.to_u64()]
-        match f.resolve(o) { .Int(x) => { if have < 4 { v[have] = x.to_f32().to_f64() }; have += 1 }, .Real(x) => { if have < 4 { v[have] = x.to_f32().to_f64() }; have += 1 }, _ => {} }
+    if n < 4 { return .None }
+    for i in 0..4 {
+        let o = f.a.items[lo.to_u64() + i]
+        let .Some(x) = f32_of(f.resolve(with_cx(o, cx))) else { return .None }
+        v[i] = x.to_f64()
     }
-    if have < 4 { return .None }
     .Some(PdfRect { x0: fmin(v[0], v[2]), y0: fmin(v[1], v[3]), x1: fmax(v[0], v[2]), y1: fmax(v[1], v[3]) })
 }
 @derive(Copy) struct PageCx { media: Option<PdfRect> = Option.None, crop: Option<PdfRect> = Option.None, rotate: Option<i64> = Option.None }
-pub fn PdfFile.walk_pages(mut f: PdfFile, d: PdfObj, cx: PageCx, resources: Vec<PdfObj>, depth: u32, above: Vec<u32>) -> bool {
-    if depth > 64 { return false }
+pub fn PdfFile.walk_pages(mut f: PdfFile, d: PdfObj, cx: PageCx, resources: Vec<PdfObj>, depth: u32) -> bool {
+    if depth > MAX_NESTING { return false }
     let here = cx
     if f.look_rect(d, "MediaBox") is .Some(r) { here.media = .Some(r) }
     if f.look_rect(d, "CropBox") is .Some(r) { here.crop = .Some(r) }
     if f.look_int(d, "Rotate") is .Some(r) { here.rotate = .Some(r) }
     let res = resources.clone()
     if f.look_dict(d, "Resources") is .Some(r) { res.push(r) }
-    let .Arr { lo, n } = f.look(d, "Kids") else { return false }
-    for i in lo..lo + n {
-        let o = f.a.items[i.to_u64()]
-        let below = above.clone()
-        if o is .Ref { num, .. } {
-            // Hayro stops at an entry that contains itself.
-            if above.contains(num) { break }
-            below.push(num)
-        }
-        let kid = f.resolve(o)
-        if !(kid is .Dict { .. }) { continue }
+    // Hayro stops at an entry that contains itself.
+    let kids = f.look(d, "Kids")
+    if !(kids is .Arr { .. }) { return false }
+    for o in f.raw_list(kids) {
+        let kid = match f.dict_of_ref(o) { .Some(k) => k, .None => break }
         let t = f.look(kid, "Type")
         if f.name_is(t, "Pages") {
-            let _ = f.walk_pages(kid, here, res, depth + 1, below)
+            let _ = f.walk_pages(kid, here, res, depth + 1)
         } else { f.add_page(kid, here, res) }
     }
     true
@@ -402,15 +523,27 @@ pub fn PdfFile.add_page(mut f: PdfFile, d: PdfObj, cx: PageCx, resources: Vec<Pd
     if f.look_dict(d, "Resources") is .Some(r) { res.push(r) }
     f.pages.push(PdfPage { dict: d, media, crop, rotate: rotate.to_u32(), resources: move res })
 }
-// Reads the structure from a trailer (or the catalog itself). False if it is unusable.
-pub fn PdfFile.open_root(mut f: PdfFile, trailer: Option<PdfObj>, catalog: Option<(u32, u32)>) -> bool fails { PdfLoad } {
+@derive(Copy, Eq) enum Opened { Yes, No, Encrypted }
+// XRef::new: reads the structure from a trailer or the catalog.
+fn PdfFile.new_xref(mut f: PdfFile, trailer: Option<PdfObj>, catalog: Option<u64>) -> Opened {
     let root: PdfObj = .Null
+    f.crypt = .None
     if trailer is .Some(t) {
-        if f.look_dict(t, "Encrypt") is .Some(_) { fail PdfLoad { encrypted: true } }
-        if !(f.raw(t, "Root") is .Some(.Ref { .. })) { return false }
-        root = f.look(t, "Root")
-    } else if catalog is .Some((num, gen)) { root = f.object(num, gen) ?? PdfObj.Null }
-    if !(root is .Dict { .. }) || !(f.raw(root, "Pages") is .Some(.Ref { .. })) { return false }
+        if f.look_dict(t, "Encrypt") is .Some(d) {
+            let ids = f.list(f.look(t, "ID"))
+            let id: Vec<u8> = []
+            if ids.len() > 0 { if ids[0] is .Str { .. } { id = f.bytes_of(ids[0]) } }
+            let c = f.decryptor(d, id)
+            if c is .None { return Opened.Encrypted }
+            f.crypt = move c
+            f.forget()
+        }
+        if !(f.raw(t, "Root") is .Some(.Ref { .. })) { return Opened.No }
+        root = f.look_dict(t, "Root") ?? PdfObj.Null
+        // Unused, but if it can't be read, that repairs the file.
+        if root is .Dict { .. } { let _ = f.look_dict(t, "Info") }
+    } else if catalog is .Some(k) { root = f.object((k >> 32).to_u32(), (k & 4294967295).to_u32()) ?? PdfObj.Null }
+    if !(f.raw(root, "Pages") is .Some(.Ref { .. })) { return Opened.No }
     f.root = root
     f.has_ocgs = trailer is .Some(_) && f.look_dict(root, "OCProperties") is .Some(_)
     if trailer is .Some(_) {
@@ -419,23 +552,24 @@ pub fn PdfFile.open_root(mut f: PdfFile, trailer: Option<PdfObj>, catalog: Optio
             f.version = pdf_version(f.a.pool[p..p + n.to_u64()]) ?? f.version
         }
     }
+    Opened.Yes
+}
+// CachedPages::new
+fn PdfFile.read_pages(mut f: PdfFile) -> bool {
     f.pages.clear()
-    let pages = f.look(root, "Pages")
-    let above: Vec<u32> = []
-    if f.raw(root, "Pages") is .Some(.Ref { num, .. }) { above.push(num) }
-    if !(pages is .Dict { .. }) || !f.walk_pages(pages, PageCx { }, [], 0, above) {
-        // Pages::new_brute_force: every dictionary with contents, in file order.
-        let ids: Vec<(u64, u64)> = []
-        for k in f.xref.keys() { if f.xref.lookup(k) is .Some(e) { ids.push((if e.kind == 1 { e.a } else { f.pack_offset(e) }, k)) } }
-        ids.sort_by({ x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } })
-        for id in ids {
-            let (_, k) = id
-            let .Some(o) = f.object((k >> 32).to_u32(), (k & 4294967295).to_u32()) else { continue }
-            if o is .Dict { .. } { if f.raw(o, "Contents") is .Some(_) { f.add_page(o, PageCx { }, []) } }
-        }
-        if f.pages.is_empty() { return false }
+    let root = with_cx(f.root, 0)
+    if f.look_dict(root, "Pages") is .Some(pages) { if f.walk_pages(pages, PageCx { }, [], 0) { return true } }
+    // Pages::new_brute_force: every dictionary with contents, in file order.
+    f.pages.clear()
+    let ids: Vec<(u64, u32, u64)> = []
+    for k in f.xref.keys() { if f.xref.lookup(k) is .Some(e) { ids.push((if e.kind == 1 { e.a } else { f.pack_offset(e) }, e.b, k)) } }
+    ids.sort_by({ x, y => if x.0 != y.0 { x.0.cmp(y.0) } else if x.1 != y.1 { x.1.cmp(y.1) } else { x.2.cmp(y.2) } })
+    for id in ids {
+        let (_, _, k) = id
+        let .Some(o) = f.find(.Ref { num: (k >> 32).to_u32(), gen: (k & 4294967295).to_u32(), cx: 0 }) else { continue }
+        if o is .Dict { .. } { if f.raw(o, "Contents") is .Some(_) { f.add_page(o, PageCx { }, []) } }
     }
-    true
+    !f.pages.is_empty()
 }
 pub fn PdfFile.pack_offset(f: PdfFile, e: PdfEntry) -> u64 {
     if f.xref.lookup(pdf_key(e.a.to_u32(), 0)) is .Some(s) { if s.kind == 1 { return s.a } }
@@ -449,7 +583,7 @@ fn pdf_version(b: [u8]) -> Option<u32> {
 }
 // Pdf::new
 pub fn PdfFile.open(move data: Vec<u8>) -> PdfFile fails { PdfLoad } {
-    let f = PdfFile { data: move data, version: 10, a: PdfArena.new(), objs: Map.new(), busy: Map.new(), xref: Map.new(), streams: [], stream_of: Map.new(), pages: [] }
+    let f = PdfFile { data: move data, version: 10, a: PdfArena.new(), objs: Map.new(), busy: Map.new(), xref: Map.new(), streams: [], stream_of: Map.new(), stream_ids: Map.new(), pages: [], chains: [(0, 0)], chain_of: Map.new() }
     for i in 0..2000 {
         if starts_at(f.data, i, b"%PDF-") {
             f.version = pdf_version(f.data[i + 5..f.data.len()]) ?? 10
@@ -460,26 +594,24 @@ pub fn PdfFile.open(move data: Vec<u8>) -> PdfFile fails { PdfLoad } {
     let at = f.data.len()
     let found = false
     while at > 0 && !found { at -= 1; found = f.data[at] == 115 && starts_at(f.data, at, b"startxref") }
+    let opened = Opened.No
     if found {
         at += 9
         pdf_skip(f.data, mut at)
-        if pdf_uint(f.data, mut at) is .Some(pos) {
+        if pdf_u32(f.data, mut at) is .Some(pos) {
             let seen: Vec<u64> = []
-            if f.read_xref(pos.to_u64(), mut seen) is .Some(trailer) { if f.open_root(.Some(trailer), .None)? { return f } }
+            let trailer = f.read_xref(pos.to_u64(), mut seen)
+            if trailer is .Some(_) { opened = f.new_xref(trailer, .None) }
         }
     }
-    let (trailers, root) = f.scan()
-    let i = trailers.len()
-    while i > 0 {
-        i -= 1
-        let r = f.look(trailers[i], "Root")
-        if r is .Dict { .. } && f.raw(r, "Pages") is .Some(_) {
-            if f.open_root(.Some(trailers[i]), .None)? { return f }
-            break
-        }
+    if opened == Opened.Encrypted { fail PdfLoad { encrypted: true } }
+    if opened == Opened.No {
+        let (trailer, root) = f.scan()
+        if trailer is .None && root is .None { fail PdfLoad { encrypted: false } }
+        opened = f.new_xref(trailer, root)
     }
-    if f.open_root(.None, root)? { return f }
-    fail PdfLoad { encrypted: false }
+    if opened != Opened.Yes || !f.read_pages() { fail PdfLoad { encrypted: false } }
+    f
 }
 
 fn PdfRect.intersect(a: PdfRect, b: PdfRect) -> PdfRect {
@@ -512,16 +644,29 @@ pub fn PdfPage.matrix(p: PdfPage) -> [f64; 6] {
         _ => [1.0, 0.0, 0.0, 1.0, x, y],
     }
 }
+// Page::initial_transform(true): the same with the y axis downwards.
+fn PdfPage.root(p: PdfPage) -> Affine {
+    let c = p.crop.intersect(p.media)
+    let s = p.size()
+    let turn = match p.rotate {
+        90 => Affine { a: 0.0, b: 1.0, c: -1.0, d: 0.0 }.mul(Affine.translate(0.0, -s.x)),
+        180 => Affine.scale(-1.0, -1.0).mul(Affine.translate(-s.x, -s.y)),
+        270 => Affine.translate(0.0, s.y).mul(Affine { a: 0.0, b: -1.0, c: 1.0, d: 0.0 }),
+        _ => Affine {},
+    }
+    turn.mul(Affine { d: -1.0, f: p.base_size().y }).mul(Affine.translate(-c.x0, -c.y0))
+}
 // Page::page_stream: the decoded contents.
 pub fn PdfFile.page_content(mut f: PdfFile, page: u32) -> Vec<u8> {
     let d = f.pages[page.to_u64()].dict
-    match f.look(d, "Contents") {
-        .Stream { lo, n, at, end } => f.decoded(.Stream { lo, n, at, end }) ?? [],
-        .Arr { lo, n } => {
+    let s = f.look_stream(d, "Contents")
+    if s is .Stream { .. } { return f.decoded(s) ?? [] }
+    let all = f.look(d, "Contents")
+    match all {
+        .Arr { .. } => {
             let out: Vec<u8> = []
-            for i in lo..lo + n {
-                let o = f.a.items[i.to_u64()]
-                let s = f.resolve(o)
+            for o in f.raw_list(all) {
+                let s = f.stream_of_ref(o)
                 // The iterator of the array ends at the first object that is no stream.
                 if !(s is .Stream { .. }) { break }
                 if f.decoded(s) is .Some(b) { out.push_bytes(b); out.push(32) }

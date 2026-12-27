@@ -23,20 +23,25 @@ One difference fails the whole document.
 | --- | ---: | ---: |
 | Typst's test suite at tag v0.15.1 (`scripts/conform/suite.py`) | 4,045 | 4,045 |
 | Templates and examples from Typst Universe and Typst's documentation (`corpus.py`) | 1,288 | 1,288 |
-| Held out: documents from 2,119 other public repositories, first run | 6,360 | 6,352 |
+| Held out: documents from 1,500 other public repositories, first run | 3,978 | 3,978 |
 | Exported PDF files of the suite, object by object (`export.py`) | 2,089 | 2,089 |
-| Exported SVG files, byte by byte | 2,117 | 2,115 |
-| Exported PNG files, pixel by pixel | 2,668 | 2,651 |
-| Command lines of both programs: exit code, messages, files and their modes (`cli.py`) | 496 | 496 |
+| Exported SVG files, byte by byte | 2,117 | 2,117 |
+| Exported PNG files, pixel by pixel | 2,668 | 2,668 |
+| Command lines of both programs: exit code, messages, files and their modes (`cli.py`) | 1,848 | 1,848 |
 
 The first two sets guided the work, so the held-out set is the better
-estimate for a new document. Of its 8 failures, 3 were faults of the
-reference tool with files that start with a byte order mark, and 1 was a
-timeout on a busy machine. The other 4 were faults of typrst: images of more
-than 67 million pixels (3) and unresolved references (1). They are fixed.
-Earlier held-out sets passed 94.45% (1,641 documents), 99.73% (1,495) and
-99.75% (10,302: new packages, GitHub, GitLab, and code from issues and the
-forum) on their first run.
+estimate for a new document. In 4 of its files the reference tool misplaces
+the diagnostics, because they start with a byte order mark; these were
+compared with the official program. Of the exported files of this set, 3,976
+of 3,978 PDF files were the same byte by byte on the first run, and of every
+second document 1,977 of 1,989 SVG files and all PNG files. The rest differed
+in the last digit of a length, because lengths were stored in points; all of
+them are the same now. Earlier held-out sets passed 94.45% (1,641 documents),
+99.73% (1,495), 99.75% (10,302) and 99.87% (6,360) on their first run.
+
+The PDF files of hayro's tests (363) and the SVG files of resvg's tests
+(1,861) were compared as images in PDF, SVG and PNG output. They are the same
+wherever Typst finishes.
 
 ```sh
 make conform   # Typst's test suite, then the exported PDF, SVG and PNG files
@@ -47,42 +52,56 @@ make corpus    # templates, documentation and package examples
 
 Layout and export:
 
-- Lengths are stored in points. Rust stores multiples of 1/127 pt. A few
-  values differ in the last bit, which can change ids in SVG files, a bent
-  edge, a random shape seeded from a position, or the place of an empty
-  tag of a package that compares widths.
-- In PNG files, a glyph cut off by the right edge of the page can differ in a
-  few pixels on that edge.
-- Encrypted PDF images are an error, even without a password.
-- In PNG and SVG files, PDF images can look different: JPEG 2000 and JBIG2
-  data is skipped, the Lab color space and ICC profiles for Lab or XYZ data
-  are converted differently, and so are soft masks of another size than
-  their image. Embedding in PDF output is not affected.
-- JPEG images inside SVG images can differ by a few levels in PNG files.
-  With CMYK data their colors are wrong.
-- WebP and GIF images can have up to 67,108,864 pixels.
-- Damaged images and damaged compressed data in PDF images can be read
-  further or less far than in Typst.
-- With `--font-path`, equally good fallback fonts are chosen by file name,
-  not in the order of the directory.
-- Nesting limits differ: 64 nested `place` or 16 nested `table` elements
-  compile here and fail in Typst.
-- Errors in malformed CSL files are worded differently.
+- In lines of mixed directions with more than 20 items, the parts of a space
+  that is split by a change of direction can be written in another order.
+  Nothing visible changes.
+- Sine, powers and similar functions come from the system's C library, as in
+  Typst. Last bits, and with them single pixels, can differ between systems.
+- Some damaged JBIG2 data and some JPEG 2000 images, mostly sub-sampled ones
+  with tiles that are drawn small, stop Typst with a crash or an endless loop.
+  Here they are drawn or left out.
+- In a PDF image with wrong offsets to its objects, Typst reads the glyphs of
+  a Type 3 font in the order of a hash table and can lose those it reads before
+  it repairs the offsets. Here each glyph is read when it is drawn.
+- A PNG image that is damaged although all its checksums are right is an
+  error in PDF and PNG output only, not in SVG output.
+- Some SVG images stop Typst with a crash: lighting filters at the edge of
+  the image when it draws PNG files, and damaged images of an extreme size
+  inside of them in all formats. A gradient whose references end in a loop
+  that it is not part of keeps Typst busy forever, and a color glyph in SVG
+  text whose characters belong to several `tspan` elements crashes it. This
+  compiler goes on.
+- A pattern, mask, clip path or `feImage` in an SVG image that contains itself
+  through another element needs all memory; Typst stops with a stack overflow.
+- For a few fonts without fitting glyphs, Typst crashes while it shapes marks
+  or Arabic letters. This compiler goes on.
+- A CSL style whose macros call each other without end needs all memory;
+  Typst stops with a stack overflow.
+- Values that a script makes in a turn of a loop that also measures or lays
+  out something are not freed before the compilation ends. Such a loop needs
+  more memory than in Typst if it makes large arrays or texts.
 
 Command line:
 
 - `--jobs` limits the threads that compress PDF streams and the processes
   that draw PNG and SVG pages. The default is one for each core, and 1 uses
   neither. Layout always runs on one core.
-- `watch` polls the files every 60 ms.
-- `--timings` records whole phases, not single function calls.
-- Downloads need a server with TLS 1.3. `http://` proxies work, proxies that
-  are themselves reached over `https://` don't.
-- Package archives with symbolic or hard links are refused.
+- `watch` polls the files every 60 ms. Its live server answers when no
+  compilation runs; Typst answers with the last pages meanwhile. It also goes
+  on after requests that block that of Typst, such as one that follows
+  `/__events` on the same connection.
+- `--timings` has the events of Typst with their names, places and nesting.
+  What Typst does again and typrst remembers, or the other way round, is
+  missing or additional. Pages are then drawn in one process, and all events
+  belong to one thread.
+- Downloads need a server with TLS 1.3 and don't follow a redirect from
+  `https://` to `http://`. A redirect to an address without a host is an
+  error; Typst crashes.
+- `init` refuses a template with links that lead out of its package.
+- With `typrst build`, an output that would replace an input file is an error.
+- With an empty `HOME`, the package folders must be given. Typst asks the
+  system for the home directory.
 - `update` doesn't replace the program.
-
-Loops that build a long string with `s = s + x` need memory quadratic in its
-length.
 
 ## Engines
 

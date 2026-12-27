@@ -4,7 +4,7 @@
 
 Every command line runs with both programs in the same fresh directory (one after the other), so that paths in messages
 are equal. Compared as text: everything except the name of the program, clock times and durations. PDF files are compared
-by object (scripts/conform/export.py), PNG files by pixels, recordings of --timings by being valid ones.
+by object (scripts/conform/export.py), PNG files by pixels, recordings of --timings by their events.
 """
 
 import argparse
@@ -113,6 +113,40 @@ FILES = {
     "packages/local/nodir/0.1.0/typst.toml": "[package]\nname = \"nodir\"\nversion = \"0.1.0\"\nentrypoint = \"lib.typ\"\n[template]\npath = \"gone\"\nentrypoint = \"main.typ\"\n",
 }
 
+
+# Packages `@local/NAME:1.0.0` with a broken manifest or contents; `$` is the usual [package] table. Each one is imported
+# and given to `init`. Only the files of the one that a command line names are written.
+PACKAGES = {
+    "m-empty": "", "m-table": "package = 1\n", "m-array": "[[package]]\n", "m-noname": '[package]\nversion = "1.0.0"\nentrypoint = "lib.typ"\n',
+    "m-noversion": '[package]\nname = "m-noversion"\nentrypoint = "lib.typ"\n', "m-noentry": '[package]\nname = "m-noentry"\nversion = "1.0.0"\n',
+    "m-nametype": '[package]\nname = 1\nversion = "1.0.0"\nentrypoint = "lib.typ"\n', "m-versiontype": '[package]\nname = "m-versiontype"\nversion = 1.0\nentrypoint = "lib.typ"\n',
+    "m-badversion": '[package]\nname = "m-badversion"\nversion = "1.0"\nentrypoint = "lib.typ"\n', "m-otherversion": '[package]\nname = "m-otherversion"\nversion = "2.0.0"\nentrypoint = "lib.typ"\n',
+    "m-newer": '$compiler = "0.99.0"\n', "m-minor": '$compiler = "0.99"\n', "m-major": '$compiler = "1"\n', "m-same": '$compiler = "0.15.1"\n', "m-badcompiler": '$compiler = "abc"\n', "m-longcompiler": '$compiler = "0.1.2.3"\n', "m-emptycompiler": '$compiler = ""\n',
+    "m-compilertype": "$compiler = 3\n", "m-unknown": '$whatever = 1\n[more]\nx = 2\n', "m-authors": '$authors = "me"\n', "m-authortypes": '$authors = [1]\n', "m-keywords": '$keywords = [1]\n',
+    "m-exclude": '$exclude = "x"\n', "m-good": '$authors = ["A <a@b.c>"]\nlicense = "MIT"\ndescription = "d"\nhomepage = "h"\nrepository = "r"\nkeywords = ["k"]\ncategories = ["nonsense"]\ndisciplines = ["x"]\nexclude = ["a"]\n',
+    "m-license": "$license = 1\n", "m-tool": "$[tool]\na = 1\n", "m-tooltype": "$\n", "m-dup": '$name = "again"\n', "m-bom": b'\xef\xbb\xbf[package]\nname = "m-bom"\nversion = "1.0.0"\nentrypoint = "lib.typ"\n',
+    "m-latin": b'[package]\nname = "m-latin" # \xe9\nversion = "1.0.0"\nentrypoint = "lib.typ"\n', "m-crlf": '[package]\r\nname = "m-crlf"\r\nversion = "1.0.0"\r\nentrypoint = "lib.typ"\r\n',
+    "m-gone": '[package]\nname = "m-gone"\nversion = "1.0.0"\nentrypoint = "gone.typ"\n', "m-out": '[package]\nname = "m-out"\nversion = "1.0.0"\nentrypoint = "../../thing/1.2.3/lib.typ"\n',
+    "m-abs": '[package]\nname = "m-abs"\nversion = "1.0.0"\nentrypoint = "/lib.typ"\n', "m-dir": '[package]\nname = "m-dir"\nversion = "1.0.0"\nentrypoint = "."\n', "m-back": "[package]\nname = 'm-back'\nversion = '1.0.0'\nentrypoint = 'a\\lib.typ'\n",
+    "m-noentrystring": '[package]\nname = "m-noentrystring"\nversion = "1.0.0"\nentrypoint = ""\n', "m-value": '[package]\nname = \nversion = "1.0.0"\n', "m-string": '[package]\nname = "m-string\n',
+    "t-type": "$[template]\npath = 1\nentrypoint = \"main.typ\"\n", "t-nopath": '$[template]\nentrypoint = "main.typ"\n', "t-noentry": '$[template]\npath = "template"\n', "t-value": "template = 3\n$",
+    "t-thumb": '$[template]\npath = "template"\nentrypoint = "main.typ"\nthumbnail = 3\n', "t-extra": '$[template]\npath = "template"\nentrypoint = "main.typ"\nmore = 3\n', "t-out": '$[template]\npath = "../../thing/1.2.3/template"\nentrypoint = "main.typ"\n',
+    "t-file": '$[template]\npath = "lib.typ"\nentrypoint = "main.typ"\n', "t-empty": '$[template]\npath = ""\nentrypoint = ""\n', "t-newer": '$compiler = "0.99.0"\n[template]\npath = "template"\nentrypoint = "main.typ"\n',
+    "m_under": "$", "m-": "$", "l-error": "$", "l-warn": "$", "l-bad": "$", "l-panic": "$",
+}
+LIBS = {"l-error": "#let label = [Label]\n#let x = 1 + \"a\"\n", "l-warn": "#let label = [#text(font: \"Nowhere\")[A]]\n", "l-bad": b"#let label = [Label]\n\xe9\n", "l-panic": "#let label() = panic(\"in package\")\n"}
+
+
+def package_files(name):
+    text = PACKAGES[name]
+    head = f'[package]\nname = "{name}"\nversion = "1.0.0"\nentrypoint = "lib.typ"\n'
+    at = f"packages/local/{name}/1.0.0/"
+    out = {at + "typst.toml": text if isinstance(text, bytes) else text.replace("$", head), at + "lib.typ": LIBS.get(name, "#let label = [Label]\n")}
+    if name.startswith("t-"):
+        out[at + "template/main.typ"] = "Hi\n"
+    return out
+
+
 CASES = []
 
 
@@ -201,6 +235,11 @@ def cases():
     c("fonts --font-path nowhere --ignore-embedded-fonts")
     c("fonts --ignore-embedded-fonts", env={"TYPST_FONT_PATHS": "fonts:nowhere"})
     c("fonts extra")
+    # access to fonts that could not be read by an earlier run
+    c("fonts --ignore-embedded-fonts --font-path fonts", before="chmod 0 fonts; run fonts --font-path fonts; chmod 755 fonts")
+    c("fonts --ignore-embedded-fonts --font-path .", before="rm -rf lib; chmod 0 fonts; run fonts --font-path .; chmod 755 fonts")
+    c("fonts --ignore-embedded-fonts --font-path fonts", before="for f in fonts/*; do cat $f > x; rm $f; cat x > $f; chmod 0 $f; done; run fonts --font-path fonts; chmod 644 fonts/*")
+    c("fonts --ignore-embedded-fonts --font-path new", before="mkdir new; ln -s ../later new/l; run fonts --font-path new; mv fonts later")
     c("fonts", env={"TYPST_IGNORE_SYSTEM_FONTS": "false"})
     c("fonts --variants", env={"TYPST_IGNORE_SYSTEM_FONTS": "false"})
     # dependencies
@@ -226,6 +265,9 @@ def cases():
     c("compile small.typ --timings t-{n}.json")
     c("compile err.typ --timings t.json")
     c("compile small.typ --timings nowhere/t.json")
+    c("compile small.typ --timings t.json --deps nowhere/d")
+    c("compile small.typ --timings nowhere/t.json --deps nowhere/d")
+    c("compile small.typ --open NoSuchViewer --deps d.json")
     c("compile date.typ out.svg --creation-timestamp 0")
     c("compile date.typ out.svg --creation-timestamp=-86400")
     c("compile date.typ out.pdf --creation-timestamp 1234567890")
@@ -350,6 +392,9 @@ def cases():
         c(f"eval {e}")
     c("--color always eval 'f(x)'")
     c("--color always eval '1 + \"a\"'")
+    c("eval 'decimal(1.5) + 1'")
+    c("eval 'eval(\"decimal(1.5)\")'")
+    c("eval 'import \"warned.typ\": x; x'", before="echo '#let x = decimal(1.5)' > warned.typ")
     c("eval")
     # info, completions, update, help
     c("info", env={"NO_PROXY": "x", "TYPST_ROOT": "/r"})
@@ -401,6 +446,150 @@ def cases():
     c("fonts --variants", pipe=0)
     c("completions zsh", pipe=10)
     c("compile deps.typ --deps -", pipe=0)
+    more_cases()
+
+
+def more_cases():
+    c = case
+    pk = "--package-path packages --package-cache-path nowhere"
+    # broken packages
+    for name in PACKAGES:
+        c(f"compile - out.svg {pk}", stdin=f'#import "@local/{name}:1.0.0": label\n#label\n'.encode())
+        # Typst also copies a template that is outside of its package, we refuse that.
+        if name != "t-out":
+            c(f"init @local/{name}:1.0.0 {pk}")
+    for spec in ["@local/thing", "@local/thing:", "@local/thing:1", "@local/thing:1.2", "@local/thing:1.2.x", "@local/thing:1.2.3.4", "@local/thing:-1.2.3", "@local/thing:01.2.3", "@/thing:1.2.3", "@local/:1.2.3", "@local", "@",
+                 "@lo cal/thing:1.2.3", "@local/th!ng:1.2.3", "@1local/thing:1.2.3", "@local/thing:1.2.3/lib.typ", "@local/thing:4294967296.0.0", "@local/thing:9.9.9", "@local/thing:1.1.0", "@LOCAL/thing:1.2.3", "@none/thing:1.2.3"]:
+        c(f"compile - out.svg {pk}", stdin=f'#import "{spec}": label\n#label\n'.encode())
+        c(f"init {shlex.quote(spec)} {pk}")
+    # malformed styles
+    info, layout = "<info><title>T</title><id>i</id></info>", '<layout><text variable="title"/></layout>'
+    cite = f"<citation>{layout}</citation>"
+    for body in ["", cite, info, info + cite, info + cite * 2, info + cite + "<macro/>", info + cite + "<foo>&bad;</foo>", info + cite + "<foo></bar>", info + "<citation><layout/></citation>",
+                 info + "<citation><layout><foo/></layout></citation>", info + "<citation><layout><group><text/></group></layout></citation>", info + f'<citation near-note-distance="x">{layout}</citation>',
+                 info + cite + '<locale><terms><term name="foo"/></terms></locale>', info + cite + "</style>&", info + f'<citation collapse="x" collapse="y">{layout}</citation>']:
+        style = f'<style class="in-text" version="1.0">{body}</style>'
+        c("compile - out.svg", stdin=f'#bibliography(bytes("a:\\n  type: book"), style: bytes({json.dumps(style)}))\n'.encode())
+    odd_texts()
+    validated()
+    odd_values()
+
+
+# Documents with an error or a warning at an awkward place; the messages show their text.
+ODD = [b"\xef\xbb\xbf#panic()\n", b"\xef\xbb\xbfa\r\n#panic()\r\n", b"\xef\xbb\xbf\xef\xbb\xbf#panic()", b"a\r#panic()\rb", b"a\r\n\r\n#(1 +\r\n)\r\nb", "a\u2028#panic()\u2029b".encode(), "a\x0b#panic()\x0cb\x85#panic()".encode(), "a\u0085#panic()".encode(),
+       b"#panic(\n", b"#panic(", b"#(", b"#\"abc", b"#\"abc\n\n", b"$", b"$ a\n", b"*", b"_a", b"[", b"]", b"#[", b"#{", b"#}", b"```", b"```rust\nfn", b"`", b"/*", b"*/", b"#let", b"#let a", b"#let a =", b"#if", b"#for x in", b"#while", b"#import", b"#import \"", b"#set", b"#set f", b"#show", b"#show:", b"#.", b"#1.2.3", b"#1abc", b"#0b12", b"#0xg", b"#1e", b"#a.", b"@", b"<a", b"#<a", b"a <b> <b> @b", b"\\u{110000}", b"\\u{d800}", b"#\"\\u{110000}\"", b"#\"\\q\"", b"#(a: 1, a: 2)", b"#(1, a: 2)", b"#((a, b) = (1, 2))", b"#let (a, a) = (1, 2)", b"#let f(x, x) = 1", b"#f(..a", b"#break", b"#return", b"#continue", b"#let auto = 1", b"#none = 1", b"#1 = 2", b"#(1)(2)", b"#a b", b"#let x = 1 2", b"#x y;z", b"#{1 2}", b"#{ let x }; #x",
+       "\t\t#panic()\t\tx".encode(), "a\tb\t#(1 + \"a\")".encode(), "\t#(\n\t1 +\n\t\t\"a\")".encode(), " \t \t#x".encode(), "漢字\t#x\t漢字".encode(),
+       "漢字かな #漢 字".encode(), "é #x".encode(), "e\u0301e\u0301 #x e\u0301".encode(), "👩‍👩‍👧 #x 👩‍👩‍👧".encode(), "🇩🇪🇫🇷 #x".encode(), "❤️ ❤ #x ☺️".encode(), "\u200b\u200b#x".encode(), "\u00ad\u00ad #x".encode(), "\ufeffa #x".encode(), "שלום #x עולם".encode(), "العربية #x".encode(), "\u202eabc\u202c #x".encode(), "\u2066a\u2069 #x".encode(), "ﷺ #x".encode(), "각 각 #x".encode(), "ｆｕｌｌ #x".encode(), "각 각 ｈａｌｆ ﾊﾝ #x".encode(), "\U0001f3fb #x \U0001f44b\U0001f3fb".encode(), "𝒜𝒷 #x".encode(), "\ue000\uf8ff #x".encode(), "\U000e0001\ufff9 #x".encode(), "กำ ำ #x".encode(), "क्षि #x".encode(),
+       b"\x00 #x", b"\x01\x1b[31m #x \x1b[0m", b"\x7f #x", b"\x08\x08 #x", "\u009b31m #x".encode(), "#panic(\"\\u{1b}[31mred\", \"\\n\\t\", \"漢\")".encode(), b"#panic(\"a\\nb\\nc\")", b"#assert(false, message: \"one\\ntwo\")", b"#panic(\"" + b"x" * 300 + b"\")",
+       b"a" * 5000 + b" #x " + b"b" * 5000, b" " * 300 + b"#x", b"\n" * 1200 + b"#x\n", b"\n" * 99 + b"#x\n", b"#(\n" + b"1 + \n" * 30 + b"\"a\")", b"#(\n1 +\n2 +\n3 +\n4 +\n5 + \"a\"\n)", b"#rect(width: {\n  1\n}, height: {\n 2pt })", b"#x #y #z\n#w", b"*a **b* _c __", b"#x\n" * 12,
+       b"#let f() = {\n  x\n}\n#f()\n#f()", b"#let f(n) = if n == 0 { 1 + \"a\" } else { f(n - 1) }\n#f(12)", b"#show heading: it => it.foo\n= A\n= B", b"#show heading: it => panic(\"in show\")\n= A", b"#context { 1 + \"a\" }", b"#let g(f) = f(1)\n#g(x => x + \"a\")", b"#(1,).map(x => x + \"a\")", b"#(1,).map((x, y) => x)", b"#calc.sqrt(-1)", b"#text(size: 1)[a]", b"#text(foo: 1)[a]", b"#rect(1, 2)", b"#rect(width: 1pt, width: 2pt)", b"#table(columns: 1)[a][b](1)", b"#eval(\"1 +\")", b"#eval(\"\\n\\n1 + x\")", b"#eval(\"[#x]\")", b"#eval(\"x\", scope: (y: 1))", b"#eval(\"*a\", mode: \"markup\")", b"#include \"err.typ\"", b"#import \"err.typ\"", b"#import \"small.typ\": a, b", b"#import \"small.typ\" as small\n#small.x", b"#import \"lib/util.typ\": *\n#twice()", b"#import \"lib/util.typ\": *\n#twice(1, 2)", b"#import \"lib/util.typ\": *\n#twice(none)", b"#import calc: foo", b"#import 1", b"#import \"@local/thing:1.2.3\"", b"#include \"nothing.typ\"", b"#include \"bad.typ\"", b"#read(\"/data\")", b"#read(\"../..\")", b"#read(\"\")", b"#read(\"data/a b.txt\", encoding: \"x\")", b"#read(\"pic.png\")", b"#image(\"data/a b.txt\")", b"#image(\"nothing.svg\")", b"#image(\"small.typ\", format: \"png\")", b"#image(bytes(\"x\"))", b"#image(bytes(\"<svg/>\"), format: \"svg\")", b"#json(bytes(\"[1,\"))", b"#json(bytes(\"\\n\\n x\"))", b"#yaml(bytes(\"a: b: c\"))", b"#toml(bytes(\"a\"))", b"#csv(bytes(\"a,b\\nc\"))", b"#xml(bytes(\"<a\"))", b"#cbor(bytes((255,)))", b"#plugin(\"small.typ\")", b"#bibliography(\"nothing.bib\")", b"#bibliography(bytes(\"@a{\"))", b"#bibliography(bytes(\"a: 1\"))", b"@a #bibliography(bytes(\"a:\\n  type: book\"), style: \"nope\")", b"#cite(<a>)",
+       b"#set page(height: 10pt)\nText\n#table(columns: 1)[a]", b"#set page(width: 0pt)", b"#set page(numbering: 1)", b"#set text(lang: \"nope\")", b"#set text(font: ())", b"#set text(font: \"\")\na", b"#set text(font: (\"A\", \"B\"), fallback: false)\na", b"#set text(font: \"New Computer Modern\", weight: 1)\na", b"#text(font: \"linux libertine\")[a]", b"#text(font: \"Nope\")[a] #text(font: \"Nope\")[b]", b"#symbol()", b"#sym.nope", b"#emoji.nope", b"$ nope $", b"$ ab $", b"$ sum_(i=0 $", b"$ mat(1, 2; 3) $", b"$ #x $", b"$ sqrt() $", b"$ x.y $", b"#std.nope", b"#calc.nope()", b"#\"a\".nope()", b"#\"a\".len", b"#(1).foo", b"#none.a", b"#(a: 1).b", b"#(1, 2).at(5)", b"#range(1, 2, step: 0)", b"#rgb(\"nope\")", b"#datetime(year: 1)", b"#str(1, base: 99)", b"#int(\"x\")", b"#float(\"\")", b"#\"a\".at(3)", "#\"é\".at(1)".encode(), b"#regex(\"(\")", b"#regex(\"a{99999}\")", b"#pagebreak() #box(pagebreak())", b"#place(center, float: true)[a]", b"#counter(page).get()", b"#locate(<a>)", b"#context locate(<a>)", b"#context query(1)", b"#state(\"a\").get()", b"#h(1)", b"#box(width: 1fr + 1)[]", b"#align(1)[]", b"#stroke(1)", b"#gradient.linear(red)", b"#link(\"\")[a]", b"#link(<a>)[a]", b"#footnote(<a>)", b"#outline(target: 1)", b"#figure(kind: 1)[a]", b"#ref(<a>)", b"= A <a>\n@a", b"#math.equation(block: true, numbering: \"1\")[a] <a>\n@b", b"#columns(0)[a]", b"#lorem()", b"#lorem(-1)", b"#raw()", b"#raw(\"a\", theme: \"nothing\")", b"#raw(\"a\", syntaxes: \"small.typ\")", b"#type(1)(2)", b"#version(1).foo", b"#sys.nope", b"#html.elem(\"p\")", b"#target()", b"#document(\"a.pdf\")[]", b"#asset(\"a\", \"b\")", b"#pdf.attach(\"nothing\")", b"#pdf.artifact()", b"#set document(date: 1)", b"#set document(author: 1)", b"a #set document(title: \"x\")", b"#block[#set document(title: \"x\")]", b"#block[#set page(width: 1pt)]"]
+
+
+def odd_texts():
+    for i, text in enumerate(ODD):
+        case(["--color always compile - o.svg", "compile - o.svg --diagnostic-format short", "compile - o.svg"][i % 3] + " --package-path packages", stdin=text)
+
+
+# What the PDF standards forbid: messages, places, hints and their order.
+VALIDATED = r"""
+Hi
+#set document(title: "ab" * 20000)
+#set document(title: [T], date: none)
+= #("ab " * 12000)
+#heading[X]#label("ab" * 20000)
+#set text(size: 2pt)¶#for i in range(4200) [#metadata(1)#label("a" + str(i)) #link(label("a" + str(i)))[x]]
+#set page(width: 40000pt)
+#let f(n) = if n == 0 [x] else { box(clip: true, f(n - 1)) }¶#f(40)
+#rect(fill: gradient.conic(red, blue), stroke: gradient.conic(red, blue))
+#text(fill: cmyk(10%, 20%, 0%, 0%))[ab]#line(stroke: cmyk(10%, 20%, 0%, 0%))
+#rect(fill: color.spot("A", red).tint(50%))#rect(fill: color.spot("A", blue).tint(50%))
+#set text(fallback: false)¶A\u{378}漢B \u{378}
+A#"\u{feff}"B #"\u{fffe}" #"\u{0}"
+A#"\u{f14e}" B#"\u{10fffd}" #text(font: "DejaVu Sans Mono", "\u{f14e}")
+= A#"\u{f14e}"¶#set page(header: [#"\u{f14e}"])¶#set list(marker: "\u{e003}")¶- a¶- b
+#set text(lang: "de")¶a #text(lang: "xx", region: "yy")[b]
+$ x $ and $y$ #math.equation(alt: "x", $z$)
+#rect(fill: red.transparentize(50%))#text(stroke: red.transparentize(50%))[ab]
+#let px = bytes((32, 144, 48, 128) * 4)¶#image(px, format: (encoding: "rgba8", width: 2, height: 2))¶#image(px, format: (encoding: "rgba8", width: 2, height: 2), alt: "x", scaling: "smooth")
+#image(bytes("<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><rect width='5' height='5' opacity='0.5'/></svg>"))
+#pdf.attach("a", bytes("x"))
+#pdf.attach("a", bytes("x"), mime-type: "a/b", description: "x", relationship: "data")
+#set document(title: [T], date: none)¶#pdf.attach("a", bytes("x"), mime-type: "ab", description: "x")
+#pdf.artifact[a #link("https://x.org")[b]]
+#link("https://x.org")[a] #link(<a>)[]¶= A <a>
+== A¶= B¶=== C
+= #none¶= #h(1pt)
+#table(columns: 2, [a], [b])¶#table(columns: 2, table.header([a], [b]), [c], [d])
+#figure(rect(), caption: [c])¶#figure(rect(), alt: "b")
+#show grid.cell.where(x: 1): [x]¶#bibliography(bytes("@book{a, title={T}}"), full: true, title: [B])
+#set page(header: [\u{e003}], fill: cmyk(10%, 0%, 0%, 0%))¶== A\u{378}¶#rect(fill: gradient.conic(red, blue.transparentize(50%)))¶#pdf.attach("a", bytes("x"))¶$ x $¶#link("https://x.org")[a]
+"""
+
+
+def validated():
+    sets = ["a-1b", "a-1a", "a-2b", "a-2u", "a-2a", "a-3b", "a-3a", "a-4", "a-4f", "a-4e", "ua-1", "1.4", "2.0", "a-2a,ua-1", "1.4,ua-1", "a-3b,1.6", "a-1a,ua-1"]
+    for i, line in enumerate(VALIDATED.strip().split("\n")):
+        text = line.replace("¶", "\n")
+        text = text if "document(" in text or i % 5 == 0 else "#set document(title: [T])\n" + text
+        for k in range(5):
+            case("%scompile - o.pdf --pdf-standard %s%s" % ("--color always " if k == 4 else "", sets[(i * 3 + k * 7) % len(sets)], " --diagnostic-format short" if k == 3 else ""),
+                 stdin=text.encode(), env={"SOURCE_DATE_EPOCH": "1700000000"})
+
+
+def odd_values():
+    c = case
+    # every option with an empty, a repeated, an attached and a strange value
+    values = {"--root": ["''", "sub", "main.typ", "/", "..", "sub/..", "./", "nowhere", "loop"], "--input": ["''", "=", "a=b=c", "' a = b '", "'name=é ü'", "'a\nb=c'"], "--font-path": ["''", "fonts", "main.typ", "nowhere", "fonts:fonts"],
+              "--package-path": ["''", "packages", "main.typ"], "--package-cache-path": ["''"], "--creation-timestamp": ["''", "0", "-1", "1.5", "' 1'", "+1", "0x1", "9223372036854775807", "9223372036854775808", "253402300800", "253402300799", "-62135596800", "-377705116800"],
+              "-j": ["0", "1", "''", "-1", "99", "1.5", "+2"], "--jobs": ["0", "18446744073709551616"], "--features": ["''", "html", "html,html", "HTML", "'html, bundle'", "html,", "a11y-extras"], "--diagnostic-format": ["''", "HUMAN", "human", "short", "shor"],
+              "-f": ["''", "PDF", "pd", "bundle"], "--ppi": ["''", "0.0", "1e-3", "inf", "nan", "-0", "144dpi", "1e9"], "--deps": ["''", "sub", "nowhere/x", "/", "d.json"], "--make-deps": ["''", "-"], "--timings": ["''", "sub", "t{p}", "/"], "--deps-format": ["''", "JSON", "make"],
+              "--pages": ["1", "'1 , 2'", "+1", "01", "1-", "-1", "2-1", "18446744073709551616", "1.0", "'1-2,'", "１", "0-1"], "--pdf-standard": ["''", "1.6", "1.8", "A-1b", "a-1a", "a-2", "1.4,1.5", "1.7,1.7", "2.0,a-4", "1.7,a-4", "a-4,a-4e", "ua-1,a-2a", "ua-1,2.0", "'1.7, ua-1'", "a-4f,ua-1", "1.4,a-1b", "1.5,a-1b", "a-1b,ua-1", "ua-2"],
+              "--open": ["''"], "--cert": ["''", "nowhere"], "--format": ["svg", "''"]}
+    for option, list in values.items():
+        for v in list:
+            c(f"compile small.typ o.pdf {option}={v}" if option.startswith("--") else f"compile small.typ o.pdf {option} {v}")
+        if option not in ("--open", "--input", "--font-path", "--pages", "--features", "--pdf-standard"):
+            c(f"compile small.typ o.pdf {option} 1 {option} 1")
+        if option != "--open":
+            c(f"compile small.typ o.pdf {option}")
+        c(f"compile {option}")
+        c(f"compile small.typ {option}x")
+    for variable in ["TYPST_ROOT", "TYPST_FONT_PATHS", "TYPST_PACKAGE_PATH", "TYPST_PACKAGE_CACHE_PATH", "SOURCE_DATE_EPOCH", "TYPST_FEATURES", "TYPST_IGNORE_SYSTEM_FONTS", "TYPST_IGNORE_EMBEDDED_FONTS", "TYPST_CERT", "NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "TERM", "COLUMNS", "TYPST_UPDATE_BACKUP_PATH"]:
+        for v in ["", " ", "0", "1", "true", "x", "sub:fonts", "TRUE", "yes", "off"]:
+            c("compile date.typ o.svg", env={variable: v})
+        c("info -f json", env={variable: ""})
+        c("info", env={variable: "x y"})
+        c("info", env={variable: "1"})
+        c("fonts", env={variable: "no"})
+        c("compile err.typ", env={variable: "1"})
+        c("compile err.typ", env={variable: ""}, tty=True)
+        c("compile err.typ", env={variable: "1"}, tty=True)
+    # abbreviated, attached, separated and misplaced options
+    for line in ["compile small.typ -fsvg", "compile small.typ -f=svg", "compile small.typ -f svg -f png", "compile -fsvg small.typ", "compile small.typ -j1 -f png", "compile small.typ o.svg --root=. --root=.", "compile small.typ --form svg", "compile small.typ --FORMAT svg", "compile small.typ --format", "compile small.typ --no-pdf-tags=true", "compile small.typ --no-pdf-tags --no-pdf-tags",
+                 "compile small.typ o.svg --open=", "--color=always --color=never compile err.typ", "--color always", "--color", "--color=", "--cert x", "help help", "help compile watch", "compile --help", "compile -h", "compile --help --nothing", "compile --nothing --help", "compile -hx", "compile --make-depsx", "compile a b --no-pdf-tags=1", "compile a b --root x --no-pdf-tags=1", "compile a --root x b --no-pdf-tags=1", "compile a b -j1 -f svg --pretty=1", "compile a b --make-depsx", "compile small.typ --make-deps d.mk --nothing", "c -h", "w -h", "watch --help", "compile --version", "-Vh", "-x", "--", "-- compile", "compile --", "compile -- -- -", "-", "''",
+                 "compile small.typ o.svg extra", "compile small.typ o.svg -- extra", "compile small.typ -- o.svg --deps d", "Compile small.typ", "eval", "eval ''", "eval 1 2", "eval --in", "eval 1 --in", "eval 1 --in small.typ --in small.typ", "eval 1 --format x", "eval 1 --format raw", "eval 1 --target x", "eval 1 --target pdf", "eval 1 --target bundle", "eval 1 --root nowhere", "eval 1 --pretty --pretty",
+                 "query", "query small.typ", "query small.typ heading --format raw", "query small.typ heading --field", "query small.typ heading --field ''", "query small.typ heading --one --one", "query small.typ heading --target x", "query small.typ heading --in x", "query small.typ -", "query - -", "query sub heading", "query '' heading", "query small.typ heading --root sub", "query small.typ heading --timings t",
+                 "fonts --font-path", "fonts --font-path ''", "fonts --variants --font-path fonts --font-path fonts", "fonts --ignore-embedded-fonts --ignore-embedded-fonts", "fonts small.typ", "info -f", "info -f JSON", "info --pretty", "info x", "info -f json --pretty --pretty", "completions", "completions bash zsh", "completions BASH", "completions -", "completions --help",
+                 "update --help", "update --list", "update x", "update 0.1", "update --revert --force", "update --backup-path", "init --help", "init", "init a b c", "init --nothing", "init @preview", "init thing/thing", "init :", "init @local/thing:", "init @local/thing: x", "watch nothing.typ", "watch --help x", "watch", "watch small.typ --port", "watch small.typ --port 65536", "watch small.typ --port=-1", "watch small.typ o.svg --no-serve=x", "watch small.typ --port 1 --port 2", "watch - o.svg", "watch small.typ -f x", "watch small.typ o.x", "watch small.typ --timings t.json --timings x", "watch '' o.svg", "watch sub o.svg x"]:
+        c(line)
+        if not line.startswith(("watch", "fonts", "info")):
+            c(f"--color=always {line}")
+    # places
+    for before, line in [("mkdir o.svg", "compile small.typ o.svg"), ("mkdir o.pdf", "compile small.typ"), ("mkdir small.pdf", "compile small.typ"), ("mkdir 'p{p}.svg'", "compile small.typ 'p{p}.svg'"), ("mkdir p1.png", "compile small.typ 'p{p}.png'"), ("chmod 0 small.typ", "compile small.typ"), ("chmod 0 lib", "compile lib/util.typ"), ("chmod 0 pic.png", "compile deps.typ --deps d.json"), ("chmod 0 lib/util.typ", "compile deps.typ --deps d.json"),
+                         ("chmod 444 small.pdf 2>/dev/null; touch small.pdf; chmod 444 small.pdf", "compile small.typ"), ("mkfifo f.typ", "query small.typ heading --root f.typ"), ("ln -s /nowhere x.typ", "compile x.typ"), ("ln -s sub/doc.typ x.typ", "compile x.typ o.svg"), ("ln -s ../small.typ sub/x.typ", "compile sub/x.typ o.svg"), ("ln -s ../small.typ sub/x.typ", "compile sub/x.typ o.svg --root sub"), ("ln -s . loop", "compile loop/loop/small.typ loop/o.svg --deps d.json"),
+                         ("mkdir -p a/b; cp small.typ a/b/s.typ", "compile a/b/../b/s.typ a/b/../o.svg --deps d.json --root a"), ("cp small.typ .typ", "compile .typ"), ("cp small.typ x", "compile x"), ("cp small.typ x.y.typ", "compile x.y.typ -f svg"), ("cp small.typ x.", "compile x."), ("cp small.typ x.TYP", "compile x.TYP"), ("cp small.typ x.pdf", "compile x.pdf y.pdf"), ("cp small.typ x.svg", "compile x.svg y -f svg"), ("cp small.typ ' '", "compile ' ' o.svg"), ("cp small.typ '\n'", "compile '\n' o.svg --deps d"),
+                         ("cp err.typ 'a\nb.typ'", "compile 'a\nb.typ' o.svg"), ("cp err.typ 'ü 漢.typ'", "compile 'ü 漢.typ' o.svg"), ("cp err.typ sub/e.typ", "compile sub/e.typ"), ("cp err.typ sub/e.typ", "compile ./sub/../sub/e.typ"), ("mkdir out; touch out/keep", "compile bundle.typ out -f bundle --features bundle,html"), ("touch out", "compile bundle.typ out -f bundle --features bundle,html"), 
+                         ("chmod 555 .", "compile small.typ"), ("chmod 555 .", "compile small.typ --deps d.json"), ("chmod 555 .", "init @local/thing --package-path packages"), ("chmod 0 packages/local/thing/1.2.3/lib.typ", "compile pkg.typ --package-path packages"), ("chmod 0 packages/local/thing/1.2.3/typst.toml", "compile pkg.typ --package-path packages"), ("chmod 0 packages/local/thing/1.2.3/typst.toml", "init @local/thing --package-path packages"), ("chmod 0 packages/local", "init @local/thing --package-path packages"),
+                         ("mkdir x", "init @local/thing x --package-path packages"), ("touch x", "init @local/thing x --package-path packages"), ("touch x", "init @local/thing x/y --package-path packages"), ("ln -s y x", "init @local/thing x --package-path packages")]:
+        c(line, before=before)
+        c(line + " --deps -" if line.startswith("compile") and "--deps" not in line else f"--color=always {line}", before=before)
+    # downloads without a network
+    for proxy in ["http://127.0.0.1:9", "127.0.0.1:9", "http://[::1]:9", "http://nowhere.invalid", "socks5://127.0.0.1:9", "http://u:p@127.0.0.1:9", "NOWHERE.invalid:81/"]:
+        env = {"HTTPS_PROXY": proxy, "TYPST_PACKAGE_CACHE_PATH": "cache", "TYPST_PACKAGE_PATH": "packages"}
+        c("compile - o.svg", stdin=b'#import "@preview/example:0.1.0"\n', env=env)
+        c("init @preview/example", env=env)
+        c("init @preview/example:0.1.0 x", env=env)
 
 
 def some_fonts():
@@ -411,8 +600,8 @@ def some_fonts():
     return [p for p in out if " " not in p.name][:2]
 
 
-def write_files(root, fonts):
-    for name, data in FILES.items():
+def write_files(root, fonts, package=None):
+    for name, data in {**FILES, **(package_files(package) if package else {})}.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data if isinstance(data, bytes) else data.encode())
@@ -485,9 +674,12 @@ def run_pipe(args, env, cwd, keep):
 def run(program, one, root, fonts):
     line, env, stdin, before, tty, pipe = one
     root.mkdir()
-    write_files(root, fonts)
+    named = re.search(r"@local/([\w-]+):1\.0\.0", line + (stdin or b"").decode("utf-8", "replace"))
+    write_files(root, fonts, named[1] if named and named[1] in PACKAGES else None)
     if before:
-        subprocess.run(["sh", "-c", before], cwd=root, check=True)
+        # `run ARGS` in the preparation is an earlier run of the same program.
+        prepare = f"run() {{ {shlex.join(common.compiler_command([program]))} \"$@\" > /dev/null 2>&1; }}; {before}"
+        subprocess.run(["sh", "-c", prepare], cwd=root, check=True, env={**os.environ, "HOME": str(root.parent / "home"), "TYPST_IGNORE_SYSTEM_FONTS": "true"})
     skip = {str(p.relative_to(root)): (p.lstat().st_mode, p.lstat().st_mtime_ns, p.lstat().st_ino) for p in root.rglob("*") if not p.is_dir() or p.is_symlink()}
     full = {"PATH": "/usr/bin:/bin", "HOME": str(root.parent / "home"), "TERM": "xterm-256color", "TYPST_IGNORE_SYSTEM_FONTS": "true",
             "SOURCE_DATE_EPOCH": EPOCH, "TMPDIR": str(root.parent), "TZ": "UTC", "RUST_BACKTRACE": "0", **env}
@@ -525,22 +717,17 @@ def same_data(name, a, b):
     if a.startswith(b"\x89PNG") and b.startswith(b"\x89PNG"):
         (x, p), (y, q) = export.png_pixels(a), export.png_pixels(b)
         return None if x == y and all(abs(i - j) <= 2 for i, j in zip(p, q)) else "pixels differ"
-    # Dependencies come in the order of a hash table, "arbitrary" by Typst's own documentation.
-    if a.startswith(b"{\"inputs\"") and b.startswith(b"{\"inputs\""):
-        x, y = json.loads(a), json.loads(b)
-        if sorted(x["inputs"]) == sorted(y["inputs"]) and list(x) == list(y) and x["outputs"] == y["outputs"]:
-            return None
-    if b"\0" in a and sorted(a.split(b"\0")) == sorted(b.split(b"\0")):
-        return None
-    if re.match(rb"[^\n]*: [^\n]*\n\Z", a) and a.split(b": ")[0] == b.split(b": ")[0] and sorted(re.split(rb"(?<!\\) ", a[:-1])) == sorted(re.split(rb"(?<!\\) ", b[:-1])) and b.endswith(b"\n"):
-        return None
     if a.startswith(b"[{\"name\"") or b.startswith(b"[{\"name\""):
         try:
             x, y = json.loads(a), json.loads(b)
         except ValueError:
             return "no valid recording"
         keys = lambda events: {tuple(sorted(e)) for e in events}
-        return None if keys(x) == keys(y) and {e["ph"] for e in x} == {e["ph"] for e in y} else "events of another form"
+        if keys(x) != keys(y):
+            return "events of another form"
+        # The calls in their order, with their places. Typst scans the fonts when it starts, or in another thread.
+        calls = lambda v: [(e["name"], e["ph"], str(e["args"])) for e in v if "fonts" not in e["name"]]
+        return None if calls(x) == calls(y) else "other events"
     try:
         x, y = a.decode(), b.decode()
     except UnicodeDecodeError:
@@ -564,9 +751,6 @@ def differences(one, ref, got, programs):
     # How much a reader sees before it stops is not a property of the program.
     for i, name in [(1, "stdout"), (2, "stderr")]:
         a, b = text(ref[i], programs[0]), text(got[i], programs[1])
-        if one[0] == "fonts --variants" and one[1]:
-            # We visit directories by name, official Typst in the order of the file system.
-            a, b = ["\n".join(sorted(re.sub("[│├└]", " ", x.decode()).splitlines())).encode() for x in (a, b)]
         why = same_data(name, a, b)
         if why:
             out.append(f"{name}: {why}")
@@ -599,6 +783,11 @@ class Watch:
         for part in iter(lambda: self.child.stderr.read1(65536), b""):
             self.text += part
 
+    def rest(self):
+        part = self.text[self.seen:]
+        self.seen += len(part)
+        return re.sub(rb"/watch\d/", b"/watch/", re.sub(rb"\[\d\d:\d\d:\d\d\]", b"[TIME]", text(part, self.program))).decode()
+
     def next(self, timeout=8):
         """The messages up to the end of the next compilation, or None."""
         end = time.time() + timeout
@@ -606,11 +795,10 @@ class Watch:
             m = re.compile(rb"compiled (successfully|with warnings|with errors)[^\n]*\n\n").search(self.text, self.seen)
             if m:
                 time.sleep(0.03)  # the diagnostics follow
-                part = self.text[self.seen:]
-                self.seen += len(part)
-                return re.sub(rb"/watch\d/", b"/watch/", re.sub(rb"\[\d\d:\d\d:\d\d\]", b"[TIME]", text(part, self.program))).decode()
+                return self.rest()
             if self.child.poll() is not None:
-                return f"exit {self.child.returncode}: {self.text[self.seen:].decode()}"
+                time.sleep(0.03)
+                return f"exit {self.child.returncode}: {self.rest()}"
             time.sleep(0.005)
         return None
 
@@ -662,6 +850,10 @@ def watch_script(program, root, fonts, rounds):
     step("missing input")
     step("input appears", lambda: late.write_text("Now\n"))
     log.append(("SIGINT", str(w.stop()), None))
+
+    w = Watch(program, root, "late.typ", "live.svg", "--timings", "t.json")
+    step("a recording")
+    step("no second one", lambda: late.write_text("Then\n"))
     shutil.rmtree(root)
     return log
 

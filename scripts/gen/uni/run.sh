@@ -1,5 +1,5 @@
 #!/bin/bash
-# Usage: UNI_VENDOR=<vendored crates dir> CARGO_TARGET_DIR=<scratch> run.sh dump DIR | oracle CORPUS OUT
+# Usage: UNI_VENDOR=<vendored crates dir> CARGO_TARGET_DIR=<scratch> run.sh dump DIR | oracle CORPUS OUT | idna HOSTS OUT
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 : "${UNI_VENDOR:?}" "${CARGO_TARGET_DIR:?}"

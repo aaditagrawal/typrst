@@ -271,26 +271,22 @@ pub fn run_init(args: CliArgs, t: Term) needs { CliIo } fails { CliErr } {
     let toml = "${root}/typst.toml"
     let text = std.sys.Fs.read_text(toml) catch {
         std.sys.IoError { kind, path } => fail CliErr { msg: "failed to read package manifest (${io_error_text(std.sys.IoError { kind: kind, path: path }, toml)})" },
-        _ => fail CliErr { msg: "failed to read package manifest (failed to load file (stream did not contain valid UTF-8))" },
+        _ => fail CliErr { msg: "failed to read package manifest (file is not valid UTF-8)" },
     }
-    let (dir, path, entry) = init_manifest(text, spec) catch {
-        data.DataError { msg, .. } => fail CliErr { msg: "package manifest is malformed (${msg})" },
-        syn.SpecError { msg } => fail CliErr { msg: msg },
-    }
-    if path.is_empty() { fail CliErr { msg: "package ${spec.to_text()} is not a template" } }
-    let project = if args.has("dir") { args.get("dir") } else { dir }
+    let m = Manifest.parse(text) catch { data.DataError { msg, .. } => fail CliErr { msg: "package manifest is malformed (${msg})" } }
+    m.validate(spec) catch { syn.SpecError { msg } => fail CliErr { msg: msg } }
+    let .Some(template) = m.template else { fail CliErr { msg: "package ${spec.to_text()} is not a template" } }
+    let project = if args.has("dir") { args.get("dir") } else { m.name.clone() }
     if path_exists(project) { fail CliErr { msg: "project directory already exists (at ${project})" } }
-    let from = path_join(root, path)
-    // The manifest of a package is not trusted: it may only name something inside the package.
-    let real = std.sys.Fs.resolve(from) catch { _ => "" }
-    let base = std.sys.Fs.resolve(root) catch { _ => root }
-    if real.is_empty() || !path_exists(from) { fail CliErr { msg: "template directory does not exist (at ${from})" } }
-    if real != base && !real.starts_with("${base}/") { fail CliErr { msg: "template directory is outside of the package (at ${from})" } }
-    std.sys.Fs.create_dir(project) catch { e => fail CliErr { msg: "failed to create project directory (${io_text(e)})" } }
-    init_copy(from, project) catch { e => fail CliErr { msg: "failed to create project directory (${io_text(e)})" } }
+    let from = path_join(root, template.path)
+    if !path_exists(from) { fail CliErr { msg: "template directory does not exist (at ${from})" } }
+    // The manifest of a package is not trusted: it may only name something inside the package. Typst copies anything.
+    let copy = TemplateCopy { base: std.sys.Fs.resolve(root) catch { _ => root } }
+    if !copy.inside(from) { fail CliErr { msg: "template directory is outside of the package (at ${from})" } }
+    copy.run(from, project) catch { CliErr { msg, .. } => fail CliErr { msg: "failed to create project directory (${msg})" } }
 
     let gt = t.styled("\u{1b}[2m\u{1b}[37m", "> ")
-    term_err("Successfully created new project from ${spec.to_text()} 🎉\nTo start writing, run:\n${gt}cd ${shell_escape(project)}\n${gt}typst watch ${shell_escape(entry)}\n\n")
+    term_err("Successfully created new project from ${spec.to_text()} 🎉\nTo start writing, run:\n${gt}cd ${shell_escape(project)}\n${gt}typst watch ${shell_escape(template.entrypoint)}\n\n")
 }
 fn init_spec(name: str, w: World, args: CliArgs, t: Term) -> syn.PackageSpec needs { CliIo } fails { CliErr } {
     let why = ""
@@ -300,26 +296,54 @@ fn init_spec(name: str, w: World, args: CliArgs, t: Term) -> syn.PackageSpec nee
     let v = latest_version(args, t, w.package_data_dir(), short.namespace_, short.name)?
     syn.PackageSpec.parse("${short.to_text()}:${v}") catch { syn.SpecError { msg } => fail CliErr { msg: msg } }
 }
-// (package name, template path or "", template entrypoint); validates the manifest like the compiler does.
-fn init_manifest(text: str, spec: syn.PackageSpec) -> (str, str, str) fails { data.DataError, syn.SpecError } {
-    let m = parse_manifest(text, spec)?
-    let tree = data_toml(text)?
-    let .Some(at) = manifest_field(tree, tree.node(tree.root), "template") else { return (m.name.clone(), "", "") }
-    let table = tree.node(at)
-    (m.name.clone(), manifest_str(tree, table, "path")?, manifest_str(tree, table, "entrypoint")?)
+// fs_extra::dir::copy with `content_only`: first all directories, then all files.
+struct TemplateCopy { base: str, dirs: Vec<str> = Vec.new(), files: Vec<str> = Vec.new() }
+fn TemplateCopy.inside(c: TemplateCopy, path: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) catch { _ => return false }
+    real == c.base || real.starts_with("${c.base}/")
 }
-fn init_copy(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(to)?
-    for e in std.sys.Fs.list(from)? {
-        let a = "${from}/${e.name}"
-        let b = "${to}/${e.name}"
-        match e.kind {
-            .Dir => init_copy(a, b)?,
-            .File => { let _ = std.sys.Fs.copy_file(a, b)? },
-            // Links could point anywhere.
-            _ => fail std.sys.IoError { kind: .Invalid, path: a },
-        }
+fn TemplateCopy.run(mut c: TemplateCopy, from: str, to: str) needs { std.sys.Fs } fails { CliErr } {
+    if !is_dir(from) { fail CliErr { msg: "Path \"${from}\" is not a directory!" } }
+    c.collect(from, "")?
+    for d in c.dirs {
+        // The first one is `to/`: with the slash, macOS makes the target of a link to nothing.
+        let dir = if d.is_empty() { if to.ends_with("/") { to.clone() } else { "${to}/" } } else { path_join(to, d) }
+        if !path_exists(dir) { std.sys.Fs.create_dir(dir) catch { e => fail CliErr { msg: fs_extra_text(e) } } }
     }
+    for f in c.files {
+        let a = path_join(from, f)
+        if !path_exists(a) { fail CliErr { msg: "Path \"${a}\" does not exist or you don't have access!" } }
+        // Links could point anywhere.
+        if !c.inside(a) { fail CliErr { msg: "Path \"${a}\" is outside of the package" } }
+        if path_exists(path_join(to, f)) { fail CliErr { msg: "Path \"${path_join(to, f)}\" exists" } }
+        try {
+            let real = std.sys.Fs.resolve(a)?
+            let _ = std.sys.Fs.copy_file(real, path_join(to, f))?
+            // fs::copy clones the file on macOS.
+            if std.os.target() is .MacOs {
+                let time = std.sys.FileTime.At { value: std.sys.Fs.stat(real)?.modified }
+                std.sys.Fs.set_times_nofollow(path_join(to, f), time, time)?
+            }
+        } catch { e => fail CliErr { msg: fs_extra_text(e) } }
+    }
+}
+fn is_dir(path: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }).kind == .Dir }
+// `rel` is relative to `from`, "" for `from` itself.
+fn TemplateCopy.collect(mut c: TemplateCopy, from: str, rel: str) needs { std.sys.Fs } fails { CliErr } {
+    let at = path_join(from, rel)
+    if !is_dir(at) {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(at)) catch { e => fail CliErr { msg: fs_extra_text(e) } }
+        c.files.push(rel.clone())
+        return
+    }
+    if !c.inside(at) { fail CliErr { msg: "Path \"${at}\" is outside of the package" } }
+    c.dirs.push(rel.clone())
+    let list = std.sys.Fs.list(at) catch { e => fail CliErr { msg: fs_extra_text(e) } }
+    for e in list { c.collect(from, path_join(rel, e.name))? }
+}
+// fs_extra only passes a few kinds of errors on.
+fn fs_extra_text(e: std.sys.IoError) -> str {
+    match e.kind { .NotFound | .Denied | .Exists => io_text(e), _ => "Io error. Look inside err_kind for more details." }
 }
 
 // ---------------------------------------------------------------------------- update, completions, greeting

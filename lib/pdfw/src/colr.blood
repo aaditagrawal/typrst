@@ -1,5 +1,4 @@
-// COLR glyphs. Ports krilla/src/text/glyph/colr.rs and the gradient normalization of
-// skrifa/src/color/traversal.rs, on top of the operation list of `sfnt.Face.paint_color_glyph`.
+// COLR glyphs. Ports krilla/src/text/glyph/colr.rs, on top of the operation list of `sfnt.Scaler.paint_color_glyph`.
 namespace pdfw
 
 // Lists are indices into `ColrBuilder.lists`.
@@ -16,7 +15,6 @@ struct ColrBuilder {
     clips: Vec<u64>
     marks: Vec<u64>
     used_clips: Vec<u64>
-    pending: Option<u64>
     lists: Vec<Vec<ColrInst>>
     stack: Vec<u64>
     layers: Vec<sfnt.CompositeMode>
@@ -50,10 +48,6 @@ fn ColrBuilder.cur_ts(b: ColrBuilder) -> Transform { b.ts[b.ts.len() - 1] }
 fn ColrBuilder.fill(mut b: ColrBuilder, f: Fill) {
     let first = b.used_clips.len()
     for c in b.clips { b.used_clips.push(c) }
-    if b.pending is .Some(p) {
-        b.used_clips.push(p)
-        b.pending = .None
-    }
     let count = b.used_clips.len() - first
     // krilla would panic without any clip.
     if count == 0 { return }
@@ -65,32 +59,6 @@ fn ColrBuilder.push_path(mut b: ColrBuilder, move p: Vec<Seg>) -> u64 {
     b.paths.len() - 1
 }
 
-struct Stops { v: Vec<Stop>, first: f32, last: f32, range: f32 }
-
-/// Sorted stops moved to 0..1; `None` when nothing is painted.
-fn color_stops(all: [sfnt.ColorStop], g: sfnt.Gradient) -> Vec<Stop> {
-    let v: Vec<Stop> = []
-    for i in g.first.to_u64()..g.first.to_u64() + g.count.to_u64() {
-        let s = all[i]
-        v.push(Stop { offset: s.offset, color: .Rgb(s.color.r, s.color.g, s.color.b), opacity: s.opacity })
-        let j = v.len() - 1
-        while j > 0 && v[j - 1].offset > v[j].offset {
-            let t = v[j]
-            v[j] = v[j - 1]
-            v[j - 1] = t
-            j -= 1
-        }
-    }
-    v
-}
-
-fn stops_valid(v: [Stop]) -> bool {
-    for s in v {
-        if !(s.offset >= 0.0 && s.offset <= 1.0) { return false }
-    }
-    true
-}
-
 fn spread_of(e: sfnt.Extend) -> Spread {
     match e {
         .Pad => .Pad
@@ -99,45 +67,65 @@ fn spread_of(e: sfnt.Extend) -> Spread {
     }
 }
 
-fn shift_stops(mut v: Vec<Stop>, start: f32, k: f32) {
-    for i in 0..v.len() { v[i].offset = (v[i].offset - start) * k }
+/// The color of a palette entry and its opacity; `None` for a missing color or an opacity outside of 0..1.
+fn FontRec.colr_color(f: FontRec, data: [u8], entry: u16, alpha: f32, context: u32) -> Option<(Color, f32)> {
+    let c: Color = .Rgb((context >> 16).to_u8(), ((context >> 8) & 255).to_u8(), (context & 255).to_u8())
+    let a = alpha
+    if entry != 0xffff {
+        let .Some(p) = f.scaler.palette_color(data, entry) else { return .None }
+        c = .Rgb(p.r, p.g, p.b)
+        a = alpha * p.a.to_f32() / 255.0f32
+    }
+    if a >= 0.0f32 && a <= 1.0f32 { .Some((c, a)) } else { .None }
 }
 
-/// Paints a COLR glyph on the current surface; false when the glyph has none or it is malformed.
-fn Doc.draw_colr(mut d: Doc, font: u64, data: [u8], glyph: u16, color: u32) -> bool {
-    if !d.fonts[font].face.is_color_glyph(data, glyph) { return false }
-    let fg = sfnt.Rgba { r: (color >> 16).to_u8(), g: ((color >> 8) & 255).to_u8(), b: (color & 255).to_u8(), a: 255 }
-    if !d.fonts[font].face.paint_color_glyph(data, glyph, 0, fg, mut d.run.paint) { return false }
-    let paint = std.mem.replace(mut d.run.paint, sfnt.ColorPaint {})
-    let b = ColrBuilder {
-        paths: [], clips: [], marks: [], used_clips: [], pending: .None, lists: [[]], stack: [0], layers: [], ts: [Transform {}],
+/// Fills with a gradient; false when a stop is invalid.
+fn Doc.fill_colr(mut d: Doc, font: u64, data: [u8], mut b: ColrBuilder, stops: [sfnt.SkStop], g: Gradient, context: u32) -> bool {
+    let v: Vec<Stop> = Vec.with_capacity(stops.len())
+    for s in stops {
+        let .Some(c) = d.fonts[font].colr_color(data, s.entry, s.alpha, context) else { return false }
+        if !(s.offset >= 0.0 && s.offset <= 1.0) { return false }
+        v.push(Stop { offset: s.offset, color: c.0, opacity: c.1 })
     }
-    let ok = d.build_colr(font, data, mut b, paint)
+    let g = d.gradient(Gradient { kind: g.kind, ts: g.ts, spread: g.spread, stops: move v })
+    b.fill(Fill { paint: .Gradient(g) })
+    true
+}
+
+/// The instructions of a COLR glyph; `None` when the glyph has none or is damaged.
+fn Doc.colr_glyph(mut d: Doc, font: u64, data: [u8], glyph: u16, color: u32) -> Option<ColrBuilder> needs { sysmath.Math } {
+    if !d.fonts[font].scaler.paint_color_glyph(data, glyph, mut d.run.paint) { return .None }
+    let paint = std.mem.replace(mut d.run.paint, sfnt.SkPaint {})
+    let b = ColrBuilder {
+        paths: [], clips: [], marks: [], used_clips: [], lists: [[]], stack: [0], layers: [], ts: [Transform {}],
+    }
+    let ok = d.build_colr(font, data, mut b, paint, color)
     d.run.paint = move paint
-    if !ok { return false }
+    if ok { .Some(b) } else { .None }
+}
+
+/// Paints a COLR glyph on the current surface; false when the glyph has none or it is damaged.
+fn Doc.draw_colr(mut d: Doc, font: u64, data: [u8], glyph: u16, color: u32) -> bool needs { sysmath.Math } {
+    let .Some(b) = d.colr_glyph(font, data, glyph, color) else { return false }
     d.push_transform(Transform.scale(1.0, -1.0))
     d.run_colr(b, 0)
     d.pop()
     true
 }
 
-fn Doc.build_colr(mut d: Doc, font: u64, data: [u8], mut b: ColrBuilder, paint: sfnt.ColorPaint) -> bool {
+fn Doc.build_colr(mut d: Doc, font: u64, data: [u8], mut b: ColrBuilder, paint: sfnt.SkPaint, color: u32) -> bool {
     for op in paint.ops {
         match op {
-            .Outline { glyph } => {
+            .ClipGlyph { glyph } => {
                 if d.draw_outline(font, data, glyph) != .Done { return false }
                 let v: Vec<Seg> = []
                 sfnt_segs(d.run.outline, b.cur_ts(), mut v)
                 let p: Vec<Seg> = []
                 if !path_build(v, mut p) { return false }
-                b.pending = .Some(b.push_path(move p))
-            }
-            .PushClip => {
                 b.marks.push(b.clips.len())
-                if b.pending is .Some(p) { b.clips.push(p) }
-                b.pending = .None
+                b.clips.push(b.push_path(move p))
             }
-            .PushClipBox { bbox } => {
+            .ClipBox { bbox } => {
                 let t = b.cur_ts()
                 let box: [Seg; 5] = [
                     Seg.Move(bbox.x_min, bbox.y_min), Seg.Line(bbox.x_min, bbox.y_max), Seg.Line(bbox.x_max, bbox.y_max),
@@ -176,137 +164,30 @@ fn Doc.build_colr(mut d: Doc, font: u64, data: [u8], mut b: ColrBuilder, paint: 
                 }
                 b.lists[up].push(.Layer { mode: mode, list: l })
             }
-            .Solid { color, opacity } => {
-                b.fill(Fill { paint: .Solid(.Rgb(color.r, color.g, color.b)), opacity: opacity })
+            .Solid { entry, alpha } => {
+                let .Some(c) = d.fonts[font].colr_color(data, entry, alpha, color) else { return false }
+                b.fill(Fill { paint: .Solid(c.0), opacity: c.1 })
             }
-            .Linear { x0, y0, x1, y1, x2, y2, gradient } => {
-                let v = color_stops(paint.stops, gradient)
-                let n = v.len()
-                if n == 0 { continue }
-                let ax = x1 - x0
-                let ay = y1 - y0
-                let bx = x2 - x0
-                let by = y2 - y0
-                if (ax == 0.0 && ay == 0.0) || (bx == 0.0 && by == 0.0) || ax * by - ay * bx == 0.0 {
-                    b.fill(Fill { paint: .Solid(v[0].color), opacity: v[0].opacity })
-                    continue
-                }
-                let len = std.f32.sqrt(by * by + bx * bx)
-                let m = (ax * by + ay * (0.0 - bx)) / len
-                let p0x = x0
-                let p0y = y0
-                let p3x = x0 + by / len * m
-                let p3y = y0 + (0.0 - bx) / len * m
-                let first = v[0].offset
-                let last = v[n - 1].offset
-                let range = last - first
-                if range == 0.0 {
-                    if gradient.extend != .Pad { continue }
-                    let e = v[n - 1]
-                    e.offset += 1.0
-                    v.push(e)
-                    range = 1.0
-                }
-                if range != 1.0 || first != 0.0 {
-                    let dx = p3x - p0x
-                    let dy = p3y - p0y
-                    p3x = p0x + dx * last
-                    p3y = p0y + dy * last
-                    p0x += dx * first
-                    p0y += dy * first
-                    shift_stops(mut v, first, 1.0 / range)
-                }
-                if !stops_valid(v) { return false }
-                let g = d.gradient(Gradient {
-                    kind: .Linear(p0x, p0y, p3x, p3y), ts: b.cur_ts(), spread: spread_of(gradient.extend), stops: move v,
-                })
-                b.fill(Fill { paint: .Gradient(g) })
+            .Linear { x0, y0, x1, y1, extend, first, count } => {
+                let g = Gradient { kind: .Linear(x0, y0, x1, y1), ts: b.cur_ts(), spread: spread_of(extend), stops: [] }
+                if !d.fill_colr(font, data, mut b, paint.stops_of(first, count), g, color) { return false }
             }
-            .Radial { x0, y0, r0, x1, y1, r1, gradient } => {
-                let v = color_stops(paint.stops, gradient)
-                let n = v.len()
-                if n == 0 { continue }
-                let first = v[0].offset
-                let last = v[n - 1].offset
-                let range = last - first
-                if range == 0.0 {
-                    if gradient.extend != .Pad { continue }
-                    let e = v[n - 1]
-                    e.offset += 1.0
-                    v.push(e)
-                    range = 1.0
-                }
-                let ax = x0
-                let ay = y0
-                let ar = r0
-                let bx = x1
-                let by = y1
-                let br = r1
-                if range != 1.0 || first != 0.0 {
-                    let dx = x1 - x0
-                    let dy = y1 - y0
-                    let dr = r1 - r0
-                    bx = x0 + dx * last
-                    by = y0 + dy * last
-                    ax += dx * first
-                    ay += dy * first
-                    br = r0 + dr * last
-                    ar += dr * first
-                    shift_stops(mut v, first, 1.0 / range)
-                }
-                if !stops_valid(v) { return false }
-                let g = d.gradient(Gradient {
-                    kind: .Radial(ax, ay, ar, bx, by, br), ts: b.cur_ts(), spread: spread_of(gradient.extend), stops: move v,
-                })
-                b.fill(Fill { paint: .Gradient(g) })
+            .Radial { x0, y0, r0, x1, y1, r1, extend, first, count } => {
+                let g = Gradient { kind: .Radial(x0, y0, r0, x1, y1, r1), ts: b.cur_ts(), spread: spread_of(extend), stops: [] }
+                if !d.fill_colr(font, data, mut b, paint.stops_of(first, count), g, color) { return false }
             }
-            .Sweep { center_x, center_y, start_angle, end_angle, gradient } => {
-                let v = color_stops(paint.stops, gradient)
-                let n = v.len()
-                if n == 0 { continue }
-                let start = start_angle * 180.0 + 180.0
-                let sector = (end_angle * 180.0 + 180.0) - start
-                let first = v[0].offset
-                let last = v[n - 1].offset
-                let range = last - first
-                let a0 = start + sector * first
-                let a1 = start + sector * last
-                if range == 0.0 {
-                    if gradient.extend != .Pad { continue }
-                    let e = v[n - 1]
-                    e.offset += 1.0
-                    v.push(e)
-                    range = 1.0
-                }
-                shift_stops(mut v, first, 1.0 / range)
-                a0 = 360.0 - a0
-                a1 = 360.0 - a1
-                if a0 >= a1 {
-                    let t = a0
-                    a0 = a1
-                    a1 = t
-                    let w: Vec<Stop> = []
-                    for i in 0..v.len() {
-                        let s = v[v.len() - 1 - i]
-                        s.offset = 1.0 - s.offset
-                        w.push(s)
-                    }
-                    v = move w
-                }
-                if a0 == a1 && gradient.extend != .Pad { continue }
-                if !stops_valid(v) { return false }
-                let g = d.gradient(Gradient {
-                    kind: .Sweep(center_x, -center_y, a0, a1), ts: b.cur_ts().concat(Transform.scale(1.0, -1.0)),
-                    spread: spread_of(gradient.extend), stops: move v,
-                })
-                b.fill(Fill { paint: .Gradient(g) })
+            .Sweep { x, y, start, end, extend, first, count } => {
+                // krilla's sweep gradients go in the other direction.
+                let ts = b.cur_ts().concat(Transform.scale(1.0, -1.0))
+                let g = Gradient { kind: .Sweep(x, -y, start, end), ts: ts, spread: spread_of(extend), stops: [] }
+                if !d.fill_colr(font, data, mut b, paint.stops_of(first, count), g, color) { return false }
             }
         }
     }
     true
 }
 
-fn Doc.run_colr(mut d: Doc, b: ColrBuilder, list: u64) {
+fn Doc.run_colr(mut d: Doc, b: ColrBuilder, list: u64) needs { sysmath.Math } {
     for x in b.lists[list] {
         match x {
             .Layer { mode, list: l } => {
@@ -326,7 +207,7 @@ fn Doc.run_colr(mut d: Doc, b: ColrBuilder, list: u64) {
     }
 }
 
-fn Doc.composite_colr(mut d: Doc, b: ColrBuilder, source: u64, mode: sfnt.CompositeMode, backdrop: u64) {
+fn Doc.composite_colr(mut d: Doc, b: ColrBuilder, source: u64, mode: sfnt.CompositeMode, backdrop: u64) needs { sysmath.Math } {
     match mode {
         .Clear => {}
         .Source => {
@@ -368,7 +249,7 @@ fn Doc.composite_colr(mut d: Doc, b: ColrBuilder, source: u64, mode: sfnt.Compos
     }
 }
 
-fn Doc.masked_colr(mut d: Doc, b: ColrBuilder, visible: u64, mask: u64) {
+fn Doc.masked_colr(mut d: Doc, b: ColrBuilder, visible: u64, mask: u64) needs { sysmath.Math } {
     d.begin_stream()
     d.run_colr(b, mask)
     let s = d.end_stream()

@@ -48,12 +48,13 @@ struct Shape { font: i32, glyph: u32, state: State, depth: u32, res: Vec<PdfObj>
 
 pub struct Run {
     f: PdfFile
+    nesting: u32 = 0
     fonts: Vec<Font>, font_of: Map<str, i32>, helvetica: i32 = -3, standard: Vec<Vec<u8>>
     spaces: Vec<Space>, space_of: Map<str, i64>, funcs: Vec<Func>
     pats: Vec<Pat>, tiles: Vec<Tile>, masks: Vec<SoftMask>, shadings: Vec<Shading>, shading_of: Map<str, i32>
     off: Map<u64, bool>
     c: Cx
-    // Uncolored tiles (1) and shape glyphs (2) are drawn with a given paint.
+    // Uncolored tiles (1) and shape glyphs (2) are drawn with a given paint (StencilPatternDevice and Type3ShapeGlyphDevice).
     forced: u8 = 0, forced_paint: Paint = Paint { tf: [] }
     size: raster.kurbo.Point
     v: Svg
@@ -93,7 +94,8 @@ fn Run.is_off(r: Run, k: u64) -> bool { r.off.lookup(k) ?? false }
 fn Run.visible(r: Run) -> bool { r.c.visible.is_empty() || r.c.visible[r.c.visible.len() - 1] }
 fn Run.begin_layer(mut r: Run, props: PdfObj, id: u64) {
     let active = true
-    if (r.f.look_name(props, "Type") ?? "") == "OCMD" {
+    // Without a reference there is no layer to look up.
+    if id == 0 || (r.f.look_name(props, "Type") ?? "") == "OCMD" {
         let ids: Vec<u64> = []
         let list = r.f.look(props, "OCGs")
         if list is .Arr { .. } { for x in r.f.raw_list(list) { let k = ref_key(.Some(x)); if k != 0 { ids.push(k) } } } else {
@@ -144,7 +146,7 @@ fn Run.clip_to(mut r: Run, p: raster.kurbo.BezPath, even: bool) {
 }
 
 // --------------------------------------------------------------- paints
-fn Run.transfer(r: Run, c: [f32; 4], tf: Vec<u32>) -> [f32; 4] {
+fn Run.transfer(r: Run, c: [f32; 4], tf: Vec<u32>) -> [f32; 4] needs { sysmath.Math } {
     let out = c
     if tf.is_empty() { return out }
     for i in 0..3 {
@@ -152,7 +154,7 @@ fn Run.transfer(r: Run, c: [f32; 4], tf: Vec<u32>) -> [f32; 4] {
     }
     out
 }
-fn Run.paint(mut r: Run, ink: bool) -> Paint {
+fn Run.paint(mut r: Run, ink: bool) -> Paint needs { sysmath.Math } {
     let side = if ink { r.c.s.ink.clone() } else { r.c.s.fill.clone() }
     let tf = r.c.s.tf.clone()
     if side.pat >= 0 || r.is_pattern(side.space) {
@@ -164,7 +166,7 @@ fn Run.paint(mut r: Run, ink: bool) -> Paint {
     Paint { rgba: r.transfer(c, tf), tf: [] }
 }
 // Pattern::new
-fn Run.pattern(mut r: Run, name: PdfObj) -> i32 {
+fn Run.pattern(mut r: Run, name: PdfObj) -> i32 needs { sysmath.Math } {
     let .Some(raw) = r.f.resource(r.c.res, "Pattern", name) else { return -1 }
     let o = r.f.resolve(raw)
     match o {
@@ -172,7 +174,7 @@ fn Run.pattern(mut r: Run, name: PdfObj) -> i32 {
             let .Some(shading) = r.shading(r.f.look(o, "Shading")) else { return -1 }
             r.pats.push(Pat { shading: shading.to_i32(), matrix: r.f.look_matrix(o, "Matrix"), opacity: r.c.s.fill.alpha })
         },
-        .Stream { lo, n, .. } => {
+        .Stream { .. } => {
             let .Some(b) = r.f.look_rect(o, "BBox") else { return -1 }
             let .Some(x_step) = r.f.look_f32(o, "XStep") else { return -1 }
             let .Some(y_step) = r.f.look_f32(o, "YStep") else { return -1 }
@@ -181,7 +183,7 @@ fn Run.pattern(mut r: Run, name: PdfObj) -> i32 {
             let .Some(kind) = r.f.look_int(o, "PaintType") else { return -1 }
             // Stream::cache_key: patterns with the same dictionary count as one, whatever they draw.
             let key = ""
-            r.f.key_of(.Dict { lo, n }, mut key)
+            r.f.key_of(o, mut key)
             let ink = r.rgba(r.pattern_base(r.c.s.ink.space), r.c.s.ink.color, r.c.s.ink.alpha)
             let fill = r.rgba(r.pattern_base(r.c.s.fill.space), r.c.s.fill.color, r.c.s.fill.alpha)
             r.tiles.push(Tile {
@@ -199,30 +201,31 @@ fn Run.with_resources(mut r: Run, res: Vec<PdfObj>, owner: PdfObj) -> Vec<PdfObj
     out
 }
 // TilingPattern::interpret
-fn Run.run_tile(mut r: Run, i: u64, ts: Affine, ink: bool) {
+// The device of the page draws tiles, masks and glyphs by itself: what they are used in has no influence on their paint.
+priv fn Run.interpret_with(mut r: Run, move data: Vec<u8>, forced: u8, move paint: Paint) needs { sysmath.Math } {
+    let old = r.forced
+    r.forced = forced
+    let old_paint = std.mem.replace(mut r.forced_paint, move paint)
+    r.interpret(move data)
+    r.forced = old
+    r.forced_paint = move old_paint
+}
+fn Run.run_tile(mut r: Run, i: u64, ts: Affine, ink: bool) needs { sysmath.Math } {
     let t = r.tiles[i].clone()
     if t.depth > 60 { return }
     let .Some(data) = r.f.decoded(t.stream) else { return }
     let res = r.with_resources(t.res, t.stream)
     let old = std.mem.replace(mut r.c, Cx.new(ts, ts.path(rect_path(t.cbox)).bounding_box(), State.new(ts), t.depth, move res))
     r.push_clip(ts.path(rect_path(t.bbox)), false)
-    if t.is_color { r.interpret(move data) } else {
-        let before = r.forced
-        let paint = r.forced_paint.clone()
-        if before == 0 { r.forced_paint = Paint { rgba: if ink { t.ink } else { t.fill }, tf: [] } }
-        r.forced = 1
-        r.interpret(move data)
-        r.forced = before
-        r.forced_paint = move paint
-    }
+    r.interpret_with(move data, if t.is_color { 0 } else { 1 }, Paint { rgba: if ink { t.ink } else { t.fill }, tf: [] })
     r.pop_clip()
     r.c = move old
 }
 // SoftMask::new
-fn Run.soft_mask(mut r: Run, d: PdfObj) -> i32 {
+fn Run.soft_mask(mut r: Run, d: PdfObj) -> i32 needs { sysmath.Math } {
     let id = ref_key(r.f.raw(d, "G"))
     if id == 0 { return -1 }
-    let form = r.f.look(d, "G")
+    let form = r.f.look_stream(d, "G")
     if !(form is .Stream { .. }) || !r.is_form(form) { return -1 }
     let .Some(group) = r.f.look_dict(form, "Group") else { return -1 }
     let .Some(space) = r.space(r.f.look(group, "CS")) else { return -1 }
@@ -234,10 +237,13 @@ fn Run.soft_mask(mut r: Run, d: PdfObj) -> i32 {
     r.masks.push(SoftMask { id, form, alpha: kind == "Alpha", root: r.c.s.ctm, tf, bbox: r.bbox(), background, res: r.c.res.clone(), depth: r.c.depth + 1 })
     r.masks.len().to_i32() - 1
 }
-fn Run.run_mask(mut r: Run, i: u64) {
+fn Run.run_mask(mut r: Run, i: u64) needs { sysmath.Math } {
     let m = r.masks[i].clone()
     let old = std.mem.replace(mut r.c, Cx.new(m.root, m.bbox, State.new(m.root), m.depth, m.res.clone()))
+    let forced = r.forced
+    r.forced = 0
     r.draw_form(m.form)
+    r.forced = forced
     r.c = move old
 }
 
@@ -254,7 +260,7 @@ fn Run.close_path(mut r: Run) {
     }
 }
 fn Run.ready(mut r: Run) { r.set_mask(r.c.s.mask); r.set_blend(r.c.s.blend) }
-fn Run.fill_path(mut r: Run, p: raster.kurbo.BezPath, even: bool) {
+fn Run.fill_path(mut r: Run, p: raster.kurbo.BezPath, even: bool) needs { sysmath.Math } {
     if !r.visible() { return }
     let paint = r.paint(false)
     r.ready()
@@ -268,7 +274,7 @@ fn Run.fill_path(mut r: Run, p: raster.kurbo.BezPath, even: bool) {
     } else if as_rect(p) is .Some(q) { r.draw_path(rect_path(q), ts, paint, Draw { even, pen: Pen { dash: [] } })
     } else { r.draw_path(p, ts, paint, Draw { even, pen: Pen { dash: [] } }) }
 }
-fn Run.stroke_path(mut r: Run, p: raster.kurbo.BezPath) {
+fn Run.stroke_path(mut r: Run, p: raster.kurbo.BezPath) needs { sysmath.Math } {
     if !r.visible() { return }
     r.ready()
     let paint = r.paint(true)
@@ -277,7 +283,7 @@ fn Run.stroke_path(mut r: Run, p: raster.kurbo.BezPath) {
     if as_rect(p) is .Some(q) { r.draw_path(rect_path(q), ts, paint, how) } else { r.draw_path(p, ts, paint, how) }
 }
 // `fill`: 0 no, 1 non-zero, 2 even-odd
-fn Run.show_path(mut r: Run, fill: u8, stroke: bool) {
+fn Run.show_path(mut r: Run, fill: u8, stroke: bool) needs { sysmath.Math } {
     let p = std.mem.replace(mut r.c.path, raster.kurbo.BezPath.new())
     if fill > 0 { r.fill_path(p, fill == 2) }
     if stroke { r.stroke_path(p) }
@@ -299,7 +305,7 @@ fn Run.need_font(mut r: Run) {
     r.c.s.font = r.default_font()
     r.c.s.fallback = true
 }
-fn Run.show_text(mut r: Run, b: Vec<u8>) {
+fn Run.show_text(mut r: Run, b: Vec<u8>) needs { sysmath.Math } {
     if r.c.s.font < 0 { return }
     let k = r.c.s.font.to_u64()
     let show = true
@@ -320,7 +326,7 @@ fn Run.show_text(mut r: Run, b: Vec<u8>) {
         r.c.s.tm = r.c.s.tm.mul(if r.fonts[k].vertical { Affine.translate(0.0, advance.to_f64()) } else { Affine.translate((advance * (r.c.s.stretch / 100.0)).to_f64(), 0.0) })
     }
 }
-fn Run.show_glyph(mut r: Run, glyph: u32, ts: Affine) {
+fn Run.show_glyph(mut r: Run, glyph: u32, ts: Affine) needs { sysmath.Math } {
     if !r.visible() { return }
     r.ready()
     let mode = r.c.s.mode
@@ -341,12 +347,12 @@ fn Run.show_glyph(mut r: Run, glyph: u32, ts: Affine) {
     }
 }
 // Type3::render_glyph
-fn Run.run_shape(mut r: Run, g: Shape, ts: Affine, glyph_ts: Affine, paint: Paint) {
+fn Run.run_shape(mut r: Run, g: Shape, ts: Affine, glyph_ts: Affine, paint: Paint) needs { sysmath.Math } {
     let k = g.font.to_u64()
     if g.depth > 60 || g.glyph.to_u64() >= r.fonts[k].glyph_names.len() { return }
     let d = r.fonts[k].dict
     let name = r.fonts[k].glyph_names[g.glyph.to_u64()].clone()
-    let program = r.f.look(r.f.look(d, "CharProcs"), name)
+    let program = r.f.look_stream(r.f.look(d, "CharProcs"), name)
     let .Some(data) = r.f.decoded(program) else { return }
     let s = State.new(ts.mul(glyph_ts).mul(r.fonts[k].matrix).mul(Affine.scale(1000.0, 1000.0)))
     s.pen = g.state.pen.clone()
@@ -360,36 +366,18 @@ fn Run.run_shape(mut r: Run, g: Shape, ts: Affine, glyph_ts: Affine, paint: Pain
     if r.f.look_rect(d, "FontBBox") is .Some(b) { bbox = raster.kurbo.Rect { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 } }
     let res = r.with_resources(g.res, d)
     if r.f.has(program, "Resources") { res = r.with_resources(res, program) }
-    let is_shape = first_glyph_op(data) != 2
+    let is_shape = !r.has_colors(data)
     let old = std.mem.replace(mut r.c, Cx.new(s.ctm, bbox, s.clone(), g.depth, move res))
-    if !is_shape { r.interpret(move data) } else {
-        let before = r.forced
-        let old_paint = r.forced_paint.clone()
-        if before == 0 { r.forced_paint = paint.clone() }
-        if before != 1 { r.forced = 2 }
-        r.interpret(move data)
-        r.forced = before
-        r.forced_paint = move old_paint
-    }
+    r.interpret_with(move data, if is_shape { 2 } else { 0 }, paint.clone())
     r.c = move old
-}
-// 1 for d1 and 2 for d0, whichever comes first.
-priv fn first_glyph_op(d: Vec<u8>) -> u8 {
-    for i in 0..d.len() {
-        if d[i] != 'd' || i + 1 >= d.len() || (i + 2 < d.len() && pdf_regular(d[i + 2])) || (i > 0 && pdf_regular(d[i - 1])) { continue }
-        if d[i + 1] == '0' { return 2 }
-        if d[i + 1] == '1' { return 1 }
-    }
-    0
 }
 
 // -------------------------------------------------------- form XObjects
-fn Run.is_form(mut r: Run, o: PdfObj) -> bool { (r.f.look_nums(o, "BBox") ?? []).len() >= 4 }
-fn Run.draw_form(mut r: Run, o: PdfObj) {
+fn Run.is_form(mut r: Run, o: PdfObj) -> bool { r.f.look_exact(o, "BBox", 4) is .Some(_) }
+fn Run.draw_form(mut r: Run, o: PdfObj) needs { sysmath.Math } {
     if !r.visible() || r.c.depth >= 50 { return }
     let .Some(data) = r.f.decoded(o) else { return }
-    let b = r.f.look_nums(o, "BBox") ?? []
-    if b.len() < 4 { return }
+    let .Some(b) = r.f.look_exact(o, "BBox", 4) else { return }
     r.c.depth += 1
     let layer = r.object_layer(o)
     if r.visible() {
@@ -420,7 +408,7 @@ fn Run.draw_form(mut r: Run, o: PdfObj) {
     if layer { let _ = r.c.visible.try_pop() }
     r.c.depth -= 1
 }
-fn Run.draw_image_object(mut r: Run, m: ImageObject) {
+fn Run.draw_image_object(mut r: Run, m: ImageObject) needs { sysmath.Math } {
     if !r.visible() { return }
     let layer = r.object_layer(m.stream)
     if r.visible() {
@@ -441,7 +429,7 @@ fn Run.draw_image_object(mut r: Run, m: ImageObject) {
     }
     if layer { let _ = r.c.visible.try_pop() }
 }
-fn Run.draw_object(mut r: Run, name: PdfObj) {
+fn Run.draw_object(mut r: Run, name: PdfObj) needs { sysmath.Math } {
     let .Some(raw) = r.f.resource(r.c.res, "XObject", name) else { return }
     let o = r.f.resolve(raw)
     if !(o is .Stream { .. }) { return }
@@ -451,7 +439,7 @@ fn Run.draw_object(mut r: Run, name: PdfObj) {
         _ => {},
     }
 }
-fn Run.shade(mut r: Run, name: PdfObj) {
+fn Run.shade(mut r: Run, name: PdfObj) needs { sysmath.Math } {
     if !r.visible() { return }
     let .Some(raw) = r.f.resource(r.c.res, "Shading", name) else { return }
     let .Some(shading) = r.shading(raw) else { return }
@@ -479,17 +467,18 @@ fn cap_of(i: i64) -> u8 { if i == 1 { 1 } else if i == 2 { 2 } else { 0 } }
 fn Run.set_font(mut r: Run, d: Option<PdfObj>, size: f32) {
     let dict: PdfObj = .Null
     if d is .Some(o) { dict = r.f.resolve(o) }
+    if dict is .Stream { lo, n, cx, .. } { dict = .Dict { lo, n, cx } }
     if dict is .Dict { .. } { let (i, fallback) = r.resolve_font(dict); r.c.s.font = i; r.c.s.fallback = fallback } else { r.c.s.font = r.default_font(); r.c.s.fallback = true }
     r.c.s.size = size
 }
-fn Run.graphics_state(mut r: Run, name: PdfObj) {
+fn Run.graphics_state(mut r: Run, name: PdfObj) needs { sysmath.Math } {
     let .Some(raw) = r.f.resource(r.c.res, "ExtGState", name) else { return }
     let d = r.f.resolve(raw)
-    let .Dict { lo, n } = d else { return }
+    let .Dict { lo, n, cx } = d else { return }
     for i in lo..lo + n {
         let e = r.f.a.ents[i.to_u64()]
         let key = r.f.text_of(.Name { lo: e.lo, n: e.n })
-        let v = r.f.resolve(e.val)
+        let v = r.f.resolve(with_cx(e.val, cx))
         match key {
             "LW" => { if f32_of(v) is .Some(x) { r.c.s.pen.width = x } },
             "LC" => { if num_of(v) is .Some(_) { r.c.s.pen.cap = cap_of(int_of(v)) } },
@@ -500,24 +489,24 @@ fn Run.graphics_state(mut r: Run, name: PdfObj) {
             "TR" | "TR2" => {
                 let o = r.f.look(d, "TR2")
                 if o is .Null { o = r.f.look(d, "TR") }
-                if o is .Name { .. } { r.c.s.tf = [] } else {
-                    let list: Vec<PdfObj> = if o is .Arr { .. } { r.f.list(o) } else { [o] }
+                // ActiveTransferFunction
+                if o is .Name { .. } { r.c.s.tf = [] } else if o is .Arr { .. } {
                     let out: Vec<u32> = []
-                    for x in list { if r.func(x) is .Some(k) { out.push(k) } }
-                    if out.len() == list.len() && (out.len() == 1 || out.len() >= 4) { r.c.s.tf = move out }
-                }
+                    for x in r.f.list(o) { if out.len() == 4 { break }; let .Some(k) = r.func(x) else { break }; out.push(k) }
+                    if out.len() == 4 { r.c.s.tf = move out }
+                } else if r.func(o) is .Some(k) { r.c.s.tf = [k] }
             },
             "SMask" => {
-                if v is .Name { .. } { if r.f.text_of(v) == "None" { r.c.s.mask = -1 } } else if v is .Dict { .. } { r.c.s.mask = r.soft_mask(v) } else { r.c.s.mask = -1 }
+                if v is .Name { .. } { if r.f.text_of(v) == "None" { r.c.s.mask = -1 } } else if v is .Dict { .. } || v is .Stream { .. } { r.c.s.mask = r.soft_mask(v) } else { r.c.s.mask = -1 }
             },
             "BM" => {
                 let names: Vec<PdfObj> = if v is .Arr { .. } { r.f.list(v) } else { [v] }
                 r.c.s.blend = 0
-                for x in names { let k = blend_of(r.f.text_of(x)); if k >= 0 { r.c.s.blend = k.to_u8(); break } }
+                for x in names { if !(x is .Name { .. }) { break }; let k = blend_of(r.f.text_of(x)); if k >= 0 { r.c.s.blend = k.to_u8(); break } }
             },
             "Font" => {
                 let a = r.f.list(v)
-                if a.len() >= 2 && a[0] is .Dict { .. } { if f32_of(a[1]) is .Some(x) { r.set_font(.Some(a[0]), x) } }
+                if a.len() >= 2 && (a[0] is .Dict { .. } || a[0] is .Stream { .. }) { if f32_of(a[1]) is .Some(x) { r.set_font(.Some(a[0]), x) } }
             },
             "D" => {
                 let a = r.f.list(v)

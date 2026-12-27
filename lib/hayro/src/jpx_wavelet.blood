@@ -1,0 +1,323 @@
+// Ports hayro-jpeg2000 0.3.5: j2c/idwt.rs, mct.rs and decode.rs. The fused multiply-adds are the ones of the crate on a machine that has them.
+namespace hayro.jpx
+
+@inline(always)
+fn v8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+@inline(always)
+fn ld(d: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(d, at) }
+@inline(always)
+fn st(mut d: [f32], at: u64, v: simd<f32, 8>) { std.simd.f32x8.store_slice(v, mut d, at) }
+@inline(always)
+fn fma8(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(a, b, c) }
+@inline(always)
+fn floor8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let r = std.simd.i32x8.to_f32(std.simd.f32x8.to_i32(v))
+    std.simd.f32x8.select(std.simd.f32x8.abs(v) < v8(8388608.0), std.simd.f32x8.select(r > v, r - v8(1.0), r), v)
+}
+
+// A decoded channel: rows of the image without gaps, then at least one unused value up to a multiple of 8.
+struct Channel { data: Vec<f32>, bits: u32 }
+
+// What is used again for each tile.
+struct Work { out: Vec<f32>, other: Vec<f32>, rect: Rect, low: Vec<f32>, high: Vec<f32> }
+fn Work.new() -> Work { Work { out: [], other: [], rect: Rect { x0: 0, y0: 0, x1: 0, y1: 0 }, low: [], high: [] } }
+
+// ---------------------------------------------------- code-blocks of a tile
+// pow2i, which shifts by the lower five bits in a release build.
+@overflow(wrap)
+priv fn power2(gain: u32, exponent: u32) -> f32 {
+    if gain >= exponent { (1u32 << (gain - exponent & 31)).to_f32() } else { 1.0 / (1u32 << (exponent - gain & 31)).to_f32() }
+}
+@overflow(wrap)
+fn decode_blocks(comps: [Comp], skipped: u32, d: [u8], mut p: Planes, layers: u32, mut s: Storage) fails { Stop } {
+    for i in 0..comps.len() {
+        let c: view Comp = comps[i]
+        if c.levels() <= skipped { fail Stop.Crash }
+        for k in 0..c.levels() - skipped {
+            let (first, count) = s.bands_of(i, k)
+            for b in first..first + count { decode_band(b, k, c, d, mut p, layers, mut s)? }
+        }
+    }
+}
+@overflow(wrap)
+priv fn decode_band(i: u64, resolution: u32, c: Comp, d: [u8], mut p: Planes, layers: u32, mut s: Storage) fails { Stop } {
+    let kind = s.bands[i].kind
+    let e = c.step(kind, resolution)?
+    let gain: u32 = if kind == LL { 0 } else if kind == HH { 2 } else { 1 }
+    let step: f32 = if c.q.style == NO_QUANT { 1.0 } else { power2(c.precision + gain, e >> 11) * (1.0 + (e & 2047).to_f32() / 2048.0) }
+    let planes = c.q.guard + (e >> 11)
+    if planes == 0 || planes > 33 { fail Stop.Bad }
+    planes -= 1
+    let rect = s.bands[i].rect
+    let w = rect.w().to_u64()
+    for q in s.bands[i].first..s.bands[i].first + s.bands[i].precincts {
+        for b in s.precincts[q].first..s.precincts[q].first + s.precincts[q].count {
+            let r = s.blocks[b].rect
+            let bw = r.w().to_u64()
+            let bh = r.h().to_u64()
+            if bw == 0 || bh == 0 { continue }
+            if r.x0 < rect.x0 || r.y0 < rect.y0 || r.x1 > rect.x1 || r.y1 > rect.y1 { fail Stop.Crash }
+            let at = s.bands[i].at + (r.y0 - rect.y0).to_u64() * w + (r.x0 - rect.x0).to_u64()
+            if s.blocks[b].passes == 0 {
+                for y in 0..bh { std.slice.fill(mut s.coefficients[at + y * w..at + y * w + bw], 0.0f32) }
+                continue
+            }
+            p.decode(b, kind, planes, c.p.style, layers, d, s)?
+            for y in 0..bh {
+                let from = (y + 1) * (bw + 2) + 1
+                let to = at + y * w
+                for x in 0..bw {
+                    let v = p.value[from + x]
+                    let m = (v & 2147483647).to_f32()
+                    s.coefficients[to + x] = (if v >> 31 != 0 { 0.0 - m } else { m }) * step
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------- inverse wavelet transform
+// The result is in w.out.
+fn inverse(s: Storage, comp: u64, skipped: u32, reversible: bool, mut w: Work) fails { Stop } {
+    let c = s.comps[comp]
+    let low: view Band = s.bands[c.low]
+    let n = if c.count > skipped.to_u64() { c.count - skipped.to_u64() } else { 0 }
+    fit(mut w.out, low.rect.area())
+    let _ = std.slice.copy_from(mut w.out[0..low.rect.area()], s.coefficients[low.at..low.at + low.rect.area()])
+    w.rect = low.rect
+    for k in c.splits..c.splits + n {
+        std.mem.swap(mut w.out, mut w.other)
+        join(s, s.splits[k], mut w, reversible)?
+        w.rect = s.splits[k].rect
+    }
+}
+// One step: the lower resolution is in w.other.
+@overflow(wrap)
+priv fn join(s: Storage, k: Split, mut w: Work, reversible: bool) fails { Stop } {
+    let r = k.rect
+    let width = r.w().to_u64()
+    let height = r.h().to_u64()
+    fit(mut w.out, width * height)
+    if width == 0 || height == 0 { return }
+    let nl = (div_up(r.x1, 2) - div_up(r.x0, 2)).to_u64()
+    let nh = (r.x1 / 2 - r.x0 / 2).to_u64()
+    let hl = s.bands[k.bands].at
+    let lh = s.bands[k.bands + 1].at
+    let hh = s.bands[k.bands + 2].at
+    let rows_low = (div_up(r.y1, 2) - div_up(r.y0, 2)).to_u64()
+    let rows_high = (r.y1 / 2 - r.y0 / 2).to_u64()
+    let all = s.coefficients.len()
+    if w.other.len() < nl * rows_low || hl + nh * rows_low > all || lh + nl * rows_high > all || hh + nh * rows_high > all { fail Stop.Crash }
+    let room = (std.num.max(nl, nh) + 7) / 8 * 8 + 16
+    if w.low.len() < room { w.low = Vec.filled(room, 0.0f32); w.high = Vec.filled(room, 0.0f32) }
+    let odd = r.x0 % 2 == 1
+    for y in 0..height {
+        let v = y / 2
+        if (y + r.y0.to_u64()) % 2 == 0 {
+            let _ = std.slice.copy_from(mut w.low[1..nl + 1], w.other[v * nl..v * nl + nl])
+            let _ = std.slice.copy_from(mut w.high[1..nh + 1], s.coefficients[hl + v * nh..hl + v * nh + nh])
+        } else {
+            let _ = std.slice.copy_from(mut w.low[1..nl + 1], s.coefficients[lh + v * nl..lh + v * nl + nl])
+            let _ = std.slice.copy_from(mut w.high[1..nh + 1], s.coefficients[hh + v * nh..hh + v * nh + nh])
+        }
+        if width == 1 { if odd { w.high[1] *= 0.5 } } else if reversible { row_53(mut w.low, mut w.high, nl, nh, odd) } else { row_97(mut w.low, mut w.high, nl, nh, odd) }
+        if odd { weave(mut w.out[y * width..(y + 1) * width], w.high, w.low) } else { weave(mut w.out[y * width..(y + 1) * width], w.low, w.high) }
+    }
+    if height == 1 {
+        if r.y0 % 2 == 1 { for x in 0..width { w.out[x] *= 0.5 } }
+    } else if reversible { columns_53(mut w.out[0..width * height], width, height, (r.y0 % 2).to_u64()) } else { columns_97(mut w.out[0..width * height], width, height, (r.y0 % 2).to_u64()) }
+}
+// Both inputs start at 1.
+@overflow(wrap)
+priv fn weave(mut to: [f32], a: [f32], b: [f32]) {
+    let n = to.len() / 2
+    let x = a[1..n + 2]
+    let y = b[1..n + 1]
+    for i in 0..n {
+        to[i * 2] = x[i]
+        to[i * 2 + 1] = y[i]
+    }
+    if to.len() % 2 == 1 { to[n * 2] = x[n] }
+}
+// The samples at even and at odd places are apart, both from index 1; the ends are mirrored.
+@inline(always) @overflow(wrap)
+priv fn mirror(mut d: [f32], n: u64) { d[0] = d[1]; d[n + 1] = d[n] }
+@inline(always) @overflow(wrap)
+priv fn lift(mut to: [f32], n: u64, from: [f32], first: u64, k: f32) {
+    let i: u64 = 0
+    while i < n { st(mut to, i + 1, fma8(ld(from, i + first) + ld(from, i + first + 1), v8(k), ld(to, i + 1))); i += 8 }
+    mirror(mut to, n)
+}
+@overflow(wrap)
+priv fn row_53(mut low: [f32], mut high: [f32], nl: u64, nh: u64, odd: bool) {
+    let a: u64 = if odd { 1 } else { 0 }
+    mirror(mut high, nh)
+    let i: u64 = 0
+    while i < nl { st(mut low, i + 1, ld(low, i + 1) - floor8(fma8(ld(high, i + a) + ld(high, i + a + 1), v8(0.25), v8(0.5)))); i += 8 }
+    mirror(mut low, nl)
+    i = 0
+    while i < nh { st(mut high, i + 1, ld(high, i + 1) + floor8((ld(low, i + 1 - a) + ld(low, i + 2 - a)) * v8(0.5))); i += 8 }
+}
+priv const ALPHA: f32 = 1.5861343
+priv const BETA: f32 = 0.052980117
+priv const GAMMA: f32 = -0.8829111
+priv const DELTA: f32 = -0.44350687
+priv const KAPPA: f32 = 1.2301741
+@overflow(wrap)
+priv fn scale8(mut d: [f32], from: u64, n: u64, k: f32) {
+    let i: u64 = 0
+    while i + 8 <= n { st(mut d, from + i, ld(d, from + i) * v8(k)); i += 8 }
+    while i < n { d[from + i] *= k; i += 1 }
+}
+@overflow(wrap)
+priv fn row_97(mut low: [f32], mut high: [f32], nl: u64, nh: u64, odd: bool) {
+    let a: u64 = if odd { 1 } else { 0 }
+    scale8(mut low, 1, nl, KAPPA)
+    scale8(mut high, 1, nh, 1.0f32 / KAPPA)
+    mirror(mut high, nh)
+    lift(mut low, nl, high, a, DELTA)
+    lift(mut high, nh, low, 1 - a, GAMMA)
+    lift(mut low, nl, high, a, BETA)
+    lift(mut high, nh, low, 1 - a, ALPHA)
+}
+// The rows next to `y`, mirrored at the ends.
+@inline(always) @overflow(wrap)
+priv fn beside(y: u64, h: u64) -> (u64, u64) { (if y == 0 { 1 } else { y - 1 }, if y + 1 >= h { h - 2 } else { y + 1 }) }
+@overflow(wrap)
+priv fn lift_rows(mut d: [f32], w: u64, h: u64, first: u64, k: f32) {
+    let y = first
+    while y < h {
+        let (up, down) = beside(y, h)
+        let (a, b, c) = (y * w, up * w, down * w)
+        let x: u64 = 0
+        while x + 8 <= w { st(mut d, a + x, fma8(ld(d, b + x) + ld(d, c + x), v8(k), ld(d, a + x))); x += 8 }
+        while x < w { d[a + x] = std.f32.fma(d[b + x] + d[c + x], k, d[a + x]); x += 1 }
+        y += 2
+    }
+}
+@overflow(wrap)
+priv fn columns_97(mut d: [f32], w: u64, h: u64, first: u64) {
+    for y in 0..h { scale8(mut d, y * w, w, if y % 2 == first { KAPPA } else { 1.0f32 / KAPPA }) }
+    lift_rows(mut d, w, h, first, DELTA)
+    lift_rows(mut d, w, h, 1 - first, GAMMA)
+    lift_rows(mut d, w, h, first, BETA)
+    lift_rows(mut d, w, h, 1 - first, ALPHA)
+}
+@overflow(wrap)
+priv fn columns_53(mut d: [f32], w: u64, h: u64, first: u64) {
+    let y = first
+    while y < h {
+        let (up, down) = beside(y, h)
+        let (a, b, c) = (y * w, up * w, down * w)
+        let x: u64 = 0
+        while x + 8 <= w { st(mut d, a + x, ld(d, a + x) - floor8((ld(d, b + x) + ld(d, c + x) + v8(2.0)) * v8(0.25))); x += 8 }
+        while x < w { d[a + x] -= std.f32.fma(d[b + x] + d[c + x], 0.25, 0.5).floor(); x += 1 }
+        y += 2
+    }
+    y = 1 - first
+    while y < h {
+        let (up, down) = beside(y, h)
+        let (a, b, c) = (y * w, up * w, down * w)
+        let x: u64 = 0
+        while x + 8 <= w { st(mut d, a + x, ld(d, a + x) + floor8((ld(d, b + x) + ld(d, c + x)) * v8(0.5))); x += 8 }
+        while x < w { d[a + x] += ((d[b + x] + d[c + x]) * 0.5).floor(); x += 1 }
+        y += 2
+    }
+}
+
+// ------------------------------------------------------------- the image
+priv fn less(a: u32, b: u32) -> u64 { if a > b { (a - b).to_u64() } else { 0 } }
+@overflow(wrap)
+priv fn store(tile: Rect, h: Header, c: Comp, w: Work, mut to: Vec<f32>) fails { Stop } {
+    let ct = component_rect(tile, c)
+    if c.p.levels < h.skipped { fail Stop.Crash }
+    let r = resolution_rect(ct, c, c.p.levels - h.skipped)
+    let width = h.width().to_u64()
+    let iw = w.rect.w().to_u64()
+    let ih = w.rect.h().to_u64()
+    if c.hres == 1 && c.vres == 1 {
+        if iw == 0 { fail Stop.Crash }
+        let skip = less(h.xo, w.rect.x0)
+        let x = less(r.x0, h.xo)
+        let y = less(r.y0, h.yo)
+        let rows_out = to.len() / width
+        for i in less(h.yo, w.rect.y0)..ih {
+            if y >= rows_out { return }
+            if skip > iw || x > width || iw - skip > width - x { fail Stop.Crash }
+            let _ = std.slice.copy_from(mut to[y * width + x..y * width + x + iw - skip], w.out[i * iw + skip..(i + 1) * iw])
+            y += 1
+        }
+        return
+    }
+    // Without the lower resolution: the crate places sub-sampled channels as if there was none.
+    let (xs, ys) = (h.sx, h.sy)
+    let x_offset = div_up(h.xo, xs)
+    let y_offset = div_up(h.yo, ys)
+    for y in r.y0..r.y1 {
+        if y < ct.y0 { fail Stop.Crash }
+        let from = (y - ct.y0).to_u64() * iw
+        let gy = c.vres * y / ys
+        for x in r.x0..r.x1 {
+            if x < ct.x0 { fail Stop.Crash }
+            let gx = c.hres * x / xs
+            let i = from + (x - ct.x0).to_u64()
+            if i >= w.out.len() { fail Stop.Crash }
+            for px in std.num.max(gx, x_offset)..std.num.min(gx + c.hres, h.width() + x_offset) {
+                for py in std.num.max(gy, y_offset)..std.num.min(gy + c.vres, h.height() + y_offset) { to[(py - y_offset).to_u64() * width + (px - x_offset).to_u64()] = w.out[i] }
+            }
+        }
+    }
+}
+@overflow(wrap)
+fn decode_stream(from: Reader, d: [u8], h: Header) -> Vec<Channel> fails { Stop } {
+    let r = from
+    let tiles = parse_tiles(mut r, d, h)?
+    let padded = (h.width().to_u64() * h.height().to_u64() / 8 + 1) * 8
+    let first = tiles.comps(h, 0)
+    if padded * first.len() > MOST_SAMPLES { fail Stop.Bad }
+    let out: Vec<Channel> = []
+    for c in first { out.push(Channel { data: Vec.filled(padded, 0.0f32), bits: c.precision }) }
+    let s = Storage.new()
+    let p = Planes.new()
+    let w = Work.new()
+    for i in 0..tiles.list.len() {
+        let parts = std.mem.take(mut tiles.list[i].parts)
+        let comps = tiles.comps(h, i)
+        build(tiles.list[i].rect, tiles.list[i].layers, comps, mut s)?
+        parse_segments(mut parts, tiles.list[i], comps, d, mut s)?
+        decode_blocks(comps, h.skipped, d, mut p, tiles.list[i].layers, mut s)?
+        for k in 0..h.comps.len() {
+            inverse(s, k, h.skipped, h.comps[k].p.reversible, mut w)?
+            store(tiles.list[i].rect, h, h.comps[k], w, mut out[k].data)?
+        }
+    }
+    if tiles.list[0].mct && out.len() > 2 { mix(mut out, tiles.comps(h, 0))? }
+    for i in 0..out.len() {
+        let k = v8((1u32 << (h.comps[i].precision - 1)).to_f32())
+        for j in 0..padded / 8 {
+            let v = ld(out[i].data, j * 8) + k
+            st(mut out[i].data, j * 8, v)
+        }
+    }
+    out
+}
+// The inverse multi-component transform
+@overflow(wrap)
+priv fn mix(mut c: Vec<Channel>, comps: [Comp]) fails { Stop } {
+    let exact = comps[0].p.reversible
+    if comps[1].p.reversible != exact || comps[2].p.reversible != exact { fail Stop.Bad }
+    for j in 0..c[0].data.len() / 8 {
+        let i = j * 8
+        let (y0, y1, y2) = (ld(c[0].data, i), ld(c[1].data, i), ld(c[2].data, i))
+        if exact {
+            let g = y0 - floor8((y2 + y1) * v8(0.25))
+            st(mut c[0].data, i, y2 + g)
+            st(mut c[1].data, i, g)
+            st(mut c[2].data, i, y1 + g)
+        } else {
+            st(mut c[0].data, i, fma8(y2, v8(1.402), y0))
+            st(mut c[1].data, i, fma8(y2, v8(-0.71414), fma8(y1, v8(-0.34413), y0)))
+            st(mut c[2].data, i, fma8(y1, v8(1.772), y0))
+        }
+    }
+}

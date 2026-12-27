@@ -2,35 +2,43 @@ namespace hayro
 
 // hayro/src/renderer.rs: drawing onto a pixmap. The rasterizer is in strips.blood.
 
-// The bounds are x0, y0, x1, y1. An empty `a` is a rectangle that covers its pixels completely. `rects` are the boxes of all shapes that met here.
-struct Cover { x0: u32, y0: u32, x1: u32, y1: u32, a: Vec<u8>, rects: Vec<[f32; 4]> }
-struct Sheet { x0: u32, y0: u32, x1: u32, y1: u32, data: Vec<u8>, opacity: f32 = 1.0, mask: i32 = -1, blend: u8 = 0 }
+// The bounds are x0, y0, x1, y1. An empty `a` is a rectangle that covers its pixels completely. `box` is
+// the bounding box of a clip path. `roles` has one entry for each tile of 4x4 pixels from the tile of (x0, y0) on, `columns` in
+// a row: 0 outside, 1 a strip with its own coverage, 2 filled between strips.
+// `is_over`: something was drawn outside of the bounds.
+struct Cover { x0: u32, y0: u32, x1: u32, y1: u32, a: Vec<u8>, roles: Vec<u8>, columns: u32, box: [u32; 4] = [0; 4], is_over: bool = false }
+// All that was drawn lies within `used`: x0, y0, x1, y1.
+struct Sheet { x0: u32, y0: u32, x1: u32, y1: u32, data: Vec<u8>, opacity: f32 = 1.0, mask: i32 = -1, blend: u8 = 0, used: [u32; 4] = [4294967295, 4294967295, 0, 0] }
 struct Target {
     on: bool = false, w: u32 = 0, h: u32 = 0
     sheets: Vec<Sheet>, clips: Vec<Cover>, masks: Vec<Vec<u8>>, mask_of: Map<str, i32>
     in_pattern: bool = false, in_type3: bool = false
+    // At most two cleared planes of closed groups: small groups are many, and each has the size of the clip.
+    spare: Vec<Vec<u8>>
+    // The width of the last stroke, which stays set in the RenderContext.
+    stroke: f32 = 1.0
 }
 // quality: 0 nearest, 1 bilinear, 2 bicubic. `to`: from the pixels of the target to those of the image.
 struct Texture { data: Vec<u8>, w: u32, h: u32, quality: u8, repeat: bool, to: Affine }
 enum Ink { Solid([u8; 4]), Image(Texture) }
 
-fn Target.new() -> Target { Target { sheets: [], clips: [], masks: [], mask_of: Map.new() } }
+fn Target.new() -> Target { Target { sheets: [], clips: [], masks: [], mask_of: Map.new(), spare: [] } }
 fn Target.sized(w: u32, h: u32) -> Target {
-    let t = Target { on: true, w, h, sheets: [], clips: [], masks: [], mask_of: Map.new() }
+    let t = Target { on: true, w, h, sheets: [], clips: [], masks: [], mask_of: Map.new(), spare: [] }
     t.sheets.push(Sheet { x0: 0, y0: 0, x1: w, y1: h, data: Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4) })
     t
 }
 fn Target.bounds(t: Target) -> [u32; 4] {
     if t.clips.is_empty() { return [0, 0, t.w, t.h] }
     let c = t.clips[t.clips.len() - 1]
-    [c.x0, c.y0, c.x1, c.y1]
+    c.box
 }
 
 /// Draws a page with `w` x `h` pixels: premultiplied RGBA.
-pub fn page_to_pixels(move f: PdfFile, move standard: Vec<Vec<u8>>, page: u32, w: u32, h: u32, x_scale: f32, y_scale: f32) -> Vec<u8> {
+pub fn page_to_pixels(move f: PdfFile, move standard: Vec<Vec<u8>>, page: u32, w: u32, h: u32, x_scale: f32, y_scale: f32) -> Vec<u8> needs { sysmath.Math } {
     let p = f.pages[page.to_u64()]
     let size = p.size()
-    let root = Affine { a: x_scale.to_f64(), d: y_scale.to_f64() }.mul(Affine { d: -1.0, f: size.y }.mul(Affine.new(p.matrix())))
+    let root = Affine { a: x_scale.to_f64(), d: y_scale.to_f64() }.mul(p.root())
     let c = p.crop.intersect(p.media)
     let crop = root.path(rect_path(raster.kurbo.Rect { x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 }))
     let data = f.page_content(page)
@@ -45,19 +53,33 @@ pub fn page_to_pixels(move f: PdfFile, move standard: Vec<Vec<u8>>, page: u32, w
     std.mem.take(mut r.t.sheets[0].data)
 }
 
-fn Run.target_clip(mut r: Run, p: raster.kurbo.BezPath, even: bool) {
-    let c = cover_path(p, Affine {}, even, r.t.bounds())
+fn Run.target_clip(mut r: Run, p: raster.kurbo.BezPath, even: bool, sharp: bool = false) {
+    let b = r.t.bounds()
+    let c = cover_path(p, Affine {}, even, b, [r.t.w, r.t.h])
+    if sharp { c.sharpen() }
+    c.box = control_box(p, b)
     if r.t.clips.len() > 0 { c.meet(r.t.clips[r.t.clips.len() - 1]) }
     r.t.clips.push(move c)
 }
+// ClipContext::push_clip: the box of the control points within the last one.
+priv fn control_box(p: raster.kurbo.BezPath, b: [u32; 4]) -> [u32; 4] {
+    if p.els.is_empty() { return [b[0], b[1], b[0], b[1]] }
+    let c = fast_box(p)
+    let (x0, y0) = (larger(c.x0.to_u32(), b[0]), larger(c.y0.to_u32(), b[1]))
+    [x0, y0, larger(smaller(c.x1.ceil().to_u32(), b[2]), x0), larger(smaller(c.y1.ceil().to_u32(), b[3]), y0)]
+}
 fn Run.target_pop_clip(mut r: Run) { let _ = r.t.clips.try_pop() }
-fn Run.target_group(mut r: Run, opacity: f32, mask: i32, blend: u8) {
+fn Run.target_group(mut r: Run, opacity: f32, mask: i32, blend: u8) needs { sysmath.Math } {
     let m = r.target_mask(mask)
     r.t.layer(opacity, m, blend)
 }
 fn Target.layer(mut t: Target, opacity: f32, mask: i32, blend: u8) {
     let b = t.bounds()
-    t.sheets.push(Sheet { x0: b[0], y0: b[1], x1: b[2], y1: b[3], data: Vec.zeroed_u8((b[2] - b[0]).to_u64() * (b[3] - b[1]).to_u64() * 4), opacity, mask, blend })
+    let n = (b[2] - b[0]).to_u64() * (b[3] - b[1]).to_u64() * 4
+    let data: Vec<u8> = []
+    for i in 0..t.spare.len() { if t.spare[i].len() == n { data = std.mem.take(mut t.spare[i]); break } }
+    if data.len() != n { data = Vec.zeroed_u8(n) }
+    t.sheets.push(Sheet { x0: b[0], y0: b[1], x1: b[2], y1: b[3], data: move data, opacity, mask, blend })
 }
 fn Run.target_pop_group(mut r: Run) {
     if r.t.sheets.len() < 2 { return }
@@ -65,19 +87,29 @@ fn Run.target_pop_group(mut r: Run) {
     let w = r.t.w.to_u64()
     let last = r.t.sheets.len() - 1
     let opacity = (s.opacity * 255.0 + 0.5).to_u32()
-    for y in s.y0..s.y1 {
-        for x in s.x0..s.x1 {
+    let b = s.used
+    if b[0] >= b[2] { r.t.keep(std.mem.take(mut s.data)); return }
+    r.t.sheets[last].use_box(b)
+    for y in b[1]..b[3] {
+        for x in b[0]..b[2] {
             let i = ((y - s.y0).to_u64() * (s.x1 - s.x0).to_u64() + (x - s.x0).to_u64()) * 4
             if s.data[i + 3] == 0 { continue }
             let c: [u32; 4] = [s.data[i].to_u32(), s.data[i + 1].to_u32(), s.data[i + 2].to_u32(), s.data[i + 3].to_u32()]
             if s.opacity != 1.0 { for k in 0..4 { c[k] = div255(c[k] * opacity) } }
             if s.mask >= 0 { let m = r.t.masks[s.mask.to_u64()][y.to_u64() * w + x.to_u64()].to_u32(); for k in 0..4 { c[k] = div255(c[k] * m) } }
-            r.t.sheets[last].put(x, y, c, 255, 255, s.blend)
+            r.t.sheets[last].put(x, y, c, 255, false, 256, s.blend)
         }
+        let row = (y - s.y0).to_u64() * (s.x1 - s.x0).to_u64()
+        std.slice.fill(mut s.data[(row + (b[0] - s.x0).to_u64()) * 4..(row + (b[2] - s.x0).to_u64()) * 4], 0u8)
     }
+    r.t.keep(std.mem.take(mut s.data))
+}
+fn Target.keep(mut t: Target, move d: Vec<u8>) {
+    for i in 0..t.spare.len() { if t.spare[i].is_empty() { t.spare[i] = move d; return } }
+    if t.spare.len() < 2 { t.spare.push(move d) } else { t.spare[0] = move d }
 }
 // The plane of a soft mask, or -1.
-priv fn Run.target_mask(mut r: Run, i: i32) -> i32 {
+priv fn Run.target_mask(mut r: Run, i: i32) -> i32 needs { sysmath.Math } {
     if i < 0 { return -1 }
     let k = i.to_u64()
     let key = "${r.masks[k].id},"
@@ -139,8 +171,9 @@ fn byte_of(v: f32) -> u8 { let x = v * 255.0 + 0.5; if !(x > 0.0) { 0 } else if 
 
 // --------------------------------------------------------------- paints
 priv fn reach(m: Affine) -> (f64, f64) { ((m.a * m.a + m.b * m.b).sqrt(), (m.c * m.c + m.d * m.d).sqrt()) }
-// Renderer::set_paint. `clip` becomes the clip path of a shading.
-priv fn Run.ink(mut r: Run, paint: Paint, p: raster.kurbo.BezPath, ts: Affine, stroke: bool, width: f64, mut clip: Option<raster.kurbo.BezPath>) -> Ink {
+// Renderer::set_paint. `clip` becomes the clip path of a shading. The transform of the path is taken out of the paint and
+// put back by vello, so its rounding stays.
+priv fn Run.ink(mut r: Run, paint: Paint, p: raster.kurbo.BezPath, ts: Affine, stroke: bool, mut clip: Option<raster.kurbo.BezPath>) -> Ink needs { sysmath.Math } {
     if paint.pat < 0 {
         let c = rgba8(paint.rgba)
         let a = c[3].to_f32() / 255.0
@@ -150,12 +183,12 @@ priv fn Run.ink(mut r: Run, paint: Paint, p: raster.kurbo.BezPath, ts: Affine, s
     if r.pats[pat].tile < 0 {
         if r.shadings[r.pats[pat].shading.to_u64()].clip is .Some(q) { clip = .Some(paint.matrix.path(rect_path(q))) }
         let b = ts.path(p).bounding_box()
-        if stroke { let (x, y) = reach(ts); let k = fmax(x, y) * width; b = raster.kurbo.Rect { x0: b.x0 - k, y0: b.y0 - k, x1: b.x1 + k, y1: b.y1 + k } }
+        if stroke { let (x, y) = reach(ts); let k = fmax(x, y) * r.t.stroke.to_f64(); b = raster.kurbo.Rect { x0: b.x0 - k, y0: b.y0 - k, x1: b.x1 + k, y1: b.y1 + k } }
         b = intersect(b, raster.kurbo.Rect { x0: 0.0, y0: 0.0, x1: r.t.w.to_f64(), y1: r.t.h.to_f64() })
         let w = fmax(b.width().to_f32().to_f64(), 1.0).ceil().to_u32()
         let h = fmax(b.height().to_f32().to_f64(), 1.0).ceil().to_u32()
         let data = r.shade_pixels(paint.pat.to_u32(), paint.matrix, paint.tf, raster.kurbo.Point.new(b.x0, b.y0), w, h)
-        return .Image(texture(move data, w, h, 1, true, Affine.translate(b.x0, b.y0)))
+        return .Image(texture(move data, w, h, 1, true, ts.mul(ts.inverse().mul(Affine.translate(b.x0, b.y0)))))
     }
     let tile = r.pats[pat].tile.to_u64()
     let b = r.tiles[tile].bbox
@@ -180,7 +213,7 @@ priv fn Run.ink(mut r: Run, paint: Paint, p: raster.kurbo.BezPath, ts: Affine, s
     let data = r.leave(move old)
     if x_step < 0.0 { start = start.mul(Affine { a: -1.0, e: (bw * xs).to_f64() }) }
     if y_step < 0.0 { start = start.mul(Affine { d: -1.0, f: (bh * ys).to_f64() }) }
-    .Image(texture(move data, w, h, 1, true, paint.matrix.mul(start.inverse())))
+    .Image(texture(move data, w, h, 1, true, ts.mul(ts.inverse().mul(paint.matrix).mul(start.inverse()))))
 }
 priv fn steps(v: f32) -> u32 { let x = v.abs().round(); if !(x > 0.0) { 0 } else if x >= 65535.0 { 65535 } else { x.to_u32() } }
 fn tiny(v: f64) -> bool { v.to_f32().abs() <= 0.000244140625 }
@@ -191,15 +224,15 @@ priv fn texture(move data: Vec<u8>, w: u32, h: u32, quality: u8, repeat: bool, m
 }
 
 // ---------------------------------------------------------------- paths
-priv fn Run.fill_cover(mut r: Run, move c: Cover, ink: Ink) {
+priv fn Run.fill_cover(mut r: Run, move c: Cover, ink: Ink) needs { sysmath.Math } {
     if r.t.clips.len() > 0 { c.meet(r.t.clips[r.t.clips.len() - 1]) }
     let m = r.target_mask(r.v.mask)
     let last = r.t.sheets.len() - 1
     let w = r.t.w.to_u64()
     if m >= 0 { r.t.sheets[last].paint(c, ink, r.t.masks[m.to_u64()], w, r.v.blend) } else { r.t.sheets[last].paint(c, ink, [], w, r.v.blend) }
 }
-fn Run.target_path(mut r: Run, p: raster.kurbo.BezPath, ts: Affine, paint: Paint, how: Draw) { r.target_draw(p, ts, paint, how, false, p) }
-priv fn Run.target_draw(mut r: Run, p: raster.kurbo.BezPath, ts: Affine, paint: Paint, how: Draw, is_text: bool, shape: raster.kurbo.BezPath) {
+fn Run.target_path(mut r: Run, p: raster.kurbo.BezPath, ts: Affine, paint: Paint, how: Draw) needs { sysmath.Math } { r.target_draw(p, ts, paint, how, false, p) }
+priv fn Run.target_draw(mut r: Run, p: raster.kurbo.BezPath, ts: Affine, paint: Paint, how: Draw, is_text: bool, shape: raster.kurbo.BezPath) needs { sysmath.Math } {
     let width: f32 = 0.0
     if how.stroke {
         // set_stroke_properties
@@ -208,9 +241,10 @@ priv fn Run.target_draw(mut r: Run, p: raster.kurbo.BezPath, ts: Affine, paint: 
         let (x, y) = reach(ts)
         let seen = width * fmax(x, y).to_f32()
         if seen < least && !r.t.in_pattern && !r.t.in_type3 { width = width / seen * least }
+        r.t.stroke = width
     }
     let clip: Option<raster.kurbo.BezPath> = .None
-    let ink = r.ink(paint, shape, ts, how.stroke, width.to_f64(), mut clip)
+    let ink = r.ink(paint, shape, ts, how.stroke, mut clip)
     let clipped = clip is .Some(_)
     if clip is .Some(q) { r.target_clip(q, how.even && !how.stroke) }
     let b = r.t.bounds()
@@ -223,18 +257,18 @@ priv fn Run.target_draw(mut r: Run, p: raster.kurbo.BezPath, ts: Affine, paint: 
             width: width.to_f64(), join, miter_limit: how.pen.miter.to_f64(), start_cap: cap, end_cap: cap, dashes: move dashes, dash_offset: how.pen.offset.to_f64(),
         }
         let outline = p.stroke(style, 0.25 / fmax(fmax(ts.a.abs(), ts.d.abs()), 1.0))
-        r.fill_cover(cover_path(outline, ts, false, b), ink)
-    } else if !is_text && as_rect(p) is .Some(q) && ts.b.abs() <= 0.000244140625 && ts.c.abs() <= 0.000244140625 {
+        r.fill_cover(cover_path(outline, ts, false, b, [r.t.w, r.t.h]), ink)
+    } else if !is_text && as_rect(p) is .Some(q) && is_aligned(ts) {
         r.fill_cover(cover_rect(ts.path(rect_path(q)).bounding_box(), b), ink)
-    } else { r.fill_cover(cover_path(p, ts, how.even, b), ink) }
+    } else { r.fill_cover(cover_path(p, ts, how.even, b, [r.t.w, r.t.h]), ink) }
     if clipped { r.target_pop_clip() }
 }
-fn Run.target_glyph(mut r: Run, font: u64, glyph: u32, ts: Affine, glyph_ts: Affine, paint: Paint, how: Draw) {
-    let p = r.fonts[font].outline(glyph)
+fn Run.target_glyph(mut r: Run, font: u64, glyph: u32, ts: Affine, glyph_ts: Affine, paint: Paint, how: Draw) needs { sysmath.Math } {
+    let p = r.fonts[font].cached_outline(glyph)
     if p.els.is_empty() { return }
     if how.stroke { let q = glyph_ts.path(p); r.target_draw(q, ts, paint, how, true, q) } else { r.target_draw(p, ts.mul(glyph_ts), paint, how, true, p) }
 }
-fn Run.target_shape(mut r: Run, g: Shape, ts: Affine, glyph_ts: Affine, paint: Paint, stroke: bool) {
+fn Run.target_shape(mut r: Run, g: Shape, ts: Affine, glyph_ts: Affine, paint: Paint, stroke: bool) needs { sysmath.Math } {
     if !stroke { r.t.in_type3 = true }
     r.run_shape(g, ts, glyph_ts, paint)
     if !stroke { r.t.in_type3 = false }
@@ -242,8 +276,9 @@ fn Run.target_shape(mut r: Run, g: Shape, ts: Affine, glyph_ts: Affine, paint: P
 
 // --------------------------------------------------------------- images
 priv struct Bits { data: Vec<u8>, w: u32, h: u32, smooth: bool }
-// Renderer::draw_image. `n` is 1 or 3 for opaque samples, 4 with alpha (not premultiplied).
-priv fn Run.draw_bits(mut r: Run, move d: Bits, n: u64, ts: Affine) {
+// Renderer::draw_image. `n` is 1 or 3 for opaque samples, 4 with alpha (not premultiplied). Only the renderer of the page has an
+// aliasing threshold (`sharp`), those of masks have not.
+priv fn Run.draw_bits(mut r: Run, move d: Bits, n: u64, ts: Affine, sharp: bool = true) needs { sysmath.Math } {
     let m = ts
     let (x, y) = reach(ts)
     let (sx, sy) = (x.to_f32(), y.to_f32())
@@ -277,23 +312,29 @@ priv fn Run.draw_bits(mut r: Run, move d: Bits, n: u64, ts: Affine) {
         d.h += 4
         m = m.mul(Affine.translate(-2.0, -2.0))
     }
-    let box = rect_path(raster.kurbo.Rect { x0: 0.0, y0: 0.0, x1: d.w.to_f64(), y1: d.h.to_f64() })
-    let c = cover_path(box, m, false, r.t.bounds())
-    // set_aliasing_threshold(1)
-    for i in 0..c.a.len() { if c.a[i] != 0 { c.a[i] = 255 } }
+    let c = r.cover_box(d.w, d.h, m, sharp)
     r.fill_cover(move c, Ink.Image(texture(move d.data, d.w, d.h, quality, false, m)))
 }
+// RenderContext::fill_rect
+priv fn Run.cover_box(r: Run, w: u32, h: u32, m: Affine, sharp: bool) -> Cover {
+    let box = rect_path(raster.kurbo.Rect { x0: 0.0, y0: 0.0, x1: w.to_f64(), y1: h.to_f64() })
+    if !sharp && is_aligned(m) { return cover_rect(m.path(box).bounding_box(), r.t.bounds()) }
+    let c = cover_path(box, m, false, r.t.bounds(), [r.t.w, r.t.h])
+    if sharp { c.sharpen() }
+    c
+}
+priv fn is_aligned(m: Affine) -> bool { m.b.abs() <= 0.000244140625 && m.c.abs() <= 0.000244140625 }
 priv fn shrunk(n: u32, k: f32) -> u32 { let v = (n.to_f32() * k).ceil(); if !(v >= 1.0) { 1 } else if v > 32767.0 { 32767 } else { v.to_u32() } }
 // The alpha channel that samples with this mask have on the whole target.
-priv fn Run.draw_alone(mut r: Run, a: Plane, color: u8, ts: Affine) -> Vec<u8> {
+priv fn Run.draw_alone(mut r: Run, a: Plane, color: u8, ts: Affine) -> Vec<u8> needs { sysmath.Math } {
     let data: Vec<u8> = Vec.with_capacity(a.data.len() * 4)
     for v in a.data { data.push(color); data.push(color); data.push(color); data.push(v) }
     let t = Target.sized(r.t.w, r.t.h)
     let old = r.enter(move t)
-    r.draw_bits(Bits { data: move data, w: a.w, h: a.h, smooth: a.smooth }, 4, ts)
+    r.draw_bits(Bits { data: move data, w: a.w, h: a.h, smooth: a.smooth }, 4, ts, false)
     r.leave(move old)
 }
-fn Run.target_image(mut r: Run, move p: Picture, ts: Affine) {
+fn Run.target_image(mut r: Run, move p: Picture, ts: Affine) needs { sysmath.Math } {
     let n: u64 = if p.gray { 1 } else { 3 }
     if p.alpha is .Some(a) {
         if a.w == p.w && a.h == p.h && a.smooth == p.smooth {
@@ -312,7 +353,9 @@ fn Run.target_image(mut r: Run, move p: Picture, ts: Affine) {
     }
     r.draw_bits(Bits { data: std.mem.take(mut p.data), w: p.w, h: p.h, smooth: p.smooth }, n, ts)
 }
-fn Run.target_stencil(mut r: Run, p: Plane, ts: Affine, paint: Paint) {
+// set_aliasing_threshold(1)
+priv fn Cover.sharpen(mut c: Cover) { for i in 0..c.a.len() { if c.a[i] != 0 { c.a[i] = 255 } } }
+fn Run.target_stencil(mut r: Run, p: Plane, ts: Affine, paint: Paint) needs { sysmath.Math } {
     let blend = r.v.blend
     if paint.pat < 0 {
         let c = rgba8(paint.rgba)
@@ -329,6 +372,12 @@ fn Run.target_stencil(mut r: Run, p: Plane, ts: Affine, paint: Paint) {
     let m = r.t.masks.len().to_i32() - 1
     r.t.layer(1.0, m, blend)
     let box = rect_path(raster.kurbo.Rect { x0: 0.0, y0: 0.0, x1: p.w.to_f64(), y1: p.h.to_f64() })
-    r.target_path(box, ts, paint, Draw { pen: Pen { dash: [] } })
+    let clip: Option<raster.kurbo.BezPath> = .None
+    let ink = r.ink(paint, box, ts, true, mut clip)
+    let clipped = clip is .Some(_)
+    if clip is .Some(q) { r.target_clip(q, false, true) }
+    let c = r.cover_box(p.w, p.h, ts, true)
+    r.fill_cover(move c, ink)
+    if clipped { r.target_pop_clip() }
     r.target_pop_group()
 }

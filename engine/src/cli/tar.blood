@@ -1,0 +1,527 @@
+namespace ty
+
+// Port of what typst-kit needs of the crates tar 0.4.46 (archive.rs, entry.rs, header.rs, pax.rs) and flate2
+// (gz/bufread.rs GzDecoder): unpacks a package archive into a directory.
+
+struct TarErr { msg: str }
+fn tar_err(msg: str) -> TarErr { TarErr { msg: msg.clone() } }
+
+// GzDecoder: the first member of a gzip stream, in pieces. Damage only matters to a reader who gets that far.
+// Another member may follow, and the decoder would go on with it. So a member is taken to end at `stop`, the next place
+// where one could begin or the end of the data. If it does not end there, it is decoded again up to the next such place;
+// `skip` counts the bytes that the reader already has.
+pub struct GzStream { data: Vec<u8>, start: u64, at: u64, stop: u64 = 0, decoder: std.compress.gzip.Decoder, drained: bool = true, given: u64 = 0, skip: u64 = 0, ended: bool = false, bad: bool = false }
+pub fn gz_stream(move data: Vec<u8>) -> GzStream {
+    let from = gz_header(data)
+    let g = GzStream { data: move data, start: from ?? 0, at: 0, decoder: std.compress.gzip.Decoder.new(), ended: from is .None, bad: from is .None }
+    if !g.ended { g.stop = g.start; g.begin() }
+    g
+}
+fn GzStream.begin(mut g: GzStream) {
+    g.decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+    // A plain header instead of the real one
+    let none: Vec<u8> = []
+    let _ = try g.decoder.push_bounded([0x1fu8, 0x8bu8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8], 0, mut none)
+    g.at = g.start
+    g.skip = g.given
+    g.given = 0
+    g.drained = true
+    let k = g.stop + 1
+    while k + 2 < g.data.len() && !(g.data[k] == 0x1f && g.data[k + 1] == 0x8b && g.data[k + 2] == 8) { k += 1 }
+    g.stop = if k + 2 < g.data.len() { k } else { g.data.len() }
+}
+// GzHeaderParser: where the compressed data begins
+fn gz_header(b: [u8]) -> Option<u64> {
+    if b.len() < 10 || b[0] != 0x1f || b[1] != 0x8b || b[2] != 8 || b[3] & 0xe0 != 0 { return .None }
+    let flags = b[3]
+    let at: u64 = 10
+    if flags & 4 != 0 {
+        if at + 2 > b.len() { return .None }
+        at += 2 + b[at].to_u64() + b[at + 1].to_u64() * 256
+    }
+    for bit in [8u8, 16u8] {
+        if flags & bit == 0 { continue }
+        while at < b.len() && b[at] != 0 { at += 1 }
+        at += 1
+    }
+    if flags & 2 != 0 {
+        if at + 2 > b.len() || (std.hash.crc32(b[0..at]) & 0xffff).to_u64() != b[at].to_u64() + b[at + 1].to_u64() * 256 { return .None }
+        at += 2
+    }
+    if at >= b.len() { .None } else { .Some(at) }
+}
+// Appends the next piece, or ends the stream.
+fn GzStream.more(mut g: GzStream, mut out: Vec<u8>) {
+    while !g.ended {
+        let from = g.at
+        let last = g.drained && from == g.stop
+        if g.drained { g.at = std.num.min(from + 65536, g.stop) }
+        let made = try { if last { g.decoder.finish_bounded(262144, mut out)? } else { g.decoder.push_bounded(g.data[from..g.at], 262144, mut out)?.1 } } catch { _ => {
+            if g.decoder.members() > 0 || g.stop == g.data.len() { g.ended = true; g.bad = g.decoder.members() == 0 } else { g.begin() }
+            continue
+        } }
+        if last && made == 0 { g.ended = true }
+        g.drained = made == 0 || last
+        g.given += made
+        let old = std.num.min(g.skip, made)
+        if old > 0 {
+            g.skip -= old
+            let to = out.len() - made
+            out.copy_within(to, to + old, made - old)
+            out.truncate(to + made - old)
+        }
+        if made > old { return }
+    }
+}
+
+// ---------------------------------------------------------------------------- header fields
+// The field up to its first zero byte.
+fn tar_field(b: [u8], from: u64, len: u64) -> [u8] {
+    let end = from
+    while end < from + len && b[end] != 0 { end += 1 }
+    b[from..end]
+}
+// octal_from
+fn tar_octal(b: [u8], from: u64, len: u64) -> Option<u64> {
+    let t = std.text.from_utf8_lossy(tar_field(b, from, len)).trim().clone()
+    let i: u64 = if t.starts_with("+") { 1 } else { 0 }
+    if i == t.len() { return .None }
+    let n: u64 = 0
+    while i < t.len() {
+        let c = std.text.byte(t, i)
+        if c < '0' || c > '7' || n >= 2305843009213693952 { return .None }
+        n = n * 8 + (c - '0').to_u64()
+        i += 1
+    }
+    .Some(n)
+}
+// num_field_wrapper_from
+fn tar_number(b: [u8], from: u64, len: u64) -> Option<u64> {
+    if b[from] & 0x80 == 0 { return tar_octal(b, from, len) }
+    let n: u64 = if len == 8 { (b[from] ^ 0x80).to_u64() } else { 0 }
+    for i in (if len == 8 { from + 1 } else { from + len - 8 })..from + len { n = (n & 0xff_ffff_ffff_ffff) << 8 | b[i].to_u64() }
+    .Some(n)
+}
+fn byte_at(b: [u8], want: u8) -> Option<u64> { for i in 0..b.len() { if b[i] == want { return .Some(i) } }; .None }
+// The value of a key in PAX records, `<length> key=value\n`. With `strict`, a malformed record ends the search.
+fn pax_value(b: [u8], key: str, strict: bool) -> Option<Vec<u8>> {
+    let at: u64 = 0
+    while at < b.len() {
+        let end = at
+        while end < b.len() && b[end] != '\n' { end += 1 }
+        if end == at { return .None }
+        let line = b[at..end]
+        at = end + 1
+        let sp = byte_at(line, ' ') ?? 0
+        let size = (cli_parse_int(std.text.from_utf8_lossy(line[0..sp]), 0, 0xffff_ffff_ffff) catch { CliBad { .. } => (false, 0u64) }).1
+        let rest = if sp > 0 && size == line.len() + 1 { line[sp + 1..line.len()] } else { line[0..0] }
+        if byte_at(rest, '=') is .Some(k) { if same_bytes(rest[0..k], std.bytes.of_str(key)) { return .Some(rest[k + 1..rest.len()].to_vec()) } } else if strict { return .None }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------- entries
+// A piece of a file: bytes of the archive, or zeros (`at` is ignored).
+pub struct TarData { zeros: bool, at: u64, len: u64 }
+// Names are bytes, which need not be UTF-8.
+pub struct TarEntry { path: Vec<u8>, link: Option<Vec<u8>>, kind: u8, mode: Option<u64>, mtime: Option<u64>, ustar: bool, data: Vec<TarData> }
+// `b` holds the archive from the place `base` on, as far as it is unpacked. It is read once from front to back.
+pub struct TarReader { gz: GzStream, b: Vec<u8> = Vec.new(), base: u64 = 0, next: u64 = 0 }
+
+// Goes on to the place `at`, and unpacks `want` bytes from there if there are so many. Returns how many there are, or
+// none if the archive ends before `at`.
+fn TarReader.reach(mut r: TarReader, at: u64, want: u64) -> Option<u64> {
+    while at - r.base > r.b.len() && !r.gz.ended {
+        r.base += r.b.len()
+        r.b.clear()
+        r.gz.more(mut r.b)
+    }
+    let skip = at - r.base
+    if skip > r.b.len() { return .None }
+    // Moving what is left costs time, so it is not done for each entry.
+    if skip > 65536 || skip == r.b.len() {
+        let left = r.b.len() - skip
+        r.b.copy_within(0, skip, left)
+        r.b.truncate(left)
+        r.base = at
+        skip = 0
+    }
+    while r.b.len() - skip < want && !r.gz.ended { r.gz.more(mut r.b) }
+    .Some(r.b.len() - skip)
+}
+fn TarReader.block(mut r: TarReader, at: u64) -> Option<Vec<u8>> fails { TarErr } {
+    let .Some(n) = r.reach(at, 512) else { fail tar_err("unexpected EOF during skip") }
+    if n == 0 { if r.gz.bad { fail tar_err("corrupt deflate stream") }; return .None }
+    if n < 512 { fail tar_err("failed to read entire block") }
+    let k = at - r.base
+    .Some(r.b[k..k + 512].to_vec())
+}
+// Archive::next_entry_raw: the next header, where its data is and the size of that.
+fn TarReader.raw(mut r: TarReader, pax: Option<Vec<u8>>) -> Option<(Vec<u8>, u64, u64)> fails { TarErr } {
+    let .Some(h) = r.block(r.next)? else { return .None }
+    let sum: u64 = 0
+    for i in 0..512 { sum += if i >= 148 && i < 156 { 32 } else { h[i].to_u64() } }
+    // A block of zeros ends the archive.
+    if sum == 256 { return .None }
+    r.next += 512
+    let .Some(want) = tar_octal(h, 148, 8) else { fail tar_err("numeric field was not a number") }
+    if want % 4294967296 != sum { fail tar_err("archive header checksum mismatch") }
+    let .Some(size) = tar_number(h, 124, 12) else { fail tar_err("numeric field was not a number") }
+    let kind = h[156]
+    if pax is .Some(p) {
+        if kind != 'L' && kind != 'K' && kind != 'x' && kind != 'g' {
+            if pax_value(p, "size", true) is .Some(v) { let n = cli_parse_int(std.text.from_utf8_lossy(v), 0, std.u64.MAX) catch { CliBad { .. } => (false, size) }; size = n.1 }
+        }
+    }
+    if size > std.u64.MAX - 511 || r.next > std.u64.MAX - (size + 511) / 512 * 512 { fail tar_err("size overflow") }
+    let at = r.next
+    r.next += (size + 511) / 512 * 512
+    .Some((move h, at, size))
+}
+fn TarReader.all(mut r: TarReader, at: u64, size: u64) -> Vec<u8> fails { TarErr } {
+    let n = r.reach(at, size) ?? 0
+    if size > n && r.gz.bad { fail tar_err("corrupt deflate stream") }
+    let k = at - r.base
+    if n == 0 { [] } else { r.b[k..k + std.num.min(size, n)].to_vec() }
+}
+// Archive::next_entry
+pub fn TarReader.entry(mut r: TarReader) -> Option<TarEntry> fails { TarErr } {
+    let name: Option<Vec<u8>> = .None
+    let link: Option<Vec<u8>> = .None
+    let pax: Option<Vec<u8>> = .None
+    loop {
+        let .Some((h, at, size)) = r.raw(pax)? else {
+            if name.is_some() || link.is_some() || pax.is_some() { fail tar_err("members found describing a future member but no future member found") }
+            return .None
+        }
+        let magic = std.text.from_utf8_lossy(h[257..265])
+        let ustar = magic == "ustar\u{0}00"
+        let kind = h[156]
+        if ustar || magic == "ustar  \u{0}" {
+            if kind == 'L' { if name.is_some() { fail tar_err("two long name entries describing the same member") }; name = .Some(r.all(at, size)?); continue }
+            if kind == 'K' { if link.is_some() { fail tar_err("two long name entries describing the same member") }; link = .Some(r.all(at, size)?); continue }
+            if kind == 'x' { if pax.is_some() { fail tar_err("two pax extensions entries describing the same member") }; pax = .Some(r.all(at, size)?); continue }
+        }
+        let path: Vec<u8> = []
+        if name is .Some(v) { path = tar_long(v) }
+        else if pax is .Some(v) && pax_value(v, "path", false) is .Some(p) { path = p.clone() }
+        else {
+            if ustar { path = tar_field(h, 345, 155).to_vec() }
+            if !path.is_empty() { path.push('/') }
+            for c in tar_field(h, 0, 100) { path.push(c) }
+        }
+        let to: Option<Vec<u8>> = .None
+        if link is .Some(v) { to = .Some(tar_long(v)) }
+        else if pax is .Some(v) && pax_value(v, "linkpath", false) is .Some(p) { to = .Some(p.clone()) }
+        else if h[157] != 0 { to = .Some(tar_field(h, 157, 100).to_vec()) }
+        let data: Vec<TarData> = [TarData { zeros: false, at: at, len: size }]
+        if kind == 'S' { data = r.sparse(h, at, size, !ustar && magic == "ustar  \u{0}")? }
+        return .Some(TarEntry { path: move path, link: move to, kind: kind, mode: tar_octal(h, 100, 8), mtime: tar_number(h, 136, 12), ustar: ustar, data: move data })
+    }
+}
+fn tar_long(v: Vec<u8>) -> Vec<u8> {
+    let n = v.len()
+    if n > 0 && v[n - 1] == 0 { n -= 1 }
+    v[0..n].to_vec()
+}
+// Archive::parse_sparse_header: a sparse file lists the pieces that are not zeros, in the header and in blocks after it.
+fn TarReader.sparse(mut r: TarReader, h: Vec<u8>, from: u64, size: u64, gnu: bool) -> Vec<TarData> fails { TarErr } {
+    if !gnu { fail tar_err("sparse entry type listed but not GNU header") }
+    let out: Vec<TarData> = []
+    // The descriptions of the pieces, 24 bytes each
+    let list: Vec<u8> = h[386..386 + 4 * 24].to_vec()
+    let more = h[482] == 1
+    let read = from
+    while more {
+        let .Some(b) = r.block(read)? else { fail tar_err("failed to read extension") }
+        for c in b[0..21 * 24] { list.push(c) }
+        more = b[504] == 1
+        read += 512
+        r.next += 512
+    }
+    let cur: u64 = 0
+    let used: u64 = 0
+    for i in 0..list.len() / 24 {
+        let k = i * 24
+        if list[k] == 0 || list[k + 12] == 0 { continue }
+        let .Some(off) = tar_number(list, k, 12) else { fail tar_err("numeric field was not a number") }
+        let .Some(len) = tar_number(list, k + 12, 12) else { fail tar_err("numeric field was not a number") }
+        if len != 0 && used % 512 != 0 { fail tar_err("previous block in sparse file was not aligned to 512-byte boundary") }
+        if off < cur { fail tar_err("out of order or overlapping sparse blocks") }
+        if off > cur { out.push(TarData { zeros: true, at: 0, len: off - cur }) }
+        if len > std.u64.MAX - off { fail tar_err("more bytes listed in sparse file than u64 can hold") }
+        if len > size - used { fail tar_err("sparse file consumed more data than the header listed") }
+        cur = off + len
+        out.push(TarData { zeros: false, at: read + used, len: len })
+        used += len
+    }
+    if cur != (tar_number(h, 483, 12) ?? std.u64.MAX) { fail tar_err("mismatch in sparse file chunks and size in header") }
+    if used != size { fail tar_err("mismatch in sparse file chunks and entry size in header") }
+    out
+}
+
+// ---------------------------------------------------------------------------- unpacking
+bundle TarIo = { std.sys.Fs, std.os.Libc, RawPaths }
+// See native/paths.c. Each name ends with a zero byte.
+pub extern service RawPaths {
+    fn symlink(to: [u8], at: [u8]) -> i32 = "typrst_symlink";
+    fn link_times(at: [u8], seconds: i64) -> i32 = "typrst_link_times";
+    fn real(path: [u8], mut out: [u8]) -> i64 = "typrst_real_path";
+}
+fn os_path(p: [u8]) -> std.path.OsPath { std.path.OsPath.from_bytes(p) }
+fn shown(p: [u8]) -> str { std.text.from_utf8_lossy(p) }
+fn with_zero(p: [u8]) -> Vec<u8> { let v = p.to_vec(); v.push(0); v }
+fn above(p: [u8]) -> [u8] {
+    let i = p.len()
+    while i > 0 && p[i - 1] != '/' { i -= 1 }
+    p[0..if i > 1 { i - 1 } else { i }]
+}
+fn raw_real(p: [u8]) -> Vec<u8> needs { RawPaths } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    for _ in 0..4096 { out.push(0) }
+    let n = RawPaths.real(with_zero(p), mut out)
+    if n < 0 { fail std.sys.io_of((-n).to_i32(), shown(p)) }
+    out.truncate(n.to_u64())
+    out
+}
+
+// Archive::unpack. Directories come last: their permissions must not keep files out.
+pub fn tar_unpack(move r: TarReader, dir: str) needs { TarIo } fails { TarErr } {
+    let start: [u8] = dir
+    let dst = raw_real(start) catch { _ => start.to_vec() }
+    let folders: Vec<TarEntry> = []
+    let reader = move r
+    loop {
+        let next = reader.entry() catch { _ => fail tar_err("failed to iterate over archive") }
+        let .Some(e) = move next else { break }
+        if e.kind == '5' { folders.push(move e) } else { tar_unpack_in(mut reader, e, dst)? }
+    }
+    let order: Vec<u64> = []
+    for i in 0..folders.len() {
+        let k = order.len()
+        while k > 0 && folders[order[k - 1]].path < folders[i].path { k -= 1 }
+        order.insert(k, i) catch { _ => () }
+    }
+    for i in order { tar_unpack_in(mut reader, folders[i], dst)? }
+}
+// Entry::unpack_in
+fn tar_unpack_in(mut r: TarReader, e: TarEntry, dst: Vec<u8>) needs { TarIo } fails { TarErr } {
+    let at = dst.clone()
+    let i: u64 = 0
+    while i < e.path.len() {
+        let end = i
+        while end < e.path.len() && e.path[end] != '/' { end += 1 }
+        let part = e.path[i..end]
+        i = end + 1
+        if part.is_empty() || part.len() == 1 && part[0] == '.' { continue }
+        // The file is skipped.
+        if part.len() == 2 && part[0] == '.' && part[1] == '.' { return }
+        at.push('/')
+        for c in part { at.push(c) }
+    }
+    if at.len() == dst.len() { return }
+    let parent = above(at)
+    tar_make_parent(dst, parent) catch { _ => fail tar_err("failed to create `${shown(parent)}`") }
+    tar_inside(dst, parent)?
+    tar_unpack_entry(mut r, e, dst, at) catch { _ => fail tar_err("failed to unpack `${shown(at)}`") }
+}
+fn is_there(path: [u8]) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_os(os_path(path))).is_ok() }
+// Entry::ensure_dir_created
+fn tar_make_parent(dst: [u8], dir: [u8]) needs { TarIo } fails { TarErr, std.sys.IoError } {
+    let list: Vec<u64> = []
+    let up = dir
+    while up.len() > 1 && !is_there(up) { list.push(up.len()); up = above(up) }
+    while list.try_pop() is .Some(n) {
+        tar_inside(dst, above(dir[0..n]))?
+        std.sys.Fs.create_dir_mode_os(os_path(dir[0..n]), 0o777)?
+    }
+}
+// Entry::validate_inside_dst: links must not lead out of the directory.
+fn tar_inside(dst: [u8], path: [u8]) needs { TarIo } fails { TarErr } {
+    let real = raw_real(path) catch { x => fail tar_err("${io_text(x)} while canonicalizing ${shown(path)}") }
+    let n = dst.len()
+    if real.len() < n || !same_bytes(real[0..n], dst) || real.len() > n && real[n] != '/' { fail tar_err("trying to unpack outside of destination path: ${shown(dst)}") }
+}
+// Entry::unpack
+fn tar_unpack_entry(mut r: TarReader, e: TarEntry, dst: Vec<u8>, at: Vec<u8>) needs { TarIo } fails { TarErr, std.sys.IoError } {
+    let os = os_path(at)
+    // Not 0. Larger numbers than fit are negative.
+    let seconds: Option<i64> = if e.mtime is .Some(t) { .Some(if t == 0 { 1 } else if t <= std.i64.MAX.to_u64() { t.to_i64() } else { -((std.u64.MAX - t).to_i64()) - 1 }) } else { .None }
+    if e.kind == '1' || e.kind == '2' {
+        let .Some(to) = e.link else { fail tar_err("no link name") }
+        if to.is_empty() { fail tar_err("empty link name") }
+        if e.kind == '1' {
+            let from: Vec<u8> = if to[0] == '/' { [] } else { dst.clone() }
+            if to[0] != '/' { from.push('/') }
+            for c in to { from.push(c) }
+            tar_inside(dst, from)?
+            std.sys.Fs.link_os(os_path(from), os)?
+            return
+        }
+        tar_clear(at)?
+        let code = RawPaths.symlink(with_zero(to), with_zero(at))
+        if code == 0 && seconds is .Some(t) { code = RawPaths.link_times(with_zero(at), t) }
+        if code != 0 { fail std.sys.io_of(code, shown(at)) }
+        return
+    }
+    if e.kind == 'x' || e.kind == 'g' || e.kind == 'L' || e.kind == 'K' { return }
+    // In old headers, a slash at the end makes a directory.
+    if e.kind == '5' || !e.ustar && !e.path.is_empty() && e.path[e.path.len() - 1] == '/' {
+        if !is_there(at) { std.sys.Fs.create_dir_mode_os(os, 0o777)? }
+        else if std.sys.Fs.stat_os(os)?.kind != .Dir { fail tar_err("a file is in the way") }
+        let .Some(_) = e.mode else { return }
+        let fd = std.sys.Fs.open_mode_os(os, .Read, 0)?
+        tar_mode(move fd, e.mode)?
+        return
+    }
+    // Never writes through a link.
+    tar_clear(at)?
+    let fd = std.sys.Fs.open_mode_os(os, .CreateNew, 0o666)?
+    tar_write(mut r, e.data, fd) catch { x => { std.sys.Fs.close_quiet(move fd); fail x } }
+    if seconds is .Some(t) {
+        let code = RawPaths.link_times(with_zero(at), t)
+        if code != 0 { std.sys.Fs.close_quiet(move fd); fail std.sys.io_of(code, shown(at)) }
+    }
+    tar_mode(move fd, e.mode)?
+}
+fn tar_write(mut r: TarReader, data: Vec<TarData>, fd: std.os.Fd) needs { std.sys.Fs } fails { TarErr, std.sys.IoError } {
+    let to: u64 = 0
+    for d in data {
+        if d.zeros {
+            if d.len > std.i64.MAX.to_u64() - to { fail tar_err("invalid seek") }
+            to += d.len
+            std.sys.Fs.truncate(fd, to)?
+            continue
+        }
+        let done: u64 = 0
+        while done < d.len {
+            let n = std.num.min(r.reach(d.at + done, std.num.min(d.len - done, 65536)) ?? 0, d.len - done)
+            if n == 0 { fail tar_err(if r.gz.bad { "corrupt deflate stream" } else { "failed to write entire file" }) }
+            let k = d.at + done - r.base
+            let _ = std.sys.Fs.write_at(fd, to, r.b[k..k + n])?
+            done += n
+            to += n
+        }
+    }
+}
+// fs::remove_file, if something is there
+fn tar_clear(path: Vec<u8>) needs { TarIo } fails { TarErr, std.sys.IoError } {
+    if !is_there(path) { return }
+    if std.sys.Fs.stat_os(os_path(path))?.kind == .Dir { fail tar_err("a directory is in the way") }
+    std.sys.Fs.remove_os(os_path(path))?
+}
+// Permissions apply exactly, whatever the umask is.
+fn tar_mode(move fd: std.os.Fd, mode: Option<u64>) needs { TarIo } fails { TarErr } {
+    let raw = std.os.into_raw(move fd)
+    let ok = if mode is .Some(m) { (try std.os.fchmod(raw, (m & 0o777).to_u32())).is_ok() } else { true }
+    std.sys.Fs.close_quiet(std.os.from_raw(raw))
+    if !ok { fail tar_err("cannot set the permissions") }
+}
+
+// ---------------------------------------------------------------------------- tests
+fn tar_put(mut b: Vec<u8>, at: u64, s: str) { for i in 0..s.len() { b[at + i] = std.text.byte(s, i) } }
+// One header, with a checksum, and its data
+fn tar_member(name: str, kind: u8, link: str, body: str, magic: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for _ in 0..512 { b.push(0) }
+    tar_put(mut b, 0, name)
+    tar_put(mut b, 100, "0000644")
+    tar_put(mut b, 124, tar_digits(body.len(), 11))
+    tar_put(mut b, 136, "00000000000")
+    b[156] = kind
+    tar_put(mut b, 157, link)
+    tar_put(mut b, 257, magic)
+    tar_put(mut b, 148, tar_digits(tar_sum(b), 6))
+    if body.is_empty() { return b }
+    for i in 0..(body.len() + 511) / 512 * 512 { b.push(if i < body.len() { std.text.byte(body, i) } else { 0 }) }
+    b
+}
+fn tar_sum(b: Vec<u8>) -> u64 { let sum: u64 = 256; for i in 0..512 { if i < 148 || i > 155 { sum += b[i].to_u64() } }; sum }
+fn tar_digits(n: u64, width: u64) -> str {
+    let v: Vec<u8> = []
+    for i in 0..width { v.push('0' + (n >> (3 * (width - 1 - i)) & 7).to_u8()) }
+    std.text.from_utf8_lossy(v)
+}
+fn tar_list(parts: Vec<Vec<u8>>, end: bool) -> str {
+    let all: Vec<u8> = []
+    for p in parts { for x in p { all.push(x) } }
+    if end { for _ in 0..1024 { all.push(0) } }
+    let r = TarReader { gz: gz_stream(std.compress.gzip.compress(all)) }
+    let out = ""
+    loop {
+        let .Some(e) = r.entry() catch { TarErr { msg } => return "${out}! ${msg}" } else { return out }
+        out.push(shown(e.path))
+        if e.link is .Some(l) { out.push(" -> ${shown(l)}") }
+        for d in e.data { out.push(" ${d.len}") }
+        out.push("; ")
+    }
+}
+test "cli: tar" {
+    let u = "ustar\u{0}00"
+    let gnu = "ustar  \u{0}"
+    assert tar_list([tar_member("lib/a.typ", '0', "", "abc", u), tar_member("b", '2', "../x", "", u)], true) == "lib/a.typ 3; b -> ../x 0; "
+    // Archives without the blocks at the end are fine.
+    assert tar_list([tar_member("a", '0', "", "abc", "")], false) == "a 3; "
+    assert tar_list([tar_member("l", 'L', "", "long/name\u{0}", gnu), tar_member("k", 'K', "", "to\u{0}", gnu), tar_member("a", '1', "x", "", gnu)], true) == "long/name -> to 0; "
+    assert tar_list([tar_member("l", 'L', "", "n", gnu), tar_member("l", 'L', "", "n", gnu)], true) == "! two long name entries describing the same member"
+    assert tar_list([tar_member("p", 'x', "", "10 path=x\n14 linkpath=yy\n8 size=2\n10 size=2\n", u), tar_member("a", '0', "", "abc", u)], true) == "x 3; "
+    assert tar_list([tar_member("p", 'x', "", "9 path=x\n9 size=2\n", u), tar_member("a", '0', "", "abc", u)], true) == "x 2; "
+    assert tar_list([tar_member("p", 'x', "", "9 path=x\n", u)], true) == "! members found describing a future member but no future member found"
+    let bad = tar_member("a", '0', "", "", u)
+    bad[0] = 'b'
+    assert tar_list([bad], true) == "! archive header checksum mismatch"
+    assert tar_number("\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}", 0, 8) == .None && tar_number("0000644 ", 0, 8) == .Some(420)
+}
+fn gunzipped(data: Vec<u8>) -> str {
+    let g = gz_stream(data.clone())
+    let out: Vec<u8> = []
+    while !g.ended { g.more(mut out) }
+    "${std.text.from_utf8_lossy(out)}${if g.bad { "!" } else { "" }}"
+}
+test "cli: gunzip" {
+    // "abc" with a wrong checksum: the data is there, and so is the error.
+    let good: Vec<u8> = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 0x4b, 0x4c, 0x4a, 6, 0, 0xc2, 0x41, 0x24, 0x35, 3, 0, 0, 0]
+    assert gunzipped(good) == "abc"
+    // Only the first member counts, whatever follows.
+    let two = good.clone()
+    for b in good { two.push(b) }
+    assert gunzipped(two) == "abc"
+    // The same bytes within the data mean nothing.
+    let stored: Vec<u8> = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 1, 7, 0, 0xf8, 0xff, 'a', 0x1f, 0x8b, 8, 'b', 'c', 'd', 0x66, 0x03, 0xf3, 0x0e, 7, 0, 0, 0]
+    assert gunzipped(stored).ends_with("bcd")
+    for b in good { stored.push(b) }
+    assert gunzipped(stored).ends_with("bcd")
+    let more = good.clone()
+    more.push('x')
+    assert gunzipped(more) == "abc"
+    more.truncate(20)
+    assert gunzipped(more) == "abc!"
+    good[16] = 0
+    assert gunzipped(good) == "abc!"
+    assert gunzipped(std.bytes.of_str("no gzip data")) == "!"
+    let long: Vec<u8> = []
+    for i in 0..700000 { long.push((i * i / 7 % 251).to_u8()) }
+    let g = gz_stream(std.compress.gzip.compress(long))
+    let out: Vec<u8> = []
+    while !g.ended { g.more(mut out) }
+    assert !g.bad && out == long
+}
+test "cli: unpacked archives" {
+    provide { std.sys.Host, std.os.Libc, RawPaths } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/typrst-tar-${std.sys.Fs.temp_seed("t").0}"
+        std.sys.Fs.make_dir_all(dir)?
+        let u = "ustar\u{0}00"
+        let big = std.text.repeat("0123456789", 30000)
+        let latin = tar_member("c", '0', "", "x", u)
+        latin[0] = 0xe9
+        tar_put(mut latin, 148, tar_digits(tar_sum(latin), 6))
+        let all: Vec<u8> = []
+        for p in [tar_member("a/b/big", '0', "", big, u), tar_member("a/link", '2', "b/big", "", u), tar_member("../out", '0', "", "no", u), tar_member("last", '0', "", "end", u), latin.clone()] { for x in p { all.push(x) } }
+        let msg = try { tar_unpack(TarReader { gz: gz_stream(std.compress.gzip.compress(all)) }, dir)?; "" } catch { TarErr { msg } => msg }
+        let same = std.sys.Fs.read_text("${dir}/a/link")? == big && std.sys.Fs.read_text("${dir}/last")? == "end"
+        std.sys.Fs.remove_tree(dir)?
+        assert same
+        // Not every file system takes such a name.
+        assert msg.is_empty() && std.os.target() is .Linux || msg.starts_with("failed to unpack `") && msg.ends_with("/\u{fffd}`")
+    }
+}

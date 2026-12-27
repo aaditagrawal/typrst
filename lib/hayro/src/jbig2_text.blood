@@ -1,0 +1,361 @@
+namespace hayro
+
+// JBIG2Decode: decode/text.rs and decode/symbol.rs of hayro-jbig2.
+
+// TextRegionHeader. `corner` is the ReferenceCorner: 0 bottom left, 1 top left, 2 bottom right, 3 top right.
+struct JbText {
+    g: JbRegion, huffman: bool, refine: bool, log_strip: u32, corner: u32, transposed: bool, op: JbOp, black: bool, offset: i32,
+    template: u32, at: [JbAt; 2], tables: [u64; 8], count: u32, codes: JbTable, from: u64,
+}
+// DecodeContext: the reader or the arithmetic decoder with its contexts.
+struct JbInput { r: JbReader, a: JbArith, ints: Vec<u8>, ids: Vec<u8>, id_bits: u32, refine: Vec<u8> }
+// The first of the 512 contexts in JbInput.ints
+priv const IADT: u64 = 0
+priv const IAFS: u64 = 512
+priv const IADS: u64 = 1024
+priv const IAIT: u64 = 1536
+priv const IARI: u64 = 2048
+priv const IARDW: u64 = 2560
+priv const IARDH: u64 = 3072
+priv const IARDX: u64 = 3584
+priv const IARDY: u64 = 4096
+fn JbInput.start_text(mut s: JbInput, id_bits: u32) {
+    s.ints = Vec.filled(4608, 0u8)
+    s.ids = Vec.filled(1u64 << id_bits, 0u8)
+    s.id_bits = id_bits
+}
+// The length of the codes for `n` symbols.
+fn jb_id_bits(n: u32) -> u32 {
+    let bits: u32 = 0
+    while bits < 32 && n.to_u64() > 1u64 << bits { bits += 1 }
+    bits
+}
+
+// The first 15 tables are the standard ones, `custom` the tables the segment refers to.
+priv fn jb_pick(v: u32, first: u64, last: u32, custom: Vec<u32>, mut used: u64) -> u64 fails { BadJbig2 } {
+    if v == 3 || (v == 1 && last == 0) {
+        if used >= custom.len() { fail BadJbig2 {} }
+        used += 1
+        return custom[used - 1].to_u64()
+    }
+    if v > last { fail BadJbig2 {} }
+    first + v.to_u64()
+}
+fn jb_text_header(d: [u8], symbols: u32, custom: Vec<u32>) -> JbText fails { BadJbig2 } {
+    let r = JbReader {}
+    let g = jb_region(mut r, d)?
+    let f = r.short(d)?
+    let offset = (f >> 10 & 31).to_i32()
+    let h = JbText {
+        g, huffman: f & 1 != 0, refine: f & 2 != 0, log_strip: f >> 2 & 3, corner: f >> 4 & 3, transposed: f & 64 != 0, op: jb_op(f >> 7 & 3)?,
+        black: f & 512 != 0, offset: if offset > 15 { offset - 32 } else { offset }, template: f >> 15, at: [JbAt {}; 2], tables: [0; 8],
+        count: 0, codes: JbTable { nodes: [] }, from: 0,
+    }
+    if h.huffman {
+        let v = r.short(d)?
+        let used: u64 = 0
+        h.tables = [
+            jb_pick(v & 3, 5, 1, custom, mut used)?, jb_pick(v >> 2 & 3, 7, 2, custom, mut used)?, jb_pick(v >> 4 & 3, 10, 2, custom, mut used)?,
+            jb_pick(v >> 6 & 3, 13, 1, custom, mut used)?, jb_pick(v >> 8 & 3, 13, 1, custom, mut used)?, jb_pick(v >> 10 & 3, 13, 1, custom, mut used)?,
+            jb_pick(v >> 12 & 3, 13, 1, custom, mut used)?, jb_pick(v >> 14 & 1, 0, 0, custom, mut used)?
+        ]
+    }
+    if h.refine && h.template == 0 { h.at = jb_refine_at(mut r, d)? }
+    h.count = r.word(d)?
+    if h.huffman { h.codes = jb_symbol_codes(mut r, d, symbols)? }
+    h.from = r.pos()
+    h
+}
+// decode_symbol_id_huffman_table
+priv fn jb_symbol_codes(mut r: JbReader, d: [u8], symbols: u32) -> JbTable fails { BadJbig2 } {
+    let lines: Vec<JbLine> = []
+    for i in 0..35 { lines.push(JbLine { low: i.to_i32(), prefix: r.bits(d, 4)?, bits: 0 }) }
+    let runs = jb_table(lines)?
+    lines.clear()
+    let n = symbols.to_u64()
+    while lines.len() < n {
+        let v = runs.value(mut r, d)?.to_u32()
+        let prefix: u32 = if v < 32 { v } else { 0 }
+        let times: u32 = 1
+        if v == 32 {
+            times = r.bits(d, 2)? + 3
+            if lines.is_empty() { fail BadJbig2 {} }
+            prefix = lines[lines.len() - 1].prefix
+        } else if v == 33 { times = r.bits(d, 3)? + 3 } else if v == 34 { times = r.bits(d, 7)? + 11 }
+        for _ in 0..times { lines.push(JbLine { low: lines.len().to_i32(), prefix, bits: 0 }) }
+    }
+    if lines.len() != n { fail BadJbig2 {} }
+    r.align()
+    jb_table(lines)?
+}
+fn JbText.decode(h: JbText, d: [u8], list: Vec<u32>, symbols: Vec<JbBitmap>, tables: Vec<JbTable>, mut into: JbBitmap) fails { BadJbig2 } {
+    let data = d[h.from..]
+    let s = JbInput { r: JbReader {}, a: JbArith { c: 0, a: 0, at: 0, shift: 0 }, ints: [], ids: [], id_bits: 0, refine: [] }
+    if !h.huffman {
+        s.a = jb_arith(data)
+        s.start_text(jb_id_bits(list.len().to_u32()))
+        jb_contexts(mut s.refine, jb_refine_bits(h.template))
+    }
+    h.draw(mut s, data, list, symbols, tables, mut into)?
+}
+priv fn JbText.int(h: JbText, mut s: JbInput, d: [u8], tables: Vec<JbTable>, table: u64, at: u64) -> Option<i32> fails { BadJbig2 } {
+    if h.huffman { tables[h.tables[table]].read(mut s.r, d)? } else { s.a.int(d, mut s.ints, at) }
+}
+priv fn JbText.value(h: JbText, mut s: JbInput, d: [u8], tables: Vec<JbTable>, table: u64, at: u64) -> i32 fails { BadJbig2 } {
+    let .Some(v) = h.int(mut s, d, tables, table, at)? else { fail BadJbig2 {} }
+    v
+}
+// decode_with: `list` are the symbols by their number in the text.
+fn JbText.draw(h: JbText, mut s: JbInput, d: [u8], list: Vec<u32>, symbols: Vec<JbBitmap>, tables: Vec<JbTable>, mut into: JbBitmap) fails { BadJbig2 } {
+    if h.count > 10000 { fail BadJbig2 {} }
+    let strip: i64 = 1i64 << h.log_strip.to_i64()
+    let strip_t = jb_int(0 - jb_int(h.value(mut s, d, tables, 2, IADT)?.to_i64() * strip)?.to_i64())?
+    let first_s: i32 = 0
+    let count: u32 = 0
+    while count < h.count {
+        strip_t = jb_int(strip_t.to_i64() + jb_int(h.value(mut s, d, tables, 2, IADT)?.to_i64() * strip)?.to_i64())?
+        let first = true
+        let cur: i32 = 0
+        loop {
+            if count > h.count { fail BadJbig2 {} }
+            if first {
+                first_s = jb_int(first_s.to_i64() + h.value(mut s, d, tables, 0, IAFS)?.to_i64())?
+                cur = first_s
+                first = false
+            } else {
+                let .Some(v) = h.int(mut s, d, tables, 1, IADS)? else { break }
+                cur = jb_int(jb_int(cur.to_i64() + v.to_i64())?.to_i64() + h.offset.to_i64())?
+            }
+            let t: i32 = 0
+            if h.log_strip > 0 {
+                if h.huffman { t = s.r.bits(d, h.log_strip)?.to_i32() } else {
+                    let .Some(v) = s.a.int(d, mut s.ints, IAIT) else { fail BadJbig2 {} }
+                    t = v
+                }
+            }
+            t = jb_int(strip_t.to_i64() + t.to_i64())?
+            let id: u64 = if h.huffman { h.codes.value(mut s.r, d)?.to_u64() } else { s.a.symbol_id(d, mut s.ids, s.id_bits).to_u64() }
+            let flag: i32 = 0
+            if h.refine { flag = if h.huffman { s.r.bit(d)?.to_i32() } else { h.value(mut s, d, tables, 0, IARI)? & 255 } }
+            if id >= list.len() { fail BadJbig2 {} }
+            if flag == 0 { h.place(symbols[list[id].to_u64()], mut into, mut cur, t)? } else {
+                let b = h.refined(mut s, d, symbols[list[id].to_u64()], tables)?
+                h.place(b, mut into, mut cur, t)?
+            }
+            count += 1
+        }
+    }
+}
+// Draws a symbol and moves on.
+@overflow(wrap) priv fn JbText.place(h: JbText, b: JbBitmap, mut into: JbBitmap, mut cur: i32, t: i32) fails { BadJbig2 } {
+    let w = b.w.to_i32()
+    let ht = b.h.to_i32()
+    let right = h.corner >= 2
+    let bottom = h.corner == 0 || h.corner == 2
+    // The step is before the symbol if the corner is at its end.
+    let before = if h.transposed { bottom } else { right }
+    let step = (if h.transposed { ht } else { w }) - 1
+    if before { cur = jb_int(cur.to_i64() + step.to_i64())? }
+    let (x, y) = if h.transposed { (t, cur) } else { (cur, t) }
+    if right { x = x - w + 1 }
+    if bottom { y = y - ht + 1 }
+    into.combine(b, x, y, h.op)
+    if !before { cur = jb_int(cur.to_i64() + step.to_i64())? }
+}
+// decode_symbol_instance_bitmap for a symbol that is refined.
+priv fn JbText.refined(h: JbText, mut s: JbInput, d: [u8], o: JbBitmap, tables: Vec<JbTable>) -> JbBitmap fails { BadJbig2 } {
+    let dw = h.value(mut s, d, tables, 3, IARDW)?
+    let dh = h.value(mut s, d, tables, 4, IARDH)?
+    let dx = h.value(mut s, d, tables, 6, IARDX)?
+    let dy = h.value(mut s, d, tables, 5, IARDY)?
+    let w = o.w.to_i64() + dw.to_i64()
+    let ht = o.h.to_i64() + dh.to_i64()
+    if w < 0 || ht < 0 || w > JB_MAX.to_i64() || ht > JB_MAX.to_i64() { fail BadJbig2 {} }
+    dx = jb_int((dw >> 1).to_i64() + dx.to_i64())?
+    dy = jb_int((dh >> 1).to_i64() + dy.to_i64())?
+    let b = jb_bitmap(w.to_u32(), ht.to_u32(), false)?
+    if !h.huffman { jb_refine(mut b, o, mut s.a, d, mut s.refine, dx, dy, h.template, h.at, false); return b }
+    let n = tables[h.tables[7]].value(mut s.r, d)?
+    if n < 0 { fail BadJbig2 {} }
+    s.r.align()
+    let at = s.r.take(d, n.to_u64())?
+    let data = d[at..at + n.to_u64()]
+    let a = jb_arith(data)
+    let cx: Vec<u8> = []
+    jb_contexts(mut cx, jb_refine_bits(h.template))
+    jb_refine(mut b, o, mut a, data, mut cx, dx, dy, h.template, h.at, false)
+    b
+}
+
+// SymbolDictionary with RetainedContexts. The symbols are kept in one list; `list` are the exported ones.
+struct JbSymbols { num: u32, list: Vec<u32>, retained: bool, generic: Vec<u8>, refine: Vec<u8> }
+// The contexts of another template have another size, which makes Rust panic.
+priv fn jb_reuse(v: Vec<u8>, bits: u32) -> Vec<u8> {
+    let out = v.clone()
+    while out.len() < 1u64 << bits { out.push(0) }
+    out
+}
+// symbol::parse and symbol::decode. `list` starts with the symbols of the dictionaries the segment refers to, `from` is the index of the
+// one whose contexts can be used, if there is one.
+fn jb_symbols(d: [u8], num: u32, mut list: Vec<u32>, mut symbols: Vec<JbBitmap>, tables: Vec<JbTable>, custom: Vec<u32>, dicts: Vec<JbSymbols>, from: Option<u64>) -> JbSymbols fails { BadJbig2 } {
+    let head = JbReader {}
+    let f = head.short(d)?
+    let huffman = f & 1 != 0
+    let refagg = f & 2 != 0
+    let used: u64 = 0
+    let height_table = jb_pick(f >> 2 & 3, 3, 1, custom, mut used)?
+    let width_table = jb_pick(f >> 4 & 3, 1, 1, custom, mut used)?
+    let size_table = jb_pick(f >> 6 & 1, 0, 0, custom, mut used)?
+    let count_table = jb_pick(f >> 7 & 1, 0, 0, custom, mut used)?
+    let template = f >> 10 & 3
+    let refine_template = f >> 12 & 1
+    let at = if huffman { [JbAt {}; 4] } else { jb_at_pixels(mut head, d, template)? }
+    let refine_at: [JbAt; 2] = if refagg && refine_template == 0 { jb_refine_at(mut head, d)? } else { [JbAt {}; 2] }
+    let exported = head.word(d)?
+    let new = head.word(d)?
+    if exported.to_u64() + new.to_u64() > JB_MAX.to_u64() { fail BadJbig2 {} }
+    let data = d[head.pos()..]
+
+    let out = JbSymbols { num, list: [], retained: f & 512 != 0, generic: [], refine: [] }
+    let s = JbInput { r: JbReader {}, a: jb_arith(data), ints: [], ids: [], id_bits: 0, refine: [] }
+    let generic: Vec<u8> = []
+    if f & 256 != 0 {
+        let .Some(p) = from else { fail BadJbig2 {} }
+        if !dicts[p].retained { fail BadJbig2 {} }
+        generic = jb_reuse(dicts[p].generic, jb_context_bits(template))
+        s.refine = jb_reuse(dicts[p].refine, jb_refine_bits(refine_template))
+    } else {
+        jb_contexts(mut generic, jb_context_bits(template))
+        jb_contexts(mut s.refine, jb_refine_bits(refine_template))
+    }
+    // IADH, IADW, IAEX, IAAI
+    let ints: Vec<u8> = Vec.filled(2048, 0u8)
+    let inputs = list.len().to_u32()
+    let total = inputs + new
+    let id_bits = jb_id_bits(total)
+    if refagg && !huffman { s.start_text(id_bits) }
+    let text = JbText {
+        g: JbRegion { w: 0, h: 0 }, huffman, refine: true, log_strip: 0, corner: 1, transposed: false, op: .Or, black: false, offset: 0, template: refine_template,
+        at: refine_at, tables: [5, 7, 10, 14, 14, 14, 14, 0], count: 0, codes: JbTable { nodes: [] }, from: 0,
+    }
+    if refagg && huffman {
+        // build_uniform
+        let lines: Vec<JbLine> = []
+        for i in 0..total { lines.push(JbLine { low: i.to_i32(), prefix: id_bits, bits: 0 }) }
+        text.codes = jb_table(lines)?
+    }
+    let done: u32 = 0
+    let height: i64 = 0
+    let idle: u32 = 0
+    while done < new {
+        // decode_height_class
+        let .Some(dh) = (if huffman { tables[height_table].read(mut s.r, data)? } else { s.a.int(data, mut ints, 0) }) else { fail BadJbig2 {} }
+        height += dh.to_i64()
+        if height < 0 || height > 4294967295 { fail BadJbig2 {} }
+        let width: i64 = 0
+        let sum: i64 = 0
+        let widths: Vec<u32> = []
+        let start = done
+        loop {
+            let .Some(dw) = (if huffman { tables[width_table].read(mut s.r, data)? } else { s.a.int(data, mut ints, 512) }) else { break }
+            if done >= new { fail BadJbig2 {} }
+            width += dw.to_i64()
+            sum += width
+            if width < 0 || sum > 4294967295 { fail BadJbig2 {} }
+            if huffman && !refagg { widths.push(width.to_u32()) } else {
+                if height > JB_MAX.to_i64() { fail BadJbig2 {} }
+                text.g = JbRegion { w: width.to_u32(), h: height.to_u32() }
+                let b = if !refagg {
+                    let b = text.g.bitmap(false)?
+                    jb_generic(mut b, mut s.a, data, mut generic, template, false, at, [])
+                    b
+                } else {
+                    let .Some(n) = (if huffman { tables[count_table].read(mut s.r, data)? } else { s.a.int(data, mut ints, 1536) }) else { fail BadJbig2 {} }
+                    if n < 1 { fail BadJbig2 {} }
+                    text.count = n.to_u32()
+                    if n == 1 { text.refined_symbol(mut s, data, id_bits, list, symbols, tables)? } else {
+                        let b = text.g.bitmap(false)?
+                        text.draw(mut s, data, list, symbols, tables, mut b)?
+                        b
+                    }
+                }
+                list.push(symbols.len().to_u32())
+                symbols.push(move b)
+            }
+            done += 1
+        }
+        if done == start {
+            // Rust goes on for ever.
+            idle += 1
+            if idle > 1000000 { fail BadJbig2 {} }
+        } else { idle = 0 }
+        if huffman && !refagg {
+            // decode_height_class_collective_bitmap
+            let n = tables[size_table].value(mut s.r, data)?
+            if n < 0 || sum > JB_MAX.to_i64() || height > JB_MAX.to_i64() { fail BadJbig2 {} }
+            s.r.align()
+            let w = sum.to_u32()
+            let h = height.to_u32()
+            let all: JbBitmap = JbBitmap { w: 0, h: 0, stride: 0, data: [] }
+            if n == 0 {
+                let row = (w.to_u64() + 7) / 8
+                let p = s.r.take(data, row * h.to_u64())?
+                all = jb_bitmap(w, h, false)?
+                for y in 0..h { for i in 0..row {
+                    let v = data[p].to_u32()
+                    let k = i.to_u32() * 8
+                    // Not the pixels after the end of the row.
+                    if k + 8 > w { v &= 255u32 << (k + 8 - w) & 255 }
+                    all.data[(y * all.stride).to_u64() + i / 4] |= v << (24 - k % 32)
+                    p += 1
+                } }
+            } else {
+                let p = s.r.take(data, n.to_u64())?
+                all = jb_bitmap(w, h, false)?
+                let _ = jb_mmr(mut all, data[p..p + n.to_u64()])?
+            }
+            let x: u32 = 0
+            for w in widths {
+                list.push(symbols.len().to_u32())
+                symbols.push(all.cut(x, w)?)
+                x += w
+            }
+        }
+    }
+    // export_symbols
+    let index: u32 = 0
+    let export = false
+    idle = 0
+    while index < total {
+        let .Some(n) = (if huffman { tables[0].read(mut s.r, data)? } else { s.a.int(data, mut ints, 1024) }) else { fail BadJbig2 {} }
+        if n < 0 || n.to_u32() > total - index { fail BadJbig2 {} }
+        if n == 0 { idle += 1; if idle > 1000000 { fail BadJbig2 {} } } else { idle = 0 }
+        for i in index..index + n.to_u32() { if export { out.list.push(list[i.to_u64()]) } }
+        index += n.to_u32()
+        export = !export
+    }
+    if out.list.len() != exported.to_u64() { fail BadJbig2 {} }
+    if out.retained {
+        out.generic = move generic
+        out.refine = std.mem.take(mut s.refine)
+    }
+    out
+}
+// decode_refinement_bitmap
+priv fn JbText.refined_symbol(h: JbText, mut s: JbInput, d: [u8], id_bits: u32, list: Vec<u32>, symbols: Vec<JbBitmap>, tables: Vec<JbTable>) -> JbBitmap fails { BadJbig2 } {
+    let id: u64 = if h.huffman { s.r.bits(d, std.num.max(id_bits, 1))?.to_u64() } else { s.a.symbol_id(d, mut s.ids, id_bits).to_u64() }
+    let dx = h.value(mut s, d, tables, 6, IARDX)?
+    let dy = h.value(mut s, d, tables, 5, IARDY)?
+    if id >= list.len() { fail BadJbig2 {} }
+    let o = list[id].to_u64()
+    let b = h.g.bitmap(false)?
+    if !h.huffman { jb_refine(mut b, symbols[o], mut s.a, d, mut s.refine, dx, dy, h.template, h.at, false); return b }
+    let n = tables[0].value(mut s.r, d)?
+    s.r.align()
+    if n < 0 { fail BadJbig2 {} }
+    let at = s.r.take(d, n.to_u64())?
+    let data = d[at..at + n.to_u64()]
+    let a = jb_arith(data)
+    jb_refine(mut b, symbols[o], mut a, data, mut s.refine, dx, dy, h.template, h.at, false)
+    b
+}

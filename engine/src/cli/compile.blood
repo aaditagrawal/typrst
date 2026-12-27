@@ -80,7 +80,8 @@ pub fn new_job(args: CliArgs, t: Term, watch: bool) -> CliJob needs { CliIo } fa
     let stamp = args.get("creation-timestamp")
     if !stamp.is_empty() {
         j.stamp = .Some(stamp_of(stamp))
-        if Datetime.from_timestamp(stamp_of(stamp)).is_none() { fail CliErr { msg: "creation timestamp is out of range" } }
+        // The years of chrono: -262143 to 262142
+        if stamp_of(stamp) < -8334601228800 || stamp_of(stamp) > 8210266876799 { fail CliErr { msg: "creation timestamp is out of range" } }
     }
     j.ppi = cli_parse_float(args.get("ppi")) catch { CliBad { .. } => 144.0 }
     j.jobs = (cli_parse_int(args.get("jobs"), 0, 0xffff_ffff_ffff_ffff) catch { CliBad { .. } => (false, 0u64) }).1
@@ -106,26 +107,28 @@ pub struct Compiled { ok: bool, deps: Vec<str> }
 
 // compile_once: compile, export, report. kept: none or the World of the last compilation, see core/keep.
 pub fn CliJob.compile_once(mut j: CliJob, mut p: Project, mut fonts: TextState, mut kept: Vec<World>) -> Compiled needs { CliIo } fails { CliErr } {
+    let record = j.timings_path()?
     let start = std.sys.Clock.now()
     if j.watching { j.status("compiling ...", 0) }
-    let record = j.timings_path()?
-    let clock = Timings { on: !j.timings.is_empty(), start: start }
-    clock.begin("compile once")
     let ok = false
     let outputs: Vec<str> = Vec.new()
     let fetches: Vec<CliFetch> = Vec.new()
     let w = j.next_world(mut p, mut fonts, mut kept)
+    w.x.timing = TimingState { on: !j.timings.is_empty() }
+    w.time_in("compile once")
     loop {
         w.x.keep.on = j.watching && j.format != "html" && j.format != "bundle" && j.input != "-"
         w.x.cli.fetches = move fetches
         w.opts.target = match j.format { "html" => .Html, "bundle" => .Bundle, _ => .Paged }
-        clock.begin("compile")
+        w.time_in("compile")
         let main: Option<u32> = try { .Some(w.load_source(p.main, 0)?) } catch { Err { .. } => { w.hint_main(p.main); .None } }
         let done = if main is .Some(file) { try { w.compile(file)?; true } catch { Err { .. } => false } } else { false }
-        clock.end("compile")
+        w.time_out()
         fetches = std.mem.take(mut w.x.cli.fetches)
         if cli_download(mut fetches, j.term, j.args.cert) {
+            let timing = std.mem.take(mut w.x.timing)
             w = p.world(j.args, std.mem.replace(mut w.x.text, TextState.new()))
+            w.x.timing = move timing
             continue
         }
         ok = done
@@ -133,9 +136,7 @@ pub fn CliJob.compile_once(mut j: CliJob, mut p: Project, mut fonts: TextState, 
     }
     if ok && w.reads_one_of(j.args.guard) { fail CliErr { msg: "an output would replace an input file", code: 2 } }
     if ok {
-        clock.begin("export")
         ok = try { outputs = j.export(mut w)?; true } catch { Err { .. } => false }
-        clock.end("export")
         if j.closed { return Compiled { ok: false, deps: Vec.new() } }
     }
     let warnings = std.mem.take(mut w.warnings)
@@ -147,13 +148,16 @@ pub fn CliJob.compile_once(mut j: CliJob, mut p: Project, mut fonts: TextState, 
         else { j.status("compiled with warnings in ${duration_text(ms)}", 1) }
     }
     w.print_diags(j.term, j.workdir, w.errs[0..(if ok { 0 } else { w.errs.len() })], warnings, j.short)
-    if ok { j.open_output()? }
+    let failed: Option<CliErr> = .None
+    if ok { j.open_output() catch { e => { failed = .Some(e) } } }
     let deps = w.dependencies()
-    if !j.deps.is_empty() {
-        j.write_deps(w, deps, ok, outputs) catch { CliErr { msg, .. } => fail CliErr { msg: if j.closed { "" } else { "failed to create dependency file (${msg})" } } }
+    if !j.deps.is_empty() && failed is .None {
+        j.write_deps(w, deps, ok, outputs) catch { CliErr { msg, .. } => { failed = .Some(CliErr { msg: if j.closed { "" } else { "failed to create dependency file (${msg})" } }) } }
     }
-    clock.end("compile once")
-    j.write_timings(clock, record)?
+    w.time_out()
+    // The recording is written even then, and its own error comes first.
+    j.write_timings(w, record)?
+    if failed is .Some(e) { fail e }
     // Everything is written. Freeing a large document piece by piece would take a few percent of the whole run.
     // An instrumented build (make optimized) writes its profile only at a regular end.
     if j.args.last && !j.watching && std.sys.Env.var("LLVM_PROFILE_FILE") is .None { std.sys.Process.exit(if ok { 0 } else { 1 }) }
@@ -282,7 +286,8 @@ fn CliJob.export_images(mut j: CliJob, mut w: World) -> Vec<str> needs { CliIo }
     // Several processes draw the pages, see native/pages.c. What one of them can't do is done again here, which also reports the error.
     let shares: u64 = 1
     let per: u64 = if j.format == "png" { 1 } else { 12 }
-    if !j.to_stdout && !j.watching && chosen.len() > per {
+    // A recording is that of one process.
+    if !j.to_stdout && !j.watching && !w.x.timing.on && chosen.len() > per {
         shares = PageShares.cores().to_u64()
         if j.jobs > 0 && j.jobs < shares { shares = j.jobs }
         if shares * per > chosen.len() { shares = chosen.len() / per }
@@ -330,9 +335,13 @@ fn CliJob.export_image(mut j: CliJob, mut w: World, page: u64, path: str) needs 
     let warned = w.warnings.len()
     let failed = ""
     if j.format == "png" {
+        w.time_in("render")
+        defer w.time_out()
         let data = export_png(mut w, page, j.ppi)?
         j.put(path, j.to_stdout, data) catch { e => { failed = io_text(e) } }
     } else {
+        w.time_in("svg")
+        defer w.time_out()
         let text = export_svg(mut w, page, SvgOptions { pretty: j.pretty })?
         j.put(path, j.to_stdout, text) catch { e => { failed = io_text(e) } }
     }
@@ -368,23 +377,41 @@ pub fn CliJob.open_output(mut j: CliJob) needs { CliIo } fails { CliErr } {
     if !j.viewer.is_empty() {
         if mac { tries.push(["/usr/bin/open", target.clone(), "-a", j.viewer.clone()]) } else { tries.push([j.viewer.clone(), target.clone()]) }
     } else if mac { tries.push(["/usr/bin/open", target.clone()]) } else {
+        if in_wsl() { tries.push(["wslview", if target.starts_with("/") { path_diff(target, j.workdir) } else { target.clone() }]) }
         for p in ["xdg-open", "gio", "gnome-open", "kde-open"] { tries.push(if p == "gio" { [p.clone(), "open", target.clone()] } else { [p.clone(), target.clone()] }) }
     }
     let last = ""
     let names = ""
     for t in tries {
-        let cmd = std.sys.command(t[0])
-        for i in 1..t.len() { cmd.args.push(t[i].clone()) }
-        cmd.stdout = .Null
-        cmd.stderr = .Null
         if !names.is_empty() { names.push(", ") }
         names.push(t[0])
-        let ran = true
-        let _ = std.sys.Process.run_status(cmd) catch { e => { last = io_text(e); ran = false; continue } }
-        if ran { return }
+        try { start_detached(t)?; return } catch { e => { last = io_text(e) } }
     }
     if !j.viewer.is_empty() { fail CliErr { msg: "failed to open file with ${j.viewer} (${last})" } }
     fail CliErr { msg: "failed to open file with any of these resource openers: ${names} (${last})" }
+}
+// is_wsl: Linux in Windows, but not in a container there.
+fn in_wsl() -> bool needs { std.sys.Fs } {
+    if !file_says("/proc/sys/kernel/osrelease", "microsoft") && !file_says("/proc/version", "microsoft") { return false }
+    !(std.sys.Fs.exists("/.dockerenv") catch { _ => false }) && !file_says("/proc/self/cgroup", "docker")
+}
+fn file_says(path: str, word: str) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { _ => return false }
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(data)).contains(word)
+}
+pub extern service Detached {
+    fn detach(args: [u8]) -> i32 = "typrst_detach";
+}
+// Starts a program without waiting for it, see native/detach.c. Fails if it can't be started.
+fn start_detached(args: [str]) needs { Detached } fails { std.sys.IoError } {
+    let all: Vec<u8> = Vec.new()
+    for a in args {
+        let bytes: [u8] = a
+        for b in bytes { all.push(b) }
+        all.push(0)
+    }
+    let code = Detached.detach(all)
+    if code != 0 { fail std.sys.io_of(code, args[0]) }
 }
 
 // ---------------------------------------------------------------------------- --deps
@@ -393,7 +420,8 @@ fn CliJob.write_deps(mut j: CliJob, w: World, files: [str], ok: bool, outputs: [
     let root = w.opts.root.clone()
     let base = path_diff(root, j.workdir)
     let inputs: Vec<str> = Vec.new()
-    for f in files {
+    for i in hash_order(files.len(), j.input == "-") {
+        let f = files[i]
         if root != "/" && f.starts_with("${root}/") { inputs.push(path_join(base, f[root.len() + 1..f.len()].clone())) } else { inputs.push(f.clone()) }
     }
     let out = ""
@@ -424,6 +452,33 @@ fn CliJob.write_deps(mut j: CliJob, w: World, files: [str], ok: bool, outputs: [
         },
     }
     j.put(j.deps, j.deps_stdout, out) catch { e => fail CliErr { msg: io_text(e) } }
+}
+// The order in which FileStore::dependencies walks its hash map of file numbers: std's hash table (hashbrown) with
+// linear probing, hashed by rustc-hash 2. The main file has the number 1; `<empty>` and, for a main file on disk,
+// `<stdin>` take the next ones.
+pub fn hash_order(count: u64, stdin: bool) -> Vec<u64> {
+    let table: Vec<u64> = [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX]
+    let room: u64 = 3
+    for i in 0..count {
+        if i == room {
+            let old = std.mem.take(mut table)
+            for _ in 0..old.len() * 2 { table.push(std.u64.MAX) }
+            for x in old { if x != std.u64.MAX { hash_put(mut table, x, stdin) } }
+            room = if table.len() < 16 { table.len() - 1 } else { table.len() / 8 * 7 }
+        }
+        hash_put(mut table, i, stdin)
+    }
+    let out: Vec<u64> = []
+    for x in table { if x != std.u64.MAX { out.push(x) } }
+    out
+}
+@overflow(wrap)
+fn hash_put(mut table: Vec<u64>, i: u64, stdin: bool) {
+    let id: u64 = if i == 0 { 1 } else if stdin { i + 2 } else { i + 3 }
+    let h = id * 0xf1357aea2e62a9c5
+    let at = (h << 26 | h >> 38) & (table.len() - 1)
+    while table[at] != std.u64.MAX { at = (at + 1) & (table.len() - 1) }
+    table[at] = i
 }
 // Escapes a path for a Makefile (from Cargo and rustc).
 pub fn make_munge(s: str) -> str {
@@ -463,25 +518,15 @@ pub fn json_quote(s: str) -> str {
 }
 
 // ---------------------------------------------------------------------------- --timings
-struct Timings { on: bool, start: u64, text: str = "" }
-fn Timings.event(mut t: Timings, name: str, kind: str) needs { std.sys.Clock } {
-    if !t.on { return }
-    if !t.text.is_empty() { t.text.push(",") }
-    let ns = std.sys.Clock.now() - t.start
-    t.text.push("{\"name\":${json_quote(name)},\"cat\":\"typst\",\"ph\":\"${kind}\",\"ts\":${ns / 1000}.0,\"pid\":1,\"tid\":1,\"args\":null}")
-}
-fn Timings.begin(mut t: Timings, name: str) needs { std.sys.Clock } { t.event(name, "B") }
-fn Timings.end(mut t: Timings, name: str) needs { std.sys.Clock } { t.event(name, "E") }
 // Timer::record: where the recording of the next run goes.
 fn CliJob.timings_path(j: CliJob) -> str fails { CliErr } {
     if !j.timings.contains("{n}") && j.runs > 0 { fail CliErr { msg: "cannot export multiple recordings without `{n}` in path" } }
     j.timings.replace("{n}", "${j.runs}")
 }
-fn CliJob.write_timings(mut j: CliJob, t: Timings, path: str) needs { CliIo } fails { CliErr } {
-    if !t.on { return }
+fn CliJob.write_timings(mut j: CliJob, w: World, path: str) needs { CliIo } fails { CliErr } {
+    if !w.x.timing.on { return }
     j.runs += 1
-    let text = "[${t.text}]"
-    write_file(path, text) catch { e => fail CliErr { msg: "failed to create file: ${io_text(e)}" } }
+    write_file(path, w.timing_json()) catch { e => fail CliErr { msg: "failed to create file: ${io_text(e)}" } }
 }
 // typst_utils::format_duration
 pub fn duration_text(ns: u64) -> str {
@@ -507,10 +552,22 @@ fn fixed2(n: u64, unit: u64) -> str {
     if r == 0 { "${c / 100}" } else if r % 10 == 0 { "${c / 100}.${r / 10}" } else { "${c / 100}.${if r < 10 { "0" } else { "" }}${r}" }
 }
 
+test "cli: a viewer runs on its own" {
+    provide { Detached, std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let ok = try { start_detached(["sleep", "3"])?; true } catch { _ => false }
+        assert ok && std.sys.Clock.now() - start < 2000000000
+        let text = try { start_detached(["/nowhere/viewer", "a b"])?; "" } catch { e => io_text(e) }
+        assert text == "No such file or directory (os error 2)"
+    }
+}
 test "cli: output names and make escapes" {
     assert page_path("a-{0p}-of-{t}-{p}.png", 3, 12) == "a-03-of-12-3.png"
     assert has_page_template("x{n}") && !has_page_template("x{t}")
     assert duration_text(1234567890) == "1.23 s" && duration_text(56700000) == "56.7 ms" && duration_text(62000000000) == "1 min 2 s"
+    // The order of the official program for a file that reads three, seven others.
+    assert hash_order(4, false) == [2, 0, 3, 1] && hash_order(3, true) == [2, 1, 0]
+    assert hash_order(16, false) == [8, 11, 3, 14, 6, 0, 9, 1, 12, 4, 15, 7, 10, 13, 2, 5]
     assert make_munge("a b:c#d$$e\\ f") == "a\\ b\\:c\\#d$$$$e\\\\\\ f"
     assert json_quote("a\"\n\u{1}ü") == "\"a\\\"\\n\\u0001ü\""
 }

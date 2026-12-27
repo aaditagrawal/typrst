@@ -1,0 +1,508 @@
+// URLs: url 2.5.4 (src/parser.rs and src/host.rs) and percent-encoding 2.3.2. IPv6 addresses go through std.url.
+namespace bib
+
+/// `url::ParseError`
+pub struct UrlError { message: str }
+
+/// `SchemeType`
+priv enum Scheme { File, Special, Other }
+priv fn Scheme.is_special(s: Scheme) -> bool { !(s is .Other) }
+priv fn Scheme.is_file(s: Scheme) -> bool { s is .File }
+priv fn scheme_type(s: str) -> Scheme {
+    if s == "file" { return .File }
+    if s == "http" || s == "https" || s == "ws" || s == "wss" || s == "ftp" { .Special } else { .Other }
+}
+priv fn default_port(s: str) -> u64 {
+    if s == "http" || s == "ws" { 80 } else if s == "https" || s == "wss" { 443 } else if s == "ftp" { 21 } else { 0 }
+}
+
+/// The input without tabs and newlines, and the place in it.
+priv struct UrlInput { s: str, at: u64 }
+priv fn UrlInput.is_empty(i: UrlInput) -> bool { i.at >= i.s.len() }
+/// The byte `k` places ahead, 0 at the end.
+priv fn UrlInput.peek(i: UrlInput, k: u64) -> u8 { if i.at + k < i.s.len() { i.s.byte(i.at + k) } else { 0u8 } }
+
+priv const SLASH: u8 = 47u8
+priv const BACKSLASH: u8 = 92u8
+priv const QUESTION: u8 = 63u8
+priv const HASH: u8 = 35u8
+priv const COLON: u8 = 58u8
+
+priv fn any_slash(b: u8) -> bool { b == SLASH || b == BACKSLASH }
+priv fn ends_path(b: u8) -> bool { b == QUESTION || b == HASH }
+
+/// The sets of characters that are percent-encoded. Control characters and all of non-ASCII always are.
+priv const CONTROLS: str = ""
+priv const FRAGMENT: str = " \"<>`"
+priv const PATH: str = " \"<>`#?\u{7b}\u{7d}"
+priv const USERINFO: str = " \"<>`#?\u{7b}\u{7d}/:;=@[\\]^|"
+priv const QUERY: str = " \"#<>"
+priv const SPECIAL_QUERY: str = " \"#<>'"
+
+/// `utf8_percent_encode` of one byte
+priv fn encode_byte(mut out: str, b: u8, set: str) {
+    let encode = b < 32u8 || b >= 127u8
+    if !encode {
+        for i in 0..set.len() { if set.byte(i) == b { encode = true; break } }
+    }
+    if !encode { push_c(mut out, b.to_u32()); return }
+    let hex = "0123456789ABCDEF"
+    let hi = (b >> 4).to_u64()
+    let lo = (b & 15).to_u64()
+    out.push("%")
+    out.push(hex[hi..hi + 1])
+    out.push(hex[lo..lo + 1])
+}
+priv fn cut(mut out: str, n: u64) { out = out[0..n].clone() }
+
+/// `Url::parse`, with the serialized form as result.
+pub fn Url.parse(s: str) -> Option<Url> {
+    let r = try parse_url(s)
+    if r is .Ok(u) { return .Some(u.clone()) }
+    .None
+}
+
+/// A URL and the places of its parts. Without `//` after the scheme, only `text`, `query` and `fragment` are set.
+pub struct UrlParts {
+    text: str, scheme_end: u64 = 0, username_end: u64 = 0, host_start: u64 = 0, host_end: u64 = 0, port: Option<u64> = Option.None,
+    path_start: u64 = 0, query: Option<u64> = Option.None, fragment: Option<u64> = Option.None,
+}
+pub fn UrlParts.scheme(u: UrlParts) -> str { u.text[0..u.scheme_end].clone() }
+/// `Url::host_str`; an IPv6 address has brackets.
+pub fn UrlParts.host(u: UrlParts) -> str { u.text[u.host_start..u.host_end].clone() }
+pub fn UrlParts.path(u: UrlParts) -> str { u.text[u.path_start..u.path_end()].clone() }
+pub fn UrlParts.query_text(u: UrlParts) -> str { if u.query is .Some(q) { u.text[q + 1..u.fragment ?? u.text.len()].clone() } else { "" } }
+/// `Url::username` and `Url::password`
+pub fn UrlParts.login(u: UrlParts) -> (str, str) {
+    if u.host_start == u.scheme_end + 3 { return ("", "") }
+    let rest = u.text[u.username_end..u.host_start - 1].clone()
+    (u.text[u.scheme_end + 3..u.username_end].clone(), if rest.is_empty() { "" } else { rest[1..rest.len()].clone() })
+}
+priv fn UrlParts.path_end(u: UrlParts) -> u64 { u.query ?? (u.fragment ?? u.text.len()) }
+
+/// `Input::new_trim_c0_control_and_space`: also without tabs and newlines
+priv fn url_input(text: str) -> UrlInput {
+    let lo: u64 = 0
+    let hi = text.len()
+    while lo < hi && text.byte(lo) <= 32u8 { lo += 1 }
+    while lo < hi && text.byte(hi - 1) <= 32u8 { hi -= 1 }
+    let input = UrlInput { s: "", at: 0 }
+    for c: u32 in text[lo..hi].chars() { if c != 9u32 && c != 10u32 && c != 13u32 { push_c(mut input.s, c) } }
+    input
+}
+/// `Parser::parse_scheme`: goes on after the colon.
+priv fn take_scheme(mut input: UrlInput) -> Option<str> {
+    let p: u64 = 0
+    while p < input.s.len() {
+        let b = input.s.byte(p)
+        let ok = is_ascii_letter(b) || (p > 0 && ((b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8))
+        if !ok { break }
+        p += 1
+    }
+    if p == 0 || p >= input.s.len() || input.s.byte(p) != COLON { return .None }
+    input.at = p + 1
+    .Some(to_lowercase(input.s[0..p]))
+}
+
+/// `Parser::parse_url`
+pub fn parse_url(text: str) -> Url fails { UrlError } { Url { text: parse_url_parts(text)?.text.clone() } }
+pub fn parse_url_parts(text: str) -> UrlParts fails { UrlError } {
+    let input = url_input(text)
+    let .Some(scheme) = take_scheme(mut input) else { fail UrlError { message: "relative URL without a base" } }
+    parse_with_scheme(scheme, mut input)?
+}
+priv fn parse_with_scheme(scheme: str, mut input: UrlInput) -> UrlParts fails { UrlError } {
+    let kind = scheme_type(scheme)
+    let u = UrlParts { text: "${scheme}:", scheme_end: scheme.len() }
+    match kind {
+        .File => { parse_file(mut u.text, mut input)? },
+        .Special => {
+            while any_slash(input.peek(0)) { input.at += 1 }
+            after_double_slash(mut u, mut input, kind)?
+        },
+        .Other => {
+            // `parse_non_special`
+            if input.peek(0) == SLASH && input.peek(1) == SLASH {
+                input.at += 2
+                after_double_slash(mut u, mut input, kind)?
+            } else {
+                let path_start = u.text.len()
+                if input.peek(0) == SLASH {
+                    input.at += 1
+                    u.text.push("/")
+                    let has_host = false
+                    parse_path(mut u.text, mut input, kind, mut has_host, path_start)
+                    // A leading empty path segment would become a host.
+                    if u.text[path_start..u.text.len()].starts_with("//") { u.text = "${u.text[0..path_start]}/.${u.text[path_start..u.text.len()]}" }
+                } else {
+                    // `parse_cannot_be_a_base_path`
+                    while !input.is_empty() && !ends_path(input.peek(0)) {
+                        encode_byte(mut u.text, input.peek(0), CONTROLS)
+                        input.at += 1
+                    }
+                }
+            }
+        },
+    }
+    parse_query_and_fragment(mut u, mut input, kind)
+    u
+}
+priv fn parse_query_and_fragment(mut u: UrlParts, mut input: UrlInput, kind: Scheme) {
+    if !input.is_empty() && input.peek(0) == QUESTION {
+        u.query = .Some(u.text.len())
+        u.text.push("?")
+        input.at += 1
+        while !input.is_empty() && input.peek(0) != HASH {
+            encode_byte(mut u.text, input.peek(0), if kind.is_special() { SPECIAL_QUERY } else { QUERY })
+            input.at += 1
+        }
+    }
+    if !input.is_empty() {
+        u.fragment = .Some(u.text.len())
+        u.text.push("#")
+        input.at += 1
+        while !input.is_empty() {
+            encode_byte(mut u.text, input.peek(0), FRAGMENT)
+            input.at += 1
+        }
+    }
+}
+
+/// `Url::join` for a base of a special scheme other than file.
+pub fn UrlParts.join(base: UrlParts, text: str) -> UrlParts fails { UrlError } {
+    let input = url_input(text)
+    if take_scheme(mut input) is .Some(scheme) {
+        if scheme != base.scheme() || any_slash(input.peek(0)) && any_slash(input.peek(1)) { return parse_with_scheme(scheme, mut input)? }
+    }
+    // `parse_relative`
+    let kind = Scheme.Special
+    let u = base.clone()
+    u.fragment = .None
+    if input.is_empty() || input.peek(0) == HASH { cut(mut u.text, base.fragment ?? base.text.len()) } else if any_slash(input.peek(0)) && any_slash(input.peek(1)) {
+        // Only `//` counts as two; of others, any number is skipped.
+        if input.peek(0) == SLASH && input.peek(1) == SLASH { input.at += 2 } else { while any_slash(input.peek(0)) { input.at += 1 } }
+        u = UrlParts { text: base.text[0..base.scheme_end + 1].clone(), scheme_end: base.scheme_end }
+        after_double_slash(mut u, mut input, kind)?
+    } else {
+        cut(mut u.text, base.path_end())
+        u.query = .None
+        let has_host = true
+        if any_slash(input.peek(0)) {
+            cut(mut u.text, base.path_start)
+            u.text.push("/")
+            input.at += 1
+            parse_path(mut u.text, mut input, kind, mut has_host, base.path_start)
+        } else if input.peek(0) != QUESTION {
+            // `pop_path`; the path of the base is never empty.
+            if last_slash(u.text, base.path_start) is .Some(i) { cut(mut u.text, i + 1) }
+            parse_path(mut u.text, mut input, kind, mut has_host, base.path_start)
+        }
+    }
+    parse_query_and_fragment(mut u, mut input, kind)
+    u
+}
+
+/// `Parser::parse_file`
+priv fn parse_file(mut out: str, mut input: UrlInput) fails { UrlError } {
+    out.push("//")
+    let host_start = out.len()
+    let kind = Scheme.File
+    let has_host = false
+    if any_slash(input.peek(0)) && any_slash(input.peek(1)) {
+        input.at += 2
+        // `parse_file_host`
+        let end = input.at
+        while end < input.s.len() && !any_slash(input.s.byte(end)) && !ends_path(input.s.byte(end)) { end += 1 }
+        let name = input.s[input.at..end].clone()
+        if !is_drive_letter(name) {
+            input.at = end
+            if !name.is_empty() {
+                let host = parse_host(name)?
+                if host != "localhost" {
+                    out.push(host)
+                    has_host = true
+                }
+            }
+        }
+        if has_host {
+            let host_end = out.len()
+            parse_path_start(mut out, mut input, kind, mut has_host)
+            // The path starts with a drive letter.
+            if !has_host { out = "${out[0..host_start]}${out[host_end..out.len()]}" }
+        } else {
+            out.push("/")
+            parse_path(mut out, mut input, kind, mut has_host, host_start)
+        }
+    } else {
+        // file: without a slash
+        if !any_slash(input.peek(0)) { out.push("/") }
+        parse_path(mut out, mut input, kind, mut has_host, host_start)
+    }
+}
+
+/// `Parser::after_double_slash`
+priv fn after_double_slash(mut u: UrlParts, mut input: UrlInput, kind: Scheme) fails { UrlError } {
+    u.text.push("//")
+    let before_authority = u.text.len()
+    u.username_end = parse_userinfo(mut u.text, mut input, kind)?
+    let has_authority = before_authority != u.text.len()
+
+    // `parse_host_and_port`
+    let brackets = false
+    let end = input.at
+    while end < input.s.len() {
+        let b = input.s.byte(end)
+        if b == COLON && !brackets || b == SLASH || ends_path(b) || b == BACKSLASH && kind.is_special() { break }
+        if b == 91u8 { brackets = true }
+        if b == 93u8 { brackets = false }
+        end += 1
+    }
+    let name = input.s[input.at..end].clone()
+    input.at = end
+    if name.is_empty() && (kind.is_special() || input.peek(0) == COLON || has_authority) { fail UrlError { message: "empty host" } }
+    u.host_start = u.text.len()
+    u.text.push(if kind.is_special() { parse_host(name)? } else { parse_opaque_host(name)? })
+    u.host_end = u.text.len()
+    if input.peek(0) == COLON {
+        // `parse_port`
+        input.at += 1
+        let port: u64 = 0
+        let any = false
+        while !input.is_empty() {
+            let b = input.peek(0)
+            if b >= 48u8 && b <= 57u8 {
+                port = port * 10 + (b - 48u8).to_u64()
+                if port > 65535 { fail UrlError { message: "invalid port number" } }
+                any = true
+            } else if any_slash(b) || ends_path(b) {
+                break
+            } else {
+                fail UrlError { message: "invalid port number" }
+            }
+            input.at += 1
+        }
+        if any && (port != default_port(u.scheme()) || port == 0) { u.text.push(":${port}"); u.port = .Some(port) }
+    }
+    let has_host = true
+    u.path_start = u.text.len()
+    parse_path_start(mut u.text, mut input, kind, mut has_host)
+}
+
+/// `Parser::parse_userinfo`, with the end of the user name
+priv fn parse_userinfo(mut out: str, mut input: UrlInput, kind: Scheme) -> u64 fails { UrlError } {
+    let last_at: Option<u64> = .None
+    let p = input.at
+    while p < input.s.len() {
+        let b = input.s.byte(p)
+        if b == 64u8 { last_at = .Some(p) }
+        if b == SLASH || ends_path(b) || b == BACKSLASH && kind.is_special() { break }
+        p += 1
+    }
+    let .Some(end) = last_at else { return out.len() }
+    if end == input.at {
+        input.at += 1
+        let b = input.peek(0)
+        if b == SLASH || ends_path(b) || b == BACKSLASH && kind.is_special() { fail UrlError { message: "empty host" } }
+        return out.len()
+    }
+    let name_end: Option<u64> = .None
+    let in_password = false
+    let has_password = false
+    let has_username = false
+    while input.at < end {
+        let b = input.peek(0)
+        input.at += 1
+        if b == COLON && !in_password {
+            in_password = true
+            name_end = .Some(out.len())
+            // No colon if the password is empty.
+            if input.at < end { out.push(":"); has_password = true }
+        } else {
+            if !has_password { has_username = true }
+            encode_byte(mut out, b, USERINFO)
+        }
+    }
+    let at = name_end ?? out.len()
+    if has_username || has_password { out.push("@") }
+    input.at = end + 1
+    at
+}
+
+/// `Parser::parse_path_start`
+priv fn parse_path_start(mut out: str, mut input: UrlInput, kind: Scheme, mut has_host: bool) {
+    let path_start = out.len()
+    let b = input.peek(0)
+    if kind.is_special() {
+        // A special URL always has a non-empty path.
+        if !out.ends_with("/") {
+            out.push("/")
+            if any_slash(b) { input.at += 1 }
+        }
+    } else {
+        if ends_path(b) { return }
+        if !input.is_empty() && b != SLASH { out.push("/") }
+    }
+    parse_path(mut out, mut input, kind, mut has_host, path_start)
+}
+
+/// `Parser::parse_path`
+priv fn parse_path(mut out: str, mut input: UrlInput, kind: Scheme, mut has_host: bool, path_start: u64) {
+    loop {
+        let segment_start = out.len()
+        let slash = false
+        while !input.is_empty() {
+            let b = input.peek(0)
+            if ends_path(b) { break }
+            input.at += 1
+            if b == SLASH || b == BACKSLASH && kind.is_special() {
+                out.push("/")
+                slash = true
+                break
+            }
+            if kind.is_file() && out.len() > path_start && is_normal_drive_letter(out[path_start + 1..out.len()]) {
+                out.push("/")
+                segment_start += 1
+            }
+            encode_byte(mut out, b, PATH)
+        }
+        let segment_end = if slash { out.len() - 1 } else { out.len() }
+        let segment = out[segment_start..segment_end].clone().replace("%2e", ".").replace("%2E", ".").clone()
+        if segment == ".." {
+            cut(mut out, segment_start)
+            if out.ends_with("/") && last_slash_can_be_removed(out, path_start) { cut(mut out, out.len() - 1) }
+            shorten_path(mut out, kind, path_start)
+            if slash && !out.ends_with("/") { out.push("/") }
+        } else if segment == "." {
+            cut(mut out, segment_start)
+            if !out.ends_with("/") { out.push("/") }
+        } else if kind.is_file() && segment_start == path_start + 1 && is_drive_letter(segment) {
+            out = "${out[0..segment_start + 1]}:${if slash { "/" } else { "" }}"
+            has_host = false
+        }
+        if !slash { break }
+    }
+    if kind.is_file() {
+        let p = path_start
+        while p < out.len() && out.byte(p) == SLASH { p += 1 }
+        out = "${out[0..path_start]}/${out[p..out.len()]}"
+    }
+}
+
+/// The place of the last slash in s[lo ..].
+priv fn last_slash(s: str, lo: u64) -> Option<u64> {
+    let i = s.len()
+    while i > lo {
+        i -= 1
+        if s.byte(i) == SLASH { return .Some(i) }
+    }
+    .None
+}
+priv fn last_slash_can_be_removed(out: str, path_start: u64) -> bool {
+    let .Some(i) = last_slash(out[0..out.len() - 1], 0) else { return false }
+    // Neither the root slash nor the slash of a Windows drive letter.
+    i >= path_start && !starts_with_drive_letter(out[i + 1..out.len()])
+}
+priv fn shorten_path(mut out: str, kind: Scheme, path_start: u64) {
+    if out.len() == path_start { return }
+    if kind.is_file() && is_normal_drive_letter(out[path_start..out.len()]) { return }
+    // `pop_path`
+    let .Some(i) = last_slash(out, path_start) else { return }
+    if !(kind.is_file() && is_normal_drive_letter(out[i + 1..out.len()])) { cut(mut out, i + 1) }
+}
+
+priv fn starts_with_drive_letter(s: str) -> bool {
+    s.len() >= 2 && is_ascii_letter(s.byte(0)) && (s.byte(1) == COLON || s.byte(1) == 124u8)
+        && (s.len() == 2 || any_slash(s.byte(2)) || ends_path(s.byte(2)))
+}
+priv fn is_drive_letter(s: str) -> bool { s.len() == 2 && starts_with_drive_letter(s) }
+priv fn is_normal_drive_letter(s: str) -> bool { is_drive_letter(s) && s.byte(1) == COLON }
+
+/// `Host::parse`
+priv fn parse_host(text: str) -> str fails { UrlError } {
+    if text.starts_with("[") {
+        if text.ends_with("]") && std_host(text) is .Some(h) { return h.clone() }
+        fail UrlError { message: "invalid IPv6 address" }
+    }
+    let .Some(name) = uni.idna.to_ascii(percent_decode(text)) else { fail UrlError { message: "invalid international domain name" } }
+    if name.is_empty() { fail UrlError { message: "empty host" } }
+    let parts: Vec<str> = []
+    for p in name.split(".") { parts.push(p.clone()) }
+    if parts.len() > 1 && parts[parts.len() - 1].is_empty() { parts.truncate(parts.len() - 1) }
+    // `ends_in_a_number`
+    let last = parts[parts.len() - 1].clone()
+    let digits = !last.is_empty()
+    for b in std.bytes.of_str(last) { if b < 48u8 || b > 57u8 { digits = false } }
+    if !digits && !is_ipv4_number(last) { return name.clone() }
+    if ipv4_address(parts) is .Some(a) { return "${a >> 24}.${a >> 16 & 255}.${a >> 8 & 255}.${a & 255}" }
+    fail UrlError { message: "invalid IPv4 address" }
+}
+/// `percent_decode`: a sign without two digits stays.
+pub fn percent_decode(text: str) -> Vec<u8> {
+    let b: [u8] = text
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 37u8 && i + 2 < b.len() {
+            let hi = hex_digit(b[i + 1]) ?? 16u32
+            let lo = hex_digit(b[i + 2]) ?? 16u32
+            if hi < 16u32 && lo < 16u32 { out.push((hi * 16u32 + lo).to_u8()); i += 3; continue }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    out
+}
+/// `parse_ipv4number`: 0xffffffff + 1 for a number that is too large, none for something else
+priv fn ipv4_number(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let radix: u64 = 10
+    let i: u64 = 0
+    if s.starts_with("0x") || s.starts_with("0X") { radix = 16; i = 2 } else if s.len() >= 2 && s.byte(0) == 48u8 { radix = 8; i = 1 }
+    let n: u64 = 0
+    while i < s.len() {
+        let d = (hex_digit(s.byte(i)) ?? 16u32).to_u64()
+        if d >= radix { return .None }
+        n = std.num.min(n * radix + d, 0x1_0000_0000)
+        i += 1
+    }
+    .Some(n)
+}
+priv fn is_ipv4_number(s: str) -> bool { ipv4_number(s).is_some() }
+/// `parse_ipv4addr`
+priv fn ipv4_address(parts: [str]) -> Option<u64> {
+    if parts.len() > 4 { return .None }
+    let out: u64 = 0
+    for i in 0..parts.len() {
+        let .Some(n) = ipv4_number(parts[i]) else { return .None }
+        if i + 1 == parts.len() { return if n > 0xFFFF_FFFFu64 >> (8 * i) { .None } else { .Some(out + n) } }
+        if n > 255 { return .None }
+        out += n << (8 * (3 - i))
+    }
+    .None
+}
+/// An IPv6 address in brackets
+priv fn std_host(name: str) -> Option<str> {
+    let prefix = "http://"
+    // Characters that would end the host.
+    for c: u32 in name.chars() { if c == 47u32 || c == 63u32 || c == 35u32 || c == 92u32 || c == 64u32 { return .None } }
+    let r = try std.url.parse("${prefix}${name}/")
+    if r is .Ok(u) {
+        let h = u.href()
+        return .Some(h[prefix.len()..h.len() - 1].clone())
+    }
+    .None
+}
+
+/// `Host::parse_opaque`
+priv fn parse_opaque_host(name: str) -> str fails { UrlError } {
+    if name.starts_with("[") { return parse_host(name)? }
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        for bad in [0u8, 32u8, HASH, SLASH, COLON, 60u8, 62u8, QUESTION, 64u8, 91u8, BACKSLASH, 93u8, 94u8, 124u8] {
+            if b == bad { fail UrlError { message: "invalid domain character" } }
+        }
+        encode_byte(mut out, b, CONTROLS)
+    }
+    out
+}

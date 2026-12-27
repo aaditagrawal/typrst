@@ -1,0 +1,702 @@
+namespace ty
+
+// Freeing values. In Rust the memory of a value is freed with the last reference to it. Here values lie in arenas, and what
+// became garbage since some point is swept out where all references to it are known:
+// - when a function returns: only its result can refer to anything that was made meanwhile;
+// - between two iterations of a loop: the variables and what the loop has collected;
+// - in functions that call another one for many items (`map`, `fold`, `sorted`, ..): what they have collected.
+//
+// A sweep follows the references from there (World.sweep_roots says what else can refer to something) through arrays,
+// dictionaries, arguments, content, styles, functions, selectors and so on. What was made before that point stays where it
+// is and is not looked into, because only variables can change something older, and those only arrays and dictionaries.
+// Of the rest, what was not reached is freed:
+// - text, the items of arrays and dictionaries: what is in use is moved together. Numbers of arrays and so on don't change;
+// - other arenas: what lies behind the last thing in use is cut off, and its numbers are given out again. Unreached
+//   functions, selectors and bytes in front of that lose what they hold.
+// Whoever remembers a value or a number outside of what World.sweep_roots looks at has to change World.arena_other or to
+// increase w.x.memo.pins. If that happened since the point (a layout, an introspection, the evaluation of a module), nothing
+// is freed.
+//
+// A sweep costs as much as looking at what it reaches, so it waits until enough was allocated (World.pays, World.turn_over).
+
+@derive(Copy) pub struct ArenaMark {
+    text: u64, vals: u64, ents: u64, blobs: u64, blob_bytes: u64, arrays: u64, dicts: u64, dict_index: u64,
+    nodes: u64, fields: u64, styles: u64, links: u64, quads: u64, strokes: u64, closures: u64, withs: u64, args: u64, arg_items: u64,
+    recipes: u64, selectors: u64, states: u64, counters: u64,
+    syms: u64, sym_text: u64, consts: u64, calls: u64, plugins: u64, out: u64, ev_args: u64, items: u64, props: u64, other: u64,
+    // For World.pays: memo.kept when the mark was made and when the current turn of the loop began, the bytes since the
+    // mark that were left by the last sweep, and how much that one looked at, in bytes.
+    sure: u64, turn: u64, live: u64 = 0, looked: u64 = 0,
+}
+const VALUE_SIZE: u64 = 32
+const ENTRY_SIZE: u64 = 40
+const RECLAIM_LEAST: u64 = 1048576
+const RECLAIM_MOST: u64 = 134217728       // even if more than that is in use
+
+@inline pub fn World.arena_mark(w: World) -> ArenaMark {
+    ArenaMark {
+        text: w.text.len(), vals: w.vals.len(), ents: w.ents.len(), blobs: w.blobs.len(), blob_bytes: w.x.memo.blob_bytes,
+        arrays: w.arrays.len(), dicts: w.dicts.len(), dict_index: w.dict_index.len(),
+        nodes: w.nodes.len(), fields: w.fields.len(), styles: w.styles.len(), links: w.links.len(), quads: w.quads.len(), strokes: w.x.strokes_partial.len(),
+        closures: w.closures.len(), withs: w.withs.len(), args: w.args.len(), arg_items: w.arg_items.len(), recipes: w.recipes.len(), selectors: w.x.selectors.len(),
+        states: w.x.states.len(), counters: w.x.counters.len(), syms: w.syms.len(), sym_text: w.x.found.sym_text.len(),
+        consts: w.x.eval.consts.len(), calls: w.x.memo.calls.len(), plugins: w.x.data.plugins.memos.len(),
+        out: w.x.eval.out.len(), ev_args: w.x.eval.args.len(), items: w.x.eval.made, props: w.x.memo.props, other: w.arena_other(),
+        sure: w.x.memo.kept, turn: w.x.memo.kept, looked: w.x.memo.looked,
+    }
+}
+// Changes with everything that can keep a value but is not looked at below.
+@inline fn World.arena_other(w: World) -> u64 {
+    w.x.memo.pins + w.x.memo.log.len() + w.modules.len() + w.frames.len() + w.x.image.images.len() + w.x.grid.grids.len() + w.x.memo.sums.len() + w.x.text.faces.len() + w.scratch.len()
+}
+@inline fn World.arena_bytes(w: World) -> u64 {
+    w.text.len() + w.vals.len() * VALUE_SIZE + w.ents.len() * ENTRY_SIZE + w.x.memo.blob_bytes + w.nodes.len() * 64 + w.fields.len() * 40 + w.closures.len() * 192
+}
+@inline fn ArenaMark.bytes(m: ArenaMark) -> u64 { m.text + m.vals * VALUE_SIZE + m.ents * ENTRY_SIZE + m.blob_bytes + m.nodes * 64 + m.fields * 40 + m.closures * 192 }
+
+// ---------------------------------------------------------------- when
+
+// The end of a function that returns `v`.
+@inline fn World.call_over(mut w: World, mut m: ArenaMark, v: Value) -> Value {
+    let since = w.arena_bytes() - m.bytes()
+    if since * 16 < w.x.memo.least || !w.pays(m, since, v) { return v }
+    let keep: Vec<Value> = [v]
+    w.reclaim(mut m, mut keep, false)
+    keep[0]
+}
+// memo.kept counts the bytes that sweeps found in use. Functions that only hand on what another one returned don't look at
+// it again.
+@cold fn World.pays(w: World, m: ArenaMark, since: u64, v: Value) -> bool {
+    if v is .None | .Auto | .Bool(_) | .Int(_) | .Float(_) | .Length(_) { return true }
+    let sure = w.x.memo.kept - std.num.min(w.x.memo.kept, m.sure)
+    since > sure && (since - sure) * 16 >= w.x.memo.least && (since - sure) * 4 >= since
+}
+// The end of one turn of a loop: whether to sweep. What was in use when an inner function returned may be garbage by now,
+// so only the values that this very turn has made count as used.
+@inline pub fn World.turn_over(w: World, mut m: ArenaMark) -> bool {
+    let turn = m.turn
+    m.turn = w.x.memo.kept
+    let since = w.arena_bytes() - m.bytes()
+    if since < m.live + w.x.memo.least { return false }
+    let sure = m.turn - std.num.min(m.turn, turn)
+    let fresh = since - m.live - std.num.min(since - m.live, sure)
+    fresh >= w.x.memo.least && fresh * 3 >= m.live && fresh >= std.num.min(m.looked, RECLAIM_MOST)
+}
+// The same for functions that call another one for each item. `out` is what they have so far, or some of it: the rest must
+// be older than the mark.
+@inline pub fn World.item_over(mut w: World, mut m: ArenaMark, mut out: Vec<Value>) { if w.turn_over(mut m) { w.reclaim(mut m, mut out, false) } }
+@inline pub fn World.item_mark(w: World) -> ArenaMark { let m = w.arena_mark(); m.looked = 0; m }
+
+// ---------------------------------------------------------------- what is in use
+
+// One bit for each slot of an arena from `base` on.
+struct LiveBits { base: u64, bits: Vec<u64>, first: u64 = 0, rank: Vec<u64> = Vec.new() }
+fn LiveBits.new(base: u64, end: u64) -> LiveBits { LiveBits { base, bits: Vec.filled<u64>((end - base + 63) / 64, 0) } }
+// The same with the memory that an earlier sweep used for this.
+fn World.live_bits(mut w: World, base: u64, end: u64) -> LiveBits {
+    let b = w.x.memo.marks.pop() ?? LiveBits.new(0, 0)
+    b.base = base
+    b.bits.clear()
+    b.rank.clear()
+    for _ in 0..(end - base + 63) / 64 { b.bits.push(0) }
+    b
+}
+fn span_bits(from: u64, to: u64) -> u64 { (if to == 64 { ~0u64 } else { (1u64 << to) - 1 }) & ~((1u64 << from) - 1) }
+// Sets the bits lo .. hi without looking at which were set.
+fn LiveBits.set(mut b: LiveBits, lo: u64, hi: u64) {
+    let i = lo - b.base
+    let end = hi - b.base
+    while i < end {
+        let k = i / 64
+        let to = if (k + 1) * 64 < end { 64 } else { end - k * 64 }
+        b.bits[k] = b.bits[k] | span_bits(i % 64, to)
+        i = k * 64 + to
+    }
+}
+fn LiveBits.has(b: LiveBits, at: u64) -> bool { at >= b.base && b.bits[(at - b.base) / 64] >> (at - b.base) % 64 & 1 != 0 }
+// Sets a bit and tells whether it is new. What lies before the base is not looked at.
+fn LiveBits.add(mut b: LiveBits, at: u64) -> bool {
+    if at < b.base { return false }
+    let k = (at - b.base) / 64
+    let bit = 1u64 << (at - b.base) % 64
+    if b.bits[k] & bit != 0 { return false }
+    b.bits[k] = b.bits[k] | bit
+    true
+}
+// Counts what is used from slot `from` on, so that `place` can tell where it goes.
+fn LiveBits.finish(mut b: LiveBits, from: u64) {
+    let n = from
+    b.first = (from - b.base) / 64
+    for k in b.first..b.bits.len() {
+        b.rank.push(n)
+        n += (if k == b.first { b.bits[k] & ~((1u64 << (from - b.base) % 64) - 1) } else { b.bits[k] }).popcount()
+    }
+}
+// Where slot i goes, if it is not before `from`.
+fn LiveBits.place(b: LiveBits, i: u64, from: u64) -> u64 {
+    let k = (i - b.base) / 64
+    let low = b.bits[k] & ((1u64 << (i - b.base) % 64) - 1)
+    if k == b.first { low = low & ~((1u64 << (from - b.base) % 64) - 1) }
+    b.rank[k - b.first] + low.popcount()
+}
+// The next run of used slots at or behind `at`. Empty at the end.
+fn LiveBits.run(b: LiveBits, at: u64) -> (u64, u64) {
+    let i = at - b.base
+    let n = b.bits.len() * 64
+    let lo = n
+    while i < n {
+        let word = b.bits[i / 64] >> i % 64
+        if word != 0 { lo = i + word.trailing_zeros(); break }
+        i = (i / 64 + 1) * 64
+    }
+    let hi = lo
+    while hi < n {
+        let word = ~(b.bits[hi / 64] >> hi % 64)
+        let left = 64 - hi % 64
+        let ones = if word == 0 { 64 } else { word.trailing_zeros() }
+        if ones < left { hi += ones; break }
+        hi += left
+    }
+    (lo + b.base, hi + b.base)
+}
+// Behind the last used slot.
+fn LiveBits.end(b: LiveBits) -> u64 {
+    let k = b.bits.len()
+    while k > 0 { k -= 1; if b.bits[k] != 0 { return b.base + k * 64 + 64 - b.bits[k].leading_zeros() } }
+    b.base
+}
+
+// vars: variables could change arrays and dictionaries that are older than the mark, so these are looked into as well.
+struct Sweep {
+    m: ArenaMark, vars: bool,
+    text: LiveBits, vals: LiveBits, ents: LiveBits, fields: LiveBits, styles: LiveBits,
+    arrays: LiveBits, dicts: LiveBits, args: LiveBits, blobs: LiveBits, nodes: LiveBits, quads: LiveBits, strokes: LiveBits, closures: LiveBits,
+    withs: LiveBits, recipes: LiveBits, selectors: LiveBits, states: LiveBits, counters: LiveBits, index: Set<u32> = Set.new(),
+    todo: Vec<Value> = Vec.new(), looked: u64 = 0,
+    fix: bool = false,       // the second pass: strings get their new places
+}
+
+fn World.sweep_str(w: World, mut s: Sweep, x: Str) -> Str {
+    let end = (x.off + x.len).to_u64()
+    if x.len == 0 { return if s.fix { Str { } } else { x } }
+    if end <= s.m.text { return x }
+    let from = std.num.max(x.off.to_u64(), s.m.text)
+    if !s.fix { s.text.set(from, end); return x }
+    if x.off.to_u64() < s.m.text { x } else { Str { off: s.text.place(from, s.m.text).to_u32(), len: x.len } }
+}
+// Notes that a value is in use, or gives the value for the new places.
+fn World.sweep_value(w: World, mut s: Sweep, v: Value) -> Value {
+    s.looked += 1
+    if v is .Str(x) { return .Str(w.sweep_str(mut s, x)) }
+    if s.fix { return v }
+    let new = match v {
+        .Bytes(b) => { s.blobs.add(b.i.to_u64()); false },
+        .Array(a) => s.arrays.add(a.i.to_u64()),
+        .Dict(d) => s.dicts.add(d.i.to_u64()),
+        .Args(a) => s.args.add(a.i.to_u64()),
+        .Content(c) => s.nodes.add(c.i.to_u64()),
+        .Styles(x) => x.n != 0 && (x.lo + x.n).to_u64() > s.m.styles,
+        .Func(f) => match f.kind { .Closure => s.closures.add(f.id.to_u64()), .With => s.withs.add(f.id.to_u64()), _ => false },
+        .Stroke(i) => s.strokes.add(i.to_u64()),
+        .Sides(q) | .Corners(q) | .Opaque(q) => s.quads.add(q.to_u64()),
+        .Selector(i) => s.selectors.add(i.to_u64()),
+        .Counter(i) => s.counters.add(i.to_u64()),
+        .State(i) => s.states.add(i.to_u64()),
+        _ => false,
+    }
+    if new { s.todo.push(v) }
+    v
+}
+// All that is used without a doubt.
+fn World.sweep_roots(mut w: World, mut s: Sweep, mut roots: Vec<Value>) {
+    for i in 0..roots.len() { let v = w.sweep_value(mut s, roots[i]); roots[i] = v }
+    for i in s.m.syms..w.syms.len() { let x = w.sweep_str(mut s, w.syms[i]); w.syms[i] = x }
+    for i in s.m.sym_text..w.x.found.sym_text.len() { let x = w.sweep_str(mut s, w.x.found.sym_text[i]); w.x.found.sym_text[i] = x }
+    for i in s.m.consts..w.x.eval.consts.len() { let v = w.sweep_value(mut s, w.x.eval.consts[i]); w.x.eval.consts[i] = v }
+    for i in s.m.calls..w.x.memo.calls.len() { let v = w.sweep_value(mut s, w.x.memo.calls[i].val); w.x.memo.calls[i].val = v }
+    for i in s.m.out..w.x.eval.out.len() { let v = w.sweep_value(mut s, w.x.eval.out[i]); w.x.eval.out[i] = v }
+    for i in s.m.ev_args..w.x.eval.args.len() { let v = w.sweep_value(mut s, w.x.eval.args[i].val); w.x.eval.args[i].val = v }
+    if w.x.eval.made != s.m.items { for i in 0..w.x.eval.items.len() { let v = w.sweep_value(mut s, w.x.eval.items[i]); w.x.eval.items[i] = v } }
+    // Captured variables can't be changed.
+    if s.vars {
+        for i in w.x.eval.frame.to_u64()..w.x.eval.vars.len() { if w.x.eval.vars[i].kind == 0 { let v = w.sweep_value(mut s, w.x.eval.vars[i].val); w.x.eval.vars[i].val = v } }
+    }
+    if s.fix { return }
+    for i in s.m.links..w.links.len() { let l = w.links[i]; let _ = w.sweep_value(mut s, .Styles(Styles { lo: l.lo, n: l.n })) }
+    for i in s.m.plugins..w.x.data.plugins.memos.len() {
+        for k in 0..w.x.data.plugins.memos[i].args.len() { let b = w.x.data.plugins.memos[i].args[k]; let _ = w.sweep_value(mut s, .Bytes(BytesId { i: b })) }
+        // The result of a transition is a module, and marking the bytes with its number does no harm.
+        let b = w.x.data.plugins.memos[i].out
+        if b.to_u64() < w.blobs.len() { let _ = w.sweep_value(mut s, .Bytes(BytesId { i: b })) }
+    }
+    if w.blobs.len() == s.m.blobs { return }
+    for i in 0..w.x.data.plugins.sources.len() { let b = w.x.data.plugins.sources[i]; let _ = w.sweep_value(mut s, .Bytes(BytesId { i: b })) }
+    for i in 0..w.x.data.files.len() { let b = w.x.data.files[i].blob; if b.to_u64() < w.blobs.len() { s.blobs.add(b.to_u64()) } }
+}
+// Everything that is reached from there. Arrays that grew from each other share items, copies of content their fields and
+// lists of styles their parts, which are looked at once.
+fn World.sweep_items(mut w: World, mut s: Sweep) {
+    while s.todo.try_pop() is .Some(v) {
+        match v {
+            .Array(a) => {
+                let o = w.arrays[a.i.to_u64()]
+                let i = std.num.max(o.lo.to_u64(), s.vals.base)
+                let end = (o.lo + o.n).to_u64()
+                while i < end {
+                    let k = (i - s.vals.base) / 64
+                    let first = s.vals.base + k * 64
+                    let to = std.num.min(end, first + 64)
+                    let new = span_bits(i - first, to - first) & ~s.vals.bits[k]
+                    s.vals.bits[k] = s.vals.bits[k] | new
+                    while new != 0 {
+                        let at = first + new.trailing_zeros()
+                        new = new & new - 1
+                        let _ = w.sweep_value(mut s, w.vals[at])
+                    }
+                    i = to
+                }
+                s.looked += o.n.to_u64() / 64
+            },
+            .Dict(d) => {
+                let o = w.dicts[d.i.to_u64()]
+                if o.index != 0 { s.index.insert(o.index) }
+                let i = std.num.max(o.lo.to_u64(), s.ents.base)
+                let end = (o.lo + o.n).to_u64()
+                while i < end {
+                    let k = (i - s.ents.base) / 64
+                    let first = s.ents.base + k * 64
+                    let to = std.num.min(end, first + 64)
+                    let new = span_bits(i - first, to - first) & ~s.ents.bits[k]
+                    s.ents.bits[k] = s.ents.bits[k] | new
+                    while new != 0 {
+                        let at = first + new.trailing_zeros()
+                        new = new & new - 1
+                        let _ = w.sweep_value(mut s, w.ents[at].val)
+                    }
+                    i = to
+                }
+                s.looked += o.n.to_u64() / 64
+            },
+            .Args(a) => {
+                let o = w.args[a.i.to_u64()]
+                for i in o.lo.to_u64()..(o.lo + o.n).to_u64() { let _ = w.sweep_value(mut s, w.arg_items[i].val) }
+            },
+            .Content(c) => {
+                let n = w.nodes[c.i.to_u64()]
+                if n.n == 0 { w.nodes[c.i.to_u64()].lo = 0 }
+                for i in std.num.max(n.lo.to_u64(), s.m.fields)..n.lo.to_u64() + n.n.to_u64() { if s.fields.add(i) { let _ = w.sweep_value(mut s, w.fields[i].val) } }
+            },
+            .Styles(x) => for i in std.num.max(x.lo.to_u64(), s.m.styles)..(x.lo + x.n).to_u64() { if s.styles.add(i) { w.sweep_style(mut s, w.styles[i]) } },
+            .Func(f) => {
+                let i = f.id.to_u64()
+                if f.kind == .With {
+                    let _ = w.sweep_value(mut s, .Func(w.withs[i].base))
+                    let _ = w.sweep_value(mut s, .Args(w.withs[i].args))
+                } else {
+                    for k in 0..w.closures[i].defaults.len() { let _ = w.sweep_value(mut s, w.closures[i].defaults[k]) }
+                    for k in 0..w.closures[i].captured.len() { let _ = w.sweep_value(mut s, w.closures[i].captured[k].val) }
+                }
+            },
+            .Stroke(i) => { let k = w.x.strokes_partial[i.to_u64()]; for x in [k.paint, k.thickness, k.cap, k.join, k.dash, k.miter] { let _ = w.sweep_value(mut s, x) } },
+            .Sides(q) | .Corners(q) | .Opaque(q) => { let k = w.quads[q.to_u64()]; for x in [k.a, k.b, k.c, k.d] { let _ = w.sweep_value(mut s, x) } },
+            .Selector(i) => {
+                for k in 0..w.x.selectors[i.to_u64()].fields.len() { let _ = w.sweep_value(mut s, w.x.selectors[i.to_u64()].fields[k].val) }
+                for k in 0..w.x.selectors[i.to_u64()].subs.len() { let _ = w.sweep_value(mut s, .Selector(w.x.selectors[i.to_u64()].subs[k])) }
+            },
+            .Counter(i) => { let k = w.x.counters[i.to_u64()]; let _ = w.sweep_value(mut s, if k.kind == .Selector { .Selector(k.selector) } else { .Str(k.key) }) },
+            .State(i) => { let _ = w.sweep_value(mut s, w.x.states[i.to_u64()].init) },
+            _ => (),
+        }
+    }
+}
+fn World.sweep_style(w: World, mut s: Sweep, x: Style) {
+    match x.kind {
+        .Prop => { let _ = w.sweep_value(mut s, x.val) },
+        .Recipe => if s.recipes.add(x.recipe.to_u64()) {
+            let r = w.recipes[x.recipe.to_u64()]
+            if r.has_selector { let _ = w.sweep_value(mut s, .Selector(r.selector)) }
+            let _ = w.sweep_value(mut s, r.val)
+        },
+        .Revoke => (),
+    }
+}
+// Gives the strings in everything that was reached their new places, each one once.
+fn World.sweep_fix(mut w: World, mut s: Sweep) {
+    let at = s.vals.base
+    loop {
+        let (lo, hi) = s.vals.run(at)
+        if lo == hi { break }
+        for i in lo..hi { if w.vals[i] is .Str(x) { w.vals[i] = .Str(w.sweep_str(mut s, x)) } }
+        at = hi
+    }
+    at = s.ents.base
+    loop {
+        let (lo, hi) = s.ents.run(at)
+        if lo == hi { break }
+        for i in lo..hi { if w.ents[i].val is .Str(x) { w.ents[i].val = .Str(w.sweep_str(mut s, x)) } }
+        at = hi
+    }
+    at = s.fields.base
+    loop {
+        let (lo, hi) = s.fields.run(at)
+        if lo == hi { break }
+        for i in lo..hi { if w.fields[i].val is .Str(x) { w.fields[i].val = .Str(w.sweep_str(mut s, x)) } }
+        at = hi
+    }
+    at = s.styles.base
+    loop {
+        let (lo, hi) = s.styles.run(at)
+        if lo == hi { break }
+        for i in lo..hi { if w.styles[i].val is .Str(x) { w.styles[i].val = .Str(w.sweep_str(mut s, x)) } }
+        at = hi
+    }
+    for k in s.m.args..w.args.len() {
+        if !s.args.has(k) { continue }
+        let o = w.args[k]
+        for i in o.lo.to_u64()..(o.lo + o.n).to_u64() { if w.arg_items[i].val is .Str(x) { w.arg_items[i].val = .Str(w.sweep_str(mut s, x)) } }
+    }
+    for k in s.m.closures..w.closures.len() {
+        if !s.closures.has(k) { continue }
+        let i = k
+        for j in 0..w.closures[i].defaults.len() { let v = w.sweep_value(mut s, w.closures[i].defaults[j]); w.closures[i].defaults[j] = v }
+        for j in 0..w.closures[i].captured.len() { let v = w.sweep_value(mut s, w.closures[i].captured[j].val); w.closures[i].captured[j].val = v }
+    }
+    for k in s.m.strokes..w.x.strokes_partial.len() {
+        if !s.strokes.has(k) { continue }
+        let x = w.x.strokes_partial[k]
+        w.x.strokes_partial[k] = Stroke {
+            paint: w.sweep_value(mut s, x.paint), thickness: w.sweep_value(mut s, x.thickness), cap: w.sweep_value(mut s, x.cap),
+            join: w.sweep_value(mut s, x.join), dash: w.sweep_value(mut s, x.dash), miter: w.sweep_value(mut s, x.miter),
+        }
+    }
+    for k in s.m.quads..w.quads.len() {
+        if !s.quads.has(k) { continue }
+        let q = w.quads[k]
+        w.quads[k] = Quad { a: w.sweep_value(mut s, q.a), b: w.sweep_value(mut s, q.b), c: w.sweep_value(mut s, q.c), d: w.sweep_value(mut s, q.d) }
+    }
+    for k in s.m.recipes..w.recipes.len() { if s.recipes.has(k) { let v = w.sweep_value(mut s, w.recipes[k].val); w.recipes[k].val = v } }
+    for k in s.m.selectors..w.x.selectors.len() {
+        if !s.selectors.has(k) { continue }
+        let i = k
+        for j in 0..w.x.selectors[i].fields.len() { let v = w.sweep_value(mut s, w.x.selectors[i].fields[j].val); w.x.selectors[i].fields[j].val = v }
+    }
+    for k in s.m.states..w.x.states.len() { if s.states.has(k) { let v = w.sweep_value(mut s, w.x.states[k].init); w.x.states[k].init = v } }
+    for k in s.m.counters..w.x.counters.len() { if s.counters.has(k) { let x = w.sweep_str(mut s, w.x.counters[k].key); w.x.counters[k].key = x } }
+}
+// The room behind the arrays and dictionaries that variables own, and behind the sums that can still grow, stays: otherwise
+// the next item would copy all of them again.
+fn World.sweep_rooms(mut w: World, mut s: Sweep) {
+    for k in s.arrays.base..w.arrays.len() {
+        let o = w.arrays[k]
+        if o.owner != 0 && o.n < o.cap && (o.lo + o.cap).to_u64() > s.m.vals && s.arrays.has(k) { w.keep_vals(mut s, o.lo + o.n, o.lo + o.cap) }
+    }
+    for k in s.dicts.base..w.dicts.len() {
+        let o = w.dicts[k]
+        if o.owner != 0 && o.n < o.cap && (o.lo + o.cap).to_u64() > s.m.ents && s.dicts.has(k) { w.keep_ents(mut s, o.lo + o.n, o.lo + o.cap) }
+    }
+    for i in 0..w.rooms.len() {
+        let r = w.rooms[i]
+        if i < ROOMS {
+            if r.end.to_u64() <= s.m.vals { continue }
+            if r.fill.to_u64() > s.m.vals && s.vals.has(r.fill.to_u64() - 1) { w.keep_vals(mut s, r.fill, r.end) } else { w.rooms[i] = Room { } }
+        } else {
+            if r.end.to_u64() <= s.m.ents { continue }
+            if r.fill.to_u64() > s.m.ents && s.ents.has(r.fill.to_u64() - 1) { w.keep_ents(mut s, r.fill, r.end) } else { w.rooms[i] = Room { } }
+        }
+    }
+}
+fn World.keep_vals(mut w: World, mut s: Sweep, lo: u32, hi: u32) { for i in lo.to_u64()..hi.to_u64() { if s.vals.add(i) { w.vals[i] = .None } } }
+fn World.keep_ents(mut w: World, mut s: Sweep, lo: u32, hi: u32) { for i in lo.to_u64()..hi.to_u64() { if s.ents.add(i) { w.ents[i].val = .None } } }
+
+// ---------------------------------------------------------------- the sweep
+
+// Frees what was made since `m` and is not in use any more. `roots` are values that are, and get their new places.
+// vars: so are the variables that can be seen.
+@cold pub fn World.reclaim(mut w: World, mut m: ArenaMark, mut roots: Vec<Value>, vars: bool) {
+    // From here on it may be possible again.
+    if w.arena_other() != m.other {
+        w.x.memo.kept = m.sure + (w.arena_bytes() - m.bytes())
+        let looked = m.looked
+        m = w.arena_mark()
+        m.looked = looked
+        return
+    }
+    let first_array = if vars { 0 } else { m.arrays }
+    let first_dict = if vars { 0 } else { m.dicts }
+    // Sums can grow in the room behind an older one, see core/grow. Without variables that is the only change to older slots.
+    let first_val: u64 = if vars { 0 } else { m.vals }
+    let first_ent: u64 = if vars { 0 } else { m.ents }
+    for i in 0..w.rooms.len() {
+        let r = w.rooms[i]
+        if i < ROOMS { if r.grown.to_u64() > m.arrays { first_val = std.num.min(first_val, r.lo.to_u64()) } }
+        else if r.grown.to_u64() > m.dicts { first_ent = std.num.min(first_ent, r.lo.to_u64()) }
+    }
+    let s = Sweep {
+        m, vars, text: w.live_bits(m.text, w.text.len()), vals: w.live_bits(first_val, w.vals.len()), ents: w.live_bits(first_ent, w.ents.len()),
+        fields: w.live_bits(m.fields, w.fields.len()), styles: w.live_bits(m.styles, w.styles.len()),
+        arrays: w.live_bits(first_array, w.arrays.len()), dicts: w.live_bits(first_dict, w.dicts.len()), args: w.live_bits(m.args, w.args.len()),
+        blobs: w.live_bits(m.blobs, w.blobs.len()), nodes: w.live_bits(m.nodes, w.nodes.len()), quads: w.live_bits(m.quads, w.quads.len()),
+        strokes: w.live_bits(m.strokes, w.x.strokes_partial.len()), closures: w.live_bits(m.closures, w.closures.len()),
+        withs: w.live_bits(m.withs, w.withs.len()), recipes: w.live_bits(m.recipes, w.recipes.len()),
+        selectors: w.live_bits(m.selectors, w.x.selectors.len()), states: w.live_bits(m.states, w.x.states.len()),
+        counters: w.live_bits(m.counters, w.x.counters.len()), todo: std.mem.take(mut w.x.memo.todo),
+    }
+    w.sweep_roots(mut s, mut roots)
+    w.sweep_items(mut s)
+    w.sweep_rooms(mut s)
+    s.text.finish(m.text)
+    s.vals.finish(m.vals)
+    s.ents.finish(m.ents)
+
+    // Text is moved only if that is worth copying all of it.
+    let used: u64 = 0
+    for x in s.text.bits { used += x.popcount() }
+    if w.text.len() > m.text + used && (w.text.len() - m.text - used) * 2 >= m.text + used {
+        s.fix = true
+        let looked = s.looked
+        w.sweep_roots(mut s, mut roots)
+        w.sweep_fix(mut s)
+        let text = std.text.with_capacity((m.text + used) + (m.text + used) / 4)
+        text.push(w.text[0..m.text])
+        let at = m.text
+        loop {
+            let (lo, hi) = s.text.run(at)
+            if lo == hi { break }
+            text.push(w.text[lo..hi])
+            at = hi
+        }
+        w.text = move text
+        s.looked = looked
+    }
+
+    // The items.
+    let to = m.vals
+    let at = m.vals
+    loop {
+        let (lo, hi) = s.vals.run(at)
+        if lo == hi { break }
+        if to != lo { w.vals.copy_within(to, lo, hi - lo) }
+        to += hi - lo
+        at = hi
+    }
+    w.vals.truncate(to)
+    to = m.ents
+    at = m.ents
+    loop {
+        let (lo, hi) = s.ents.run(at)
+        if lo == hi { break }
+        if to != lo { w.ents.copy_within(to, lo, hi - lo) }
+        to += hi - lo
+        at = hi
+    }
+    w.ents.truncate(to)
+    for k in first_array..w.arrays.len() {
+        let o = w.arrays[k]
+        if !s.arrays.has(k) { if k >= m.arrays { w.arrays[k] = ArrObj { lo: 0, n: 0, cap: 0, owner: 0 } }; continue }
+        if (o.lo + o.cap).to_u64() <= m.vals && (o.lo + o.n).to_u64() <= m.vals { continue }
+        let cap = if o.owner != 0 { std.num.max(o.n, o.cap) } else { o.n }
+        w.arrays[k].cap = cap
+        if cap == 0 { w.arrays[k].lo = 0 } else if o.lo.to_u64() >= m.vals { w.arrays[k].lo = s.vals.place(o.lo.to_u64(), m.vals).to_u32() }
+    }
+    for k in first_dict..w.dicts.len() {
+        let o = w.dicts[k]
+        if !s.dicts.has(k) { if k >= m.dicts { w.dicts[k] = DictObj { lo: 0, n: 0, cap: 0, owner: 0, index: 0 } }; continue }
+        if (o.lo + o.cap).to_u64() <= m.ents && (o.lo + o.n).to_u64() <= m.ents { continue }
+        let cap = if o.owner != 0 { std.num.max(o.n, o.cap) } else { o.n }
+        w.dicts[k].cap = cap
+        if cap == 0 { w.dicts[k].lo = 0 } else if o.lo.to_u64() >= m.ents { w.dicts[k].lo = s.ents.place(o.lo.to_u64(), m.ents).to_u32() }
+    }
+    for i in m.dict_index..w.dict_index.len() { if !s.index.contains(i.to_u32()) { w.dict_index[i] = Map.new<u32, u32>() } }
+    for i in 0..w.rooms.len() {
+        let r = w.rooms[i]
+        if r.end.to_u64() <= (if i < ROOMS { m.vals } else { m.ents }) { continue }
+        let fill = (if i < ROOMS { s.vals.place(r.fill.to_u64() - 1, m.vals) } else { s.ents.place(r.fill.to_u64() - 1, m.ents) }).to_u32() + 1
+        let lo = if r.lo.to_u64() < (if i < ROOMS { m.vals } else { m.ents }) { r.lo } else { (if i < ROOMS { s.vals.place(r.lo.to_u64(), m.vals) } else { s.ents.place(r.lo.to_u64(), m.ents) }).to_u32() }
+        w.rooms[i] = Room { fill, end: fill + (r.end - r.fill), lo, grown: r.grown }
+    }
+
+    // The rest.
+    for i in m.blobs..w.blobs.len() {
+        if s.blobs.has(i) { continue }
+        w.x.memo.blob_bytes -= w.blobs[i].len()
+        w.blobs[i] = Vec.new()
+    }
+    if w.x.memo.props != m.props {
+        for i in 0..w.prop_cache.len() {
+            if !(w.prop_cache[i].val is .None | .Auto | .Bool(_) | .Int(_) | .Float(_) | .Length(_) | .Relative(_) | .Ratio(_)) { w.prop_cache[i] = PropCache { } }
+        }
+    }
+    w.arrays.truncate(std.num.max(s.arrays.end(), m.arrays))
+    w.x.content.arr_hash.truncate(w.arrays.len())
+    w.dicts.truncate(std.num.max(s.dicts.end(), m.dicts))
+    w.x.content.dict_hash.truncate(w.dicts.len())
+    w.args.truncate(s.args.end())
+    let last = m.arg_items
+    for k in m.args..w.args.len() { if s.args.has(k) { last = std.num.max(last, (w.args[k].lo + w.args[k].n).to_u64()) } }
+    w.arg_items.truncate(last)
+    w.nodes.truncate(s.nodes.end())
+    w.fields.truncate(s.fields.end())
+    w.styles.truncate(s.styles.end())
+    w.quads.truncate(s.quads.end())
+    w.x.strokes_partial.truncate(s.strokes.end())
+    w.withs.truncate(s.withs.end())
+    w.closures.truncate(s.closures.end())
+    for i in m.closures..w.closures.len() { if !s.closures.has(i) { w.closures[i].defaults = Vec.new(); w.closures[i].captured = Vec.new() } }
+    // Some selectors are shared, see World.select_elem, but those have no fields.
+    for i in m.selectors..w.x.selectors.len() { if !s.selectors.has(i) { w.x.selectors[i].fields = Vec.new() } }
+
+    m.live = w.arena_bytes() - m.bytes()
+    m.looked = s.looked * VALUE_SIZE
+    m.props = w.x.memo.props
+    if vars { w.x.memo.looked = m.looked }
+    w.x.memo.kept = m.sure + m.live
+    m.turn = w.x.memo.kept
+    // In the order in which the next sweep takes them.
+    w.x.memo.todo = std.mem.take(mut s.todo)
+    let Sweep { text, vals, ents, fields, styles, arrays, dicts, args, blobs, nodes, quads, strokes, closures, withs, recipes, selectors, states, counters, .. } = move s
+    let used: Vec<LiveBits> = [move counters, move states, move selectors, move recipes, move withs, move closures, move strokes, move quads, move nodes, move blobs, move args, move dicts, move arrays, move styles, move fields, move ents, move vals, move text]
+    w.x.memo.marks = move used
+}
+
+test "reclaim: live bits" {
+    let b = LiveBits.new(10, 300)
+    b.set(12, 14)
+    b.set(70, 210)
+    b.set(205, 211)
+    assert b.run(0 + 10) == (12, 14) && b.run(14) == (70, 211) && b.run(211).0 == b.run(211).1
+    b.finish(12)
+    assert b.place(12, 12) == 12 && b.place(13, 12) == 13 && b.place(70, 12) == 14 && b.place(210, 12) == 154
+}
+test "reclaim: keeps what is used" {
+    let w = World.new()
+    let old = w.arr([.Int(1)])
+    let m = w.arena_mark()
+    let waste = w.sv("garbage in front of everything")
+    let s = w.sv("abcdef")
+    let part = if s is .Str(x) { Value.Str(Str { off: x.off + 2, len: 3 }) } else { Value.None }
+    w.arr([waste, waste, waste])
+    let inner = w.arr([s, part])
+    let d = w.dict([Entry { key: K_BODY, val: .Str(Str { }) }, Entry { key: K_FILL, val: part }])
+    w.blob([1, 2, 3])
+    let b = w.blob([4, 5])
+    let root = w.arr([inner, .Dict(d), old, .Bytes(b), inner])
+    let text = w.repr(root)
+    let before = w.arena_bytes()
+    let kept: Vec<Value> = [root]
+    w.reclaim(mut m, mut kept, false)
+    let v = kept[0]
+    // There is too little text to move any of it.
+    assert before - w.arena_bytes() == 3 * VALUE_SIZE + 3
+    assert w.repr(v) == text
+    let .Array(a) = v else { return }
+    assert w.arrays[a.i.to_u64()].lo.to_u64() + 5 == w.vals.len()
+}
+test "reclaim: empty arrays and dictionaries" {
+    let w = World.new()
+    let m = w.arena_mark()
+    let part = w.sv("a")
+    w.arr([part, part, part])
+    w.dict([Entry { key: K_BODY, val: part }])
+    let a = w.arr([])
+    let d = w.dict([])
+    let root = w.arr([a, .Dict(d)])
+    let kept: Vec<Value> = [root]
+    w.reclaim(mut m, mut kept, false)
+    let .Array(x) = a else { return }
+    assert w.items(x).len() == 0 && w.dlen(d) == 0
+    assert w.repr(root) == "((), (:))"
+}
+test "reclaim: follows functions, content, styles and the rest" {
+    let w = World.new()
+    let old = w.text("old")
+    let m = w.arena_mark()
+    for _ in 0..1000 { w.sv("0123456789") }
+    let waste = w.arr([.Int(1), .Int(2)])
+    w.elem(E_METADATA, NO_SPAN, [fv(METADATA_VALUE, waste)])
+    w.closures.push(Closure { file: 0, node: 0, name: NO_SYM, is_context: false, defaults: [waste], captured: [Capture { name: K_BODY, val: waste, span: NO_SPAN }], num_pos: 0 })
+    let abc = w.sv("abc")
+    let list = w.arr([abc, .Int(3)])
+    let c = w.elem(E_METADATA, NO_SPAN, [fv(METADATA_VALUE, list)])
+    // A copy that shares its fields, so that the string in them must be moved once.
+    let text = w.text("abcdef")
+    let same = w.labelled(text, K_BODY)
+    let red = w.style1(TEXT_FILL, .Color(Color { a: 1.0, space: .Rgb }))
+    let styled = w.styled(same, red)
+    let stroke = w.new_stroke(Stroke { paint: .Color(Color { }), dash: w.sv("dotted") })
+    w.closures.push(Closure { file: 0, node: 0, name: NO_SYM, is_context: false, defaults: [abc], captured: [Capture { name: K_BODY, val: .Content(c), span: NO_SPAN }], num_pos: 0 })
+    let f = Func { kind: .Closure, id: (w.closures.len() - 1).to_u32() }
+    w.withs.push(With { base: f, args: w.args_of(NO_SPAN, [w.sv("arg")]) })
+    let sel = w.select_where(E_METADATA, [fv(METADATA_VALUE, w.sv("sel"))])
+    let count = w.counter_selecting(sel)
+    let root = w.arr([.Content(styled), .Content(text), .Content(same), stroke, .Selector(sel), .Counter(count), .Content(old)])
+    let shown = w.repr(root)
+    let kept: Vec<Value> = [root, .Func(Func { kind: .With, id: 0 })]
+    w.reclaim(mut m, mut kept, false)
+    assert w.text.len() < m.text + 100 && w.repr(kept[0]) == shown
+    // The first function was not reached.
+    assert w.closures[0].defaults.is_empty() && w.closures[0].captured.is_empty()
+    assert w.repr(w.closures[1].defaults[0]) == "\"abc\""
+    assert w.repr(w.closures[1].captured[0].val) == "metadata(value: (\"abc\", 3))"
+    let arg = w.args_items(w.withs[0].args)[0].val
+    assert w.repr(arg) == "\"arg\""
+    // Without any use everything goes, and the numbers are given out again.
+    let none: Vec<Value> = [.Int(1)]
+    w.reclaim(mut m, mut none, false)
+    assert w.vals.len() == m.vals && w.nodes.len() == m.nodes && w.fields.len() == m.fields && w.styles.len() == m.styles
+    assert w.closures.is_empty() && w.withs.is_empty() && w.args.len() == m.args && w.arrays.len() == m.arrays && w.x.strokes_partial.len() == m.strokes
+}
+test "reclaim: what grows keeps its room" {
+    let w = World.new()
+    let m = w.arena_mark()
+    w.arr([.Int(0), .Int(0), .Int(0)])
+    let t = w.new_owner()
+    let a = w.arr_own(w.array([]), t)
+    for i in 0i64..100 { w.arr_push(a, .Int(i)); if i == 50 { w.arr([.Int(0)]) } }
+    let sum = w.array([.Int(1)])
+    for i in 0i64..40 { sum = w.arr_with(sum, .Int(i)) }
+    let kept: Vec<Value> = [.Array(a), .Array(sum)]
+    let shown = w.repr(.Array(sum))
+    w.reclaim(mut m, mut kept, false)
+    assert w.repr(.Array(sum)) == shown
+    // Neither copies what it has.
+    let n = w.vals.len()
+    w.arr_push(a, .Int(100))
+    let more = w.arr_with(sum, .Int(40))
+    assert w.vals.len() == n && w.alen(a) == 101 && w.alen(more) == 42 && w.aget(a, 100) is .Int(100) && w.aget(more, 41) is .Int(40)
+}
+// The bytes that are left after evaluating a script. Typst frees what isn't used any more at once.
+priv fn left_after(script: str) -> u64 needs { Io } {
+    let w = World.new()
+    let b: [u8] = script
+    w.add_memory_file(0, "/a.typ", b.to_vec())
+    let ok = try { let _ = w.import_module(w.load_source("/a.typ", 0)?)?; true } catch { Err { .. } => false }
+    if ok { w.arena_bytes() } else { ~0u64 }
+}
+test "reclaim: loops with garbage" {
+    provide { std.sys.Host, sysmath.Math } {
+        for script in [
+            // A function that frees what it made, and one whose result becomes garbage.
+            "#let f() = range(40000).len()\n#let t = 0\n#for i in range(100) { t += f() + range(20000).len() }\n#assert(t == 6000000)",
+            "#let f() = range(40000).map(x => x + 1)\n#let t = 0\n#for i in range(50) { t += f().at(i) }\n#assert(t == 1275)",
+            // Functions and content that nothing refers to.
+            "#let t = 0\n#for i in range(100) { let tab = range(20000); let get(k) = tab.at(k); t += get(5) }\n#assert(t == 500)",
+            "#let t = 0\n#for i in range(100) { let a = range(20000).map(str); let c = [#a.at(3)#metadata(a)]; t += 1 }\n#assert(t == 100)",
+            "#let t = 0\n#for i in range(100000) { let c = [a #i *b*]; let f(x) = x + i; t += f(1) }\n#assert(t == 5000050000)",
+            // Other functions that call one for each item.
+            "#assert(range(5000).map(i => range(3000).len()).sum() == 15000000)",
+            "#assert(range(5000).filter(i => range(3000).len() > i).len() == 3000)",
+            "#assert(range(5000).sorted(key: i => range(3000).len() - i).first() == 4999)",
+            "#assert(range(5000).all(i => range(3000).len() == 3000))",
+            "#assert((\"a\" * 5000).replace(regex(\"a\"), m => str(range(3000).len())).len() == 20000)",
+        ] { assert left_after(script) < 20000000 }
+    }
+}
+// An array or dictionary that grows was copied after each sweep, which took hours for this many items.
+test "reclaim: long arrays and dictionaries" {
+    provide { std.sys.Host, sysmath.Math } {
+        assert left_after("#let a = ()\n#for i in range(200000) { a.push((i,)) }\n#assert(a.len() == 200000 and a.at(777) == (777,))") < 40000000
+        assert left_after("#let a = ()\n#for i in range(200000) { a += ((i,),) }\n#assert(a.len() == 200000 and a.at(777) == (777,))") < 40000000
+        assert left_after("#let d = (:)\n#for i in range(100000) { d.insert(str(i), (a: i)) }\n#assert(d.len() == 100000 and d.at(\"777\") == (a: 777))") < 60000000
+        assert left_after("#let a = for i in range(200000) { ((i,),) }\n#assert(a.len() == 200000 and a.at(777) == (777,))") < 40000000
+    }
+}

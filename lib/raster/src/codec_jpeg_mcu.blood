@@ -1,0 +1,623 @@
+// Ports zune-jpeg 0.5: mcu.rs, mcu_prog.rs and the rest of decoder.rs and misc.rs, with the lenient options that the
+// image crate and hayro set. Whole planes replace the row buffers and carry-over upstream.
+namespace raster.codec
+
+// setup_component_params, set_upsampling
+fn Jpeg.setup(mut j: Jpeg) fails { Error } {
+    let n = j.comps.len()
+    if n == 3 && j.space == JpegSpace.Cmyk { j.space = JpegSpace.Rgb }
+    // Upstream resets the sampling factors of a single component.
+    if n == 1 {
+        j.comps[0].h = 1
+        j.comps[0].v = 1
+    }
+    for i in 0..n {
+        if j.comps[i].h > j.hmax { j.hmax = j.comps[i].h }
+        if j.comps[i].v > j.vmax { j.vmax = j.comps[i].v }
+    }
+    j.mx = (j.width + j.hmax * 8 - 1) / (j.hmax * 8)
+    j.my = (j.height + j.vmax * 8 - 1) / (j.vmax * 8)
+    for i in 0..n {
+        if j.quant[j.comps[i].table].is_empty() {
+            fail jpg_err("Error parsing DQT segment. Reason:No quantization table for component ${component_name(i)}")
+        }
+        j.comps[i].quant = j.quant[j.comps[i].table].clone()
+        j.comps[i].stride = j.mx * j.comps[i].h * 8
+        j.comps[i].rows = j.my * j.comps[i].v * 8
+    }
+    if j.is_mjpeg { fill_mjpeg_tables(mut j)? }
+    let want: u64 = if j.space == JpegSpace.Luma { 1 } else if j.space == JpegSpace.Cmyk || j.space == JpegSpace.Ycck { 4 } else { 3 }
+    if want > n { j.space = if j.space == JpegSpace.Ycck { JpegSpace.Ycc } else { JpegSpace.Multi } }
+    // YCCK with one or two components stays YCbCr upstream, which then finds nothing to convert.
+}
+fn component_name(c: u64) -> str { if c == 0 { "Y" } else if c == 1 { "Cb" } else if c == 2 { "Cr" } else { "Q" } }
+
+// What post_process finds wrong with the sampling factors and the color spaces.
+fn Jpeg.check_output(j: Jpeg) fails { Error } {
+    let n = j.comps.len()
+    if j.hmax != 1 || j.vmax != 1 {
+        for i in 0..n {
+            if j.vmax / j.comps[i].v == 2 && j.hmax / j.comps[i].h <= 2 && j.comps[i].v != 1 { fail jpg_static("Invalid component dimensions, would panic") }
+        }
+        for i in 0..n { if j.vmax / j.comps[i].v * j.comps[i].v != j.vmax { fail jpg_static("Missing samples") } }
+    }
+    let is_known = j.space == j.out || j.out == JpegSpace.Rgb && j.space != JpegSpace.Multi || j.out == JpegSpace.Luma && j.space == JpegSpace.Ycc
+        || j.out == JpegSpace.Rgba && j.space != JpegSpace.Multi && j.space != JpegSpace.Rgb
+    if is_known || (j.space == JpegSpace.Multi && n == 2) { return }
+    if j.space == JpegSpace.Multi { fail jpg_static("Unknown multiband sample (${n}), please share sample") }
+    fail jpg_static("Unimplemented colorspace mapping from ${j.space.name(n)} to ${j.out.name(j.channels)}")
+}
+fn JpegSpace.name(s: JpegSpace, n: u64) -> str {
+    match s { .Ycc => "YCbCr", .Luma => "Luma", .Cmyk => "CMYK", .Ycck => "YCCK", .Rgb => "RGB", .Rgba => "RGBA", .Multi => "MultiBand(${n})" }
+}
+
+fn Jpeg.check_tables(j: Jpeg) fails { Error } {
+    for i in 0..j.comps.len() {
+        let c = component_name(i)
+        if j.comps[i].dc > 3 { fail jpg_err("Error decoding huffman values: No Huffman DC table for component ${c} ") }
+        if !j.dc[j.comps[i].dc].is_set { fail jpg_err("Error decoding huffman values: No DC table for component ${c}") }
+        if j.comps[i].ac > 3 { fail jpg_err("Error decoding huffman values: No Huffman AC table for component ${c} ") }
+        if !j.ac[j.comps[i].ac].is_set { fail jpg_err("Error decoding huffman values: No AC table for component ${c}") }
+    }
+}
+
+// get_marker: the next marker after the entropy-coded data.
+fn next_marker(mut b: Bits, d: [u8]) -> u32 fails { Error } {
+    if b.marker != 0 {
+        let m = b.marker
+        b.marker = 0
+        return m
+    }
+    while b.at < d.len() {
+        b.at += 1
+        if d[b.at - 1] != 255 { continue }
+        while b.at < d.len() && d[b.at] == 255 { b.at += 1 }
+        if b.at >= d.len() { fail jpg_eof(d, b.at, 1) }
+        b.at += 1
+        if d[b.at - 1] != 0 { return d[b.at - 1].to_u32() }
+    }
+    fail jpg_err("Exhausted data in the image")
+}
+
+// handle_rst_main and handle_rst
+fn Jpeg.at_restart(mut j: Jpeg, mut b: Bits, d: [u8]) fails { Error } {
+    b.refill(d)?
+    if j.restart != 0 && b.marker == 0 && !b.seen_eoi {
+        let m = next_marker(mut b, d) catch { _ => 0 }
+        b.marker = m
+    }
+    j.todo = j.restart
+    if b.marker >= 208 && b.marker <= 215 {
+        b.reset()
+        for i in 0..j.comps.len() { j.comps[i].pred = 0 }
+    }
+}
+// Parses a segment between the scans.
+fn Jpeg.segment_at(mut j: Jpeg, mut b: Bits, d: [u8], m: u32) fails { Error } {
+    j.at = b.at
+    j.segment(d, m)?
+    b.at = j.at
+}
+
+// Rows of the result: `count` ones from row `from` of the MCU rows `lo` to `hi` that one pass over the image decoded.
+struct JpegRows { from: u64, count: u64, lo: u64, hi: u64 }
+
+/// Samples of 1 to 4 channels as hayro asks for them. Without a `transform` YCbCr stays as it is; `channels` is what
+/// the color space of the PDF image has, 0 without one.
+pub struct PlainJpeg { w: u32, h: u32, channels: u32, data: Vec<u8> }
+pub fn decode_jpeg_plain(d: [u8], channels: u32, transform: bool) -> PlainJpeg fails { Error } {
+    let j = read_jpeg_headers(d, 0)?
+    let is_multi = channels != 0 && channels != 1 && channels != 3 && channels != 4
+    j.out = if is_multi { JpegSpace.Multi } else if j.space == JpegSpace.Ycc && transform { JpegSpace.Rgb } else { j.space }
+    if j.space == JpegSpace.Cmyk && j.comps.len() == 3 { j.out = JpegSpace.Rgb }
+    j.channels = if j.out == JpegSpace.Multi { channels.to_u64() } else if j.out == JpegSpace.Luma { 1 } else if j.out == JpegSpace.Cmyk || j.out == JpegSpace.Ycck { 4 } else { 3 }
+    let data = j.decode(d)?
+    if j.out == JpegSpace.Ycck {
+        for i in 0..data.len() / 4 {
+            let (y, cb, cr) = (data[i * 4].to_f32(), data[i * 4 + 1].to_f32(), data[i * 4 + 2].to_f32())
+            data[i * 4] = plain_u8(434.456 - y - 1.402 * cr)
+            data[i * 4 + 1] = plain_u8(119.541 - y + 0.344 * cb + 0.714 * cr)
+            data[i * 4 + 2] = plain_u8(481.816 - y - 1.772 * cb)
+        }
+    }
+    PlainJpeg { w: j.width.to_u32(), h: j.height.to_u32(), channels: j.channels.to_u32(), data: move data }
+}
+fn plain_u8(v: f32) -> u8 { if v <= 0.0 { 0 } else if v >= 255.0 { 255 } else { v.to_u8() } }
+
+fn decode_jpeg(d: [u8], mut icc: Vec<u8>) -> Pixels fails { Error } {
+    let j = read_jpeg_headers(d, 0)?
+    icc = j.icc_profile(d)
+    if j.space == JpegSpace.Luma { j.out = JpegSpace.Luma; j.channels = 1 }
+    let data = j.decode(d)?
+    Pixels.from_u8(j.width.to_u32(), j.height.to_u32(), if j.channels == 1 { ColorType.L8 } else { ColorType.Rgb8 }, move data)
+}
+
+/// decode_jpeg of resvg's image.rs: the RGBA output of the decoder with its default options.
+pub fn decode_jpeg_rgba(d: [u8]) -> Pixels fails { Error } {
+    let j = read_jpeg_headers(d, JPEG_LIMIT)?
+    j.out = JpegSpace.Rgba
+    j.channels = 4
+    let data = j.decode(d)?
+    Pixels.from_u8(j.width.to_u32(), j.height.to_u32(), ColorType.Rgba8, move data)
+}
+
+/// The size of the image. Fails when its decoder does, and decodes only as much as that takes: damaged pixel data is
+/// no error, but damaged segments between the scans are.
+pub fn jpeg_size(d: [u8]) -> (u32, u32) fails { Error } {
+    let j = read_jpeg_headers(d, 0)?
+    let size = (j.width.to_u32(), j.height.to_u32())
+    if j.space == JpegSpace.Luma { j.out = JpegSpace.Luma; j.channels = 1 }
+    let is_fine = if j.is_progressive { j.check_scans(d)? } else { j.check_single_scan(d)? }
+    if !is_fine {
+        let icc: Vec<u8> = Vec.new()
+        let _ = decode_jpeg(d, mut icc)?
+    }
+    size
+}
+// Whether a baseline image surely decodes: one scan with everything, and no segments before its end.
+fn Jpeg.check_single_scan(mut j: Jpeg, d: [u8]) -> bool fails { Error } {
+    j.setup()?
+    j.check_tables()?
+    if j.order.len() != j.comps.len() { return false }
+    j.check_output()?
+    let at = j.at
+    while at + 1 < d.len() {
+        if d[at] != 255 { at += 1; continue }
+        let m = d[at + 1]
+        if m == 255 { at += 1; continue }
+        at += 2
+        if m == 0 || (m >= 208 && m <= 215) { continue }
+        return m == 217 || (j.restart == 0 && !is_known_marker(m.to_u32()))
+    }
+    j.restart == 0
+}
+// The same for a progressive image: its first scan is decoded, the segments of the others are only read.
+fn Jpeg.check_scans(mut j: Jpeg, d: [u8]) -> bool fails { Error } {
+    j.setup()?
+    let b = Bits.new(j.at)
+    for i in 0..j.comps.len() { j.comps[i].coefs = Vec.filled(j.comps[i].stride * j.comps[i].rows, 0i16) }
+    let is_ok = try { j.progressive_scan(mut b, d)?; true } catch { _ => false }
+    for i in 0..j.comps.len() { j.comps[i].coefs = Vec.new() }
+    if !is_ok { j.check_output()?; return true }
+    if b.marker == 0 { fail jpg_static("Marker missing where expected") }
+    let m = b.marker
+    j.at = b.at
+    let scans: u64 = 1
+    while m != 217 {
+        if m < 208 || m > 215 {
+            let is_read = try { j.segment(d, m)?; true } catch { _ => false }
+            if !is_read { return false }
+            if m == 218 {
+                scans += 1
+                if scans > 100 { return false }
+            }
+        }
+        m = 0
+        while m == 0 {
+            while j.at < d.len() && d[j.at] != 255 { j.at += 1 }
+            while j.at < d.len() && d[j.at] == 255 { j.at += 1 }
+            if j.at >= d.len() { j.check_output()?; return true }
+            m = d[j.at].to_u32()
+            j.at += 1
+        }
+    }
+    j.check_output()?
+    true
+}
+
+fn Jpeg.decode(mut j: Jpeg, d: [u8]) -> Vec<u8> fails { Error } {
+    j.setup()?
+    let b = Bits.new(j.at)
+    let out = Vec.zeroed_u8(j.width * j.height * j.channels)
+    if j.is_progressive {
+        j.progressive_scans(mut b, d)?
+        j.check_output()?
+        j.assemble([JpegRows { from: 0, count: j.height, lo: 0, hi: j.my }], false, mut out)
+        return out
+    }
+    j.check_tables()?
+    if j.order.len() != j.comps.len() {
+        if j.scans_apart(mut b, d)? {
+            j.check_output()?
+            j.assemble([JpegRows { from: 0, count: j.height, lo: 0, hi: j.my }], false, mut out)
+        } else { return Vec.filled(out.len(), 128) }
+        return out
+    }
+    j.check_output()?
+    let rows: Vec<JpegRows> = Vec.new()
+    let gray = j.single_scan(mut b, d, mut rows)?
+    j.assemble(rows, gray, mut out)
+    out
+}
+
+// What follows after a row of MCUs.
+enum JpegNext { Row, Scan, Stop, Segment { marker: u32 } }
+
+// check_stream_marker_after_mcu_width
+fn Jpeg.after_row(mut j: Jpeg, mut b: Bits, d: [u8]) -> JpegNext fails { Error } {
+    let m = b.marker
+    if m == 0 || (m >= 208 && m <= 215) { return .Row }
+    if m == 217 {
+        b.marker = 0
+        b.seen_eoi = true
+        return .Row
+    }
+    if m == 196 || m == 219 || m == 221 || m == 254 || m == 224 || m == 225 || m == 226 || m == 237 || m == 238 {
+        b.marker = 0
+        return .Segment { marker: m }
+    }
+    j.segment_at(mut b, d, m)?
+    b.reset()
+    if m == 218 { .Scan } else { .Stop }
+}
+// advance_to_next_sos: false at the end of the image.
+fn Jpeg.next_scan(mut j: Jpeg, mut b: Bits, d: [u8], first: u32) -> bool fails { Error } {
+    j.segment_at(mut b, d, first)?
+    b.reset()
+    for _k in 0..64 {
+        let m = next_marker(mut b, d)?
+        if m == 217 { b.seen_eoi = true; return false }
+        if (m >= 208 && m <= 216) || (m >= 192 && m <= 194) || m == 204 || m == 220 || !is_known_marker(m) {
+            j.at = b.at
+            let len = j.u16_err(d)?.to_u64()
+            b.at = j.at + (if len >= 2 { len - 2 } else { 0 })
+            continue
+        }
+        j.segment_at(mut b, d, m)?
+        if m == 218 { b.reset(); return true }
+    }
+    fail jpg_static("Too many markers between scans (exceeded limit of 64)")
+}
+
+// Decodes a baseline image whose first scan has all components into the planes. True when the rest of it is gray.
+fn Jpeg.single_scan(mut j: Jpeg, mut b: Bits, d: [u8], mut rows: Vec<JpegRows>) -> bool fails { Error } {
+    let n = j.comps.len()
+    for i in 0..n { j.comps[i].plane = Vec.zeroed_u8(j.comps[i].stride * j.comps[i].rows) }
+    let is_late = false
+    for i in 0..n { if j.vmax / j.comps[i].v == 2 && j.hmax / j.comps[i].h <= 2 { is_late = true } }
+    let block: Vec<i32> = Vec.filled(64, 0i32)
+    let written: u64 = 0
+    let y: u64 = 0
+    while true {
+        let lo = y
+        let is_more = false
+        for i in 0..j.my {
+            if b.overread { return true }
+            // Only a segment between the rows starts another pass, whose rows then follow. One spare row takes what
+            // is decoded after the image is full.
+            if y >= j.my { for c in 0..n {
+                let more = (y + 1) * j.comps[c].v * 8 * j.comps[c].stride
+                let old = j.comps[c].plane.len()
+                if old < more { j.comps[c].plane.append_move(Vec.zeroed_u8(more - old)) }
+            } }
+            let is_ok = j.row(mut b, d, mut block, y)?
+            // Upstream writes the last line of a row late when chroma is subsampled vertically.
+            let from = if i > 0 && is_late { (y * 8 - 1) * j.vmax } else { y * 8 * j.vmax }
+            let to = if is_late && i + 1 != j.my { (y * 8 + 7) * j.vmax } else { (y * 8 + 8) * j.vmax }
+            let left = j.height - written
+            let count = if to - from < left { to - from } else { left }
+            if count > 0 {
+                rows.push(JpegRows { from, count, lo, hi: y + 1 })
+                y += 1
+            }
+            written += count
+            if !is_ok { return true }
+            match j.after_row(mut b, d)? {
+                .Row => {},
+                .Scan => { return false }
+                .Stop => { return true }
+                .Segment { marker } => {
+                    if j.next_scan(mut b, d, marker)? { is_more = true }
+                    break
+                }
+            }
+        }
+        if !is_more { break }
+    }
+    false
+}
+
+// inner_decode_mcu_width: false when the data is damaged. Undecoded blocks repeat the MCU row above, as upstream's
+// reused buffer does.
+@overflow(wrap)
+fn Jpeg.row(mut j: Jpeg, mut b: Bits, d: [u8], mut block: [i32], y: u64) -> bool fails { Error } {
+    for x in 0..j.mx {
+        for i in 0..j.order.len() {
+            let c = j.order[i]
+            let nv = j.comps[c].v
+            let nh = j.comps[c].h
+            for v in 0..nv {
+                for h in 0..nh {
+                    block.fill(0)
+                    let len = try {
+                        b.block(d, j.dc[j.comps[c].dc & 3], j.ac[j.comps[c].ac & 3], j.comps[c].quant, mut block, mut j.comps[c].pred)?
+                    } catch { _ => {
+                        j.repeat_above(y, x, i, v * nh + h)
+                        return false
+                    } }
+                    let at = (y * nv + v) * 8 * j.comps[c].stride + (x * nh + h) * 8
+                    idct_block(block, len <= 1, mut j.comps[c].plane, at, j.comps[c].stride)
+                }
+            }
+        }
+        j.todo -= 1
+        if j.todo == 0 { j.at_restart(mut b, d)?; continue }
+        if b.marker != 0 && b.left == 0 {
+            j.repeat_above(y, x + 1, 0, 0)
+            break
+        }
+    }
+    true
+}
+
+// Fills the blocks of MCU row `y` from MCU `x0`, component `i0`, block `k0` on with those one row higher.
+fn Jpeg.repeat_above(mut j: Jpeg, y: u64, x0: u64, i0: u64, k0: u64) {
+    if y == 0 { return }
+    for i in 0..j.order.len() {
+        let c = j.order[i]
+        let nv = j.comps[c].v
+        let nh = j.comps[c].h
+        let stride = j.comps[c].stride
+        for x in x0..j.mx {
+            for k in 0..nv * nh {
+                if x == x0 && (i < i0 || (i == i0 && k < k0)) { continue }
+                let at = (y * nv + k / nh) * 8 * stride + (x * nh + k % nh) * 8
+                for r in 0..8 { for q in 0..8 { j.comps[c].plane[at + r * stride + q] = j.comps[c].plane[at + r * stride + q - nv * 8 * stride] } }
+            }
+        }
+    }
+}
+
+// Decodes a baseline image with several scans. Upstream reads one block per component and MCU then, also with
+// subsampling. False when the data is damaged, which leaves a gray image.
+@overflow(wrap)
+fn Jpeg.scans_apart(mut j: Jpeg, mut b: Bits, d: [u8]) -> bool fails { Error } {
+    for i in 0..j.comps.len() { j.comps[i].plane = Vec.zeroed_u8(j.comps[i].stride * j.comps[i].rows) }
+    let block: Vec<i32> = Vec.filled(64, 0i32)
+    while true {
+        let is_more = false
+        for y in 0..j.my {
+            if b.overread { break }
+            let first = j.order[0]
+            let wide = (j.width * j.comps[first].h + j.hmax * 8 - 1) / (j.hmax * 8)
+            if j.order.len() > 1 { for c in j.order { if j.comps[c].stride / 8 < wide { wide = j.comps[c].stride / 8 } } }
+            for x in 0..wide {
+                for i in 0..j.order.len() {
+                    let c = j.order[i]
+                    let (dc, ac) = (j.comps[c].dc & 3, j.comps[c].ac & 3)
+                    if !j.dc[dc].is_set { fail jpg_static("DC table not found") }
+                    if !j.ac[ac].is_set { fail jpg_static("AC table not found") }
+                    for q in 0..64 { block[q] = 0 }
+                    let len = try { b.block(d, j.dc[dc], j.ac[ac], j.comps[c].quant, mut block, mut j.comps[c].pred)? } catch { _ => return false }
+                    idct_block(block, len <= 1, mut j.comps[c].plane, y * j.comps[c].v * 8 * j.comps[c].stride + x * 8, j.comps[c].stride)
+                }
+                j.todo -= 1
+                if j.todo == 0 { j.at_restart(mut b, d)?; continue }
+                if b.marker != 0 && b.left == 0 { break }
+            }
+            match j.after_row(mut b, d)? {
+                .Row => {},
+                .Scan => { is_more = true; break }
+                .Stop => { return false }
+                .Segment { marker } => {
+                    if j.next_scan(mut b, d, marker)? { is_more = true }
+                    break
+                }
+            }
+        }
+        if !is_more { break }
+    }
+    true
+}
+
+// True when only the DC coefficient is set.
+@overflow(wrap)
+fn dequantize(coefs: [i16], quant: [i32], mut block: [i32]) -> bool {
+    let acc: i32 = 0
+    block[0] = coefs[0].to_i32() * quant[0]
+    for k in 1..64 {
+        let v = coefs[k].to_i32()
+        acc = acc | v
+        block[k] = v * quant[k]
+    }
+    acc == 0
+}
+
+// decode_mcu_ycbcr_progressive, finish_progressive_decoding
+fn Jpeg.progressive_scans(mut j: Jpeg, mut b: Bits, d: [u8]) fails { Error } {
+    for i in 0..j.comps.len() { j.comps[i].coefs = Vec.filled(j.comps[i].stride * j.comps[i].rows, 0i16) }
+    let is_ok = try { j.progressive_scan(mut b, d)?; true } catch { _ => false }
+    if is_ok {
+        let m = b.marker
+        if m == 0 { fail jpg_static("Marker missing where expected") }
+        b.marker = 0
+        let scans: u64 = 1
+        while m != 217 {
+            if m == 218 {
+                j.segment_at(mut b, d, m)?
+                is_ok = try { j.progressive_scan(mut b, d)?; true } catch { _ => false }
+                if !is_ok { break }
+                m = next_marker(mut b, d) catch { _ => break }
+                scans += 1
+                if scans > 100 { fail jpg_static("Too many scans, exceeded limit of 100") }
+                b.reset()
+                continue
+            }
+            if m >= 208 && m <= 215 { j.todo = j.restart } else { j.segment_at(mut b, d, m)? }
+            m = next_marker(mut b, d) catch { _ => break }
+        }
+    }
+    let block: Vec<i32> = Vec.filled(64, 0i32)
+    for c in 0..j.comps.len() {
+        let stride = j.comps[c].stride
+        j.comps[c].plane = Vec.zeroed_u8(stride * j.comps[c].rows)
+        let bw = stride / 8
+        for i in 0..bw * (j.comps[c].rows / 8) {
+            let is_flat = dequantize(j.comps[c].coefs[i * 64..i * 64 + 64], j.comps[c].quant, mut block)
+            idct_block(block, is_flat, mut j.comps[c].plane, i / bw * 8 * stride + i % bw * 8, stride)
+        }
+        j.comps[c].coefs = Vec.new()
+    }
+}
+
+// parse_entropy_coded_data. Its errors only end the decoding, so they have no text.
+@overflow(wrap)
+fn Jpeg.progressive_scan(mut j: Jpeg, mut b: Bits, d: [u8]) fails { Error } {
+    b.low_mask = 1i32 << j.low.to_i32()
+    b.start = j.start
+    b.end = j.end
+    b.reset()
+    for i in 0..j.comps.len() { j.comps[i].pred = 0 }
+    j.todo = if j.restart != 0 { j.restart } else { 18446744073709551615 }
+    if j.space == JpegSpace.Ycc && j.order.len() > 3 { fail jpg_static("Number of scans") }
+    if j.order.len() == 1 {
+        if j.end != 0 && j.start == 0 { fail jpg_static("Can't merge DC and AC corrupt jpeg") }
+        let c = j.order[0]
+        if c == 3 && j.space == JpegSpace.Ycc { fail jpg_static("Slice to Small") }
+        let ac = j.comps[c].ac
+        let is_set = if j.start == 0 { j.dc[j.comps[c].dc & 3].is_set } else { ac < 4 && j.ac[ac].is_set }
+        if !is_set { fail jpg_static("Huffman table not initialized") }
+        let bw = (j.width * j.comps[c].h + j.hmax * 8 - 1) / (j.hmax * 8)
+        let bh = (j.height * j.comps[c].v + j.vmax * 8 - 1) / (j.vmax * 8)
+        let per_row = j.comps[c].stride / 8
+        for y in 0..bh {
+            for x in 0..bw {
+                let at = 64 * (x + y * per_row)
+                if j.start != 0 && j.high == 0 && b.eob_run > 0 {
+                    b.eob_run -= 1
+                } else if j.start == 0 {
+                    b.prog_dc(d, j.dc[j.comps[c].dc & 3], j.high == 0, mut j.comps[c].coefs[at], mut j.comps[c].pred)?
+                } else if j.high == 0 {
+                    b.prog_ac_first(d, j.ac[ac], mut j.comps[c].coefs.slice_mut(at, at + 64))?
+                } else {
+                    b.prog_ac_refine(d, j.ac[ac], mut j.comps[c].coefs.slice_mut(at, at + 64))?
+                }
+                j.todo -= 1
+                if j.todo == 0 { j.at_restart(mut b, d)? }
+            }
+        }
+        return
+    }
+    if j.end != 0 { fail jpg_static("Can't merge dc and AC corrupt jpeg") }
+    for c in j.order { if j.comps[c].dc > 3 || !j.dc[j.comps[c].dc].is_set { fail jpg_static("Huffman table not initialized") } }
+    for y in 0..j.my {
+        for x in 0..j.mx {
+            for i in 0..j.order.len() {
+                let c = j.order[i]
+                let per_row = j.comps[c].stride / 8
+                for v in 0..j.comps[c].v {
+                    for h in 0..j.comps[c].h {
+                        let at = 64 * (x * j.comps[c].h + h + (y * j.comps[c].v + v) * per_row)
+                        b.prog_dc(d, j.dc[j.comps[c].dc], j.high == 0, mut j.comps[c].coefs[at], mut j.comps[c].pred)?
+                    }
+                }
+            }
+            j.todo -= 1
+            if j.todo == 0 { j.at_restart(mut b, d)? }
+        }
+    }
+}
+
+// worker.rs: upsamples, converts and crops the rows that were decoded; the others are gray or black.
+fn Jpeg.assemble(j: Jpeg, parts: [JpegRows], gray: bool, mut out: Vec<u8>) {
+    let w = j.width
+    let count = j.comps.len()
+    let n = j.channels
+    let full = j.mx * j.hmax * 8
+    let rows: Vec<Vec<u8>> = Vec.new()
+    for _k in 0..count { rows.push(Vec.zeroed_u8(full)) }
+    let tmp = Vec.zeroed_u8(full)
+    let rgb = Vec.zeroed_u8(if j.out == JpegSpace.Rgba { w * 3 } else { 0 })
+    let at: u64 = 0
+    let is_plain = j.space == j.out
+    for p in parts {
+        for k in 0..p.count {
+            let line = out.slice_mut(at * w * n, (at + 1) * w * n)
+            at += 1
+            let y = p.from + k
+            if count == 1 {
+                if n == 1 { let _ = line.copy_from(j.comps[0].plane[y * full..y * full + w]) }
+                if j.out == JpegSpace.Rgba {
+                    for x in 0..w {
+                        let v = j.comps[0].plane[y * full + x].to_u32()
+                        std.bytes.store_u32_le_slice(mut line, x * 4, 0xff00_0000 | v << 16 | v << 8 | v)
+                    }
+                }
+                continue
+            }
+            for c in 0..count {
+                let v = j.comps[c].v * 8
+                component_row(j.comps[c].plane, j.comps[c].stride, p.lo * v, p.hi * v, j.hmax / j.comps[c].h, j.vmax / j.comps[c].v, y, mut tmp, mut rows[c])
+            }
+            if j.space == JpegSpace.Multi {
+                for x in 0..w { for c in 0..2 { line[x * 2 + c] = rows[c][x] } }
+                continue
+            }
+            if j.out == JpegSpace.Rgba { j.rgba_row(rows, mut rgb, mut line); continue }
+            if is_plain {
+                if count >= n { for x in 0..w { for c in 0..n { line[x * n + c] = rows[c][x] } } }
+                continue
+            }
+            if n == 1 { let _ = line.copy_from(rows[0][0..w]); continue }
+            if j.space == JpegSpace.Cmyk {
+                if count == 4 { for x in 0..w { for c in 0..3 { line[x * 3 + c] = blinn(rows[c][x], rows[3][x]) } } }
+                continue
+            }
+            if count < 3 { continue }
+            ycc_row(rows[0], rows[1], rows[2], w, mut line)
+            if j.space == JpegSpace.Ycck && count == 4 {
+                for x in 0..w { for c in 0..3 { line[x * 3 + c] = blinn(255 - line[x * 3 + c], rows[3][x]) } }
+            }
+        }
+    }
+    if gray {
+        let rest = out.slice_mut(at * w * n, out.len())
+        rest.fill(128)
+    }
+}
+
+// color_convert to RGBA. Upstream writes three bytes for every CMYK pixel, also for those in the padding of the row,
+// and takes the black of a YCCK row for its first three quarters only.
+fn Jpeg.rgba_row(j: Jpeg, rows: [Vec<u8>], mut rgb: [u8], mut line: [u8]) {
+    let w = j.width
+    if j.space == JpegSpace.Cmyk {
+        if rows.len() < 4 { return }
+        let n = std.num.min(w * 4 / 3, rows[0].len())
+        for x in 0..n { for c in 0..3 { line[x * 3 + c] = blinn(rows[c][x], rows[3][x]) } }
+        return
+    }
+    if rows.len() < 3 { return }
+    ycc_row(rows[0], rows[1], rows[2], w, mut rgb)
+    for x in 0..w {
+        for c in 0..3 { line[x * 4 + c] = rgb[x * 3 + c] }
+        line[x * 4 + 3] = 255
+    }
+    if j.space == JpegSpace.Ycck && rows.len() == 4 {
+        for x in 0..w * 3 / 4 { for c in 0..3 { line[x * 4 + c] = blinn(255 - line[x * 4 + c], rows[3][x]) } }
+    }
+}
+
+fn fill_mjpeg_tables(mut j: Jpeg) fails { Error } {
+    let dc: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    if !j.dc[0].is_set { j.dc[0] = Huffman.build([0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], dc, true)? }
+    if !j.dc[1].is_set { j.dc[1] = Huffman.build([0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0], dc, true)? }
+    if !j.ac[0].is_set { j.ac[0] = Huffman.build([0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125], MJPEG_AC0, false)? }
+    if !j.ac[1].is_set { j.ac[1] = Huffman.build([0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119], MJPEG_AC1, false)? }
+}
+
+const MJPEG_AC0: [u8; 162] = [
+    1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50, 129, 145, 161, 8, 35, 66, 177,
+    193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37, 38, 39, 40, 41, 42, 52, 53, 54, 55,
+    56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106,
+    115, 116, 117, 118, 119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163,
+    164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211,
+    212, 213, 214, 215, 216, 217, 218, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250,
+]
+const MJPEG_AC1: [u8; 162] = [
+    0, 1, 2, 3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7, 97, 113, 19, 34, 50, 129, 8, 20, 66, 145, 161, 177, 193,
+    9, 35, 51, 82, 240, 21, 98, 114, 209, 10, 22, 36, 52, 225, 37, 241, 23, 24, 25, 26, 38, 39, 40, 41, 42, 53, 54,
+    55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105,
+    106, 115, 116, 117, 118, 119, 120, 121, 122, 130, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154,
+    162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202,
+    210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227, 228, 229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246, 247, 248, 249, 250,
+]

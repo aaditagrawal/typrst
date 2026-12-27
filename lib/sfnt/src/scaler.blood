@@ -29,6 +29,9 @@ pub struct Scaler {
     head: Span
     hmtx: Span
     h_metrics: u64
+    hhea: Span = Span {}
+    os2: Span = Span {}
+    post: Span = Span {}
     // Glyf fonts.
     loca: Span = Span {}
     glyf: Span = Span {}
@@ -38,7 +41,13 @@ pub struct Scaler {
     hvar: Option<Span> = .None
     hvar_store: FixedStore = FixedStore { base: 0, count: 0, list: 0, axes: 0, regions: 0 }
     hvar_scalars: Vec<i32> = Vec.new<i32>()
+    mvar: Span = Span {}
     cff: PsFont = PsFont {}
+    /// Whether read-fonts opens the CFF table, and whether it opens any table with outlines.
+    has_cff: bool = false
+    has_outlines: bool = false
+    strikes: StrikeTables = StrikeTables {}
+    colr: SkColr = SkColr {}
     /// 16.16 factor from font units to 26.6 pixels for glyf outlines, 0 to stay in font units.
     size: i32 = 0
     glyph: GlyfBuf = GlyfBuf {}
@@ -71,7 +80,7 @@ pub fn Scaler.new(data: [u8], index: u32, coords: [Variation]) -> Scaler fails {
         h_metrics = 0
         hmtx = Span {}
     }
-    let s = Scaler { location: location, coords: effective, num_glyphs: num_glyphs, head: f.span(data, "head"), hmtx: hmtx, h_metrics: h_metrics }
+    let s = Scaler { location: location, coords: effective, num_glyphs: num_glyphs, head: f.span(data, "head"), hmtx: hmtx, h_metrics: h_metrics, mvar: f.span(data, "MVAR"), strikes: f.strikes(data, maxp.len >= 6), colr: f.sk_colr(data), hhea: hhea, os2: f.span(data, "OS/2"), post: f.span(data, "post") }
 
     let hvar = f.span(data, "HVAR")
     if hvar.len >= 20 {
@@ -84,6 +93,11 @@ pub fn Scaler.new(data: [u8], index: u32, coords: [Variation]) -> Scaler fails {
     }
     if f.table(data, tag("gvar")) is .Some(g) {
         if g.len >= 20 { s.gvar = .Some(g) }
+    }
+    if f.table(data, tag("CFF ")) is .Some(t) { s.has_cff = is_cff(t.of(data)) }
+    s.has_outlines = s.has_cff || f.table(data, tag("glyf")) != .None
+    if !s.has_outlines {
+        if f.table(data, tag("CFF2")) is .Some(t) { s.has_outlines = is_cff2(t.of(data)) }
     }
     if s.head.len >= 54 { s.long_loca = std.bytes.load_u16_be(data, s.head.off + 50) == 1 }
 
@@ -113,6 +127,95 @@ pub fn Scaler.new(data: [u8], index: u32, coords: [Variation]) -> Scaler fails {
 fn SubFace.span(f: SubFace, data: [u8], name: str) -> Span {
     if f.table(data, tag(name)) is .Some(s) { s } else { Span {} }
 }
+
+/// The font-wide metrics of a PDF font.
+@derive(Copy)
+pub struct PdfMetrics {
+    pub ascent: f32 = 0.0
+    pub descent: f32 = 0.0
+    pub cap_height: Option<f32> = .None
+    pub weight: f32 = 400.0
+    /// usWidthClass, limited to 1..9.
+    pub width: u16 = 5
+    pub monospace: bool = false
+    pub italic_angle: f32 = 0.0
+    pub bbox: RectF = RectF {}
+    /// The font may not be embedded.
+    pub restricted: bool = false
+}
+
+/// `FontInfo::new` of krilla 0.8 (src/text/font.rs) and the parts of skrifa's `Metrics::new` and `Attributes::new`
+/// it reads. These accept OS/2 tables of any version.
+pub fn Scaler.pdf_metrics(s: Scaler, data: [u8]) -> PdfMetrics {
+    let d = s.mvar.of(data)
+    let m = PdfMetrics {}
+    let post = s.post.of(data)
+    if post.len() >= 32 {
+        m.monospace = std.bytes.load_u32_be(post, 12) != 0
+        m.italic_angle = std.bytes.load_u32_be(post, 4).to_i32().to_f32() / 65536.0f32
+    }
+    let head = s.head.of(data)
+    let os2 = s.os2.of(data)
+    if os2.len() >= 78 {
+        m.ascent = std.bytes.load_u16_be(os2, 68).to_i16().to_f32()
+        m.descent = std.bytes.load_u16_be(os2, 70).to_i16().to_f32()
+        if std.bytes.load_u16_be(os2, 0) >= 2 && os2.len() >= 90 {
+            m.cap_height = .Some(std.bytes.load_u16_be(os2, 88).to_i16().to_f32() + s.metric_delta(d, "cpht"))
+        }
+        m.weight = std.bytes.load_u16_be(os2, 4).to_f32()
+        m.restricted = (std.bytes.load_u16_be(os2, 8) & 15u16) == 2
+        m.width = std.num.max(std.num.min(std.bytes.load_u16_be(os2, 6), 9u16), 1u16)
+    } else {
+        let hhea = s.hhea.of(data)
+        if hhea.len() >= 36 {
+            m.ascent = std.bytes.load_u16_be(hhea, 4).to_i16().to_f32()
+            m.descent = std.bytes.load_u16_be(hhea, 6).to_i16().to_f32()
+        }
+        m.ascent = m.ascent + s.metric_delta(d, "hasc")
+        m.descent = m.descent + s.metric_delta(d, "hdsc")
+        if head.len() >= 54 && (std.bytes.load_u16_be(head, 44) & 1u16) != 0 { m.weight = 700.0f32 }
+    }
+    if head.len() >= 54 {
+        let v: [f32; 4] = [0.0f32; 4]
+        for i in 0u64..4u64 { v[i] = std.bytes.load_u16_be(head, 36 + i * 2).to_i16().to_f32() }
+        m.bbox = RectF { x_min: v[0], y_min: v[1], x_max: v[2], y_max: v[3] }
+        if v[0] > v[2] || v[1] > v[3] {
+            let upem = std.bytes.load_u16_be(head, 18).to_f32()
+            m.bbox = RectF { x_min: 0.0, y_min: 0.0, x_max: upem, y_max: upem }
+        }
+    }
+    m
+}
+
+/// `Mvar::metric_delta`; 0 for errors.
+fn Scaler.metric_delta(s: Scaler, d: [u8], name: str) -> f32 {
+    if s.coords.len() == 0 || d.len() < 12 { return 0.0f32 }
+    let v: i32 = s.mvar_delta(d, tag(name)) catch { _ => 0i32 }
+    fx_to_f32(fx_from_int(v))
+}
+fn Scaler.mvar_delta(s: Scaler, d: [u8], name: u32) -> i32 fails { Bad } {
+    let lo: u64 = 0
+    let hi = off16_at(d, 8)?
+    let store = off16_at(d, 10)?
+    need(d, 12, hi * 8)?
+    while lo < hi {
+        let i = (lo + hi) / 2
+        let p = 12 + i * 8
+        let t = std.bytes.load_u32_be(d, p)
+        if name < t { hi = i } else if name > t { lo = i + 1 } else {
+            if store == 0 { fail Bad {} }
+            let ivs = FixedStore.parse(d, store)?
+            return ivs.delta(d, off16_at(d, p + 4)?, off16_at(d, p + 6)?, ivs.scalars(d, s.coords.view_of()))?
+        }
+    }
+    fail Bad {}
+}
+
+/// Whether the font has a CFF table that can be opened, damaged or not.
+pub fn Scaler.has_cff(s: Scaler) -> bool { s.has_cff }
+
+/// Whether the font has a table with outlines that can be opened, damaged or not.
+pub fn Scaler.has_outlines(s: Scaler) -> bool { s.has_outlines }
 
 /// Whether the location is the default instance.
 pub fn Scaler.is_default(s: Scaler) -> bool { s.coords.len() == 0 }

@@ -1,13 +1,15 @@
-// Ports zune-jpeg 0.5: decoder.rs, headers.rs, components.rs, misc.rs, mcu.rs and mcu_prog.rs,
-// with the lenient options the image crate sets. Output is gray for one component and RGB otherwise.
+// Ports zune-jpeg 0.5: headers.rs, components.rs and the marker loop of decoder.rs. codec_jpeg_mcu.blood decodes the
+// scans and codec_jpeg_scan.blood their blocks.
 namespace raster.codec
 
+// A color space of the file or of the result; `Multi` for component counts that fit none, `Rgba` only for results.
 @derive(Copy, Eq)
-enum JpegSpace { Ycc, Luma, Cmyk, Ycck, Rgb }
+enum JpegSpace { Ycc, Luma, Cmyk, Ycck, Rgb, Multi, Rgba }
 
+// `table` is the index of its quantization table `quant`.
 struct JpegComponent {
     id: u32, h: u64, v: u64, table: u64, dc: u64, ac: u64, pred: i32, quant: Vec<i32>,
-    stride: u64, rows: u64, plane: Vec<u8>, coefs: Vec<i16>, seen: bool,
+    stride: u64, rows: u64, plane: Vec<u8>, coefs: Vec<i16>,
 }
 
 struct IccPart { seq: u32, count: u32, at: u64, len: u64 }
@@ -16,7 +18,8 @@ struct Jpeg {
     at: u64, width: u64, height: u64, space: JpegSpace, is_progressive: bool, seen_sof: bool, is_mjpeg: bool,
     quant: Vec<Vec<i32>>, dc: Vec<Huffman>, ac: Vec<Huffman>, comps: Vec<JpegComponent>,
     order: Vec<u64>, start: u32, end: u32, high: u32, low: u32, restart: u64, todo: u64, icc: Vec<IccPart>,
-    plain: bool = false,
+    // The largest allowed size or 0, the largest sampling factors, the size in MCUs and the color space of the result.
+    limit: u64 = 0, hmax: u64 = 1, vmax: u64 = 1, mx: u64 = 0, my: u64 = 0, out: JpegSpace = JpegSpace.Rgb, channels: u64 = 3,
 }
 
 fn jpg_eof(d: [u8], at: u64, need: u64) -> Error {
@@ -25,11 +28,38 @@ fn jpg_eof(d: [u8], at: u64, need: u64) -> Error {
 }
 fn need(d: [u8], at: u64, n: u64) fails { Error } { if at + n > d.len() { fail jpg_eof(d, at, n) } }
 
+// The readers of ZReader: `_err` ones fail at the end of the data, the others read zeros.
+fn Jpeg.u8_err(mut j: Jpeg, d: [u8]) -> u32 fails { Error } {
+    need(d, j.at, 1)?
+    j.at += 1
+    d[j.at - 1].to_u32()
+}
+fn Jpeg.u16_err(mut j: Jpeg, d: [u8]) -> u32 fails { Error } {
+    need(d, j.at, 2)?
+    j.at += 2
+    be16(d, j.at - 2)
+}
+fn Jpeg.u8_or_zero(mut j: Jpeg, d: [u8]) -> u32 {
+    j.at += 1
+    if j.at <= d.len() { d[j.at - 1].to_u32() } else { 0 }
+}
+fn Jpeg.u16_or_zero(mut j: Jpeg, d: [u8]) -> u32 {
+    if j.at + 2 <= d.len() { j.at += 2; return be16(d, j.at - 2) }
+    if j.at + 1 == d.len() { j.at += 1; return d[j.at - 1].to_u32() << 8 }
+    0
+}
+// Whether `what` comes next; false without reading when no more than its length is left of the segment.
+fn Jpeg.is_next(j: Jpeg, d: [u8], what: [u8], len: u64) -> bool fails { Error } {
+    if len <= what.len() { return false }
+    need(d, j.at, what.len())?
+    std.bytes.eq(d[j.at..j.at + what.len()], what)
+}
+
 fn Jpeg.new() -> Jpeg {
     let j = Jpeg {
         at: 0, width: 0, height: 0, space: JpegSpace.Ycc, is_progressive: false, seen_sof: false, is_mjpeg: false,
         quant: Vec.new(), dc: Vec.new(), ac: Vec.new(), comps: Vec.new(), order: Vec.new(),
-        start: 0, end: 0, high: 0, low: 0, restart: 0, todo: 0, icc: Vec.new(),
+        start: 0, end: 0, high: 0, low: 0, restart: 0, todo: 2147483647, icc: Vec.new(),
     }
     for _k in 0..4 {
         j.quant.push(Vec.new())
@@ -39,29 +69,27 @@ fn Jpeg.new() -> Jpeg {
     j
 }
 
-// Reads all segments up to and including the first start of scan.
-fn read_jpeg_headers(d: [u8]) -> Jpeg fails { Error } {
+// The largest width and height of the default options, which resvg and krilla use. The image crate and hayro lift it.
+const JPEG_LIMIT: u64 = 16384
+
+// Reads all segments up to and including the first start of scan. `limit` is the largest width and height, or 0.
+fn read_jpeg_headers(d: [u8], limit: u64) -> Jpeg fails { Error } {
     let j = Jpeg.new()
-    need(d, 0, 2)?
-    if d[0] != 255 || d[1] != 216 { fail jpg_err("Error parsing image. Illegal start bytes:${hex_upper(be16(d, 0))}") }
-    j.at = 2
+    j.limit = limit
+    let magic = j.u16_err(d)?
+    if magic != 65496 { fail jpg_err("Error parsing image. Illegal start bytes:${hex_upper(magic)}") }
     let last: u32 = 0
     while true {
-        need(d, j.at, 1)?
-        let m = d[j.at].to_u32()
-        j.at += 1
+        let m = j.u8_err(d)?
         if (m == 255 || m == 0) && last == 255 {
             while m == 255 || m == 0 {
                 last = m
-                need(d, j.at, 1)?
-                m = d[j.at].to_u32()
-                j.at += 1
+                m = j.u8_err(d)?
             }
         }
         if last == 255 {
             j.segment(d, m)?
             if m == 218 {
-                if !j.seen_sof { fail jpg_static("Error decoding SOF Marker, Number of components cannot be zero.") }
                 if j.comps.len() == 3 && j.comps[0].id == 82 && j.comps[1].id == 71 && j.comps[2].id == 66 { j.space = JpegSpace.Rgb }
                 return j
             }
@@ -83,141 +111,215 @@ fn hex_upper(v: u32) -> str {
 
 // Parses the segment of marker `m`; `at` is just past the marker.
 fn Jpeg.segment(mut j: Jpeg, d: [u8], m: u32) fails { Error } {
-    if m == 217 { fail jpg_static("Premature End of image") }
-    if m == 204 || m == 220 {
-        let name = if m == 204 { "DAC" } else { "DNL" }
-        fail jpg_static("Parsing of the following header `${name}` is not supported,                                cannot continue")
-    }
-    need(d, j.at, 2)?
-    let len = be16(d, j.at).to_u64()
-    let body = j.at + 2
-    if len < 2 { fail jpg_static("Found a marker with invalid length:${len}\\n") }
-    let end = j.at + len
-    let n = len - 2
-    if m >= 192 && m <= 194 {
-        need(d, body, n)?
-        j.is_progressive = m == 194
-        j.frame(d[body..end], len)?
-    } else if m == 196 {
-        j.huffman(d, body, n)?
-    } else if m == 219 {
-        j.quantization(d, body, n)?
-    } else if m == 218 {
-        need(d, body, n)?
-        j.scan(d[body..end], len)?
-    } else if m == 221 {
-        if len != 4 { fail jpg_static("Bad DRI length, Corrupt JPEG") }
-        need(d, body, 2)?
-        j.restart = be16(d, body).to_u64()
-        j.todo = j.restart
-    } else if m == 225 {
-        if n > 6 {
-            need(d, body, 6)?
-            if std.bytes.eq(d[body..body + 6], b"Exif\x00\x00") { need(d, body + 6, n - 6)? }
+    match m {
+        192 | 193 => j.frame(d)?,
+        194 => { j.is_progressive = true; j.frame(d)? }
+        196 => j.huffman(d)?,
+        204 | 220 => {
+            let name = if m == 204 { "DAC" } else { "DNL" }
+            fail jpg_static("Parsing of the following header `${name}` is not supported,cannot continue")
         }
-    } else if m == 224 {
-        if len > 5 { need(d, body, 5)? }
-        if n >= 5 && body + 5 <= d.len() && std.bytes.eq(d[body..body + 5], b"AVI1\x00") { j.is_mjpeg = true }
-    } else if m == 226 {
-        if n > 14 && body + n <= d.len() && std.bytes.eq(d[body..body + 12], b"ICC_PROFILE\x00") {
-            j.icc.push(IccPart { seq: d[body + 12].to_u32(), count: d[body + 13].to_u32(), at: body + 14, len: n - 14 })
+        217 => fail jpg_static("Premature End of image"),
+        218 => j.scan(d)?,
+        219 => j.quantization(d)?,
+        221 => {
+            if j.u16_err(d)? != 4 { fail jpg_static("Bad DRI length, Corrupt JPEG") }
+            j.restart = j.u16_err(d)?.to_u64()
+            j.todo = j.restart
         }
-    } else if m == 238 {
-        need(d, body, 5)?
-        if std.bytes.eq(d[body..body + 5], b"Adobe") {
-            if len < 14 { fail jpg_static("Too short of a length for App14 segment") }
-            need(d, body, 12)?
-            let t = d[body + 11]
-            if t > 2 { fail jpg_static("Unknown Adobe colorspace ${t}") }
-            j.space = if t == 0 { JpegSpace.Cmyk } else if t == 1 { JpegSpace.Ycc } else { JpegSpace.Ycck }
+        225 => j.app1(d)?,
+        226 => j.app2(d)?,
+        237 => j.app13(d)?,
+        238 => j.app14(d)?,
+        _ => {
+            let len = j.u16_err(d)?.to_u64()
+            if len < 2 { fail jpg_static("Found a marker with invalid length:${len}\\n") }
+            if m == 224 && len > 5 {
+                need(d, j.at, 5)?
+                if std.bytes.eq(d[j.at..j.at + 5], b"AVI1\x00") { j.is_mjpeg = true }
+                j.at += 5
+                len -= if len < 7 { len - 2 } else { 5 }
+            }
+            j.at += len - 2
         }
     }
-    j.at = end
 }
 
-fn Jpeg.frame(mut j: Jpeg, d: [u8], len: u64) fails { Error } {
+fn Jpeg.app1(mut j: Jpeg, d: [u8]) fails { Error } {
+    let len = j.u16_or_zero(d).to_u64()
+    if len < 2 { fail jpg_static("Too small app1 length") }
+    len -= 2
+    let xmp = b"http://ns.adobe.com/xap/1.0/\x00"
+    let more = b"http://ns.adobe.com/xmp/extension/\x00"
+    if j.is_next(d, b"Exif\x00\x00", len)? {
+        j.at += 6
+        len -= 6
+        need(d, j.at, len)?
+    } else if j.is_next(d, xmp, len)? {
+        j.at += xmp.len()
+        len -= xmp.len()
+        need(d, j.at, len)?
+    } else if j.is_next(d, more, len)? {
+        j.at += more.len()
+        len -= more.len()
+        if len < 40 { fail jpg_static("Too small Extended XMP segment") }
+        need(d, j.at, 40)?
+        need(d, j.at + 40, len - 40)?
+    }
+    j.at += len
+}
+
+fn Jpeg.app2(mut j: Jpeg, d: [u8]) fails { Error } {
+    let len = j.u16_or_zero(d).to_u64()
+    if len < 2 { fail jpg_static("Too small app2 segment") }
+    len -= 2
+    let gain = b"urn:iso:std:iso:ts:21496:-1\x00"
+    if len > 14 && j.is_next(d, b"ICC_PROFILE\x00", len)? {
+        j.at += 12
+        let seq = j.u8_or_zero(d)
+        let count = j.u8_or_zero(d)
+        len -= 14
+        need(d, j.at, len)?
+        j.icc.push(IccPart { seq, count, at: j.at, len })
+    } else if j.is_next(d, gain, len)? {
+        j.at += gain.len()
+        len -= gain.len()
+        if len == 4 {
+            let _ = j.u16_or_zero(d)
+            let _ = j.u16_or_zero(d)
+            len = 0
+        } else if len > 4 { need(d, j.at, len)? }
+    } else if j.is_next(d, b"MPF\x00", len)? { need(d, j.at + 4, len - 4)? }
+    j.at += len
+}
+
+fn Jpeg.app13(mut j: Jpeg, d: [u8]) fails { Error } {
+    let len = j.u16_or_zero(d).to_u64()
+    if len < 2 { fail jpg_static("Too small APP13 length") }
+    len -= 2
+    if j.is_next(d, b"Photoshop 3.0\x00", len)? { need(d, j.at + 14, len - 14)? }
+    j.at += len
+}
+
+fn Jpeg.app14(mut j: Jpeg, d: [u8]) fails { Error } {
+    let len = j.u16_or_zero(d).to_u64()
+    if len < 2 { fail jpg_static("Too small APP14 length") }
+    need(d, j.at, 5)?
+    if !std.bytes.eq(d[j.at..j.at + 5], b"Adobe") { j.at += len - 2; return }
+    if len < 14 { fail jpg_static("Too short of a length for App14 segment") }
+    j.at += 11
+    let t = j.u8_or_zero(d)
+    if t > 2 { fail jpg_static("Unknown Adobe colorspace ${t}") }
+    j.space = if t == 0 { JpegSpace.Cmyk } else if t == 1 { JpegSpace.Ycc } else { JpegSpace.Ycck }
+    j.at += len - 14
+}
+
+// parse_start_of_frame
+fn Jpeg.frame(mut j: Jpeg, d: [u8]) fails { Error } {
     if j.seen_sof { fail jpg_err("Error parsing SOF segment. Reason:Two Start of Frame Markers") }
-    need(d, 0, 6)?
-    if d[0] != 8 { fail jpg_err("Error parsing SOF segment. Reason:The library can only parse 8-bit images, the image has ${d[0]} bits of precision") }
-    j.height = be16(d, 1).to_u64()
-    j.width = be16(d, 3).to_u64()
+    let len = j.u16_err(d)?.to_u64()
+    let precision = j.u8_err(d)?
+    if precision != 8 { fail jpg_err("Error parsing SOF segment. Reason:The library can only parse 8-bit images, the image has ${precision} bits of precision") }
+    j.height = j.u16_err(d)?.to_u64()
+    j.width = j.u16_err(d)?.to_u64()
+    if j.limit > 0 {
+        for k in 0..2 {
+            let (name, v) = if k == 0 { ("width", j.width) } else { ("height", j.height) }
+            if v > j.limit { fail jpg_static("Image ${name} ${v} greater than ${name} limit ${j.limit}. If use `set_limits` if you want to support huge images") }
+        }
+    }
     if j.width == 0 || j.height == 0 { fail jpg_err("Image width or height is set to zero, cannot continue") }
-    let n = d[5].to_u64()
+    let n = j.u8_err(d)?.to_u64()
     if n == 0 { fail jpg_err("Error parsing SOF segment. Reason:Number of components cannot be zero.") }
     if len != 8 + 3 * n { fail jpg_err("Error parsing SOF segment. Reason:Length of start of frame differs from expected ${8 + 3 * n},value is ${len}") }
     if n == 1 { j.space = JpegSpace.Luma }
     if n == 4 && j.space == JpegSpace.Ycc { j.space = JpegSpace.Cmyk }
     for i in 0..n {
+        need(d, j.at, 3)?
+        let id = d[j.at].to_u32()
+        let h = (d[j.at + 1] >> 4).to_u64()
+        let v = (d[j.at + 1] & 15).to_u64()
+        let table = d[j.at + 2].to_u64()
+        j.at += 3
         if i > 3 { fail jpg_static("Unknown component id found,${i}, expected value between 1 and 4") }
-        let h = (d[7 + 3 * i] >> 4).to_u64()
-        let v = (d[7 + 3 * i] & 15).to_u64()
-        let table = d[8 + 3 * i].to_u64()
         if h > 4 { fail jpg_static("Bogus Horizontal Sampling Factor ${h}") }
         if v > 4 { fail jpg_static("Bogus Vertical Sampling Factor ${v}") }
         if table >= 4 { fail jpg_static("Too large quantization number :${table}, expected value between 0 and 4") }
         if h == 0 || h == 3 { fail jpg_static("Horizontal sample is not a power of two(${h}) cannot decode") }
         if v == 0 { fail jpg_static("Vertical sample is zero") }
         j.comps.push(JpegComponent {
-            id: d[6 + 3 * i].to_u32(), h, v, table, dc: 0, ac: 0, pred: 0, quant: Vec.new(),
-            stride: 0, rows: 0, plane: Vec.new(), coefs: Vec.new(), seen: false,
+            id, h, v, table, dc: 0, ac: 0, pred: 0, quant: Vec.new(),
+            stride: 0, rows: 0, plane: Vec.new(), coefs: Vec.new(),
         })
     }
     j.seen_sof = true
 }
 
-fn Jpeg.huffman(mut j: Jpeg, d: [u8], start: u64, len: u64) fails { Error } {
-    let at = start
-    let end = start + len
-    while end - at > 16 {
-        need(d, at, 1)?
-        let class = d[at] >> 4
-        let index = (d[at] & 15).to_u64()
+// parse_huffman
+fn Jpeg.huffman(mut j: Jpeg, d: [u8]) fails { Error } {
+    let left = j.u16_err(d)?.to_u64()
+    if left < 2 { fail jpg_static("Invalid Huffman length in image") }
+    left -= 2
+    while left > 16 {
+        let info = j.u8_err(d)?
+        let class = info >> 4
+        let index = (info & 15).to_u64()
         if index >= 4 { fail jpg_err("Error decoding huffman values: Invalid DHT index ${index}, expected between 0 and 3") }
         if class > 1 { fail jpg_err("Error decoding huffman values: Invalid DHT position ${class}, should be 0 or 1") }
-        need(d, at + 1, 16)?
+        need(d, j.at, 16)?
+        let counts = d[j.at..j.at + 16]
+        j.at += 16
+        left -= 17
         let sum: u64 = 0
-        for i in 1..17 { sum += d[at + i].to_u64() }
+        for c in counts { sum += c.to_u64() }
         if sum > 256 { fail jpg_static("Encountered Huffman table with excessive length in DHT") }
-        let rest = end - at - 17
-        if sum > rest { fail jpg_err("Error decoding huffman values: Excessive Huffman table of length ${sum} found when header length is ${rest}") }
-        need(d, at + 17, sum)?
-        let t = Huffman.build(d[at + 1..at + 17], d[at + 17..at + 17 + sum], class == 0)?
+        if sum > left { fail jpg_err("Error decoding huffman values: Excessive Huffman table of length ${sum} found when header length is ${left}") }
+        need(d, j.at, sum)?
+        let t = Huffman.build(counts, d[j.at..j.at + sum], class == 0)?
         if class == 0 { j.dc[index] = move t } else { j.ac[index] = move t }
-        at += 17 + sum
+        j.at += sum
+        left -= sum
     }
-    if at < end { fail jpg_static("Bogus Huffman table definition") }
+    if left > 0 { fail jpg_static("Bogus Huffman table definition") }
 }
 
-fn Jpeg.quantization(mut j: Jpeg, d: [u8], start: u64, len: u64) fails { Error } {
-    let at = start
-    let end = start + len
-    while at < end {
-        need(d, at, 1)?
-        let precision = (d[at] >> 4).to_u64()
-        let index = (d[at] & 15).to_u64()
+// parse_dqt
+fn Jpeg.quantization(mut j: Jpeg, d: [u8]) fails { Error } {
+    let left = j.u16_err(d)?.to_u64()
+    if left < 2 { fail jpg_static("Invalid DQT length. Length should be greater than 2") }
+    left -= 2
+    while left > 0 {
+        let info = j.u8_err(d)?.to_u64()
+        let precision = info >> 4
+        let index = info & 15
         let size = 64 * (precision + 1)
-        if size + 1 > end - at {
-            fail jpg_err("Error parsing DQT segment. Reason:Invalid QT table bytes left :${end - at}. Too small to construct a valid qt table which should be ${size + 1} long")
+        if size + 1 > left {
+            fail jpg_err("Error parsing DQT segment. Reason:Invalid QT table bytes left :${left}. Too small to construct a valid qt table which should be ${size + 1} long")
         }
         if precision > 1 { fail jpg_err("Error parsing DQT segment. Reason:Expected QT precision value of either 0 or 1, found ${precision}") }
-        if precision == 0 { need(d, at + 1, 64)? } else { for i in 0..64 { need(d, at + 1 + 2 * i, 2)? } }
-        if index >= 4 { fail jpg_err("Error parsing DQT segment. Reason:Too large table position for QT :${index}, expected between 0 and 3") }
         let t: Vec<i32> = Vec.filled(64, 0i32)
-        for i in 0..64 { t[UN_ZIGZAG[i].to_u64()] = if precision == 0 { d[at + 1 + i].to_i32() } else { be16(d, at + 1 + 2 * i).to_i32() } }
+        if precision == 0 { need(d, j.at, 64)? }
+        for i in 0..64 { t[UN_ZIGZAG[i].to_u64()] = (if precision == 0 { j.u8_err(d)? } else { j.u16_err(d)? }).to_i32() }
+        left -= size + 1
+        if index >= 4 { fail jpg_err("Error parsing DQT segment. Reason:Too large table position for QT :${index}, expected between 0 and 3") }
         j.quant[index] = move t
-        at += size + 1
     }
 }
 
-fn Jpeg.scan(mut j: Jpeg, d: [u8], len: u64) fails { Error } {
-    need(d, 0, 1)?
-    let n = d[0].to_u64()
+// parse_sos
+fn Jpeg.scan(mut j: Jpeg, d: [u8]) fails { Error } {
+    let len = j.u16_err(d)?.to_u64()
+    let n = j.u8_err(d)?.to_u64()
     if len != 6 + 2 * n { fail jpg_err("Error parsing SOS Segment. Reason:Bad SOS length ${len},corrupt jpeg") }
     if n < 1 || n > 4 { fail jpg_err("Error parsing SOS Segment. Reason:Invalid number of components in start of scan ${n}, expected in range 1..5") }
+    if !j.seen_sof { fail jpg_static("Error decoding SOF Marker, Number of components cannot be zero.") }
     j.order = Vec.new()
-    for i in 0..n {
-        let id = d[1 + 2 * i].to_u32()
-        for k in 0..i { if d[1 + 2 * k].to_u32() == id { fail jpg_err("Error parsing SOF segment. Reason:Duplicate ID ${id} seen twice in the same component") } }
+    let seen: Vec<u32> = Vec.new()
+    for _i in 0..n {
+        let id = j.u8_err(d)?
+        if seen.contains(id) { fail jpg_err("Error parsing SOF segment. Reason:Duplicate ID ${id} seen twice in the same component") }
+        seen.push(id)
+        let tables = j.u8_err(d)?.to_u64()
         let c: u64 = 0
         while c < j.comps.len() && j.comps[c].id != id { c += 1 }
         if c == j.comps.len() {
@@ -225,18 +327,18 @@ fn Jpeg.scan(mut j: Jpeg, d: [u8], len: u64) fails { Error } {
             for x in j.comps { if !ids.is_empty() { ids.push(", ") }; ids.push("${x.id}") }
             fail jpg_err("Error parsing SOF segment. Reason:Invalid component id ${id}, expected one one of [${ids}]")
         }
-        j.comps[c].dc = (d[2 + 2 * i] >> 4).to_u64()
-        j.comps[c].ac = (d[2 + 2 * i] & 15).to_u64()
+        j.comps[c].dc = tables >> 4
+        j.comps[c].ac = tables & 15
         j.order.push(c)
     }
-    let at = 1 + 2 * n
-    j.start = d[at].to_u32()
-    j.end = d[at + 1].to_u32()
-    j.high = (d[at + 2] >> 4).to_u32()
-    j.low = (d[at + 2] & 15).to_u32()
+    j.start = j.u8_err(d)?
+    j.end = j.u8_err(d)?
+    let bits = j.u8_err(d)?
+    j.high = bits >> 4
     if j.end > 63 { fail jpg_err("Error parsing SOS Segment. Reason:Invalid Se parameter ${j.end}, range should be 0-63") }
     if j.start > 63 { fail jpg_err("Error parsing SOS Segment. Reason:Invalid Ss parameter ${j.start}, range should be 0-63") }
     if j.high > 13 { fail jpg_err("Error parsing SOS Segment. Reason:Invalid Ah parameter ${j.low}, range should be 0-13") }
+    j.low = bits & 15
     if j.low > 13 { fail jpg_err("Error parsing SOS Segment. Reason:Invalid Al parameter ${j.low}, range should be 0-13") }
 }
 
@@ -258,381 +360,3 @@ fn Jpeg.icc_profile(j: Jpeg, d: [u8]) -> Vec<u8> {
     }
     out
 }
-
-// The next marker after the entropy-coded data, 0 when the data ends first.
-fn next_marker(mut b: Bits, d: [u8]) -> u32 {
-    if b.marker != 0 {
-        let m = b.marker
-        b.marker = 0
-        return m
-    }
-    while b.at < d.len() {
-        let v = d[b.at]
-        b.at += 1
-        if v != 255 { continue }
-        while b.at < d.len() && d[b.at] == 255 { b.at += 1 }
-        if b.at >= d.len() { return 0 }
-        let m = d[b.at].to_u32()
-        b.at += 1
-        if m != 0 { return m }
-    }
-    0
-}
-
-// Called after every MCU: resynchronizes at restart intervals.
-fn Jpeg.restart_check(mut j: Jpeg, mut b: Bits, d: [u8]) fails { Error } {
-    if j.restart == 0 { return }
-    j.todo -= 1
-    if j.todo != 0 { return }
-    b.refill(d)?
-    if b.marker == 0 && !b.seen_eoi {
-        let m = next_marker(mut b, d)
-        b.marker = m
-    }
-    j.todo = j.restart
-    if b.marker >= 208 && b.marker <= 215 {
-        b.reset()
-        for i in 0..j.comps.len() { j.comps[i].pred = 0 }
-    }
-}
-
-/// Samples of 1, 3 (RGB) or 4 components, the latter without a conversion to RGB.
-pub struct PlainJpeg { w: u32, h: u32, channels: u32, data: Vec<u8> }
-pub fn decode_jpeg_plain(d: [u8]) -> PlainJpeg fails { Error } {
-    let icc: Vec<u8> = Vec.new()
-    let p = decode_jpeg_as(d, true, mut icc)?
-    let n = p.data.len() / p.count()
-    PlainJpeg { w: p.width, h: p.height, channels: n.to_u32(), data: move p.data }
-}
-fn decode_jpeg(d: [u8], mut icc: Vec<u8>) -> Pixels fails { Error } { decode_jpeg_as(d, false, mut icc)? }
-fn decode_jpeg_as(d: [u8], plain: bool, mut icc: Vec<u8>) -> Pixels fails { Error } {
-    let j = read_jpeg_headers(d)?
-    j.plain = plain
-    icc = j.icc_profile(d)
-    if j.comps.len() == 3 && j.space == JpegSpace.Cmyk { j.space = JpegSpace.Rgb }
-    let n = j.comps.len()
-    let want: u64 = if j.space == JpegSpace.Luma { 1 } else if j.space == JpegSpace.Cmyk || j.space == JpegSpace.Ycck { 4 } else { 3 }
-    if n == 3 && want == 4 { j.space = JpegSpace.Ycc; want = 3 }
-    if n < want { fail jpg_static("Unknown multiband sample (${n}), please share sample") }
-    if n == 1 {
-        j.comps[0].h = 1
-        j.comps[0].v = 1
-    }
-    let hmax: u64 = 1
-    let vmax: u64 = 1
-    for i in 0..n {
-        if j.comps[i].h > hmax { hmax = j.comps[i].h }
-        if j.comps[i].v > vmax { vmax = j.comps[i].v }
-    }
-    let mx = (j.width + hmax * 8 - 1) / (hmax * 8)
-    let my = (j.height + vmax * 8 - 1) / (vmax * 8)
-    for i in 0..n {
-        if j.quant[j.comps[i].table].is_empty() {
-            let name = if i == 0 { "Y" } else if i == 1 { "Cb" } else if i == 2 { "Cr" } else { "Q" }
-            fail jpg_err("Error parsing DQT segment. Reason:No quantization table for component ${name}")
-        }
-        j.comps[i].quant = j.quant[j.comps[i].table].clone()
-        j.comps[i].stride = mx * j.comps[i].h * 8
-        j.comps[i].rows = my * j.comps[i].v * 8
-        let size = j.comps[i].stride * j.comps[i].rows
-        j.comps[i].plane = Vec.zeroed_u8(size)
-        if j.is_progressive { j.comps[i].coefs = Vec.filled(size, 0i16) }
-    }
-    if j.is_mjpeg { fill_mjpeg_tables(mut j)? }
-    let b = Bits.new(j.at)
-    let done = j.height
-    if j.is_progressive { progressive_scans(mut j, mut b, d, mx, my)? } else { done = baseline_scans(mut j, mut b, d, mx, my, vmax)? }
-    assemble(j, hmax, vmax, done)
-}
-
-fn Jpeg.check_table(j: Jpeg, c: u64, is_ac: bool) fails { Error } {
-    let k = if is_ac { j.comps[c].ac } else { j.comps[c].dc }
-    let is_ok = k < 4 && (if is_ac { j.ac[k].is_set } else { j.dc[k].is_set })
-    if is_ok { return }
-    let name = if c == 0 { "Y" } else if c == 1 { "Cb" } else if c == 2 { "Cr" } else { "Q" }
-    fail jpg_err("Error decoding huffman values: No ${if is_ac { "AC" } else { "DC" }} table for component ${name}")
-}
-
-// Decodes all scans; returns how many pixel rows are complete when the data ends early.
-fn baseline_scans(mut j: Jpeg, mut b: Bits, d: [u8], mx: u64, my: u64, vmax: u64) -> u64 fails { Error } {
-    let block: Vec<i32> = Vec.filled(64, 0i32)
-    let n = j.comps.len()
-    while true {
-        for i in 0..j.order.len() {
-            j.check_table(j.order[i], false)?
-            j.check_table(j.order[i], true)?
-            j.comps[j.order[i]].seen = true
-        }
-        let is_single = j.order.len() == 1 && n > 1
-        let first = j.order[0]
-        let bw = if is_single { (j.width * j.comps[first].h + mcu_px(j, true) - 1) / mcu_px(j, true) } else { mx }
-        let bh = if is_single { (j.height * j.comps[first].v + mcu_px(j, false) - 1) / mcu_px(j, false) } else { my }
-        for y in 0..bh {
-            if b.overread { return finished_rows(y, my, vmax, j.height) }
-            let is_ok = baseline_row(mut j, mut b, d, mut block, bw, y, is_single)
-            if !is_ok { return finished_rows(y + 1, my, vmax, j.height) }
-        }
-        let is_complete = true
-        for i in 0..n { if !j.comps[i].seen { is_complete = false } }
-        if is_complete { return j.height }
-        // Tables may change between the scans of a non-interleaved image.
-        while true {
-            let m = next_marker(mut b, d)
-            if m == 0 || m == 217 { return j.height }
-            if m >= 208 && m <= 215 { continue }
-            j.at = b.at
-            j.segment(d, m)?
-            b.at = j.at
-            if m == 218 { break }
-        }
-        b.reset()
-        b.overread = false
-        j.todo = j.restart
-        for i in 0..n { j.comps[i].pred = 0 }
-    }
-    j.height
-}
-
-fn mcu_px(j: Jpeg, is_x: bool) -> u64 {
-    let m: u64 = 1
-    for i in 0..j.comps.len() {
-        let s = if is_x { j.comps[i].h } else { j.comps[i].v }
-        if s > m { m = s }
-    }
-    m * 8
-}
-
-// Upstream shows the last decoded lines one MCU row late when chroma is subsampled vertically.
-fn finished_rows(y: u64, my: u64, vmax: u64, height: u64) -> u64 {
-    if y == 0 { return 0 }
-    let rows = if vmax > 1 && y < my { (8 * y - 1) * vmax } else { 8 * y * vmax }
-    if rows > height { height } else { rows }
-}
-
-// False when the data is damaged: undecoded blocks then repeat the MCU row above, as upstream's reused buffer does.
-fn baseline_row(mut j: Jpeg, mut b: Bits, d: [u8], mut block: [i32], bw: u64, y: u64, is_single: bool) -> bool {
-    for x in 0..bw {
-        for i in 0..j.order.len() {
-            let c = j.order[i]
-            let nv = if is_single { 1 } else { j.comps[c].v }
-            let nh = if is_single { 1 } else { j.comps[c].h }
-            for v in 0..nv {
-                for h in 0..nh {
-                    block.fill(0)
-                    let len = try {
-                        b.block(d, j.dc[j.comps[c].dc], j.ac[j.comps[c].ac], j.comps[c].quant, mut block, mut j.comps[c].pred)?
-                    } catch { _ => {
-                        repeat_above(mut j, bw, y, is_single, x, i, v * nh + h)
-                        return false
-                    } }
-                    let at = (y * nv + v) * 8 * j.comps[c].stride + (x * nh + h) * 8
-                    idct_block(block, len <= 1, mut j.comps[c].plane, at, j.comps[c].stride)
-                }
-            }
-        }
-        let is_ok = try {
-            j.restart_check(mut b, d)?
-            true
-        } catch { _ => false }
-        if !is_ok || (b.marker != 0 && b.left == 0) {
-            repeat_above(mut j, bw, y, is_single, x + 1, 0, 0)
-            if !is_ok { return false }
-            break
-        }
-    }
-    if b.marker == 217 { b.seen_eoi = true }
-    true
-}
-
-// Fills the blocks of MCU row `y` from MCU `x0`, component `i0`, block `k0` on with those one row higher.
-fn repeat_above(mut j: Jpeg, bw: u64, y: u64, is_single: bool, x0: u64, i0: u64, k0: u64) {
-    if y == 0 { return }
-    for i in 0..j.order.len() {
-        let c = j.order[i]
-        let nv = if is_single { 1 } else { j.comps[c].v }
-        let nh = if is_single { 1 } else { j.comps[c].h }
-        let stride = j.comps[c].stride
-        for x in x0..bw {
-            for k in 0..nv * nh {
-                if x == x0 && (i < i0 || (i == i0 && k < k0)) { continue }
-                let at = (y * nv + k / nh) * 8 * stride + (x * nh + k % nh) * 8
-                for r in 0..8 { for q in 0..8 { j.comps[c].plane[at + r * stride + q] = j.comps[c].plane[at + r * stride + q - nv * 8 * stride] } }
-            }
-        }
-    }
-}
-
-// True when only the DC coefficient is set.
-@overflow(wrap)
-fn dequantize(coefs: [i16], quant: [i32], mut block: [i32]) -> bool {
-    let acc: i32 = 0
-    block[0] = coefs[0].to_i32() * quant[0]
-    for k in 1..64 {
-        let v = coefs[k].to_i32()
-        acc = acc | v
-        block[k] = v * quant[k]
-    }
-    acc == 0
-}
-
-fn progressive_scans(mut j: Jpeg, mut b: Bits, d: [u8], mx: u64, my: u64) fails { Error } {
-    let scans: u64 = 1
-    let is_ok = true
-    while true {
-        b.low_mask = 1i32 << j.low.to_i32()
-        b.start = j.start
-        b.end = j.end
-        b.reset()
-        j.todo = j.restart
-        for i in 0..j.comps.len() { j.comps[i].pred = 0 }
-        is_ok = try {
-            progressive_scan(mut j, mut b, d, mx, my)?
-            true
-        } catch { _ => false }
-        if !is_ok { break }
-        let is_scan = false
-        while !is_scan {
-            let m = next_marker(mut b, d)
-            if m == 0 || m == 217 { break }
-            if m >= 208 && m <= 215 { continue }
-            j.at = b.at
-            j.segment(d, m)?
-            b.at = j.at
-            is_scan = m == 218
-        }
-        if !is_scan { break }
-        scans += 1
-        if scans > 100 { fail jpg_static("Too many scans, exceeded limit of 100") }
-        b.overread = false
-    }
-    let block: Vec<i32> = Vec.filled(64, 0i32)
-    for c in 0..j.comps.len() {
-        let bw = j.comps[c].stride / 8
-        let bh = j.comps[c].rows / 8
-        for i in 0..bw * bh {
-            let is_flat = dequantize(j.comps[c].coefs[i * 64..i * 64 + 64], j.comps[c].quant, mut block)
-            idct_block(block, is_flat, mut j.comps[c].plane, i / bw * 8 * j.comps[c].stride + i % bw * 8, j.comps[c].stride)
-        }
-        j.comps[c].coefs = Vec.new()
-    }
-}
-
-fn progressive_scan(mut j: Jpeg, mut b: Bits, d: [u8], mx: u64, my: u64) fails { Error } {
-    if j.order.len() == 1 {
-        if j.end != 0 && j.start == 0 { fail jpg_static("Can't merge DC and AC corrupt jpeg") }
-        let c = j.order[0]
-        j.check_table(c, j.start != 0)?
-        let bw = (j.width * j.comps[c].h + mcu_px(j, true) - 1) / mcu_px(j, true)
-        let bh = (j.height * j.comps[c].v + mcu_px(j, false) - 1) / mcu_px(j, false)
-        let per_row = j.comps[c].stride / 8
-        for y in 0..bh {
-            for x in 0..bw {
-                let at = 64 * (x + y * per_row)
-                if j.start != 0 && j.high == 0 && b.eob_run > 0 {
-                    b.eob_run -= 1
-                } else if j.start == 0 {
-                    b.prog_dc(d, j.dc[j.comps[c].dc], j.high == 0, mut j.comps[c].coefs[at], mut j.comps[c].pred)?
-                } else if j.high == 0 {
-                    b.prog_ac_first(d, j.ac[j.comps[c].ac], mut j.comps[c].coefs.slice_mut(at, at + 64))?
-                } else {
-                    b.prog_ac_refine(d, j.ac[j.comps[c].ac], mut j.comps[c].coefs.slice_mut(at, at + 64))?
-                }
-                j.restart_check(mut b, d)?
-            }
-        }
-        return
-    }
-    if j.end != 0 { fail jpg_err("Error decoding huffman values: Can't merge dc and AC corrupt jpeg") }
-    if j.high == 0 { for i in 0..j.order.len() { j.check_table(j.order[i], false)? } }
-    for y in 0..my {
-        for x in 0..mx {
-            for i in 0..j.order.len() {
-                let c = j.order[i]
-                let per_row = j.comps[c].stride / 8
-                for v in 0..j.comps[c].v {
-                    for h in 0..j.comps[c].h {
-                        let at = 64 * (x * j.comps[c].h + h + (y * j.comps[c].v + v) * per_row)
-                        b.prog_dc(d, j.dc[j.comps[c].dc & 3], j.high == 0, mut j.comps[c].coefs[at], mut j.comps[c].pred)?
-                    }
-                }
-            }
-            j.restart_check(mut b, d)?
-        }
-    }
-}
-
-fn plain_u8(v: f32) -> u8 { if !(v > 0.0) { 0 } else if v >= 255.0 { 255 } else { v.to_u8() } }
-
-// Upsamples, converts and crops; rows from `done` on are gray.
-fn assemble(j: Jpeg, hmax: u64, vmax: u64, done: u64) -> Pixels {
-    let w = j.width
-    let h = j.height
-    if j.comps.len() == 1 {
-        let out = Vec.zeroed_u8(w * h)
-        for y in 0..h {
-            let line = out.slice_mut(y * w, (y + 1) * w)
-            if y < done { let _ = line.copy_from(j.comps[0].plane[y * j.comps[0].stride..y * j.comps[0].stride + w]) } else { line.fill(128) }
-        }
-        return Pixels.from_u8(w.to_u32(), h.to_u32(), ColorType.L8, move out)
-    }
-    let n: u64 = if j.plain && j.comps.len() == 4 && (j.space == JpegSpace.Cmyk || j.space == JpegSpace.Ycck) { 4 } else { 3 }
-    let out = Vec.zeroed_u8(w * h * n)
-    let full = (w + hmax * 8 - 1) / (hmax * 8) * hmax * 8
-    let rows: Vec<Vec<u8>> = Vec.new()
-    for _k in 0..j.comps.len() { rows.push(Vec.zeroed_u8(full)) }
-    let tmp = Vec.zeroed_u8(full)
-    for y in 0..h {
-        let line = out.slice_mut(y * w * n, (y + 1) * w * n)
-        if y >= done { line.fill(128); continue }
-        for c in 0..j.comps.len() {
-            component_row(j.comps[c].plane, j.comps[c].stride, j.comps[c].rows, hmax / j.comps[c].h, vmax / j.comps[c].v, y, mut tmp, mut rows[c])
-        }
-        if n == 4 {
-            for x in 0..w {
-                for c in 0..4 { line[x * 4 + c] = rows[c][x] }
-                if j.space == JpegSpace.Ycck {
-                    let (a, b, c) = (rows[0][x].to_f32(), rows[1][x].to_f32(), rows[2][x].to_f32())
-                    line[x * 4] = plain_u8(434.456 - a - 1.402 * c)
-                    line[x * 4 + 1] = plain_u8(119.541 - a + 0.344 * b + 0.714 * c)
-                    line[x * 4 + 2] = plain_u8(481.816 - a - 1.772 * b)
-                }
-            }
-            continue
-        }
-        match j.space {
-            .Ycc => { ycc_row(rows[0], rows[1], rows[2], w, mut line) }
-            .Ycck => {
-                ycc_row(rows[0], rows[1], rows[2], w, mut line)
-                for x in 0..w { for c in 0..3 { line[x * 3 + c] = blinn(255 - line[x * 3 + c], rows[3][x]) } }
-            }
-            .Cmyk => { for x in 0..w { for c in 0..3 { line[x * 3 + c] = blinn(rows[c][x], rows[3][x]) } } }
-            _ => { for x in 0..w { for c in 0..3 { line[x * 3 + c] = rows[c][x] } } }
-        }
-    }
-    Pixels.from_u8(w.to_u32(), h.to_u32(), ColorType.Rgb8, move out)
-}
-
-fn fill_mjpeg_tables(mut j: Jpeg) fails { Error } {
-    let dc: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
-    if !j.dc[0].is_set { j.dc[0] = Huffman.build([0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], dc, true)? }
-    if !j.dc[1].is_set { j.dc[1] = Huffman.build([0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0], dc, true)? }
-    if !j.ac[0].is_set { j.ac[0] = Huffman.build([0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125], MJPEG_AC0, false)? }
-    if !j.ac[1].is_set { j.ac[1] = Huffman.build([0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119], MJPEG_AC1, false)? }
-}
-
-const MJPEG_AC0: [u8; 162] = [
-    1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50, 129, 145, 161, 8, 35, 66, 177,
-    193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37, 38, 39, 40, 41, 42, 52, 53, 54, 55,
-    56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106,
-    115, 116, 117, 118, 119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163,
-    164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211,
-    212, 213, 214, 215, 216, 217, 218, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250,
-]
-const MJPEG_AC1: [u8; 162] = [
-    0, 1, 2, 3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7, 97, 113, 19, 34, 50, 129, 8, 20, 66, 145, 161, 177, 193,
-    9, 35, 51, 82, 240, 21, 98, 114, 209, 10, 22, 36, 52, 225, 37, 241, 23, 24, 25, 26, 38, 39, 40, 41, 42, 53, 54,
-    55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105,
-    106, 115, 116, 117, 118, 119, 120, 121, 122, 130, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154,
-    162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202,
-    210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227, 228, 229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246, 247, 248, 249, 250,
-]

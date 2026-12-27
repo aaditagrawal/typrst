@@ -1,5 +1,6 @@
-// A small XML reader for CSL files. Follows what quick-xml 0.38 hands to serde: entities are resolved, text is not
-// trimmed, comments, processing instructions and the doctype are skipped, prefixes of element names are dropped.
+// The XML reader for CSL files. A port of quick-xml 0.38.3 (src/reader, src/events/attributes.rs, src/name.rs) as far as
+// serde sees it: entities are resolved, text is not trimmed, comments, processing instructions and the doctype are
+// skipped, prefixes of element names are dropped.
 namespace csl
 
 /// Why a style or locale could not be read.
@@ -60,14 +61,179 @@ fn is_blank(s: str) -> bool {
     true
 }
 
-fn name_end(s: str, from: u64) -> u64 {
-    let i = from
-    while i < s.len() {
-        let b = s.byte(i)
-        if is_xml_space(b) || b == 47 || b == 62 || b == 61 { return i }
-        i += 1
+@derive(Copy, Eq)
+enum EvKind { Start, End, Text, Ref, DocType, Eof, Bad }
+/// Start: the tag without `<`, `>` and the slash of an empty element, `name` is the end of its name. End: the name.
+/// Text: the text without anything to resolve; `blank` and `empty` are about it. Ref: the name of an entity.
+@derive(Copy)
+struct Ev { kind: EvKind, at: u64 = 0, to: u64 = 0, name: u64 = 0, blank: bool = true, empty: bool = true }
+
+@derive(Copy, Eq)
+enum LexState { Init, InRef, InMarkup, InText, InEmpty, Done }
+struct Lexer { s: str, i: u64 = 0, state: LexState = .Init, open: Vec<(u64, u64)> = Vec.new() }
+
+const BAD: Ev = Ev { kind: .Bad }
+fn Lexer.syntax(mut l: Lexer) -> Ev { l.state = .Done; BAD }
+
+/// Reader::read_event. `Bad` stands for all errors; those about the form of the document do not end reading.
+fn Lexer.next(mut l: Lexer) -> Ev {
+    loop {
+        match l.state {
+            .Init => { if l.s.starts_with("\u{feff}") { l.i = 3 }; l.state = .InText },
+            .Done => return Ev { kind: .Eof },
+            .InEmpty => {
+                l.state = .InText
+                let (at, to) = l.open.pop() ?? (0, 0)
+                return Ev { kind: .End, at, to }
+            },
+            .InRef => {
+                let at = l.i + 1
+                let i = at
+                while i < l.s.len() && l.s.byte(i) != ';' && l.s.byte(i) != '&' && l.s.byte(i) != '<' { i += 1 }
+                if i >= l.s.len() { l.i = i; l.state = .Done; return BAD }
+                if l.s.byte(i) == '&' { l.i = i; return BAD }
+                l.i = i + 1
+                if l.s.byte(i) == ';' { l.state = .InText; return Ev { kind: .Ref, at, to: i } }
+                l.state = .InMarkup
+                return BAD
+            },
+            .InText => {
+                let at = l.i
+                let i = std.text.find_byte_in(l.s, at, l.s.len(), '<')
+                i = std.text.find_byte_in(l.s, at, i, '&')
+                if i >= l.s.len() { l.i = i; l.state = .Done } else if l.s.byte(i) == '<' { l.i = i + 1; l.state = .InMarkup } else { l.i = i; l.state = .InRef }
+                if i > at { return Ev { kind: .Text, at, to: i, blank: is_blank(l.s[at..i]), empty: false } }
+            },
+            .InMarkup => {
+                l.state = .InText
+                if l.markup() is .Some(e) { return e }
+            },
+        }
     }
-    i
+}
+/// The end of a tag: the first `>` outside of quotes
+fn Lexer.tag_end(l: Lexer) -> Option<u64> {
+    let quote: u8 = 0
+    for i in l.i..l.s.len() {
+        let b = l.s.byte(i)
+        if quote != 0 { if b == quote { quote = 0 } } else if b == '>' { return .Some(i) } else if b == '"' || b == '\'' { quote = b }
+    }
+    .None
+}
+fn is_doctype(s: str, at: u64) -> bool {
+    let want = "!doctype"
+    for i in 0..8 { let b = s.byte(at + i); if (if b >= 'A' && b <= 'Z' { b + 32 } else { b }) != want.byte(i) { return false } }
+    true
+}
+/// None for what the deserializer skips
+fn Lexer.markup(mut l: Lexer) -> Option<Ev> {
+    let at = l.i
+    if at >= l.s.len() { return .Some(l.syntax()) }
+    match l.s.byte(at) {
+        '!' => {
+            match if at + 1 < l.s.len() { l.s.byte(at + 1) } else { 0 } {
+                '[' => {
+                    let .Some(end) = std.text.find_sub_in(l.s, at + 1, l.s.len(), "]]>") else { return .Some(l.syntax()) }
+                    if !std.text.matches_at(l.s, at, "![CDATA[") || end < at + 8 { return .Some(l.syntax()) }
+                    l.i = end + 3
+                    let text: view str = l.s[at + 8..end]
+                    .Some(Ev { kind: .Text, at: at + 8, to: end, blank: is_blank(text), empty: text.is_empty() })
+                },
+                '-' => {
+                    // The `>` must be behind the shortest comment.
+                    let .Some(end) = std.text.find_sub_in(l.s, at + 3, l.s.len(), "-->") else { return .Some(l.syntax()) }
+                    if !std.text.matches_at(l.s, at, "!--") { return .Some(l.syntax()) }
+                    l.i = end + 3
+                    .None
+                },
+                'D' | 'd' => {
+                    let depth: u64 = 0
+                    for i in at..l.s.len() {
+                        if l.s.byte(i) == '<' { depth += 1 }
+                        if l.s.byte(i) == '>' {
+                            if depth == 0 {
+                                l.i = i + 1
+                                if i < at + 8 || !is_doctype(l.s, at) { return .Some(l.syntax()) }
+                                return .Some(if is_blank(l.s[at + 8..i]) { BAD } else { Ev { kind: .DocType } })
+                            }
+                            depth -= 1
+                        }
+                    }
+                    .Some(l.syntax())
+                },
+                _ => .Some(l.syntax()),
+            }
+        },
+        '?' => {
+            let .Some(end) = std.text.find_sub_in(l.s, at, l.s.len(), "?>") else { return .Some(l.syntax()) }
+            l.i = end + 2
+            if end == at { .Some(l.syntax()) } else { .None }
+        },
+        '/' => {
+            let .Some(end) = l.tag_end() else { return .Some(l.syntax()) }
+            l.i = end + 1
+            let to = end
+            while to > at + 1 && is_xml_space(l.s.byte(to - 1)) { to -= 1 }
+            if to == at + 1 { to = end }
+            let o = l.open.pop() ?? return .Some(BAD)
+            .Some(if l.s[o.0..o.1] == l.s[at + 1..to] { Ev { kind: .End, at: at + 1, to } } else { BAD })
+        },
+        _ => {
+            let .Some(end) = l.tag_end() else { return .Some(l.syntax()) }
+            l.i = end + 1
+            let empty = end > at && l.s.byte(end - 1) == '/'
+            let to = if empty { end - 1 } else { end }
+            let name = at
+            while name < to && !is_xml_space(l.s.byte(name)) { name += 1 }
+            l.open.push((at, name))
+            if empty { l.state = .InEmpty }
+            if !l.namespaces(name, to) { return .Some(BAD) }
+            .Some(Ev { kind: .Start, at, to, name })
+        },
+    }
+}
+/// NamespaceResolver::push: the names `xml` and `xmlns` and their namespaces belong together.
+fn Lexer.namespaces(l: Lexer, at: u64, to: u64) -> bool {
+    if std.text.find_sub_in(l.s, at, to, "xmlns:") is .None { return true }
+    let attrs = TagAttrs { at, to }
+    loop {
+        let .One { key, key_to, from, to: end } = attrs.next(l.s, false) else { return true }
+        let name: view str = l.s[key..key_to]
+        if !name.starts_with("xmlns:") { continue }
+        let is_xml = l.s[from..end] == "http://www.w3.org/XML/1998/namespace"
+        if name == "xmlns:xmlns" || (name == "xmlns:xml") != is_xml || l.s[from..end] == "http://www.w3.org/2000/xmlns/" { return false }
+    }
+}
+
+/// The attributes of a tag (IterState)
+struct TagAttrs { at: u64, to: u64, keys: Vec<(u64, u64)> = Vec.new() }
+@derive(Copy)
+enum TagAttr { One { key: u64, key_to: u64, from: u64, to: u64 }, Bad, End }
+fn TagAttrs.next(mut a: TagAttrs, s: str, unique: bool) -> TagAttr {
+    let at = skip_space(s, a.at, a.to)
+    if at >= a.to { return .End }
+    let key = at
+    at += 1
+    while at < a.to && s.byte(at) != '=' && !is_xml_space(s.byte(at)) { at += 1 }
+    let key_to = at
+    at = skip_space(s, at, a.to)
+    if at >= a.to || s.byte(at) != '=' { return .Bad }
+    if unique {
+        for (x, y) in a.keys { if s[x..y] == s[key..key_to] { return .Bad } }
+        a.keys.push((key, key_to))
+    }
+    at = skip_space(s, at + 1, a.to)
+    if at >= a.to || (s.byte(at) != '"' && s.byte(at) != '\'') { return .Bad }
+    let end = std.text.find_byte_in(s, at + 1, a.to, s.byte(at))
+    if end >= a.to { return .Bad }
+    a.at = end + 1
+    .One { key, key_to, from: at + 1, to: end }
+}
+fn skip_space(s: str, at: u64, to: u64) -> u64 { let i = at; while i < to && is_xml_space(s.byte(i)) { i += 1 }; i }
+/// Where the name that counts begins: prefixes other than `xml` and `xmlns` are dropped.
+fn attr_name(s: str, from: u64, to: u64) -> u64 {
+    let colon = std.text.find_byte_in(s, from, to, ':')
+    if colon >= to || s[from..colon] == "xml" || s[from..colon] == "xmlns" { from } else { colon + 1 }
 }
 
 /// Appends `s[from..to]` with entities resolved.
@@ -109,126 +275,61 @@ fn push_unescaped(mut out: str, s: str, from: u64, to: u64) fails { StyleError }
     if at < to { out.push(s[at..to]) }
 }
 
-fn find_or_fail(s: str, needle: str, from: u64, what: str) -> u64 fails { StyleError } {
-    std.text.find_sub_in(s, from, s.len(), needle) ?? fail bad("syntax error: ${what} not closed")
-}
-
-/// Drops a namespace prefix, but keeps `xml:`.
-fn local_start(s: str, from: u64, to: u64, keep_xml: bool) -> u64 {
-    for i in from..to {
-        if s.byte(i) == 58 {
-            if keep_xml && i - from == 3 && s[from..i] == "xml" { return from }
-            return i + 1
-        }
-    }
-    from
-}
-
+/// The reader leaves errors that citationberg reports to check.blood, and is lenient about the others.
 fn parse_xml(s: str) -> XmlDoc fails { StyleError } {
     let d = XmlDoc { text: std.text.with_capacity(s.len()), nodes: Vec.new(), attrs: Vec.new() }
+    let lex = Lexer { s: s.clone() }
     // Open elements with their last child.
     let open: Vec<(u32, u32)> = Vec.new()
-    let i: u64 = 0
-    // Whether text may still be appended to the innermost element.
-    let done = false
-    if s.starts_with("\u{feff}") { i = 3 }
-    while i < s.len() {
-        if s.byte(i) != 60 {
-            let end = std.text.find_byte_in(s, i, s.len(), 60)
-            if open.len() > 0 {
+    loop {
+        let e = lex.next()
+        match e.kind {
+            .Bad | .Eof => fail bad("ill-formed document"),
+            .DocType => (),
+            .Text | .Ref => {
+                if open.len() == 0 { continue }
                 let top = open[open.len() - 1]
-                if top.1 == 0 {
-                    let was = d.text.len()
-                    push_unescaped(mut d.text, s, i, end)?
-                    d.nodes[top.0.to_u64()].text_len += (d.text.len() - was).to_u32()
+                // Text after the first child does not matter.
+                if top.1 != 0 { continue }
+                let was = d.text.len()
+                if e.kind == .Text { d.text.push(s[e.at..e.to]) } else { d.push_value(s, e.at - 1, e.to + 1) }
+                d.nodes[top.0.to_u64()].text_len += (d.text.len() - was).to_u32()
+            },
+            .End => {
+                open.truncate(open.len() - 1)
+                // Nothing behind the root element is read.
+                if open.len() == 0 { return d }
+            },
+            .Start => {
+                let ix = d.nodes.len().to_u32()
+                let colon = std.text.find_byte_in(s, e.at, e.name, ':')
+                let from = if colon < e.name { colon + 1 } else { e.at }
+                let node = XNode {
+                    name_at: d.text.len().to_u32(), name_len: (e.name - from).to_u32(), attr_at: d.attrs.len().to_u32(), attr_len: 0,
+                    text_at: 0, text_len: 0, first: 0, next: 0
                 }
-            } else if !is_blank(s[i..end]) { fail bad("text outside of the root element") }
-            i = end
-            continue
-        }
-        if std.text.matches_at(s, i, "<!--") { i = find_or_fail(s, "-->", i + 4, "comment")? + 3; continue }
-        if std.text.matches_at(s, i, "<?") { i = find_or_fail(s, "?>", i + 2, "processing instruction")? + 2; continue }
-        if std.text.matches_at(s, i, "<![CDATA[") {
-            let end = find_or_fail(s, "]]>", i + 9, "CDATA")?
-            if open.len() > 0 {
-                let top = open[open.len() - 1]
-                if top.1 == 0 {
-                    d.text.push(s[i + 9..end])
-                    d.nodes[top.0.to_u64()].text_len += (end - i - 9).to_u32()
+                d.text.push(s[from..e.name])
+                let attrs = TagAttrs { at: e.name, to: e.to }
+                while attrs.next(s, false) is .One { key, key_to, from: value, to } {
+                    let key_at = d.text.len().to_u32()
+                    let name = attr_name(s, key, key_to)
+                    d.text.push(s[name..key_to])
+                    let at = d.text.len()
+                    d.push_value(s, value, to)
+                    d.attrs.push(XAttr { key_at, key_len: (key_to - name).to_u32(), at: at.to_u32(), len: (d.text.len() - at).to_u32() })
+                    node.attr_len += 1
                 }
-            }
-            i = end + 3
-            continue
+                node.text_at = d.text.len().to_u32()
+                d.nodes.push(node)
+                if open.len() > 0 {
+                    let k = open.len() - 1
+                    let top = open[k]
+                    if top.1 == 0 { d.nodes[top.0.to_u64()].first = ix } else { d.nodes[top.1.to_u64()].next = ix }
+                    open[k] = (top.0, ix)
+                }
+                open.push((ix, 0))
+            },
         }
-        if std.text.matches_at(s, i, "<!") { i = find_or_fail(s, ">", i + 2, "doctype")? + 1; continue }
-        if std.text.matches_at(s, i, "</") {
-            let end = find_or_fail(s, ">", i + 2, "closing tag")?
-            if open.len() == 0 { fail bad("ill-formed document: unexpected closing tag") }
-            let top = open[open.len() - 1]
-            open.truncate(open.len() - 1)
-            let ne = name_end(s, i + 2)
-            let ns = local_start(s, i + 2, ne, false)
-            if d.name(top.0) != s[ns..ne] {
-                let want = d.name(top.0).to_owned()
-                let got: view str = s[ns..ne]
-                fail bad("ill-formed document: expected `</${want}>`, but `</${got}>` was found")
-            }
-            if open.len() == 0 { done = true }
-            i = end + 1
-            continue
-        }
-        if done { fail bad("content after the root element") }
-        let ne = name_end(s, i + 1)
-        let ns = local_start(s, i + 1, ne, false)
-        if ne == ns { fail bad("syntax error: empty element name") }
-        let ix = d.nodes.len().to_u32()
-        let node = XNode {
-            name_at: d.text.len().to_u32(), name_len: (ne - ns).to_u32(), attr_at: d.attrs.len().to_u32(), attr_len: 0,
-            text_at: 0, text_len: 0, first: 0, next: 0
-        }
-        d.text.push(s[ns..ne])
-        i = ne
-        let closed = false
-        loop {
-            while i < s.len() && is_xml_space(s.byte(i)) { i += 1 }
-            if i >= s.len() { fail bad("syntax error: tag not closed") }
-            let b = s.byte(i)
-            if b == 62 { i += 1; break }
-            if b == 47 {
-                if i + 1 >= s.len() || s.byte(i + 1) != 62 { fail bad("syntax error: tag not closed") }
-                i += 2
-                closed = true
-                break
-            }
-            let ke = name_end(s, i)
-            let ks = local_start(s, i, ke, true)
-            let j = ke
-            while j < s.len() && is_xml_space(s.byte(j)) { j += 1 }
-            if j >= s.len() || s.byte(j) != 61 || ke == i { fail bad("attribute without a value") }
-            j += 1
-            while j < s.len() && is_xml_space(s.byte(j)) { j += 1 }
-            if j >= s.len() || (s.byte(j) != 34 && s.byte(j) != 39) { fail bad("attribute value is not quoted") }
-            let end = std.text.find_byte_in(s, j + 1, s.len(), s.byte(j))
-            if end >= s.len() { fail bad("attribute value is not closed") }
-            let key_at = d.text.len().to_u32()
-            d.text.push(s[ks..ke])
-            let at = d.text.len()
-            push_unescaped(mut d.text, s, j + 1, end)?
-            d.attrs.push(XAttr { key_at, key_len: (ke - ks).to_u32(), at: at.to_u32(), len: (d.text.len() - at).to_u32() })
-            node.attr_len += 1
-            i = end + 1
-            continue
-        }
-        node.text_at = d.text.len().to_u32()
-        d.nodes.push(node)
-        if open.len() > 0 {
-            let k = open.len() - 1
-            let top = open[k]
-            if top.1 == 0 { d.nodes[top.0.to_u64()].first = ix } else { d.nodes[top.1.to_u64()].next = ix }
-            open[k] = (top.0, ix)
-        }
-        if !closed { open.push((ix, 0)) } else if open.len() == 0 { done = true }
     }
-    if open.len() > 0 || d.nodes.len() == 0 { fail bad("ill-formed document: root element is missing or not closed") }
-    d
 }
+fn XmlDoc.push_value(mut d: XmlDoc, s: str, from: u64, to: u64) { push_unescaped(mut d.text, s, from, to) catch { _ => () } }

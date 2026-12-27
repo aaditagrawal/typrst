@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transliterate the scalar f64 functions of the Rust `libm` crate (0.2.16, MIT) into engine/src/found/libm.blood.
+"""Transliterate the scalar f64 functions of the Rust `libm` crate (0.2.16, MIT) into lib/libm/src/libm.blood.
 usage: python3 -I scripts/gen/libm.py <libm/src/math>   (prints to stdout)"""
 import re, sys
 from pathlib import Path

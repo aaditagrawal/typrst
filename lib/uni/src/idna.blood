@@ -1,0 +1,289 @@
+namespace uni.idna
+
+// International host names: idna 1.0.3 (src/uts46.rs, src/punycode.rs) with idna_adapter 1.2.2 on icu 2.2 (Unicode 17),
+// as `idna::domain_to_ascii_cow` with `AsciiDenyList::URL` uses them. An error ends the search, like `FailFast`.
+
+// The classes in uni.data.IDNA: 0xff not allowed, 0xfe left out, else bit 0..2 the bidi class (L, NSM, EN, AN, R or AL,
+// neutral, other), 3 left or dual joining, 4 right or dual joining, 5 transparent, 6 mark, 7 virama.
+priv const FORBIDDEN: u32 = 0xFF
+priv const LEFT_OUT: u32 = 0xFE
+priv const BIDI_L: u32 = 0
+priv const BIDI_NSM: u32 = 1
+priv const BIDI_EN: u32 = 2
+priv const BIDI_AN: u32 = 3
+priv const BIDI_R: u32 = 4
+priv const BIDI_NEUTRAL: u32 = 5
+
+priv fn class_of(c: u32) -> u32 {
+    if c < 0x80 {
+        // Letters, digits (EN) and neutral signs
+        return if c >= 97 && c <= 122 || c >= 65 && c <= 90 { BIDI_L } else if c >= 48 && c <= 57 { BIDI_EN } else { BIDI_NEUTRAL }
+    }
+    let lo: u64 = 0
+    let hi: u64 = uni.data.IDNA.len / 4
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if uni.le32(uni.data.IDNA, mid) >> 8 <= c { lo = mid } else { hi = mid }
+    }
+    uni.le32(uni.data.IDNA, lo) & 0xFF
+}
+
+// Appends what `c` is mapped to; false if it isn't allowed.
+priv fn map(c: u32, mut out: str) -> bool {
+    let one: Vec<u8> = []
+    uni.push_char(mut one, c)
+    let text = one.into_str() catch { _ => "" }
+    if c < 0x80 { out.push(std.text.ascii_lower_str(text)); return true }
+    let kind = class_of(c)
+    if kind == FORBIDDEN { return false }
+    if kind == LEFT_OUT { return true }
+    let table = uni.data.IDNA_MAP
+    if (try table.find("\n${text}")).ok() is .Some(at) {
+        let lo = at + 1 + text.len()
+        let hi = lo
+        while table.byte(hi) != 10 { hi += 1 }
+        out.push(table[lo..hi])
+        return true
+    }
+    let low: Vec<u8> = []
+    for x: u32 in uni.norm.nfkc(text).chars() { uni.case.push_lower(mut low, x) }
+    out.push(uni.norm.nfkc(low.into_str() catch { _ => "" }))
+    true
+}
+
+// `AsciiDenyList::URL`, for lower-case text
+priv fn denied(c: u32) -> bool {
+    if c >= 0x80 { return false }
+    if c <= 32 || c == 127 || c >= 65 && c <= 90 { return true }
+    for x: u32 in "%#/:<>?@[\\]^|".chars() { if x == c { return true } }
+    false
+}
+
+/// The domain in lower-case ASCII, or none if it is not valid.
+pub fn to_ascii(domain: [u8]) -> Option<str> {
+    let out: Vec<u8> = []
+    // Every label that is checked, one after the other
+    let labels: Vec<Vec<u32>> = []
+    let from: u64 = 0
+    let simple = true
+    loop {
+        let to = from
+        while to < domain.len() && domain[to] != 46 { to += 1 }
+        let label = domain[from..to]
+        // After the first other label, simple ones are checked too.
+        if simple && !is_simple(label) { simple = false }
+        if simple { for b in label { out.push(b) } } else if !add_label(label, mut out, mut labels) { return .None }
+        if to == domain.len() { break }
+        out.push(46)
+        from = to + 1
+    }
+    let is_bidi = false
+    for l in labels { for c in l { let k = class_of(c) & 7; if k == BIDI_R || k == BIDI_AN { is_bidi = true } } }
+    if is_bidi { for l in labels { if !bidi_rule(l) { return .None } } }
+    .Some(out.into_str() catch { _ => return .None })
+}
+
+// `is_passthrough_ascii_label`
+priv fn is_simple(l: [u8]) -> bool {
+    if l.len() == 0 { return true }
+    if l.len() >= 4 && l[2] == 45 && l[3] == 45 { return false }
+    if l[0] < 97 || l[0] > 122 || l[l.len() - 1] == 45 { return false }
+    for b in l { if !(b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 45) { return false } }
+    true
+}
+
+// One label of the input, which may become several: other full stops are mapped to dots.
+priv fn add_label(label: [u8], mut out: Vec<u8>, mut labels: Vec<Vec<u32>>) -> bool {
+    if uni.is_ascii(label) {
+        let l: Vec<u32> = []
+        for b in label {
+            let c = (if b >= 65 && b <= 90 { b + 32 } else { b }).to_u32()
+            out.push(c.to_u8())
+            l.push(c)
+        }
+        if !has_prefix(l) {
+            for c in l { if denied(c) { return false } }
+            labels.push(move l)
+            return true
+        }
+        let u: Vec<u32> = []
+        if !decode_label(l, mut u) || !check_label(u) { return false }
+        labels.push(move u)
+        return true
+    }
+    let text = std.text.from_utf8_slice(label) catch { _ => return false }
+    let mapped = ""
+    for c: u32 in text.chars() { if !map(c, mut mapped) { return false } }
+    let first = true
+    for part in uni.norm.icu_nfc(mapped).split(".") {
+        let l: Vec<u32> = []
+        for c: u32 in part.chars() { if denied(c) { return false }; l.push(c) }
+        if has_prefix(l) {
+            let u: Vec<u32> = []
+            for c in l { if c >= 0x80 { return false } }
+            if !decode_label(l, mut u) { return false }
+            l = move u
+        }
+        if !check_label(l) { return false }
+        if !first { out.push(46) }
+        first = false
+        push_label(l, mut out)
+        labels.push(move l)
+    }
+    true
+}
+
+priv fn has_prefix(l: [u32]) -> bool { l.len() >= 4 && l[0] == 120 && l[1] == 110 && l[2] == 45 && l[3] == 45 }
+
+// The text of a label `xn--...`, which must be what mapping would leave as it is: `after_punycode_decode`.
+priv fn decode_label(l: [u32], mut u: Vec<u32>) -> bool {
+    if l[l.len() - 1] == 45 || l.len() - 4 > 2000 || !decode(l[4..l.len()], mut u) { return false }
+    let bytes: Vec<u8> = []
+    let mapped = ""
+    for c in u {
+        if denied(c) || c == 46 || class_of(c) == LEFT_OUT || !map(c, mut mapped) { return false }
+        uni.push_char(mut bytes, c)
+    }
+    uni.norm.icu_nfc(mapped) == (bytes.into_str() catch { _ => return false })
+}
+
+// `check_label` without rules for hyphens
+priv fn check_label(l: [u32]) -> bool {
+    if l.len() == 0 { return true }
+    if is_mark(l[0]) { return false }
+    let ascii = true
+    for i in 0..l.len() {
+        let c = l[i]
+        if c >= 0x80 { ascii = false }
+        if c != 0x200C && c != 0x200D { continue }
+        if i == 0 { return false }
+        if l[i - 1] >= 0x80 && class_of(l[i - 1]) & 0x80 != 0 { continue }
+        if c == 0x200D { return false }
+        // A non-joiner between letters that would join
+        let k = i
+        let before = false
+        while k > 0 { k -= 1; let j = class_of(l[k]); if j & 8 != 0 { before = true; break }; if j & 32 == 0 { break } }
+        let after = false
+        k = i + 1
+        while k < l.len() { let j = class_of(l[k]); if j & 16 != 0 { after = true; break }; if j & 32 == 0 { break }; k += 1 }
+        if !before || !after { return false }
+    }
+    ascii || l.len() <= 1000
+}
+priv fn is_mark(c: u32) -> bool { c >= 0x80 && class_of(c) & 0x40 != 0 }
+
+// RFC 5893, section 2
+priv fn bidi_rule(l: [u32]) -> bool {
+    if l.len() == 0 { return true }
+    let first = class_of(l[0]) & 7
+    if first != BIDI_L && first != BIDI_R { return false }
+    let end = l.len()
+    while end > 1 && class_of(l[end - 1]) & 7 == BIDI_NSM { end -= 1 }
+    if end == 1 { return true }
+    let last = class_of(l[end - 1]) & 7
+    if first == BIDI_L {
+        if last != BIDI_L && last != BIDI_EN { return false }
+        for c in l[1..end - 1] { let k = class_of(c) & 7; if k != BIDI_L && k != BIDI_NSM && k != BIDI_EN && k != BIDI_NEUTRAL { return false } }
+        return true
+    }
+    if last != BIDI_R && last != BIDI_EN && last != BIDI_AN { return false }
+    let european = last == BIDI_EN
+    let arabic = last == BIDI_AN
+    for c in l[1..end - 1] {
+        let k = class_of(c) & 7
+        if k == BIDI_L || k > BIDI_NEUTRAL { return false }
+        if k == BIDI_EN { european = true }
+        if k == BIDI_AN { arabic = true }
+    }
+    !(european && arabic)
+}
+
+// ---------------------------------------------------------------- punycode.rs
+
+priv const BASE: u64 = 36
+priv fn threshold(k: u64, bias: u64) -> u64 { if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias } }
+priv fn adapt(delta_in: u64, points: u64, first: bool) -> u64 {
+    let delta = if first { delta_in / 700 } else { delta_in / 2 }
+    delta += delta / points
+    let k: u64 = 0
+    while delta > 455 { delta /= 35; k += BASE }
+    k + 36 * delta / (delta + 38)
+}
+
+// Lower-case ASCII to characters; false if it is damaged.
+priv fn decode(l: [u32], mut out: Vec<u32>) -> bool {
+    let at: u64 = 0
+    for i in 0..l.len() { if l[i] == 45 { at = i } }
+    // A hyphen at the start is no separator, and then no digit either.
+    for c in l[0..at] { out.push(c) }
+    if at > 0 { at += 1 }
+    let n: u64 = 0x80
+    let bias: u64 = 72
+    let i: u64 = 0
+    while at < l.len() {
+        let old = i
+        let weight: u64 = 1
+        let k = BASE
+        loop {
+            if at == l.len() { return false }
+            let c = l[at]
+            at += 1
+            let digit: u64 = if c >= 97 && c <= 122 { (c - 97).to_u64() } else if c >= 48 && c <= 57 { (c - 22).to_u64() } else { return false }
+            i += digit * weight
+            if i > 0xFFFF_FFFF { return false }
+            let t = threshold(k, bias)
+            if digit < t { break }
+            weight *= BASE - t
+            if weight > 0xFFFF_FFFF { return false }
+            k += BASE
+        }
+        let len = out.len() + 1
+        bias = adapt(i - old, len, old == 0)
+        n += i / len
+        i %= len
+        if n > 0x10FFFF || n >= 0xD800 && n < 0xE000 { return false }
+        out.insert(i, n.to_u32()) catch { _ => return false }
+        i += 1
+    }
+    true
+}
+
+// A checked label as ASCII
+priv fn push_label(l: [u32], mut out: Vec<u8>) {
+    let basic: u64 = 0
+    for c in l { if c < 0x80 { basic += 1 } }
+    if basic == l.len() { for c in l { out.push(c.to_u8()) }; return }
+    for x in std.bytes.of_str("xn--") { out.push(x) }
+    for c in l { if c < 0x80 { out.push(c.to_u8()) } }
+    if basic > 0 { out.push(45) }
+    let n: u32 = 0x80
+    let delta: u64 = 0
+    let bias: u64 = 72
+    let done = basic
+    while done < l.len() {
+        let next: u32 = 0x110000
+        for c in l { if c >= n && c < next { next = c } }
+        delta += (next - n).to_u64() * (done + 1)
+        n = next
+        for c in l {
+            if c < n { delta += 1 }
+            if c != n { continue }
+            let q = delta
+            let k = BASE
+            loop {
+                let t = threshold(k, bias)
+                if q < t { break }
+                push_digit(t + (q - t) % (BASE - t), mut out)
+                q = (q - t) / (BASE - t)
+                k += BASE
+            }
+            push_digit(q, mut out)
+            bias = adapt(delta, done + 1, done == basic)
+            delta = 0
+            done += 1
+        }
+        delta += 1
+        n += 1
+    }
+}
+priv fn push_digit(v: u64, mut out: Vec<u8>) { out.push((if v < 26 { v + 97 } else { v + 22 }).to_u8()) }

@@ -1,0 +1,582 @@
+namespace sfnt
+
+// COLR glyphs as PDF export reads them. Ports skrifa 0.42 src/color/{instance,traversal,transform}.rs and what they
+// use of read-fonts 0.39 src/tables/{colr,cpal}.rs. `Face.paint_color_glyph` is the one of layout, PNG and SVG export:
+// ttf-parser skips damaged parts of a glyph, here every error makes the whole glyph fail.
+
+/// A color stop. The entry 0xffff of the palettes is the color of the text.
+@derive(Copy)
+pub struct SkStop { pub offset: f32, pub entry: u16, pub alpha: f32 }
+
+/// One callback of skrifa's `ColorPainter`. The stops are `stops[first..first + count]` of the painter, in 0..1.
+@derive(Copy)
+pub enum SkOp {
+    ClipGlyph { glyph: u16 }
+    ClipBox { bbox: RectF }
+    PopClip
+    PushLayer { mode: CompositeMode }
+    PopLayer
+    PushTransform { ts: Transform }
+    PopTransform
+    Solid { entry: u16, alpha: f32 }
+    Linear { x0: f32, y0: f32, x1: f32, y1: f32, extend: Extend, first: u32, count: u32 }
+    Radial { x0: f32, y0: f32, r0: f32, x1: f32, y1: f32, r1: f32, extend: Extend, first: u32, count: u32 }
+    /// Clockwise angles in degrees.
+    Sweep { x: f32, y: f32, start: f32, end: f32, extend: Extend, first: u32, count: u32 }
+}
+
+/// skrifa's `CollectFillGlyphPainter`: tries to paint a PaintGlyph as plain fills of its outline.
+@derive(Copy)
+struct FillCollector {
+    glyph: u16
+    ts: Option<Transform> = .None
+    fits: bool = true
+}
+
+pub struct SkPaint {
+    pub ops: Vec<SkOp> = Vec.new<SkOp>()
+    pub stops: Vec<SkStop> = Vec.new<SkStop>()
+    line: Vec<SkStop> = Vec.new<SkStop>()
+    collectors: Vec<FillCollector> = Vec.new<FillCollector>()
+    /// Paint tables being visited, against cycles.
+    nodes: Vec<u64> = Vec.new<u64>()
+}
+
+/// The stops of a gradient.
+pub fn SkPaint.stops_of(p: SkPaint, first: u32, count: u32) -> [SkStop] { p.stops[first.to_u64()..(first + count).to_u64()] }
+
+const SK_DEPTH: u64 = 64
+
+/// Offsets inside the COLR table, `NONE` for lists that are absent or cannot be read.
+@derive(Copy)
+struct SkColr {
+    table: Span = Span {}
+    base_count: u64 = 0
+    base: u64 = NONE
+    layer_count: u64 = 0
+    layers: u64 = NONE
+    paints: u64 = NONE
+    layer_paints: u64 = NONE
+    clips: u64 = NONE
+    index_map: u64 = NONE
+    store: Option<FixedStore> = .None
+    cpal: Span = Span {}
+}
+
+fn SubFace.sk_colr(f: SubFace, data: [u8]) -> SkColr {
+    let t = f.span(data, "COLR")
+    if t.len < 14 { return SkColr {} }
+    let d = t.of(data)
+    let c = SkColr { table: t, cpal: f.span(data, "CPAL") }
+    c.base_count = std.bytes.load_u16_be(d, 2).to_u64()
+    c.base = sk_list(d, 4, c.base_count * 6)
+    c.layer_count = std.bytes.load_u16_be(d, 12).to_u64()
+    c.layers = sk_list(d, 8, c.layer_count * 4)
+    if std.bytes.load_u16_be(d, 0) < 1 { return c }
+    c.paints = sk_list(d, 14, 4)
+    c.layer_paints = sk_list(d, 18, 4)
+    c.clips = sk_list(d, 22, 5)
+    c.index_map = sk_list(d, 26, 2)
+    let store = sk_list(d, 30, 8)
+    if store != NONE {
+        c.store = .Some(FixedStore.parse(d, store) catch { _ => return c })
+    }
+    c
+}
+
+/// The non-null offset at `p` of something with at least `len` bytes.
+fn sk_list(d: [u8], p: u64, len: u64) -> u64 {
+    let at = off32_at(d, p) catch { _ => return NONE }
+    if at == 0 || at + len > d.len() { NONE } else { at }
+}
+
+/// Entries of an array at `at` that holds nothing when it is cut off.
+fn sk_count(d: [u8], at: u64, count: u64, size: u64) -> u64 { if at + count * size > d.len() { 0 } else { count } }
+
+/// Binary search as in Rust, for records that start with a glyph id.
+fn sk_search(d: [u8], at: u64, size: u64, count: u64, glyph: u16) -> Option<u64> {
+    if count == 0 { return .None }
+    let left = count
+    let base: u64 = 0
+    while left > 1 {
+        let half = left / 2
+        if std.bytes.load_u16_be(d, at + (base + half) * size) <= glyph { base += half }
+        left -= half
+    }
+    if std.bytes.load_u16_be(d, at + base * size) == glyph { .Some(at + base * size) } else { .None }
+}
+
+/// Sizes of the paint formats 1 to 32.
+const SK_SIZES: [u8; 32] = [
+    6, 5, 9, 16, 20, 16, 20, 12, 16, 6, 3, 7, 7, 8, 12, 8, 12, 12, 16, 6, 10, 10, 14, 6, 10, 10, 14, 8, 12, 12, 16, 8,
+]
+
+/// Checks that the paint table at `at` can be read.
+fn sk_paint(d: [u8], at: u64) -> u64 fails { Bad } {
+    let format = u8_at(d, at)?.to_u64()
+    if format < 1 || format > 32 { fail Bad {} }
+    need(d, at, SK_SIZES[format - 1].to_u64())?
+    at
+}
+
+/// The paint table of a glyph in the version 1 list; the row fails when it is damaged.
+fn SkColr.v1_glyph(c: SkColr, d: [u8], glyph: u16) -> Option<u64> fails { Bad } {
+    if c.paints == NONE { fail Bad {} }
+    let n = sk_count(d, c.paints + 4, off32_at(d, c.paints)?, 6)
+    let .Some(p) = sk_search(d, c.paints + 4, 6, n, glyph) else { return .None }
+    let off = off32_at(d, p + 2)?
+    if off == 0 { fail Bad {} }
+    .Some(sk_paint(d, c.paints + off)?)
+}
+
+/// First layer and number of layers of a version 0 glyph.
+fn SkColr.v0_glyph(c: SkColr, d: [u8], glyph: u16) -> Option<(u64, u64)> {
+    if c.base == NONE { return .None }
+    let .Some(p) = sk_search(d, c.base, 6, c.base_count, glyph) else { return .None }
+    .Some((std.bytes.load_u16_be(d, p + 2).to_u64(), std.bytes.load_u16_be(d, p + 4).to_u64()))
+}
+
+fn SkColr.clip_box(c: SkColr, d: [u8], glyph: u16, coords: [i16]) -> Option<RectF> fails { Bad } {
+    if c.clips == NONE { return .None }
+    let at = c.clips + 5
+    let n = sk_count(d, at, off32_at(d, c.clips + 1)?, 7)
+    if n == 0 { return .None }
+    let base: u64 = 0
+    let left = n
+    while left > 1 {
+        let half = left / 2
+        if std.bytes.load_u16_be(d, at + (base + half) * 7) <= glyph { base += half }
+        left -= half
+    }
+    let p = at + base * 7
+    if glyph < u16_at(d, p)? || glyph > u16_at(d, p + 2)? { return .None }
+    let off = off24_at(d, p + 4)?
+    if off == 0 { return .None }
+    let q = c.clips + off
+    let format = u8_at(d, q)?
+    if format != 1 && format != 2 { return .None }
+    need(d, q, if format == 1 { 9 } else { 13 })?
+    let dl: [f64; 6] = [0.0; 6]
+    if format == 2 { dl = c.deltas(d, u32_at(d, q + 9)?, 4, coords) }
+    .Some(RectF {
+        x_min: sk_word(d, q + 1, dl[0])?, y_min: sk_word(d, q + 3, dl[1])?,
+        x_max: sk_word(d, q + 5, dl[2])?, y_max: sk_word(d, q + 7, dl[3])?,
+    })
+}
+
+// Values with their variation delta.
+
+fn sk_word(d: [u8], p: u64, delta: f64) -> f32 fails { Bad } { i16_at(d, p)?.to_f32() + delta.to_f32() }
+
+fn sk_f2dot14(d: [u8], p: u64, delta: f64) -> f32 fails { Bad } { f2dot14_at(d, p)? + (delta * (1.0 / 16384.0)).to_f32() }
+
+fn sk_fixed(d: [u8], p: u64, delta: f64) -> f32 fails { Bad } { fixed_at(d, p)? + (delta * (1.0 / 65536.0)).to_f32() }
+
+fn SkColr.deltas(c: SkColr, d: [u8], base: u32, n: u64, coords: [i16]) -> [f64; 6] {
+    let out: [f64; 6] = [0.0; 6]
+    let .Some(store) = c.store else { return out }
+    if coords.len() == 0 || base == 0xffffffffu32 { return out }
+    for i in 0..n {
+        let index = base.to_u64() + i
+        if index >= 0xffffffff { break }
+        let ix: (u64, u64) = (0, index & 0xffff)
+        if c.index_map != NONE { ix = fixed_index_map(d, c.index_map, index) catch { _ => continue } }
+        out[i] = store.delta_float(d, ix.0, ix.1, coords) catch { _ => 0.0 }
+    }
+    out
+}
+
+// The painter: with collectors, callbacks go to the innermost one, which hands fills to the next outer one.
+
+fn SkPaint.mark(mut p: SkPaint, level: u64) { p.collectors[level - 1].fits = false }
+
+fn SkPaint.push_op(mut p: SkPaint, op: SkOp) {
+    let n = p.collectors.len()
+    if n == 0 { p.ops.push(op) } else { p.mark(n) }
+}
+
+fn SkPaint.push_ts(mut p: SkPaint, ts: Transform) {
+    let n = p.collectors.len()
+    if n == 0 {
+        p.ops.push(.PushTransform { ts: ts })
+        return
+    }
+    if !p.collectors[n - 1].fits { return }
+    p.collectors[n - 1].ts = .Some(if p.collectors[n - 1].ts is .Some(old) { sk_mul(old, ts) } else { ts })
+}
+
+fn SkPaint.pop_ts(mut p: SkPaint) {
+    if p.collectors.len() == 0 { p.ops.push(.PopTransform) }
+}
+
+/// `font_types::Matrix` multiplication.
+fn sk_mul(a: Transform, b: Transform) -> Transform {
+    Transform {
+        a: a.a * b.a + a.c * b.b, b: a.b * b.a + a.d * b.b,
+        c: a.a * b.c + a.c * b.d, d: a.b * b.c + a.d * b.d,
+        e: a.a * b.e + a.c * b.f + a.e, f: a.b * b.e + a.d * b.f + a.f,
+    }
+}
+
+/// `fill_glyph` of an outer collector starts with a clip, so that only the outermost one can hand fills on.
+fn SkPaint.fill(mut p: SkPaint, op: SkOp) {
+    let n = p.collectors.len()
+    if n == 0 {
+        p.ops.push(op)
+        return
+    }
+    let c = p.collectors[n - 1]
+    if !c.fits { return }
+    if n > 1 {
+        p.mark(n - 1)
+        return
+    }
+    p.ops.push(.ClipGlyph { glyph: c.glyph })
+    if c.ts is .Some(t) { p.ops.push(.PushTransform { ts: t }) }
+    p.ops.push(op)
+    if c.ts is .Some(_) { p.ops.push(.PopTransform) }
+    p.ops.push(.PopClip)
+}
+
+/// Moves the current color line to the painter's stops.
+fn SkPaint.take_line(mut p: SkPaint) -> (u32, u32) {
+    let first = p.stops.len().to_u32()
+    for s in p.line { p.stops.push(s) }
+    (first, p.line.len().to_u32())
+}
+
+fn SkPaint.enter(mut p: SkPaint, id: u64) fails { Bad } {
+    let n = p.nodes.len()
+    if n >= SK_DEPTH || (n > 0 && p.nodes[n / 2] == id) { fail Bad {} }
+    p.nodes.push(id)
+}
+
+fn SkPaint.leave(mut p: SkPaint) { p.nodes.truncate(p.nodes.len() - 1) }
+
+/// Reads the color line of a gradient into `out.line`, sorted.
+fn SkColr.color_line(c: SkColr, d: [u8], at: u64, variable: bool, coords: [i16], mut out: SkPaint) -> u8 fails { Bad } {
+    need(d, at, 3)?
+    let size: u64 = if variable { 10 } else { 6 }
+    let n = sk_count(d, at + 3, off16_at(d, at + 1)?, size)
+    out.line.clear()
+    for i in 0..n {
+        let p = at + 3 + i * size
+        let dl: [f64; 6] = [0.0; 6]
+        if variable { dl = c.deltas(d, u32_at(d, p + 6)?, 2, coords) }
+        out.line.push(SkStop { offset: sk_f2dot14(d, p, dl[0])?, entry: u16_at(d, p + 2)?, alpha: sk_f2dot14(d, p + 4, dl[1])? })
+        let j = i
+        while j > 0 && out.line[j - 1].offset > out.line[j].offset {
+            let t = out.line[j]
+            out.line[j] = out.line[j - 1]
+            out.line[j - 1] = t
+            j -= 1
+        }
+    }
+    d[at]
+}
+
+fn sk_extend(e: u8) -> Extend {
+    match e {
+        1 => .Repeat
+        2 => .Reflect
+        _ => .Pad
+    }
+}
+
+/// Makes the stops of the current line run from 0 to 1. `None` when nothing is painted.
+fn SkPaint.normalize(mut out: SkPaint, extend: u8, always: bool) -> Option<(f32, f32)> {
+    let n = out.line.len()
+    if n == 0 { return .None }
+    let first = out.line[0].offset
+    let last = out.line[n - 1].offset
+    let range = last - first
+    if range == 0.0f32 {
+        if extend != 0 { return .None }
+        let e = out.line[n - 1]
+        e.offset += 1.0f32
+        out.line.push(e)
+        range = 1.0f32
+    }
+    if always || range != 1.0f32 || first != 0.0f32 {
+        let k = 1.0f32 / range
+        for i in 0..out.line.len() { out.line[i].offset = (out.line[i].offset - first) * k }
+        return .Some((first, last))
+    }
+    .Some((0.0f32, 1.0f32))
+}
+
+/// Formats 4 to 9.
+fn SkColr.gradient(c: SkColr, d: [u8], at: u64, format: u8, coords: [i16], mut out: SkPaint) fails { Bad } {
+    let variable = format % 2 == 1
+    let off = off24_at(d, at + 1)?
+    if off == 0 { fail Bad {} }
+    let raw = c.color_line(d, at + off, variable, coords, mut out)?
+    let extend = sk_extend(raw)
+    let n: u64 = if format >= 8 { 4 } else { 6 }
+    let dl: [f64; 6] = [0.0; 6]
+    if variable { dl = c.deltas(d, u32_at(d, at + 4 + n * 2)?, n, coords) }
+    let v: [f32; 6] = [0.0f32; 6]
+    for i in 0..n {
+        let p = at + 4 + i * 2
+        if format >= 8 && i >= 2 {
+            v[i] = sk_f2dot14(d, p, dl[i])?
+        } else if (format == 6 || format == 7) && (i == 2 || i == 5) {
+            v[i] = u16_at(d, p)?.to_f32() + dl[i].to_f32()
+        } else { v[i] = sk_word(d, p, dl[i])? }
+    }
+    if format <= 5 {
+        let ax = v[2] - v[0]
+        let ay = v[3] - v[1]
+        let bx = v[4] - v[0]
+        let by = v[5] - v[1]
+        if (v[2] == v[0] && v[3] == v[1]) || (v[4] == v[0] && v[5] == v[1]) || ax * by - ay * bx == 0.0f32 {
+            if out.line.len() > 0 { out.fill(.Solid { entry: out.line[0].entry, alpha: out.line[0].alpha }) }
+            return
+        }
+        // The projection of p1 on the line through p0 at a right angle to p0-p2.
+        let qx = by
+        let qy = 0.0f32 - bx
+        let len = std.f32.sqrt(qx * qx + qy * qy)
+        let x1 = v[0]
+        let y1 = v[1]
+        if len != 0.0f32 {
+            let k = (ax * qx + ay * qy) / len
+            x1 += qx / len * k
+            y1 += qy / len * k
+        }
+        let .Some(r) = out.normalize(raw, false) else { return }
+        let x0 = v[0]
+        let y0 = v[1]
+        if r.0 != 0.0f32 || r.1 != 1.0f32 {
+            let dx = x1 - x0
+            let dy = y1 - y0
+            x1 = x0 + dx * r.1
+            y1 = y0 + dy * r.1
+            x0 += dx * r.0
+            y0 += dy * r.0
+        }
+        let s = out.take_line()
+        out.fill(.Linear { x0: x0, y0: y0, x1: x1, y1: y1, extend: extend, first: s.0, count: s.1 })
+    } else if format <= 7 {
+        let .Some(r) = out.normalize(raw, false) else { return }
+        let (x0, y0, r0, x1, y1, r1) = (v[0], v[1], v[2], v[3], v[4], v[5])
+        if r.0 != 0.0f32 || r.1 != 1.0f32 {
+            let dx = x1 - x0
+            let dy = y1 - y0
+            let dr = r1 - r0
+            x1 = x0 + dx * r.1
+            y1 = y0 + dy * r.1
+            r1 = r0 + dr * r.1
+            x0 += dx * r.0
+            y0 += dy * r.0
+            r0 += dr * r.0
+        }
+        let s = out.take_line()
+        out.fill(.Radial { x0: x0, y0: y0, r0: r0, x1: x1, y1: y1, r1: r1, extend: extend, first: s.0, count: s.1 })
+    } else {
+        let start = v[2] * 180.0f32 + 180.0f32
+        let sector = (v[3] * 180.0f32 + 180.0f32) - start
+        let .Some(r) = out.normalize(raw, true) else { return }
+        // From counter-clockwise to clockwise.
+        let a0 = 360.0f32 - (start + sector * r.0)
+        let a1 = 360.0f32 - (start + sector * r.1)
+        if a0 >= a1 {
+            let t = a0
+            a0 = a1
+            a1 = t
+            out.line.reverse()
+            for i in 0..out.line.len() { out.line[i].offset = 1.0f32 - out.line[i].offset }
+        }
+        if a0 == a1 && raw != 0 { return }
+        let s = out.take_line()
+        out.fill(.Sweep { x: v[0], y: v[1], start: a0, end: a1, extend: extend, first: s.0, count: s.1 })
+    }
+}
+
+fn sk_radians(v: f32) -> f32 { v * 180.0f32 * 0.017453292f32 }
+
+/// The paint table a paint table refers to.
+fn sk_sub(d: [u8], at: u64, p: u64) -> u64 fails { Bad } {
+    let off = off24_at(d, p)?
+    if off == 0 { fail Bad {} }
+    sk_paint(d, at + off)?
+}
+
+/// The matrix of formats 12 to 31.
+fn SkColr.matrix(c: SkColr, d: [u8], at: u64, format: u8, coords: [i16]) -> Transform needs { sysmath.Math } fails { Bad } {
+    let variable = format % 2 == 1
+    let dl: [f64; 6] = [0.0; 6]
+    if format <= 13 {
+        let off = off24_at(d, at + 4)?
+        if off == 0 { fail Bad {} }
+        let p = at + off
+        need(d, p, if variable { 28 } else { 24 })?
+        if variable { dl = c.deltas(d, u32_at(d, p + 24)?, 6, coords) }
+        return Transform {
+            a: sk_fixed(d, p, dl[0])?, b: sk_fixed(d, p + 4, dl[1])?, c: sk_fixed(d, p + 8, dl[2])?,
+            d: sk_fixed(d, p + 12, dl[3])?, e: sk_fixed(d, p + 16, dl[4])?, f: sk_fixed(d, p + 20, dl[5])?,
+        }
+    }
+    // Number of leading 2.14 values, and whether a center follows.
+    let k = format - format % 2
+    let angles: u64 = if k == 14 { 0 } else if k == 16 || k == 18 || k == 28 || k == 30 { 2 } else { 1 }
+    let around = k == 18 || k == 22 || k == 26 || k == 30
+    let n = angles + (if around || k == 14 { 2u64 } else { 0u64 })
+    if variable { dl = c.deltas(d, u32_at(d, at + 4 + n * 2)?, n, coords) }
+    let v: [f32; 4] = [0.0f32; 4]
+    for i in 0..n {
+        v[i] = if i < angles { sk_f2dot14(d, at + 4 + i * 2, dl[i])? } else { sk_word(d, at + 4 + i * 2, dl[i])? }
+    }
+    if k == 14 { return Transform { e: v[0], f: v[1] } }
+    let cx: f32 = if around { v[angles] } else { 0.0f32 }
+    let cy: f32 = if around { v[angles + 1] } else { 0.0f32 }
+    if k <= 22 {
+        let sx = v[0]
+        let sy = if k <= 18 { v[1] } else { sx }
+        let t = Transform { a: sx, d: sy }
+        if around {
+            t.e = cx - sx * cx
+            t.f = cy - sy * cy
+        }
+        return t
+    }
+    if k <= 26 {
+        let r = sysmath.Math.sincosf(sk_radians(v[0]))
+        let t = Transform { a: r.cos, b: r.sin, c: -r.sin, d: r.cos }
+        if around {
+            t.e = r.sin * cy + (1.0f32 - r.cos) * cx
+            t.f = -r.sin * cx + (1.0f32 - r.cos) * cy
+        }
+        return t
+    }
+    let x = sysmath.Math.tanf(sk_radians(v[0]))
+    let y = sysmath.Math.tanf(sk_radians(v[1]))
+    let t = Transform { b: y, c: -x }
+    if around {
+        t.e = x * cy
+        t.f = -y * cx
+    }
+    t
+}
+
+/// `traverse_with_callbacks`, for the paint table at `at`.
+fn SkColr.traverse(c: SkColr, d: [u8], at: u64, coords: [i16], depth: u64, mut out: SkPaint) needs { sysmath.Math } fails { Bad } {
+    if depth >= SK_DEPTH { fail Bad {} }
+    let format = u8_at(d, at)?
+    if format == 1 {
+        let n = u8_at(d, at + 1)?.to_u64()
+        let first = off32_at(d, at + 2)?
+        for i in first..first + n {
+            if c.layer_paints == NONE { fail Bad {} }
+            if i >= sk_count(d, c.layer_paints + 4, off32_at(d, c.layer_paints)?, 4) { fail Bad {} }
+            let off = off32_at(d, c.layer_paints + 4 + i * 4)?
+            if off == 0 { fail Bad {} }
+            let p = sk_paint(d, c.layer_paints + off)?
+            out.enter(p)?
+            c.traverse(d, p, coords, depth + 1, mut out)?
+            out.leave()
+        }
+    } else if format <= 3 {
+        let dl: [f64; 6] = [0.0; 6]
+        if format == 3 { dl = c.deltas(d, u32_at(d, at + 5)?, 1, coords) }
+        out.fill(.Solid { entry: u16_at(d, at + 1)?, alpha: sk_f2dot14(d, at + 3, dl[0])? })
+    } else if format <= 9 {
+        c.gradient(d, at, format, coords, mut out)?
+    } else if format == 10 {
+        let p = sk_sub(d, at, at + 1)?
+        let glyph = u16_at(d, at + 4)?
+        let level = out.collectors.len()
+        out.collectors.push(FillCollector { glyph: glyph })
+        let nodes = out.nodes.len()
+        let ok = true
+        c.traverse(d, p, coords, depth + 1, mut out) catch { _ => ok = false }
+        let fits = out.collectors[level].fits
+        out.collectors.truncate(level)
+        out.nodes.truncate(nodes)
+        if fits {
+            if !ok { fail Bad {} }
+            return
+        }
+        out.push_op(.ClipGlyph { glyph: glyph })
+        c.traverse(d, p, coords, depth + 1, mut out)?
+        out.push_op(.PopClip)
+    } else if format == 11 {
+        let glyph = u16_at(d, at + 1)?
+        let .Some(p) = c.v1_glyph(d, glyph)? else { fail Bad {} }
+        out.enter(p)?
+        c.clipped(d, p, glyph, coords, depth + 1, mut out)?
+        out.leave()
+    } else if format <= 31 {
+        let p = sk_sub(d, at, at + 1)?
+        out.push_ts(c.matrix(d, at, format, coords)?)
+        c.traverse(d, p, coords, depth + 1, mut out)?
+        out.pop_ts()
+    } else {
+        let source = sk_sub(d, at, at + 1)?
+        let backdrop = sk_sub(d, at, at + 5)?
+        // No blend mode belongs to an unknown one, as to `SourceOut`.
+        let mode = composite_mode(u8_at(d, at + 4)?) catch { _ => .SourceOut }
+        out.push_op(.PushLayer { mode: .SourceOver })
+        c.traverse(d, backdrop, coords, depth + 1, mut out)?
+        out.push_op(.PushLayer { mode: mode })
+        c.traverse(d, source, coords, depth + 1, mut out)?
+        out.push_op(.PopLayer)
+        out.push_op(.PopLayer)
+    }
+}
+
+/// The paint table of a glyph inside its clip box.
+fn SkColr.clipped(c: SkColr, d: [u8], at: u64, glyph: u16, coords: [i16], depth: u64, mut out: SkPaint) needs { sysmath.Math } fails { Bad } {
+    let clip: Option<RectF> = c.clip_box(d, glyph, coords) catch { _ => .None }
+    if clip is .Some(b) { out.push_op(.ClipBox { bbox: b }) }
+    c.traverse(d, at, coords, depth, mut out)?
+    if clip is .Some(_) { out.push_op(.PopClip) }
+}
+
+fn SkColr.paint(c: SkColr, data: [u8], glyph: u16, coords: [i16], mut out: SkPaint) needs { sysmath.Math } fails { Bad } {
+    let d = c.table.of(data)
+    let root: Option<u64> = c.v1_glyph(d, glyph) catch { _ => .None }
+    if root is .Some(p) {
+        out.enter(p)?
+        c.clipped(d, p, glyph, coords, 0, mut out)?
+        return
+    }
+    let .Some(r) = c.v0_glyph(d, glyph) else { fail Bad {} }
+    for i in r.0..r.0 + r.1 {
+        if c.layers == NONE || i >= c.layer_count { fail Bad {} }
+        out.ops.push(.ClipGlyph { glyph: u16_at(d, c.layers + i * 4)? })
+        out.ops.push(.Solid { entry: u16_at(d, c.layers + i * 4 + 2)?, alpha: 1.0f32 })
+        out.ops.push(.PopClip)
+    }
+}
+
+/// Whether skrifa finds a color glyph.
+pub fn Scaler.is_color_glyph(s: Scaler, data: [u8], glyph: u16) -> bool {
+    if s.colr.table.len == 0 { return false }
+    let d = s.colr.table.of(data)
+    let root: Option<u64> = s.colr.v1_glyph(d, glyph) catch { _ => .None }
+    root != .None || s.colr.v0_glyph(d, glyph) != .None
+}
+
+/// Paints a color glyph; false when there is none or it is damaged anywhere.
+pub fn Scaler.paint_color_glyph(s: Scaler, data: [u8], glyph: u16, mut out: SkPaint) -> bool needs { sysmath.Math } {
+    out.ops.clear()
+    out.stops.clear()
+    out.collectors.clear()
+    out.nodes.clear()
+    if s.colr.table.len == 0 { return false }
+    s.colr.paint(data, glyph, s.coords.view_of(), mut out) catch { _ => return false }
+    true
+}
+
+/// A color of CPAL, counted through all palettes. `None` when the table is damaged or has no such color, which makes
+/// the official program crash.
+pub fn Scaler.palette_color(s: Scaler, data: [u8], entry: u16) -> Option<Rgba> {
+    let d = s.colr.cpal.of(data)
+    if d.len() < 12 { return .None }
+    let count = std.bytes.load_u16_be(d, 6).to_u64()
+    let at = sk_list(d, 8, count * 4)
+    if at == NONE || entry.to_u64() >= count { return .None }
+    let p = at + entry.to_u64() * 4
+    .Some(Rgba { r: d[p + 2], g: d[p + 1], b: d[p], a: d[p + 3] })
+}

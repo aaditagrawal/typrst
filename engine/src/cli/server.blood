@@ -2,6 +2,7 @@ namespace ty
 
 // Port of typst-kit/src/server.rs: serves HTML on 127.0.0.1 with live reload. One thread: `watch` calls
 // `pump` while it waits for changes, so requests that arrive during a compilation are answered after it.
+// The HTTP part does what tiny_http 0.12.0 does.
 
 pub struct LiveServer {
     listener: i32, port: u16, reload: bool,
@@ -9,7 +10,13 @@ pub struct LiveServer {
     changed: bool = false,
     conns: Vec<LiveConn> = Vec.new(),
 }
-pub struct LiveConn { fd: i32, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, sent: u64 = 0, events: bool = false, closing: bool = false }
+// `line`, `heads`: the request that arrives, until its empty line. `need`: the short body it waits for.
+// `skip`: how much of a long one is still to come.
+pub struct LiveConn {
+    fd: i32, inbox: std.bytes.Bytes = std.bytes.Bytes.new(), outbox: std.bytes.Bytes = std.bytes.Bytes.new(), sent: u64 = 0,
+    line: Option<LiveRequest> = Option.None, scanned: u64 = 0, need: u64 = 0, skip: u64 = 0, events: bool = false, closing: bool = false, ended: bool = false,
+}
+pub struct LiveRequest { method: str, url: str, version: u64, heads: Vec<(str, str)> = Vec.new() }
 
 const LIVE_SCRIPT: str = "<script>new EventSource(\"/__events\").addEventListener(\"reload\", () => location.reload())</script>"
 const LIVE_PLACEHOLDER: str = "<!DOCTYPE html>\n<html>\n  <head>\n    <meta charset=\"utf-8\">\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n    <title>Waiting for {INPUT}</title>\n    <style>\n      body {\n        display: flex;\n        justify-content: center;\n        align-items: center;\n        color: #565565;\n        background: #eff0f3;\n      }\n\n      body > main > div {\n        margin-block: 16px;\n        text-align: center;\n      }\n    </style>\n  </head>\n  <body>\n    <main>\n      <div>Waiting for output…</div>\n      <div><code>typst watch {INPUT}</code></div>\n    </main>\n  </body>\n</html>\n"
@@ -41,7 +48,7 @@ pub fn LiveServer.set_html(mut s: LiveServer, html: str) { s.html = html.clone()
 pub fn LiveServer.set_files(mut s: LiveServer, move files: Vec<BundleFile>) { s.files = move files; s.bundle = true; s.changed = true }
 
 // Accepts, reads and answers whatever is ready; never waits. True if anything happened.
-pub fn LiveServer.pump(mut s: LiveServer) -> bool needs { std.sys.Net } {
+pub fn LiveServer.pump(mut s: LiveServer) -> bool needs { std.sys.Net, std.sys.Clock } {
     let busy = false
     if s.changed {
         s.changed = false
@@ -54,8 +61,7 @@ pub fn LiveServer.pump(mut s: LiveServer) -> bool needs { std.sys.Net } {
         let _ = std.os.into_raw(move l)
         if got < 0 { break }
         busy = true
-        if s.conns.len() >= 256 { live_close(got); continue }
-        s.conns.push(LiveConn { fd: got, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() })
+        s.conns.push(LiveConn { fd: got })
     }
     let i: u64 = 0
     while i < s.conns.len() {
@@ -72,48 +78,113 @@ pub fn LiveServer.pump(mut s: LiveServer) -> bool needs { std.sys.Net } {
     busy
 }
 // (still open, something moved)
-fn LiveServer.serve(s: LiveServer, mut c: LiveConn) -> (bool, bool) needs { std.sys.Net } {
+fn LiveServer.serve(s: LiveServer, mut c: LiveConn) -> (bool, bool) needs { std.sys.Net, std.sys.Clock } {
     let fd = std.os.from_raw(c.fd)
     let moved = false
     let open = true
-    let n: u64 = 0
-    try { n = std.sys.Net.recv(fd, mut c.inbox)?; if n == 0 { open = false } else { moved = true } }
-    catch { e => { if e.kind != .WouldBlock { open = false } } }
-    if open && c.inbox.len() > 65536 { open = false }
-    while open && !c.events && !c.closing {
-        let b: [u8] = c.inbox
-        let end: u64 = 0
-        for i in 3..b.len() { if b[i] == '\n' && b[i - 1] == '\r' && b[i - 2] == '\n' && b[i - 3] == '\r' { end = i + 1; break } }
-        if end == 0 { break }
-        let head = std.text.from_utf8_lossy(b[0..end])
-        c.inbox.consume(end)
-        s.answer(head, mut c)
-    }
-    // A client may close its side after the request; what is queued is still sent.
-    while c.sent < c.outbox.len() {
-        try { let k = std.sys.Net.send_from(fd, c.outbox, c.sent)?; c.sent += k; moved = true; if k == 0 { break } }
-        catch { e => { if e.kind != .WouldBlock { open = false }; break } }
-    }
-    if c.sent == c.outbox.len() {
+    // Not without end, the files are watched as well.
+    for _ in 0..64 {
+        // The next request is read when the answer to the last one is sent.
+        while c.sent < c.outbox.len() {
+            try { let k = std.sys.Net.send_from(fd, c.outbox, c.sent)?; c.sent += k; moved = true; if k == 0 { break } }
+            catch { e => { if e.kind != .WouldBlock { open = false }; break } }
+        }
+        if !open || c.sent < c.outbox.len() { break }
         c.outbox.clear()
         c.sent = 0
-        if c.closing { open = false }
+        if !c.closing && !c.events {
+            s.take(mut c)
+            if !c.outbox.is_empty() { continue }
+        }
+        if c.closing || c.ended { open = false; break }
+        let n: u64 = 0
+        try { n = std.sys.Net.recv(fd, mut c.inbox)? } catch { e => { if e.kind != .WouldBlock { open = false }; break } }
+        if n == 0 { c.ended = true } else { moved = true }
+        if c.events { c.inbox.clear() }
     }
     let _ = std.os.into_raw(move fd)
     (open, moved)
 }
-fn LiveServer.answer(s: LiveServer, head: str, mut c: LiveConn) {
-    let line = head[0..cli_at(head, "\r\n") ?? head.len()].clone()
-    let words: Vec<str> = Vec.new()
-    for w in line.split(" ") { words.push(w.clone()) }
-    c.closing = line.ends_with("HTTP/1.0") || std.text.ascii_lower_str(http_header(head, "Connection") ?? "") == "close"
-    if words.len() != 3 || !words[2].starts_with("HTTP/1.") { c.closing = true; live_reply(mut c, "400 Bad Request", "", [], false); return }
-    let only_head = words[0] == "HEAD"
-    // A web page of another host must not read the document through a name that points here.
-    let url = words[1].clone()
-    if http_url(url) is .Some(u) { url = u.path.clone() }
-    let cut = std.num.min(cli_at(url, "?") ?? url.len(), cli_at(url, "#") ?? url.len())
-    let .Some(path) = live_path(url[0..cut]) else { live_reply(mut c, "400 Bad Request", "", [], only_head); return }
+
+// What tiny_http 0.12.0 (client.rs, request.rs, response.rs) does with the bytes that arrived: at most one request is answered.
+fn LiveServer.take(s: LiveServer, mut c: LiveConn) needs { std.sys.Clock } {
+    if c.skip > 0 {
+        let n = std.num.min(c.skip, c.inbox.len())
+        c.inbox.consume(n)
+        c.skip -= n
+    }
+    if c.need > 0 && c.inbox.len() >= c.need && c.line is .Some(r) { c.need = 0; s.request(r.clone(), mut c) }
+    while c.need == 0 && c.skip == 0 && !c.closing && c.outbox.is_empty() {
+        let b: [u8] = c.inbox
+        let i = c.scanned
+        while i + 1 < b.len() && (b[i] != '\r' || b[i + 1] != '\n') { i += 1 }
+        c.scanned = i
+        if i + 1 >= b.len() { return }
+        let line = std.text.from_utf8_lossy(b[0..i])
+        for k in 0..i { if b[k] >= 128 { c.closing = true } }
+        c.inbox.consume(i + 2)
+        c.scanned = 0
+        if c.closing { return }
+        let .Some(r) = c.line else {
+            let words: Vec<str> = Vec.new()
+            for w in line.trim().split(" ") { words.push(w.clone()) }
+            let version: u64 = if words.len() < 3 { 0 } else { match words[2] { "HTTP/0.9" => 9, "HTTP/1.0" => 10, "HTTP/1.1" => 11, "HTTP/2.0" => 20, "HTTP/3.0" => 30, _ => 0 } }
+            if version == 0 { live_refuse(mut c, "400 Bad Request", 11); return }
+            c.line = .Some(LiveRequest { method: words[0].clone(), url: words[1].clone(), version: version })
+            continue
+        }
+        if !line.is_empty() {
+            let head = line.trim()
+            let k = cli_at(head, ":") ?? 0
+            let name = head[0..k].clone()
+            if !head.contains(":") || name.contains(" ") || name.contains("\t") || name.contains("\n") || name.contains("\r") || name.contains("\u{b}") || name.contains("\u{c}") {
+                live_refuse(mut c, "400 Bad Request", r.version)
+                return
+            }
+            let all = r.clone()
+            all.heads.push((name, head[k + 1..head.len()].trim().clone()))
+            c.line = .Some(move all)
+            continue
+        }
+        s.request(r.clone(), mut c)
+    }
+}
+fn LiveRequest.head(r: LiveRequest, name: str) -> Option<str> {
+    for h in r.heads { if std.text.eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) } }
+    .None
+}
+fn LiveServer.request(s: LiveServer, r: LiveRequest, mut c: LiveConn) needs { std.sys.Clock } {
+    let expect = r.head("Expect")
+    if expect is .Some(e) { if !std.text.eq_ignore_ascii_case(e, "100-continue") { live_refuse(mut c, "417 Expectation Failed", r.version); return } }
+    let link = std.text.ascii_lower_str(r.head("Connection") ?? "")
+    let size: u64 = 0
+    if r.head("Transfer-Encoding").is_none() && !link.contains("upgrade") {
+        let n = r.head("Content-Length") ?? ""
+        size = std.num.parse_u64(if n.starts_with("+") { n[1..n.len()].clone() } else { n }) catch { _ => 0 }
+    }
+    // A short body is awaited, a long one is passed over after the answer.
+    if size <= 1024 && expect.is_none() && c.inbox.len() < size {
+        c.need = size
+        return
+    }
+    let n = std.num.min(size, c.inbox.len())
+    c.inbox.consume(n)
+    c.skip = size - n
+    c.line = .None
+    if r.version > 11 { live_refuse(mut c, "505 HTTP Version Not Supported", 11); return }
+    c.closing = link.contains("close") || link.contains("upgrade") || r.version == 10 && !link.contains("keep-alive")
+    s.answer(r, mut c)
+}
+// The answer to a request that is not one; nothing after it is read.
+fn live_refuse(mut c: LiveConn, status: str, version: u64) needs { std.sys.Clock } {
+    c.closing = true
+    live_reply(mut c, status, "", [], LiveRequest { method: if status.starts_with("417") { "HEAD" } else { "GET" }, url: "", version: version })
+}
+// handle and handle_body
+fn LiveServer.answer(s: LiveServer, r: LiveRequest, mut c: LiveConn) needs { std.sys.Clock } {
+    let path = ""
+    try { path = std.text.from_utf8(bib.percent_decode(bib.parse_url_parts("http://localhost")?.join(r.url)?.path()))? }
+    catch { _ => { live_reply(mut c, "400 Bad Request", "", [], r); return } }
     if path == "/__events" {
         c.events = true
         c.closing = false
@@ -121,22 +192,21 @@ fn LiveServer.answer(s: LiveServer, head: str, mut c: LiveConn) {
         return
     }
     if !s.bundle {
-        if path != "/" { live_reply(mut c, "404 Not Found", "", [], only_head); return }
-        live_reply(mut c, "200 OK", "text/html", s.live_html(s.html), only_head)
+        if path == "/" { live_reply(mut c, "200 OK", "text/html", s.live_html(s.html), r) } else { live_reply(mut c, "404 Not Found", "", [], r) }
         return
     }
-    let want = path[1..path.len()].clone()
-    while want.ends_with("/") { want = want[0..want.len() - 1].clone() }
-    for name in [want.clone(), if want.is_empty() { "index.html" } else { "${want}/index.html" }] {
-        for f in s.files {
-            if f.path != name { continue }
-            let ext = std.text.ascii_lower_str(path_extension(name))
-            if ext == "html" || ext == "htm" { live_reply(mut c, "200 OK", "text/html", s.live_html(std.text.from_utf8_lossy(f.data)), only_head) }
-            else { live_reply(mut c, "200 OK", live_mime(ext, f.data), f.data, only_head) }
-            return
+    try {
+        let file = syn.VirtualPath.new(path)?
+        for name in [file.path.clone(), file.join("index.html")?.path.clone()] {
+            for f in s.files {
+                if f.path != name[1..name.len()] { continue }
+                if f.page { live_reply(mut c, "200 OK", "text/html", s.live_html(std.text.from_utf8_lossy(f.data)), r) }
+                else { live_reply(mut c, "200 OK", live_mime(r.url, f.data), f.data, r) }
+                return
+            }
         }
-    }
-    live_reply(mut c, "404 Not Found", "", [], only_head)
+    } catch { _ => {} }
+    live_reply(mut c, "404 Not Found", "", [], r)
 }
 fn LiveServer.live_html(s: LiveServer, html: str) -> str {
     if !s.reload { return html.clone() }
@@ -146,42 +216,54 @@ fn LiveServer.live_html(s: LiveServer, html: str) -> str {
     while i >= 7 { i -= 1; if i + 7 <= b.len() && b[i] == '<' && html[i..i + 7] == "</body>" { at = i; break } }
     "${html[0..at]}${LIVE_SCRIPT}${html[at..html.len()]}"
 }
-fn live_reply(mut c: LiveConn, status: str, mime: str, body: [u8], only_head: bool) {
+// Response::raw_print
+fn live_reply(mut c: LiveConn, status: str, mime: str, body: [u8], r: LiveRequest) needs { std.sys.Clock } {
     let kind = if mime.is_empty() { "" } else { "Content-Type: ${mime}\r\n" }
-    let end = if c.closing { "Connection: close\r\n" } else { "" }
-    c.outbox.push_str("HTTP/1.1 ${status}\r\n${kind}${end}Content-Length: ${body.len()}\r\n\r\n")
-    if !only_head { c.outbox.push_bytes(body) }
+    c.outbox.push_str("HTTP/${r.version / 10}.${r.version % 10} ${status}\r\nServer: tiny-http (Rust)\r\nDate: ${http_date(std.sys.Clock.wall().ns / 1000000000)}\r\n${kind}")
+    let chunked = r.version > 10 && live_chunked(r, body.len())
+    c.outbox.push_str(if chunked { "Transfer-Encoding: chunked\r\n\r\n" } else { "Content-Length: ${body.len()}\r\n\r\n" })
+    if r.method == "HEAD" { return }
+    if !chunked { c.outbox.push_bytes(body); return }
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(at + 8192, body.len())
+        c.outbox.push_str("${std.text.fmt_hex_u64(end - at, 1)}\r\n")
+        c.outbox.push_bytes(body[at..end])
+        c.outbox.push_str("\r\n")
+        at = end
+    }
+    c.outbox.push_str("0\r\n\r\n")
 }
-// Percent-decodes and folds `.` and `..`, like the url crate and VirtualPath.
-pub fn live_path(url: str) -> Option<str> {
-    let raw: Vec<u8> = Vec.new()
-    let b: [u8] = url
-    let i: u64 = 0
-    while i < b.len() {
-        if b[i] == '%' && i + 2 < b.len() {
-            let hi = live_hex(b[i + 1])
-            let lo = live_hex(b[i + 2])
-            if hi < 16 && lo < 16 { raw.push(hi * 16 + lo); i += 3; continue }
+// choose_transfer_encoding for HTTP/1.1: the known encoding of the header TE with the highest weight, or by the length.
+fn live_chunked(r: LiveRequest, len: u64) -> bool {
+    let best = 0.0
+    let chunked = len >= 32768
+    for part in (r.head("TE") ?? "").split(",") {
+        let name = ""
+        let weight = 1.0
+        for p in part.split(";") {
+            if name.is_empty() { name = std.text.ascii_lower_str(p.trim()); if name.is_empty() { break }; continue }
+            let q = p.trim_start()
+            if q.starts_with("q=") { weight = cli_parse_float(q[2..q.len()].trim()) catch { _ => continue }; break }
         }
-        raw.push(b[i])
-        i += 1
+        if (name == "identity" || name == "chunked") && weight > best { best = weight; chunked = name == "chunked" }
     }
-    let text = std.text.from_utf8(raw) catch { _ => return .None }
-    let parts: Vec<str> = Vec.new()
-    for p in text.split("/") {
-        if p.is_empty() || p == "." { continue }
-        if p == ".." { let _ = parts.pop() catch { _ => "" }; continue }
-        parts.push(p.clone())
-    }
-    let out = ""
-    for p in parts { out.push("/"); out.push(p) }
-    if text.ends_with("/") || out.is_empty() { out.push("/") }
-    .Some(out)
+    chunked
 }
-fn live_hex(c: u8) -> u8 { if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 99 } }
-// select_mime_type: by extension, then by the first bytes.
-pub fn live_mime(ext: str, data: [u8]) -> str {
-    match ext {
+// The httpdate crate: `Wed, 04 May 1983 11:17:00 GMT`
+fn http_date(secs: i64) -> str {
+    let .Some(d) = Datetime.from_timestamp(secs) else { return "" }
+    let day = "MonTueWedThuFriSatSun"
+    let month = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    let k = (d.weekday().to_u64() - 1) * 3
+    let m = (d.month.to_u64() - 1) * 3
+    "${day[k..k + 3]}, ${watch_two(d.day.to_u64())} ${month[m..m + 3]} ${d.year} ${watch_two(d.hour.to_u64())}:${watch_two(d.minute.to_u64())}:${watch_two(d.second.to_u64())} GMT"
+}
+// select_mime_type: by what follows the last dot of the URL, then by the first bytes.
+pub fn live_mime(url: str, data: [u8]) -> str {
+    let dot = url.len()
+    for i in 0..url.len() { if std.text.byte(url, i) == '.' { dot = i } }
+    match std.text.ascii_lower_str(if dot < url.len() { url[dot + 1..url.len()].clone() } else { "" }) {
         "html" | "htm" => "text/html", "xhtml" => "application/xhtml+xml", "css" => "text/css", "js" | "mjs" => "text/javascript",
         "wasm" => "application/wasm", "typ" => "text/vnd.typst", "txt" => "text/plain", "pdf" => "application/pdf", "md" => "text/markdown",
         "ttc" | "otc" => "font/collection", "ttf" => "font/ttf", "otf" => "font/otf", "woff" => "font/woff", "woff2" => "font/woff2",
@@ -191,25 +273,48 @@ pub fn live_mime(ext: str, data: [u8]) -> str {
         "jxl" => "image/jxl", "png" => "image/png", "svg" => "image/svg+xml", "tif" | "tiff" => "image/tiff", "webp" => "image/webp",
         "mp3" => "audio/mpeg", "ogg" | "oga" | "spx" | "opus" => "audio/ogg", "wav" => "audio/wav",
         "mp4" => "video/mp4", "mpeg" => "video/mpeg", "ogv" => "video/ogg", "webm" => "video/webm",
-        _ => {
-            if live_magic(data, "\u{89}PNG") || data.len() > 4 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' { "image/png" }
-            else if data.len() > 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff { "image/jpeg" }
-            else if live_magic(data, "GIF8") { "image/gif" } else if live_magic(data, "%PDF") { "application/pdf" } else { "" }
-        },
+        _ => infer_type(data),
     }
 }
-fn live_magic(data: [u8], want: str) -> bool {
-    if data.len() < want.len() { return false }
-    for i in 0..want.len() { if data[i] != std.text.byte(want, i) { return false } }
-    true
-}
 
+// Everything that is answered to `text`, without the two headers that all answers begin with.
+fn live_ask(s: LiveServer, text: str) -> str {
+    let c = LiveConn { fd: -1 }
+    c.inbox.push_str(text)
+    let out = ""
+    loop {
+        provide { std.sys.Clock.Fixed } { s.take(mut c) }
+        if c.outbox.is_empty() { break }
+        out.push(std.text.from_utf8_lossy(c.outbox).replace("Server: tiny-http (Rust)\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\n", ""))
+        c.outbox.clear()
+        if c.events { break }
+    }
+    "${out}${if c.closing { "<closed>" } else { "" }}"
+}
 test "cli: live server pages" {
     let s = LiveServer { listener: -1, port: 3000, reload: true, html: "<body>x</body>y" }
-    let c = LiveConn { fd: -1, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() }
-    s.answer("GET /?a HTTP/1.1\r\nHost: x\r\n\r\n", mut c)
-    let text = std.text.from_utf8_lossy(c.outbox)
-    assert text.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ") && text.ends_with("location.reload())</script></body>y")
-    assert (live_path("/a%20b/../c/") ?? "") == "/c/" && (live_path("/") ?? "") == "/" && live_path("/%ff").is_none()
-    assert live_mime("svg", []) == "image/svg+xml" && live_mime("", []) == ""
+    let page = "<body>x<script>new EventSource(\"/__events\").addEventListener(\"reload\", () => location.reload())</script></body>y"
+    let good = "Content-Type: text/html\r\nContent-Length: ${page.len()}\r\n\r\n"
+    assert live_ask(s, "GET /?a HTTP/1.1\r\nHost: x\r\n\r\n") == "HTTP/1.1 200 OK\r\n${good}${page}"
+    assert live_ask(s, "HEAD / HTTP/1.0\r\n\r\n") == "HTTP/1.0 200 OK\r\n${good}<closed>"
+    assert live_ask(s, "GET / HTTP/1.1\r\nTE: gzip, chunked;q=0.5\r\nConnection: Close\r\n\r\nGET / HTTP/1.1\r\n\r\n") == "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n${std.text.fmt_hex_u64(page.len(), 1)}\r\n${page}\r\n0\r\n\r\n<closed>"
+    let none = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+    assert live_ask(s, "POST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nabcGET /b HTTP/1.1\r\n\r\n") == "${none}${none}"
+    assert live_ask(s, "POST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nab") == "" && live_ask(s, "GET / HTTP/1.1\nHost: x\n\n") == ""
+    let bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+    assert live_ask(s, "GET /%ff HTTP/1.1\r\n\r\nx\r\n") == "${bad}${bad}<closed>" && live_ask(s, "GET / HTTP/1.1\r\nA b: c\r\n") == "${bad}<closed>"
+    assert live_ask(s, "GET /__events HTTP/1.1\r\n\r\n") == "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n"
+}
+test "cli: live server files" {
+    let files: Vec<BundleFile> = Vec.new()
+    files.push(BundleFile { path: "index.html", data: std.bytes.of_str("<p>i"), page: true })
+    files.push(BundleFile { path: "a/index.html", data: std.bytes.of_str("abcd") })
+    files.push(BundleFile { path: "c.txt", data: std.bytes.of_str("<P >") })
+    let s = LiveServer { listener: -1, port: 3000, reload: false, html: "", files: move files, bundle: true }
+    let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4\r\n\r\n"
+    assert live_ask(s, "GET /../b/%2e%2e/ HTTP/1.1\r\n\r\n") == "${html}<p>i" && live_ask(s, "GET /a HTTP/1.1\r\n\r\n") == "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd"
+    // The host of an address does not count, and the media type goes by the end of the whole address.
+    assert live_ask(s, "GET //c.txt HTTP/1.1\r\n\r\n") == "${html}<p>i" && live_ask(s, "GET http://x/c.txt?v=1 HTTP/1.1\r\n\r\n") == "${html}<P >"
+    assert live_ask(s, "GET /c.txt HTTP/1.1\r\n\r\n") == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\n<P >"
+    assert live_ask(s, "GET /%5c HTTP/1.1\r\n\r\n") == "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
 }

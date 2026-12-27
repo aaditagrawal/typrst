@@ -1,0 +1,295 @@
+namespace hayro
+
+// Profiles with a lookup table: what `make_lut_transform` of moxcms 0.8 computes on 64 bit ARM (lut_transforms.rs, lut3x3.rs,
+// lut4.rs, mab.rs, mab4x3.rs and the Q15 interpolation of conversions/neon) for a transform to sRGB with the default options.
+
+// ToneReprCurve
+enum Curve { Table(Vec<u16>), Param([f32; 7], bool) }
+// A device to PCS table, `mft1`, `mft2` or `mAB `. The first one or two kinds have tables, the last curves of 8192 steps.
+struct Cms {
+    ins: u64, is_mft: bool, is_old: bool, is_lab: bool
+    a: Vec<Curve>, m: Vec<Curve>, b: Vec<Curve>
+    grid: [u64; 4], clut: Vec<u16>, step: f32
+    matrix: [f32; 9], bias: [f32; 3]
+}
+// LAB.icc of hayro-interpret: the identity.
+fn Cms.lab() -> Cms {
+    Cms { ins: 3, is_mft: false, is_old: false, is_lab: true, a: [], m: [], b: [], grid: [0; 4], clut: [], step: 1.0, matrix: [0.0; 9], bias: [0.0; 3] }
+}
+
+// --------------------------------------------------------------- curves
+// ColorProfile::read_trc_tag; `used` is the size.
+fn read_curve(d: [u8], at: u64, end: u64, mut used: u64) -> Option<Curve> {
+    if at + 12 > end || end > d.len() { return .None }
+    if d[at..at + 4] == b"curv" {
+        let count = std.bytes.load_u32_be(d, at + 8).to_u64()
+        if count == 0 { return .Some(.Table([])) }
+        if count > 40000 || at + 12 + count * 2 > end { return .None }
+        used = 12 + count * 2
+        let t: Vec<u16> = Vec.with_capacity(count)
+        for i in 0..count { t.push(std.bytes.load_u16_be(d, at + 12 + i * 2)) }
+        return .Some(.Table(move t))
+    }
+    if d[at..at + 4] != b"para" { return .None }
+    let kind = std.bytes.load_u16_be(d, at + 8).to_u64()
+    if kind > 4 { return .None }
+    let sizes: [u64; 5] = [1, 3, 4, 5, 7]
+    let k = sizes[kind]
+    if at + 12 + k * 4 > end { return .None }
+    used = 12 + k * 4
+    let p: [f32; 7] = [0.0; 7]
+    for i in 0..k { p[i] = std.bytes.load_u32_be(d, at + 12 + i * 4).to_i32().to_f32() / 65536.0 }
+    if (kind == 1 || kind == 2) && p[1] == 0.0 { return .None }
+    // g, a, b, c, d, e, f
+    .Some(.Param(match kind {
+        0 => [p[0], 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        1 => [p[0], p[1], p[2], 0.0, -p[2] / p[1], 0.0, 0.0],
+        2 => [p[0], p[1], p[2], 0.0, -p[2] / p[1], p[3], p[3]],
+        _ => p,
+    }, kind == 0 && p[0] == 1.0))
+}
+// Entry `i` of ToneReprCurve::build_linearize_table with `n` entries.
+fn Curve.at(c: Curve, i: u64, n: u64) -> f32 {
+    match c {
+        .Table(t) => {
+            let count = t.len()
+            let x = i.to_f64() * (1.0 / (n - 1).to_f64())
+            if count == 0 { return x.to_f32() }
+            if count == 1 { return std.f64.pow(x, (t[0].to_f64() / 256.0).to_f32().to_f64()).to_f32() }
+            let v = x * (count - 1).to_f64()
+            let hi = v.ceil().to_u64()
+            let lo = v.floor().to_u64()
+            if hi >= count { hi = count - 1 }
+            if lo >= count { lo = count - 1 }
+            let rest = v.ceil() - v
+            std.f64.fma(t[hi].to_f64(), 1.0 - rest, t[lo].to_f64() * rest).to_f32() * (1.0f32 / 65535.0f32)
+        },
+        .Param(p, _) => {
+            let x = i.to_f32() * (1.0f32 / (n - 1).to_f32())
+            let y = if x < p[4] { p[3] * x + p[6] } else { std.f64.pow((p[1] * x + p[2]).to_f64(), p[0].to_f64()).to_f32() + p[5] }
+            if !(y > 0.0) { 0.0 } else if y > 1.0 { 1.0 } else { y }
+        },
+    }
+}
+priv fn all_linear(v: Vec<Curve>) -> bool {
+    for c in v {
+        match c {
+            .Param(_, straight) => { if !straight { return false } },
+            .Table(t) => {
+                if t.is_empty() { continue }
+                if t.len() == 1 { if t[0] != 256 && t[0] > 15 { return false }; continue }
+                let scale = 1.0f32 / (t.len() - 1).to_f32() * 65535.0
+                for i in 0..t.len() { if ((i.to_f32() * scale).round().to_i32() - t[i].to_i32()).abs() > 15 { return false } }
+            },
+        }
+    }
+    true
+}
+priv fn step_of(v: f32) -> u64 { let x = (v * 8191.0).round(); if x > 0.0 { if x > 8191.0 { 8191 } else { x.to_u64() } } else { 0 } }
+priv fn table_at(c: Curve, step: f32, x: f32) -> f32 { let .Table(t) = c else { return x }; lut_interp(t, step, x, 0, t.len()) }
+
+// --------------------------------------------------------------- reading
+// ColorProfile::read_lut_tag for a table to the PCS; None is an error, and `read` is false for a tag that is skipped.
+fn read_table(d: [u8], at: u64, size: u64, mut read: bool) -> Option<Cms> {
+    read = true
+    if size < 48 || at + size > d.len() { return .None }
+    let t = d[at..at + size]
+    let ins = t[8].to_u64()
+    let outs = t[9].to_u64()
+    let o = Cms.lab()
+    o.ins = ins
+    if t[0..4] == b"mft1" || t[0..4] == b"mft2" {
+        let wide = t[3] == '2'
+        if wide && size < 52 { return .None }
+        let n = if wide { std.bytes.load_u16_be(t, 48).to_u64() } else { 256 }
+        let m = if wide { std.bytes.load_u16_be(t, 50).to_u64() } else { 256 }
+        if n < 2 || n > 4096 || m < 2 || m > 4096 { return .None }
+        if ins != 3 && outs != 4 && ins != 4 && outs != 3 { return .None }
+        let g = t[10].to_u64()
+        let count: u64 = 1
+        for _ in 0..ins { count *= g; if count == 0 || count > 10000000 { return .None } }
+        let from = if wide { 52u64 } else { 48u64 }
+        if from + (n * ins + count * outs + m * outs) * (if wide { 2 } else { 1 }) > size { return .None }
+        // Tables with other channels are not used.
+        if (ins != 3 && ins != 4) || outs != 3 { read = false; return .Some(o) }
+        o.is_mft = true
+        o.grid = [g; 4]
+        o.step = if wide { 1.0 / 65535.0 } else { 1.0 / 255.0 }
+        for _ in 0..ins { o.a.push(.Table(entries(t, mut from, n, wide))) }
+        o.clut = entries(t, mut from, count * 3, wide)
+        for _ in 0..3 { o.b.push(.Table(entries(t, mut from, m, wide))) }
+        return .Some(o)
+    }
+    if t[0..4] == b"mBA " { read = false; return .Some(o) }
+    if t[0..4] != b"mAB " { return .None }
+    if ins > 4 && outs > 4 { read = false; return .Some(o) }
+    let p: [u64; 5] = [0; 5]
+    for i in 0..5 { p[i] = std.bytes.load_u32_be(t, 12 + i * 4).to_u64() }
+    for i in 0..3 { o.matrix[i * 4] = 1.0 }
+    if p[1] != 0 {
+        if p[1] + 48 > size { return .None }
+        for i in 0..12 {
+            let v = (std.bytes.load_u32_be(t, p[1] + i * 4).to_i32().to_f64() / 65536.0).to_f32()
+            if i < 9 { o.matrix[i] = v } else { o.bias[i - 9] = v }
+        }
+    }
+    if p[3] != 0 {
+        if p[3] + 20 > size { return .None }
+        let count = outs
+        for i in 0..ins {
+            let g: u64 = if i < 16 { t[p[3] + i].to_u64() } else { 0 }
+            if i < 4 { o.grid[i] = g }
+            count *= g
+            if count == 0 || count > 10000000 { return .None }
+        }
+        let width = t[p[3] + 16]
+        if width != 1 && width != 2 { return .None }
+        let from = p[3] + 20
+        if from + count * width.to_u64() > size { return .None }
+        o.step = if width == 2 { 1.0 / 65535.0 } else { 1.0 / 255.0 }
+        o.clut = entries(t, mut from, count, width == 2)
+    }
+    if p[4] != 0 { let .Some(c) = read_curves(t, p[4], ins) else { return .None }; o.a = c }
+    if p[2] != 0 { let .Some(c) = read_curves(t, p[2], outs) else { return .None }; o.m = c }
+    if p[0] != 0 { let .Some(c) = read_curves(t, p[0], outs) else { return .None }; o.b = c }
+    let whole = o.a.len() == ins && o.clut.len() > 0
+    if outs != 3 || o.b.len() != 3 || (ins != 3 && (ins != 4 || !whole)) { read = false; return .Some(o) }
+    if !whole { o.clut.clear() }
+    // Hypercube::new_hypercube fails where its strides do not fit the grid.
+    if ins == 4 && (o.grid[0] - 1) * o.grid[2] * o.grid[1] * o.grid[0] + (o.grid[1] - 1) * o.grid[2] * o.grid[1] + (o.grid[2] - 1) * o.grid[2] + o.grid[3] - 1 >= o.clut.len() / 3 { read = false }
+    if all_linear(o.a) { o.a.clear() }
+    let same = true
+    for i in 0..9 { if o.matrix[i] != (if i % 4 == 0 { 1.0 } else { 0.0 }) { same = false } }
+    for i in 0..3 { if o.bias[i] != 0.0 { same = false } }
+    if o.m.len() == 3 && same && all_linear(o.m) { o.m.clear() }
+    if all_linear(o.b) { o.b.clear() }
+    .Some(o)
+}
+priv fn entries(t: [u8], mut from: u64, n: u64, wide: bool) -> Vec<u16> {
+    let v: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n { v.push(if wide { std.bytes.load_u16_be(t, from + i * 2) } else { t[from + i].to_u16() }) }
+    from += if wide { n * 2 } else { n }
+    v
+}
+priv fn read_curves(t: [u8], from: u64, n: u64) -> Option<Vec<Curve>> {
+    let v: Vec<Curve> = []
+    let at = from
+    for _ in 0..n {
+        let used: u64 = 0
+        let .Some(c) = read_curve(t, at, t.len(), mut used) else { return .None }
+        v.push(c)
+        // An empty curve has no size here.
+        at = (at + used + 3) / 4 * 4
+    }
+    .Some(v)
+}
+
+// ------------------------------------------------------------ transform
+priv fn Cms.fetch(o: Cms, x: u64, y: u64, z: u64, w: u64) -> Three {
+    let i = if o.ins == 3 { (x * o.grid[1] + y) * o.grid[2] + z } else { ((x * o.grid[0] + y) * o.grid[1] + z) * o.grid[2] + w }
+    Three { x: o.clut[i * 3].to_f32() * o.step, y: o.clut[i * 3 + 1].to_f32() * o.step, z: o.clut[i * 3 + 2].to_f32() * o.step }
+}
+// Cube::trilinear and Hypercube::quadlinear
+priv fn Cms.between(o: Cms, c: [f32; 4]) -> Three {
+    let lo: [u64; 4] = [0; 4]
+    let hi: [u64; 4] = [0; 4]
+    let t: [f32; 4] = [0.0; 4]
+    for i in 0..o.ins {
+        let top = (o.grid[i] - 1).to_f32()
+        let v = (if c[i] > 0.0 { c[i] } else { 0.0 }) * top
+        lo[i] = (if v.floor() > top { top } else { v.floor() }).to_u64()
+        hi[i] = (if v.ceil() > top { top } else { v.ceil() }).to_u64()
+        t[i] = v - lo[i].to_f32()
+    }
+    let part = [Three { x: 0.0, y: 0.0, z: 0.0 }, Three { x: 0.0, y: 0.0, z: 0.0 }]
+    let n: u64 = if o.ins == 3 { 1 } else { 2 }
+    for i in 0..n {
+        let w = if i == 0 { lo[3] } else { hi[3] }
+        let c00 = mix_v(o.fetch(lo[0], lo[1], lo[2], w), o.fetch(hi[0], lo[1], lo[2], w), t[0])
+        let c10 = mix_v(o.fetch(lo[0], hi[1], lo[2], w), o.fetch(hi[0], hi[1], lo[2], w), t[0])
+        let c01 = mix_v(o.fetch(lo[0], lo[1], hi[2], w), o.fetch(hi[0], lo[1], hi[2], w), t[0])
+        let c11 = mix_v(o.fetch(lo[0], hi[1], hi[2], w), o.fetch(hi[0], hi[1], hi[2], w), t[0])
+        part[i] = mix_v(mix_v(c00, c10, t[1]), mix_v(c01, c11, t[1]), t[2])
+    }
+    if n == 1 { part[0] } else { mix_v(part[0], part[1], t[3]) }
+}
+// A point of the table that is interpolated for each pixel, in units of 1 / 255 or, if `fine`, 1 / 16383.
+fn Cms.node(o: Cms, c: [f32; 4], fine: bool) -> [i32; 3] {
+    let v: [f32; 3] = [c[0], c[1], c[2]]
+    if o.clut.len() > 0 {
+        let x = c
+        for i in 0..o.a.len() { x[i] = if o.is_mft { table_at(o.a[i], o.step, x[i]) } else { o.a[i].at(step_of(x[i]), 8192) } }
+        let p = o.between(x)
+        v = [p.x, p.y, p.z]
+    }
+    if o.m.len() == 3 {
+        let x: [f32; 3] = [o.m[0].at(step_of(v[0]), 8192), o.m[1].at(step_of(v[1]), 8192), o.m[2].at(step_of(v[2]), 8192)]
+        for i in 0..3 { v[i] = std.f32.fma(x[2], o.matrix[i * 3 + 2], std.f32.fma(x[1], o.matrix[i * 3 + 1], std.f32.fma(x[0], o.matrix[i * 3], o.bias[i]))) }
+    }
+    for i in 0..o.b.len() { v[i] = if o.is_mft { table_at(o.b[i], o.step, v[i]) } else { o.b[i].at(step_of(v[i]), 8192) } }
+    if o.is_lab {
+        if o.is_old { for i in 0..3 { v[i] *= LAB_V2 } }
+        v = lab_xyz(v[0], v[1], v[2])
+    }
+    xyz_node(v, fine)
+}
+// XyzToRgbStage, quantized
+priv fn xyz_node(v: [f32; 3], fine: bool) -> [i32; 3] {
+    let s: f32 = (65535.0f64 / 32768.0f64).to_f32()
+    let top: f32 = if fine { 32767.0 } else { 4095.0 }
+    let x: [f32; 3] = [v[0] * s, v[1] * s, v[2] * s]
+    let out: [i32; 3] = [0; 3]
+    for i in 0..3 {
+        let e = std.f32.fma(x[2], XYZ_TO_SRGB[i * 3 + 2], std.f32.fma(x[1], XYZ_TO_SRGB[i * 3 + 1], x[0] * XYZ_TO_SRGB[i * 3]))
+        let at = limit(std.f32.fma(e, top, 0.5), 0.0, top).trunc().to_f64() * (1.0 / top.to_f64())
+        out[i] = if fine { (srgb_out(at).to_f32() * 16383.0).round().to_i32() } else { srgb_gamma_u8(at) }
+    }
+    out
+}
+priv struct Nodes { on: bool, grid: u64, list: Vec<i32> }
+priv fn Cms.node_at(o: Cms, mut t: Nodes, i: [u64; 4], fine: bool) -> [i32; 3] {
+    let k = (((i[3] * t.grid + i[0]) * t.grid + i[1]) * t.grid + i[2]) * 3
+    if t.on { if t.list[k] >= 0 { return [t.list[k], t.list[k + 1], t.list[k + 2]] } }
+    let scale: f32 = 1.0 / (t.grid - 1).to_f32()
+    let v = o.node([i[0].to_f32() * scale, i[1].to_f32() * scale, i[2].to_f32() * scale, i[3].to_f32() * scale], fine)
+    if t.on { for j in 0..3 { t.list[k + j] = v[j] } }
+    v
+}
+// TransformLut3x3NeonQ0_15 and TransformLut4To3NeonQ0_15 for pixels of `n` components, of which only the first three may count.
+fn Cms.convert(o: Cms, v: [u8], n: u64, fine: bool, mut out: Vec<u8>) {
+    let grid: u64 = if o.ins == 3 { 33 } else { 17 }
+    let count = v.len() / n
+    // Many pixels share the points.
+    let t = Nodes { on: count > 64, grid, list: [] }
+    if t.on { t.list = Vec.filled(grid * grid * grid * (if o.ins == 3 { 3 } else { grid * 3 }), -1i32) }
+    let halves: u64 = if o.ins == 3 { 1 } else { 2 }
+    for p in 0..count {
+        if p > 0 && v[p * n..p * n + n] == v[p * n - n..p * n] { let k = out.len() - 3; for j in 0..3 { let b = out[k + j]; out.push(b) }; continue }
+        let lo: [u64; 4] = [0; 4]
+        let hi: [u64; 4] = [0; 4]
+        let w: [i32; 4] = [0; 4]
+        for i in 0..o.ins {
+            let x = v[p * n + i].to_u64()
+            lo[i] = x * (grid - 1) / 255
+            hi[i] = if lo[i] + 1 < grid { lo[i] + 1 } else { grid - 1 }
+            w[i] = (std.f32.fma(x.to_f32(), (grid - 1).to_f32() * (1.0f32 / 255.0f32), -lo[i].to_f32()) * 32767.0).round().to_i32()
+        }
+        let part: [[i32; 3]; 2] = [[0; 3]; 2]
+        for i in 0..halves {
+            let k = if i == 0 { lo[3] } else { hi[3] }
+            let g = [o.node_at(mut t, [lo[0], lo[1], lo[2], k], fine), o.node_at(mut t, [hi[0], lo[1], lo[2], k], fine),
+                o.node_at(mut t, [lo[0], hi[1], lo[2], k], fine), o.node_at(mut t, [hi[0], hi[1], lo[2], k], fine),
+                o.node_at(mut t, [lo[0], lo[1], hi[2], k], fine), o.node_at(mut t, [hi[0], lo[1], hi[2], k], fine),
+                o.node_at(mut t, [lo[0], hi[1], hi[2], k], fine), o.node_at(mut t, [hi[0], hi[1], hi[2], k], fine)]
+            for j in 0..3 {
+                let c0 = q15_lerp(q15_lerp(g[0][j], g[1][j], w[0]), q15_lerp(g[2][j], g[3][j], w[0]), w[1])
+                let c1 = q15_lerp(q15_lerp(g[4][j], g[5][j], w[0]), q15_lerp(g[6][j], g[7][j], w[0]), w[1])
+                part[i][j] = q15_lerp(c0, c1, w[2])
+            }
+        }
+        for j in 0..3 {
+            let r = if halves == 1 { part[0][j] } else { q15_lerp(part[0][j], part[1][j], w[3]) }
+            out.push(if fine { to_u8(r.to_f32() * (1.0f32 / 16383.0f32)) } else if r < 0 { 0 } else if r > 255 { 255 } else { r.to_u8() })
+        }
+    }
+}

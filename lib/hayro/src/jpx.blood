@@ -1,0 +1,303 @@
+// Ports hayro-jpeg2000 0.3.5 (lib.rs and jp2) and hayro-syntax 0.7.2 (filter/jpx.rs).
+namespace hayro.jpx
+
+// Pixels as they would be in a PDF image without a filter: rows with `bits` for each of the `channels` values.
+struct Image { data: Vec<u8>, alpha: Option<Vec<u8>>, w: u32, h: u32, bits: u32, channels: u32 }
+
+// The color spaces of colr. An ICC profile only gives the number of channels.
+priv enum Color { Unknown, Gray, Rgb, Cmyk, Three, Sycc, Lab(Lab), Icc(u32) }
+priv struct Lab { rl: f32, ol: f32, ra: f32, oa: Option<f32>, ob: Option<f32> }
+priv struct Boxes { color: Option<Color>, channels: Vec<Definition>, palette: bool }
+@derive(Copy) priv struct Definition { channel: u32, opacity: bool, association: u32 }
+@derive(Copy) priv struct Box { kind: u32, data: Reader }
+
+priv fn read_box(mut r: Reader, d: [u8]) -> Box fails { Stop } {
+    let len = r.num(d, 4)?
+    let kind = r.u32(d)?
+    if len == 0 { return Box { kind, data: r.part(r.left())? } }
+    let head: u64 = 8
+    if len == 1 {
+        len = r.num(d, 8)?
+        head = 16
+    }
+    if len < head { fail Stop.Bad }
+    Box { kind, data: r.part(len - head)? }
+}
+priv fn definitions(mut r: Reader, d: [u8]) -> Vec<Definition> fails { Stop } {
+    let n = r.u16(d)?
+    let out: Vec<Definition> = []
+    if n == 0 { fail Stop.Bad }
+    for _ in 0..n {
+        let channel = r.u16(d)?
+        let kind = r.u16(d)?
+        let association = r.u16(d)?
+        if kind > 1 || association == 65535 { fail Stop.Bad }
+        out.push(Definition { channel, opacity: kind == 1, association: if association == 0 { 65535 } else { association } })
+    }
+    out.sort_by_key { x => x.channel }
+    for i in 0..out.len() { if out[i].channel.to_u64() != i { fail Stop.Bad } }
+    out
+}
+priv fn color_box(mut r: Reader, d: [u8]) -> Color fails { Stop } {
+    let method = r.byte(d)?
+    let _ = r.byte(d)?
+    let _ = r.byte(d)?
+    if method == 2 {
+        if r.left() < 20 { return .Icc(0) }
+        r.at += 128
+        return .Icc(match r.u32(d)? {
+            0x47524159 | 0x31434C52 => 1,
+            0x434D594B | 0x34434C52 => 4,
+            0x58595A20 | 0x4C616220 | 0x4C757620 | 0x59436272 | 0x59787920 | 0x4C4D5320 | 0x52474220 | 0x48535620 | 0x484C5320 | 0x434D5920 | 0x33434C52 => 3,
+            _ => 0,
+        })
+    }
+    if method != 1 { return .Unknown }
+    match r.u32(d)? {
+        12 => .Cmyk,
+        14 => {
+            let v: Vec<Option<f32>> = []
+            for _ in 0..6 { let x: Option<f32> = try { .Some(r.u32(d)?.to_f32()) } catch { _ => .None }; v.push(x) }
+            .Lab(Lab { rl: v[0] ?? 100.0, ol: v[1] ?? 0.0, ra: v[2] ?? -1.0, oa: v[3], ob: v[5] })
+        },
+        16 | 20 => .Rgb,
+        17 => .Gray,
+        18 => .Sycc,
+        21 => .Three,
+        // The others are errors of the crate, here or later.
+        _ => fail Stop.Bad,
+    }
+}
+// Only errors that count.
+priv fn header_box(mut r: Reader, d: [u8], mut target: Option<(u32, u32)>) -> Boxes fails { Stop } {
+    let b = Boxes { color: .None, channels: [], palette: false }
+    while !r.at_end() {
+        let x = read_box(mut r, d)?
+        if x.kind == 0x63646566 {
+            let v: Option<Vec<Definition>> = try { .Some(definitions(mut x.data, d)?) } catch { _ => .None }
+            if v is .Some(v) { b.channels = v.clone() }
+        } else if x.kind == 0x636F6C72 {
+            if b.color is .None { b.color = .Some(color_box(mut x.data, d)?) }
+        } else if x.kind == 0x70636C72 {
+            if palette_is_right(mut x.data, d) { b.palette = true }
+            // Indices can't be decoded at a lower resolution.
+            target = .None
+        } else if x.kind == 0x636D6170 {
+            while !x.data.at_end() {
+                let _ = x.data.u16(d)?
+                if x.data.byte(d)? > 1 { fail Stop.Bad }
+                let _ = x.data.byte(d)?
+            }
+        }
+    }
+    b
+}
+priv fn palette_is_right(mut r: Reader, d: [u8]) -> bool {
+    let row: u64 = 0
+    let entries: u64 = 0
+    try {
+        entries = r.num(d, 2)?
+        let columns = r.byte(d)?
+        if entries == 0 || columns == 0 { return false }
+        for _ in 0..columns {
+            let bits = r.byte(d)?
+            if bits > 127 { return false }
+            row += (bits.to_u64() + 8) / 8
+        }
+    } catch { _ => return false }
+    entries * row <= r.left()
+}
+// The number of color channels, 0 for an unknown color space, and whether there is an alpha channel.
+priv fn color_and_alpha(b: Boxes, n: u32) -> (u32, bool) fails { Stop } {
+    let alpha = !b.channels.is_empty() && b.channels[b.channels.len() - 1].opacity
+    if b.palette { return (1, false) }
+    let unknown = false
+    let k: u32 = match b.color {
+        .Some(c) => match c { .Gray => 1, .Rgb | .Three | .Sycc | .Lab(_) => 3, .Cmyk => 4, .Icc(k) => if k == 0 { 3 } else { k }, .Unknown => 0 },
+        .None => 0,
+    }
+    if k == 0 {
+        k = n & 255
+        unknown = k != 1 && k != 3 && k != 4
+    }
+    if n == k + (if alpha { 1 } else { 0 }) { return (if unknown { 0 } else { k }, alpha) }
+    if n == k + 1 && !alpha { return (if unknown { 0 } else { k }, true) }
+    if n == 1 || (n == 2 && alpha) { (1, alpha) } else if n == 3 { (3, alpha) } else if n == 4 { (if alpha { 3 } else { 4 }, alpha) } else { fail Stop.Bad }
+}
+
+// ------------------------------------------------------- colors and bytes
+@overflow(wrap)
+priv fn lowest(bits: u32) -> f32 { ((1u32 << bits) - 1).to_f32() }
+priv fn yellow_blue(mut c: Vec<Channel>, bits: u32) fails { Stop } {
+    if c.len() < 3 { fail Stop.Bad }
+    let half = v8((1u32 << (bits - 1)).to_f32())
+    let most = v8(lowest(bits))
+    let none = v8(0.0)
+    for j in 0..c[0].data.len() / 8 {
+        let i = j * 8
+        let y = ld(c[0].data, i)
+        let cb = ld(c[1].data, i) - half
+        let cr = ld(c[2].data, i) - half
+        let r = fma8(cr, v8(1.402), y)
+        let g = fma8(cr, v8(-0.714136), fma8(cb, v8(-0.344136), y))
+        let b = fma8(cb, v8(1.772), y)
+        st(mut c[0].data, i, std.simd.f32x8.max(std.simd.f32x8.min(r, most), none))
+        st(mut c[1].data, i, std.simd.f32x8.max(std.simd.f32x8.min(g, most), none))
+        st(mut c[2].data, i, std.simd.f32x8.max(std.simd.f32x8.min(b, most), none))
+    }
+}
+// Only scales the values, as in OpenJPEG. The crate takes the range of a for b as well.
+priv fn scale_lab(mut c: Vec<Channel>, bits: u32, l: Lab) fails { Stop } {
+    if c.len() < 3 || c[0].bits < 4 || c[1].bits < 4 || c[2].bits < 4 { fail Stop.Bad }
+    let top = lowest(bits)
+    for i in 0..3u64 {
+        let range = if i == 0 { l.rl } else if l.ra >= 0.0 { l.ra } else if i == 1 { 170.0 } else { 200.0 }
+        let zero = if i == 0 { l.ol } else if i == 1 { l.oa ?? (1u32 << (bits - 1)).to_f32() } else { l.ob ?? ((1u32 << (bits - 2)) + (1u32 << (bits - 3))).to_f32() }
+        let divisor = lowest(c[i].bits)
+        let least = (0.0 - range * zero) / divisor
+        let most = least + range
+        let final = if i == 0 { top / 100.0 } else { top / 255.0 }
+        let add = if i == 0 { least * final } else { (least + 128.0) * final }
+        let k = (most - least) / divisor * final
+        for j in 0..c[i].data.len() / 8 {
+            let v = fma8(ld(c[i].data, j * 8), v8(k), v8(add))
+            st(mut c[i].data, j * 8, v)
+        }
+    }
+}
+// Halves away from zero, cut to a byte.
+@inline(always)
+priv fn round8(v: simd<f32, 8>) -> [u32; 8] {
+    let x = std.simd.f32x8.min(std.simd.f32x8.max(v, v8(0.0)), v8(255.0))
+    let t = std.simd.u32x8.to_f32(std.simd.f32x8.to_u32(x))
+    std.simd.u32x8.to_array(std.simd.f32x8.to_u32(std.simd.f32x8.select(x - t >= v8(0.5), t + v8(1.0), t)))
+}
+@overflow(wrap)
+priv fn interleave(c: Vec<Channel>, pixels: u64, mut out: Vec<u8>) fails { Stop } {
+    let n = c.len()
+    let same = n <= 4
+    for x in c { if x.bits != 8 { same = false } }
+    let count = pixels
+    // One channel alone also writes the unused values behind the image if there is place.
+    if n == 1 && same { count = std.num.min(c[0].data.len(), out.len()) } else if pixels * n > out.len() { fail Stop.Crash }
+    for k in 0..n {
+        let from: [f32] = c[k].data
+        let div = v8(lowest(c[k].bits))
+        let i: u64 = 0
+        while i < count {
+            let v = ld(from, i)
+            let b = round8(if same { v } else { v / div * v8(255.0) })
+            let m = std.num.min(count - i, 8)
+            for j in 0..m { out[(i + j) * n + k] = (b[j] & 255).to_u8() }
+            i += 8
+        }
+    }
+}
+// The values in `bits` bits, rows of `n` for each pixel.
+@overflow(wrap)
+priv fn rescale(data: Vec<u8>, bits: u32, n: u64, w: u64, h: u64) -> Vec<u8> {
+    let to = if bits < 32 { ((1u32 << bits) - 1).to_f32() } else { 0.0 }
+    let table: Vec<u32> = []
+    for i in 0..256u32 { table.push((i.to_f32() / 255.0 * to).round().to_u32_sat() & (if bits < 32 { (1u32 << bits) - 1 } else { 4294967295 })) }
+    let row = (w * n * bits.to_u64() + 7) / 8
+    let out = Vec.zeroed_u8(row * h)
+    if w * n == 0 { return out }
+    let rows = data.len() / (w * n)
+    for y in 0..rows {
+        let acc: u64 = 0
+        let have: u32 = 0
+        let at = y * row
+        for x in 0..w * n {
+            acc = acc << bits | table[data[y * w * n + x].to_u64()].to_u64()
+            have += bits
+            while have >= 8 {
+                have -= 8
+                out[at] = (acc >> have & 255).to_u8()
+                at += 1
+            }
+        }
+        if have > 0 { out[at] = (acc << (8 - have) & 255).to_u8() }
+    }
+    // hayro cuts at the number of written bits, not bytes.
+    if rows * row * 8 < out.len() { out.truncate(rows * row * 8) }
+    out
+}
+
+// `bits` is the BitsPerComponent of the dictionary, or -1. `target` can lead to a lower resolution.
+// The crate panics for some images, mostly at a lower resolution: those are decoded without a target.
+fn decode(d: [u8], bits: i64, target: Option<(u32, u32)>) -> Option<Image> {
+    try { return .Some(decode_at(d, bits, target)?) } catch { Stop.Bad => return .None, Stop.Crash => {} }
+    if target is .None { return .None }
+    try { .Some(decode_at(d, bits, .None)?) } catch { _ => .None }
+}
+priv fn starts(d: [u8], with: [u8]) -> bool {
+    if d.len() < with.len() { return false }
+    for i in 0..with.len() { if d[i] != with[i] { return false } }
+    true
+}
+@overflow(wrap)
+priv fn decode_at(d: [u8], wanted: i64, hint: Option<(u32, u32)>) -> Image fails { Stop } {
+    let target = hint
+    let r = Reader { base: 0, len: d.len() }
+    let boxes: Option<Boxes> = .None
+    let found: Option<(Header, Reader)> = .None
+    if starts(d, [0, 0, 0, 12, 106, 80, 32, 32]) {
+        let _ = read_box(mut r, d)?
+        if read_box(mut r, d)?.kind != 0x66747970 { fail Stop.Bad }
+        while !r.at_end() {
+            let b = try { read_box(mut r, d)? } catch { _ => break }
+            if b.kind == 0x6A703268 { boxes = .Some(header_box(mut b.data, d, mut target)?) } else if b.kind == 0x6A703263 { found = .Some(codestream(b.data, d, target)?) }
+        }
+    } else if starts(d, [255, 79, 255, 81]) {
+        let (h, rest) = codestream(r, d, target)?
+        boxes = .Some(Boxes { color: .Some(if h.comps.len() < 3 { .Gray } else { .Rgb }), channels: [], palette: false })
+        found = .Some((move h, rest))
+    }
+    let .Some(b) = boxes else { fail Stop.Bad }
+    let .Some(f) = found else { fail Stop.Bad }
+    let (channels, alpha) = color_and_alpha(b, f.0.comps.len().to_u32())?
+    let (w, h) = (f.0.width(), f.0.height())
+    let pixels = w.to_u64() * h.to_u64()
+    let depth = f.0.comps[0].precision
+    let n: u64 = if channels == 0 { f.0.comps.len() - (if alpha { 1 } else { 0 }) } else { channels.to_u64() }
+    let c = decode_stream(f.1, d, f.0)?
+    if !b.channels.is_empty() {
+        let order: Vec<(u32, u32)> = []
+        for i in 0..std.num.min(c.len(), b.channels.len()) { order.push((b.channels[i].association, i.to_u32())) }
+        order.sort()
+        let sorted: Vec<Channel> = []
+        for (_, i) in order { sorted.push(Channel { data: std.mem.take(mut c[i.to_u64()].data), bits: c[i.to_u64()].bits }) }
+        c = move sorted
+    }
+    if b.color is .Some(k) { if k is .Sycc { yellow_blue(mut c, c[0].bits)? } else if k is .Lab(l) { scale_lab(mut c, c[0].bits, l)? } }
+    let all = n + (if alpha { 1 } else { 0 })
+    let out = Vec.zeroed_u8(pixels * all)
+    interleave(c, pixels, mut out)?
+    c.clear()
+    let see: Option<Vec<u8>> = .None
+    if alpha {
+        let a = Vec.zeroed_u8(pixels)
+        let v = Vec.zeroed_u8(pixels * n)
+        for i in 0..pixels {
+            for j in 0..n { v[i * n + j] = out[i * all + j] }
+            a[i] = out[i * all + n]
+        }
+        out = move v
+        see = .Some(move a)
+    }
+    let bits = if wanted < 0 { depth } else { wanted.to_u32() }
+    if bits != 8 {
+        if bits == 0 || bits > 32 { fail Stop.Bad }
+        out = rescale(out, bits, n, w.to_u64(), h.to_u64())
+        // With the number of the color channels, too.
+        if see is .Some(a) { see = .Some(rescale(a, bits, n, w.to_u64(), h.to_u64())) }
+    }
+    Image { data: move out, alpha: move see, w, h, bits, channels }
+}
+priv fn codestream(from: Reader, d: [u8], target: Option<(u32, u32)>) -> (Header, Reader) fails { Stop } {
+    let r = from
+    if r.marker(d)? != SOC { fail Stop.Bad }
+    let h = read_header(mut r, d, target)?
+    r.align()
+    (move h, r.part(r.left())?)
+}

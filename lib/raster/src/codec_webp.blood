@@ -1,0 +1,700 @@
+// Ports image-webp 0.2: decoder.rs, extended.rs, huffman.rs, lossless.rs, lossless_transform.rs and
+// alpha_blending.rs. Of an animation only the first frame is decoded.
+namespace raster.codec
+
+fn webp_err(m: str) -> Error { Error.Failed { msg: "Format error decoding WebP: ${m}" } }
+const WEBP_EOF: str = "failed to fill whole buffer"
+fn webp_eof() -> Error { Error.Failed { msg: WEBP_EOF } }
+fn webp_corrupt() -> Error { webp_err("Corrupt bitstream") }
+fn webp_sizes() -> Error { webp_err("Inconsistent image sizes") }
+fn webp_huffman() -> Error { webp_err("Invalid Huffman code") }
+
+fn webp_hex(d: [u8]) -> str {
+    let out = "["
+    for i in 0..d.len() {
+        if i > 0 { out.push(", ") }
+        out.push(hex_digits(d[i].to_u32()))
+    }
+    out.push("]")
+    out
+}
+fn webp_chunk_err(d: [u8], at: u64) -> Error { webp_err("Invalid Chunk header: ${webp_hex(d[at..at + 4])}") }
+
+@derive(Copy)
+struct WebpSpan { is_set: bool, at: u64, end: u64 }
+const NO_SPAN: WebpSpan = WebpSpan { is_set: false, at: 0, end: 0 }
+
+/// The container of a WebP file.
+@derive(Copy)
+pub struct WebpInfo {
+    w: u32, h: u32, has_alpha: bool, is_animated: bool,
+    vp8: WebpSpan, vp8l: WebpSpan, alph: WebpSpan, iccp: WebpSpan, anmf: WebpSpan, anim: WebpSpan, exif: WebpSpan, xmp: WebpSpan,
+}
+
+fn WebpInfo.insert(mut n: WebpInfo, d: [u8], tag: u64, at: u64, len: u64) {
+    let s = WebpSpan { is_set: true, at, end: at + len }
+    if starts(d, tag, b"VP8 ") { if !n.vp8.is_set { n.vp8 = s } }
+    if starts(d, tag, b"VP8L") { if !n.vp8l.is_set { n.vp8l = s } }
+    if starts(d, tag, b"ALPH") { if !n.alph.is_set { n.alph = s } }
+    if starts(d, tag, b"ICCP") { if !n.iccp.is_set { n.iccp = s } }
+    if starts(d, tag, b"ANMF") { if !n.anmf.is_set { n.anmf = s } }
+    if starts(d, tag, b"ANIM") { if !n.anim.is_set { n.anim = s } }
+    if starts(d, tag, b"EXIF") { if !n.exif.is_set { n.exif = s } }
+    if starts(d, tag, b"XMP ") { if !n.xmp.is_set { n.xmp = s } }
+}
+fn webp_need(d: [u8], at: u64, n: u64) fails { Error } { if at > d.len() || d.len() - at < n { fail webp_eof() } }
+
+/// WebPDecoder::read_data
+pub fn webp_info(d: [u8]) -> WebpInfo fails { Error } {
+    webp_need(d, 0, 4)?
+    let is_riff = starts(d, 0, b"RIFF")
+    webp_need(d, 0, 8)?
+    if !is_riff { fail webp_err("Invalid Chunk header: [52, 49, 46, 46]") }
+    webp_need(d, 8, 4)?
+    if !starts(d, 8, b"WEBP") { fail webp_err("Invalid WebP signature: ${webp_hex(d[8..12])}") }
+    webp_need(d, 12, 8)?
+    let riff_size = le32(d, 4).to_u64()
+    let size = le32(d, 16).to_u64()
+    let n = WebpInfo {
+        w: 0, h: 0, has_alpha: false, is_animated: false, vp8: NO_SPAN, vp8l: NO_SPAN, alph: NO_SPAN, iccp: NO_SPAN, anmf: NO_SPAN, anim: NO_SPAN,
+        exif: NO_SPAN, xmp: NO_SPAN,
+    }
+    if starts(d, 12, b"VP8 ") {
+        webp_need(d, 20, 3)?
+        if d[20] & 1 != 0 { fail webp_err("Unsupported feature: Non-keyframe frames") }
+        webp_need(d, 23, 3)?
+        if !starts(d, 23, [157, 1, 42]) { fail webp_err("Invalid VP8 magic: ${webp_hex(d[23..26])}") }
+        webp_need(d, 26, 4)?
+        n.w = le16(d, 26).to_u32() & 16383
+        n.h = le16(d, 28).to_u32() & 16383
+        if n.w == 0 || n.h == 0 { fail webp_sizes() }
+        n.vp8 = WebpSpan { is_set: true, at: 20, end: 20 + size }
+        return n
+    }
+    if starts(d, 12, b"VP8L") {
+        webp_need(d, 20, 1)?
+        if d[20] != 47 { fail webp_err("Invalid lossless signature: ${hex_digits(d[20].to_u32())}") }
+        webp_need(d, 21, 4)?
+        let head = le32(d, 21)
+        if head >> 29 != 0 { fail webp_err("Invalid lossless version number: ${head >> 29}") }
+        n.w = ((head & 16383) + 1) & 16383
+        n.h = (((head >> 14) & 16383) + 1) & 16383
+        n.has_alpha = (head >> 28) & 1 != 0
+        n.vp8l = WebpSpan { is_set: true, at: 20, end: 20 + size }
+        return n
+    }
+    if !starts(d, 12, b"VP8X") { fail webp_chunk_err(d, 12) }
+    webp_need(d, 20, 1)?
+    webp_need(d, 21, 3)?
+    webp_need(d, 24, 3)?
+    webp_need(d, 27, 3)?
+    let flags = d[20]
+    n.w = le24(d, 24) + 1
+    n.h = le24(d, 27) + 1
+    if n.w.to_u64() * n.h.to_u64() > 4294967295 { fail webp_err("Image too large") }
+    n.has_alpha = flags & 16 != 0
+    n.is_animated = flags & 2 != 0
+    let is_lossy = false
+    let at = 20 + size + (if size == 4294967295 { 0 } else { size & 1 })
+    let max = at + (if riff_size > 12 { riff_size - 12 } else { 0 })
+    while at < max {
+        if at > d.len() || d.len() - at < 8 { break }
+        let len = le32(d, at + 4).to_u64()
+        let rounded = if len == 4294967295 { len } else { len + (len & 1) }
+        n.insert(d, at, at + 8, len)
+        if starts(d, at, b"ANMF") {
+            if len < 24 { fail webp_err("Invalid chunk size") }
+            webp_need(d, at + 20, 4)?
+            if !is_lossy {
+                webp_need(d, at + 24, 8)?
+                is_lossy = starts(d, at + 24, b"VP8 ") || starts(d, at + 24, b"ALPH")
+            }
+        }
+        at += 8 + rounded
+    }
+    let is_missing = if n.is_animated { !n.anim.is_set || !n.anmf.is_set } else { n.vp8.is_set == n.vp8l.is_set }
+    if is_missing || (flags & 8 != 0 && !n.exif.is_set) || (flags & 4 != 0 && !n.xmp.is_set) { fail webp_err("An expected chunk was missing") }
+    if n.is_animated {
+        if n.anim.end - n.anim.at > 6 { fail webp_err("Invalid chunk size") }
+        webp_need(d, n.anim.at, if n.anim.end - n.anim.at < 6 { d.len() } else { 6 })?
+    }
+    if n.anmf.is_set {
+        let p = n.anmf.at + 16
+        for k in 0..2 {
+            // As in the original, the second header is not read where the second chunk is taken to be.
+            let q = n.anmf.at + 16 + 8 * k
+            webp_need(d, q, 8)?
+            let len = le32(d, q + 4).to_u64()
+            n.insert(d, q, p + 8, len)
+            p += 8 + (if len == 4294967295 { len } else { len + (len & 1) })
+            if p + 8 > n.anmf.end { break }
+        }
+    }
+    n
+}
+
+/// Whether the end of its pictures is in the file. Without it decoding fails.
+pub fn WebpInfo.is_whole(n: WebpInfo, d: [u8]) -> bool {
+    for s in [n.vp8, n.vp8l, n.alph, n.anmf] { if s.is_set && s.end > d.len() { return false } }
+    true
+}
+
+// The part of a chunk that is in the file.
+fn webp_clip(d: [u8], at: u64, end: u64) -> [u8] {
+    let e = if end < d.len() { end } else { d.len() }
+    d[if at < e { at } else { e }..e]
+}
+
+// BitReader over all of a slice. `buffer` may hold more bits than `left` says.
+struct WebpBits { at: u64, buffer: u64, left: u32 }
+
+fn WebpBits.fill(mut b: WebpBits, d: [u8]) {
+    if d.len() - b.at >= 8 {
+        b.buffer = b.buffer | (std.bytes.load_u64_le(d, b.at) << b.left.to_u64())
+        b.at += ((63 - b.left) / 8).to_u64()
+        b.left = b.left | 56
+        return
+    }
+    while b.at < d.len() && b.left < 56 {
+        b.buffer = b.buffer | (d[b.at].to_u64() << b.left.to_u64())
+        b.left += 8
+        b.at += 1
+    }
+}
+@inline(always)
+fn WebpBits.consume(mut b: WebpBits, n: u32) fails { Error } {
+    if b.left < n { fail webp_corrupt() }
+    b.buffer = b.buffer >> n.to_u64()
+    b.left -= n
+}
+fn WebpBits.read(mut b: WebpBits, d: [u8], n: u32) -> u32 fails { Error } {
+    if b.left < n { b.fill(d) }
+    let v = (b.buffer & ((1u64 << n.to_u64()) - 1)).to_u32()
+    b.consume(n)?
+    v
+}
+
+// HuffmanTree: a table entry is length << 16 | symbol, or one plus the index of a node of `tree`. A node is a symbol,
+// -1 if empty or -2 minus the distance to its children. Without a table there is only `single`.
+struct WebpTree { single: u32, table: Vec<u32>, tree: Vec<i64> }
+
+fn WebpTree.one(symbol: u32) -> WebpTree { WebpTree { single: symbol, table: Vec.new(), tree: Vec.new() } }
+fn WebpTree.is_single(t: WebpTree) -> bool { t.table.len() == 0 }
+
+fn reversed16(v: u32) -> u32 {
+    let r: u32 = 0
+    for i in 0u32..16 { r = r | (((v >> i) & 1) << (15 - i)) }
+    r
+}
+
+fn WebpTree.build(lengths: [u32]) -> WebpTree fails { Error } {
+    let hist = [0u32; 16]
+    let count: u64 = 0
+    let only: u64 = 0
+    for i in 0..lengths.len() {
+        if lengths[i] == 0 { continue }
+        hist[lengths[i].to_u64()] += 1
+        if count == 0 { only = i }
+        count += 1
+    }
+    if count == 0 { fail webp_huffman() }
+    if count == 1 { return WebpTree.one(only.to_u32()) }
+    let max: u32 = 15
+    while hist[max.to_u64()] == 0 { max -= 1 }
+    let next = [0u32; 16]
+    let code: u32 = 0
+    for l in 1..max.to_u64() + 1 {
+        next[l] = code
+        // 16 bits in the original.
+        code = ((code + hist[l]) << 1) & 65535
+    }
+    if code != (2u32 << max) & 65535 { fail webp_huffman() }
+    let bits = if max < 10 { max } else { 10u32 }
+    let size = 1u64 << bits.to_u64()
+    let t = WebpTree { single: 0, table: Vec.filled(size, 0u32), tree: Vec.new() }
+    for symbol in 0..lengths.len() {
+        let len = lengths[symbol]
+        if len == 0 { continue }
+        let c = next[len.to_u64()]
+        next[len.to_u64()] += 1
+        let back = reversed16(c) >> (16 - len)
+        if len <= bits {
+            let j = back.to_u64()
+            while j < size {
+                t.table[j] = (len << 16) | symbol.to_u32()
+                j += 1u64 << len.to_u64()
+            }
+            continue
+        }
+        let slot = back.to_u64() & (size - 1)
+        if t.table[slot] == 0 {
+            t.table[slot] = t.tree.len().to_u32() + 1
+            t.tree.push(-1)
+        }
+        let node = t.table[slot].to_u64() - 1
+        for k in 1..len - bits + 1 {
+            let depth = len - bits - k
+            let v = t.tree[node]
+            if v >= 0 { fail webp_huffman() }
+            if v == -1 {
+                t.tree[node] = -2 - (t.tree.len() - node).to_i64()
+                t.tree.push(-1)
+                t.tree.push(-1)
+            }
+            node += (-2 - t.tree[node]).to_u64() + ((c >> depth) & 1).to_u64()
+        }
+        if t.tree[node] != -1 { fail webp_huffman() }
+        t.tree[node] = symbol.to_i64()
+    }
+    t
+}
+
+@inline(always)
+fn WebpTree.read(t: WebpTree, mut b: WebpBits) -> u32 fails { Error } {
+    if t.table.len() == 0 { return t.single }
+    let v = b.buffer & 65535
+    let e = t.table[v & (t.table.len() - 1)]
+    if e >> 16 != 0 {
+        b.consume(e >> 16)?
+        return e & 65535
+    }
+    let depth: u32 = 10
+    v = v >> 10
+    let node = e.to_u64() - 1
+    while true {
+        let n = t.tree[node]
+        if n == -1 { fail webp_huffman() }
+        if n >= 0 {
+            b.consume(depth)?
+            return n.to_u32()
+        }
+        node += (-2 - n).to_u64() + (v & 1)
+        depth += 1
+        v = v >> 1
+    }
+    0
+}
+
+const WEBP_ORDER: [u8; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+// 8 + x and y of the nearest pixels, in the order of their codes.
+const WEBP_NEAR: [u8; 240] = [
+    8, 1, 9, 0, 9, 1, 7, 1, 8, 2, 10, 0, 9, 2, 7, 2, 10, 1, 6, 1, 10, 2, 6, 2, 8, 3, 11, 0, 9, 3,
+    7, 3, 11, 1, 5, 1, 10, 3, 6, 3, 11, 2, 5, 2, 8, 4, 12, 0, 9, 4, 7, 4, 12, 1, 4, 1, 11, 3, 5, 3,
+    10, 4, 6, 4, 12, 2, 4, 2, 8, 5, 11, 4, 5, 4, 12, 3, 4, 3, 13, 0, 9, 5, 7, 5, 13, 1, 3, 1, 10, 5,
+    6, 5, 13, 2, 3, 2, 12, 4, 4, 4, 11, 5, 5, 5, 13, 3, 3, 3, 8, 6, 14, 0, 9, 6, 7, 6, 14, 1, 2, 1,
+    10, 6, 6, 6, 14, 2, 2, 2, 12, 5, 4, 5, 13, 4, 3, 4, 11, 6, 5, 6, 14, 3, 2, 3, 8, 7, 15, 0, 9, 7,
+    7, 7, 13, 5, 3, 5, 15, 1, 1, 1, 12, 6, 4, 6, 14, 4, 2, 4, 10, 7, 6, 7, 15, 2, 1, 2, 11, 7, 5, 7,
+    15, 3, 1, 3, 13, 6, 3, 6, 14, 5, 2, 5, 16, 0, 12, 7, 4, 7, 15, 4, 1, 4, 16, 1, 16, 2, 14, 6, 2, 6,
+    16, 3, 13, 7, 3, 7, 15, 5, 1, 5, 16, 4, 14, 7, 2, 7, 15, 6, 1, 6, 16, 5, 15, 7, 1, 7, 16, 6, 16, 7,
+]
+
+struct WebpLossless { b: WebpBits, w: u64, h: u64 }
+
+fn webp_blocks(size: u64, bits: u32) -> u64 { (size + (1u64 << bits.to_u64()) - 1) >> bits.to_u64() }
+
+fn WebpLossless.tree(mut s: WebpLossless, d: [u8], size: u32) -> WebpTree fails { Error } {
+    if s.b.read(d, 1)? == 1 {
+        let is_pair = s.b.read(d, 1)? == 1
+        let wide = s.b.read(d, 1)?
+        let zero = s.b.read(d, 1 + 7 * wide)?
+        if zero >= size { fail webp_corrupt() }
+        if !is_pair { return WebpTree.one(zero) }
+        let one = s.b.read(d, 8)?
+        if one >= size { fail webp_corrupt() }
+        return WebpTree { single: 0, table: [65536 | zero, 65536 | one], tree: Vec.new() }
+    }
+    let codes: Vec<u32> = Vec.filled(19, 0u32)
+    let n = 4 + s.b.read(d, 4)?
+    for i in 0..n.to_u64() { codes[WEBP_ORDER[i].to_u64()] = s.b.read(d, 3)? }
+    let table = WebpTree.build(codes)?
+    let max = size
+    if s.b.read(d, 1)? == 1 {
+        let bits = 2 + 2 * s.b.read(d, 3)?
+        let m = s.b.read(d, bits)?
+        if m > size - 2 { fail webp_corrupt() }
+        max = 2 + m
+    }
+    let lengths: Vec<u32> = Vec.filled(size.to_u64(), 0u32)
+    let before: u32 = 8
+    let i: u32 = 0
+    while i < size && max > 0 {
+        max -= 1
+        s.b.fill(d)
+        let len = table.read(mut s.b)?
+        if len < 16 {
+            lengths[i.to_u64()] = len
+            i += 1
+            if len != 0 { before = len }
+            continue
+        }
+        let extra: u32 = if len == 16 { 2 } else if len == 17 { 3 } else { 7 }
+        let repeat = s.b.read(d, extra)? + (if len == 18 { 11 } else { 3 })
+        if i + repeat > size { fail webp_corrupt() }
+        for _k in 0..repeat {
+            if len == 16 { lengths[i.to_u64()] = before }
+            i += 1
+        }
+    }
+    WebpTree.build(lengths)?
+}
+
+fn WebpLossless.distance(mut s: WebpLossless, prefix: u32) -> u64 fails { Error } {
+    if prefix < 4 { return prefix.to_u64() + 1 }
+    let extra = (prefix - 2) >> 1
+    let offset = (2 + (prefix & 1)).to_u64() << extra.to_u64()
+    let bits = s.b.buffer & ((1u64 << extra.to_u64()) - 1)
+    s.b.consume(extra)?
+    offset + bits + 1
+}
+
+// decode_image_stream: RGBA pixels, with a table of trees for each block if it is the main image.
+fn WebpLossless.stream(mut s: WebpLossless, d: [u8], w: u64, h: u64, is_main: bool) -> Vec<u8> fails { Error } {
+    let cache_bits: u32 = 0
+    if s.b.read(d, 1)? == 1 {
+        cache_bits = s.b.read(d, 4)?
+        if cache_bits < 1 || cache_bits > 11 { fail webp_err("Invalid color cache bits: ${cache_bits}") }
+    }
+    let cache: Vec<u32> = if cache_bits > 0 { Vec.filled(1u64 << cache_bits.to_u64(), 0u32) } else { Vec.new() }
+    let bits: u32 = 0
+    let across: u64 = 1
+    let groups: u64 = 1
+    let which: Vec<u8> = Vec.new()
+    if is_main && s.b.read(d, 1)? == 1 {
+        bits = s.b.read(d, 3)? + 2
+        across = webp_blocks(w, bits)
+        which = s.stream(d, across, webp_blocks(h, bits), false)?
+        for i in 0..which.len() / 4 {
+            let v = (which[i * 4].to_u64() << 8) | which[i * 4 + 1].to_u64()
+            if v >= groups { groups = v + 1 }
+        }
+    }
+    let trees: Vec<WebpTree> = Vec.new()
+    for _g in 0..groups {
+        trees.push(s.tree(d, 280 + (if cache_bits > 0 { 1u32 << cache_bits } else { 0 }))?)
+        for _k in 0..3 { trees.push(s.tree(d, 256)?) }
+        trees.push(s.tree(d, 40)?)
+    }
+    let mask = if bits == 0 { 65535u64 } else { (1u64 << bits.to_u64()) - 1 }
+    let count = w * h
+    let out = Vec.zeroed_u8(count * 4)
+    let i: u64 = 0
+    let block: u64 = 0
+    let g: u64 = 0
+    while i < count {
+        s.b.fill(d)
+        if i >= block {
+            let x = i % w
+            let y = i / w
+            let last = x | mask
+            block = (if last < w - 1 { last } else { w - 1 }) + y * w + 1
+            if bits > 0 {
+                let p = (y >> bits.to_u64()) * across + (x >> bits.to_u64())
+                g = 5 * ((which[p * 4].to_u64() << 8) | which[p * 4 + 1].to_u64())
+            }
+            if trees[g].is_single() && trees[g + 1].is_single() && trees[g + 2].is_single() && trees[g + 3].is_single() && trees[g].single < 256 {
+                let v = webp_pixel(trees[g + 1].single, trees[g].single, trees[g + 2].single, trees[g + 3].single)
+                let end = if bits == 0 { count } else { block }
+                while i < end { std.bytes.store_u32_le_slice(mut out, i * 4, v); i += 1 }
+                if cache_bits > 0 { cache[webp_slot(v, cache_bits)] = v }
+                continue
+            }
+        }
+        let code = trees[g].read(mut s.b)?
+        if code < 256 {
+            let red = trees[g + 1].read(mut s.b)?
+            let blue = trees[g + 2].read(mut s.b)?
+            if s.b.left < 15 { s.b.fill(d) }
+            let v = webp_pixel(red, code, blue, trees[g + 3].read(mut s.b)?)
+            std.bytes.store_u32_le_slice(mut out, i * 4, v)
+            if cache_bits > 0 { cache[webp_slot(v, cache_bits)] = v }
+            i += 1
+        } else if code < 280 {
+            let len = s.distance(code - 256)?
+            let near = trees[g + 4].read(mut s.b)?
+            let dist = s.distance(near)?
+            if dist > 120 { dist -= 120 } else {
+                let at = WEBP_NEAR[dist * 2 - 2].to_i64() - 8 + WEBP_NEAR[dist * 2 - 1].to_i64() * w.to_i64()
+                dist = if at < 1 { 1 } else { at.to_u64() }
+            }
+            if i < dist || count - i < len { fail webp_corrupt() }
+            let end = i + len
+            while i < end {
+                let v = std.bytes.load_u32_le(out, (i - dist) * 4)
+                std.bytes.store_u32_le_slice(mut out, i * 4, v)
+                if cache_bits > 0 && dist != 1 { cache[webp_slot(v, cache_bits)] = v }
+                i += 1
+            }
+        } else {
+            if cache_bits == 0 { fail webp_corrupt() }
+            std.bytes.store_u32_le_slice(mut out, i * 4, cache[code.to_u64() - 280])
+            i += 1
+            if i < block {
+                // peek_symbol: only codes that the first table decides.
+                let e: u32 = 0
+                if trees[g].is_single() { e = trees[g].single } else {
+                    let f = trees[g].table[s.b.buffer & 65535 & (trees[g].table.len() - 1)]
+                    if f >> 16 != 0 { e = f }
+                }
+                if (e & 65535) >= 280 {
+                    s.b.consume(e >> 16)?
+                    std.bytes.store_u32_le_slice(mut out, i * 4, cache[(e & 65535).to_u64() - 280])
+                    i += 1
+                }
+            }
+        }
+    }
+    out
+}
+@inline(always)
+fn webp_pixel(r: u32, g: u32, b: u32, a: u32) -> u32 { (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | ((a & 255) << 24) }
+@inline(always) @overflow(wrap)
+fn webp_slot(v: u32, bits: u32) -> u64 {
+    let argb = (v & 4278255360) | ((v & 255) << 16) | ((v >> 16) & 255)
+    ((argb * 0x1e35a7bdu32) >> (32 - bits)).to_u64()
+}
+
+struct WebpTransform { kind: u32, bits: u32, size: u64, data: Vec<u8> }
+
+// LosslessDecoder::decode_frame without the header.
+fn WebpLossless.frame(mut s: WebpLossless, d: [u8]) -> Vec<u8> fails { Error } {
+    let all: Vec<WebpTransform> = Vec.new()
+    let w = s.w
+    while s.b.read(d, 1)? == 1 {
+        let kind = s.b.read(d, 2)?
+        for t in all { if t.kind == kind { fail webp_err("Invalid transform") } }
+        if kind < 2 {
+            let bits = s.b.read(d, 3)? + 2
+            let data = s.stream(d, webp_blocks(w, bits), webp_blocks(s.h, bits), false)?
+            all.push(WebpTransform { kind, bits, size: w, data: move data })
+        } else if kind == 2 { all.push(WebpTransform { kind, bits: 0, size: w, data: Vec.new() }) } else {
+            let colors = s.b.read(d, 8)?.to_u64() + 1
+            let map = s.stream(d, colors, 1, false)?
+            for i in 4..map.len() { map[i] = wrap_add(map[i], map[i - 4]) }
+            let bits: u32 = if colors <= 2 { 3 } else if colors <= 4 { 2 } else if colors <= 16 { 1 } else { 0 }
+            all.push(WebpTransform { kind, bits, size: w, data: move map })
+            w = webp_blocks(w, bits)
+        }
+    }
+    let px = s.stream(d, w, s.h, true)?
+    let k = all.len()
+    while k > 0 {
+        k -= 1
+        let tw = all[k].size
+        match all[k].kind {
+            0 => webp_predict(mut px, tw, s.h, all[k].bits, all[k].data),
+            1 => webp_colors(mut px, tw, s.h, all[k].bits, all[k].data),
+            2 => for i in 0..px.len() / 4 {
+                px[i * 4] = wrap_add(px[i * 4], px[i * 4 + 1])
+                px[i * 4 + 2] = wrap_add(px[i * 4 + 2], px[i * 4 + 1])
+            },
+            _ => px = webp_indexed(px, tw, s.h, all[k].bits, all[k].data),
+        }
+    }
+    px
+}
+@inline(always)
+fn wrap_add(a: u8, b: u8) -> u8 { ((a.to_u32() + b.to_u32()) & 255).to_u8() }
+
+fn webp_indexed(px: [u8], w: u64, h: u64, bits: u32, map: [u8]) -> Vec<u8> {
+    let out = Vec.zeroed_u8(w * h * 4)
+    let across = webp_blocks(w, bits)
+    let per = 1u64 << bits.to_u64()
+    let depth = 8 / per
+    for y in 0..h {
+        for x in 0..w {
+            let v = px[(y * across + x / per) * 4 + 1].to_u64()
+            let c = (v >> (x % per * depth)) & ((1u64 << depth) - 1)
+            if c * 4 < map.len() { std.bytes.store_u32_le_slice(mut out, (y * w + x) * 4, std.bytes.load_u32_le(map, c * 4)) }
+        }
+    }
+    out
+}
+
+fn signed8(v: u8) -> i32 { if v >= 128 { v.to_i32() - 256 } else { v.to_i32() } }
+fn webp_delta(t: u8, c: u8) -> i32 { (signed8(t) * signed8(c)) >> 5 }
+
+fn webp_colors(mut px: [u8], w: u64, h: u64, bits: u32, data: [u8]) {
+    let across = webp_blocks(w, bits)
+    for y in 0..h {
+        for x in 0..w {
+            let t = ((y >> bits.to_u64()) * across + (x >> bits.to_u64())) * 4
+            let i = (y * w + x) * 4
+            let green = px[i + 1]
+            let red = ((px[i].to_i32() + webp_delta(data[t + 2], green)) & 255).to_u8()
+            px[i] = red
+            px[i + 2] = ((px[i + 2].to_i32() + webp_delta(data[t + 1], green) + webp_delta(data[t], red)) & 255).to_u8()
+        }
+    }
+}
+
+fn webp_half(a: u8, b: u8) -> u8 { ((a.to_u32() + b.to_u32()) / 2).to_u8() }
+fn webp_clamp(v: i32) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
+
+fn webp_predict(mut px: [u8], w: u64, h: u64, bits: u32, data: [u8]) {
+    let across = webp_blocks(w, bits)
+    px[3] = wrap_add(px[3], 255)
+    for i in 4..w * 4 { px[i] = wrap_add(px[i], px[i - 4]) }
+    let row = w * 4
+    for y in 1..h {
+        for c in 0..4 { px[y * row + c] = wrap_add(px[y * row + c], px[(y - 1) * row + c]) }
+        for x in 1..w {
+            let kind = data[((y >> bits.to_u64()) * across + (x >> bits.to_u64())) * 4 + 1]
+            let i = y * row + x * 4
+            if kind == 0 { px[i + 3] = wrap_add(px[i + 3], 255); continue }
+            if kind > 13 { continue }
+            let is_left = false
+            if kind == 11 {
+                let to_left: i32 = 0
+                let to_top: i32 = 0
+                for c in 0..4 {
+                    let corner = px[i + c - row - 4].to_i32()
+                    to_left += (px[i + c - row].to_i32() - corner).abs()
+                    to_top += (px[i + c - 4].to_i32() - corner).abs()
+                }
+                is_left = to_left < to_top
+            }
+            for c in 0..4 {
+                let j = i + c
+                let l = px[j - 4]
+                let tl = px[j - row - 4]
+                let t = px[j - row]
+                let tr = px[j - row + 4]
+                let v = match kind {
+                    1 => l,
+                    2 => t,
+                    3 => tr,
+                    4 => tl,
+                    5 => webp_half(webp_half(l, tr), t),
+                    6 => webp_half(l, tl),
+                    7 => webp_half(l, t),
+                    8 => webp_half(tl, t),
+                    9 => webp_half(t, tr),
+                    10 => webp_half(webp_half(l, tl), webp_half(t, tr)),
+                    11 => if is_left { l } else { t },
+                    12 => webp_clamp(l.to_i32() + t.to_i32() - tl.to_i32()),
+                    _ => { let a = (l.to_i32() + t.to_i32()) / 2; webp_clamp(a + (a - tl.to_i32()) / 2) },
+                }
+                px[j] = wrap_add(px[j], v)
+            }
+        }
+    }
+}
+
+// The VP8L chunk of an image that should have the given size.
+fn webp_lossless(d: [u8], w: u64, h: u64) -> Vec<u8> fails { Error } {
+    let s = WebpLossless { b: WebpBits { at: 0, buffer: 0, left: 0 }, w, h }
+    let mark = s.b.read(d, 8)?
+    if mark != 47 { fail webp_err("Invalid lossless signature: ${hex_digits(mark)}") }
+    let fw = s.b.read(d, 14)?.to_u64() + 1
+    let fh = s.b.read(d, 14)?.to_u64() + 1
+    if fw != w || fh != h { fail webp_sizes() }
+    let _ = s.b.read(d, 1)?
+    let version = s.b.read(d, 3)?
+    if version != 0 { fail webp_err("Invalid lossless version number: ${version}") }
+    s.frame(d)?
+}
+
+// read_alpha_chunk: the filter and the values.
+fn webp_alpha(d: [u8], w: u64, h: u64) -> (u8, Vec<u8>) fails { Error } {
+    if d.len() < 1 { fail webp_eof() }
+    if (d[0] >> 4) & 3 > 1 { fail webp_err("Alpha chunk preprocessing flag invalid") }
+    if d[0] & 3 > 1 { fail webp_err("Invalid compression method") }
+    let out = Vec.zeroed_u8(w * h)
+    if d[0] & 3 == 0 {
+        if d.len() - 1 < w * h { fail webp_eof() }
+        return ((d[0] >> 2) & 3, d[1..1 + w * h].to_vec())
+    }
+    let s = WebpLossless { b: WebpBits { at: 0, buffer: 0, left: 0 }, w, h }
+    let px = s.frame(d[1..d.len()])?
+    for i in 0..w * h { out[i] = px[i * 4 + 1] }
+    ((d[0] >> 2) & 3, out)
+}
+// get_alpha_predictor and what read_image does with it.
+fn webp_apply_alpha(mut px: [u8], w: u64, h: u64, filter: u8, alpha: [u8]) {
+    let row = w * 4
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4 + 3
+            let v: u8 = if filter == 0 || (x == 0 && y == 0) { 0 } else if x == 0 { px[i - row] } else if y == 0 { px[i - 4] } else if filter == 1 { px[i - 4] } else if filter == 2 { px[i - row] } else {
+                webp_clamp(px[i - 4].to_i32() + px[i - row].to_i32() - px[i - row - 4].to_i32())
+            }
+            px[i] = wrap_add(v, alpha[y * w + x])
+        }
+    }
+}
+
+// blend_pixel_nonpremult over an empty canvas, which changes some colors by one.
+fn webp_over_nothing(v: u32) -> u32 {
+    let a = v >> 24
+    if a == 0 { return 0 }
+    let scale = (1u32 << 24) / a
+    let out = a << 24
+    for k in 0u32..3 { out = out | (((((v >> (k * 8)) & 255) * a * scale) >> 24) << (k * 8)) }
+    out
+}
+
+// read_frame for the first frame: RGBA pixels of the whole image.
+fn webp_first_frame(d: [u8], n: WebpInfo) -> Vec<u8> fails { Error } {
+    let start = n.anmf.at
+    let size = n.anmf.end - start
+    if size < 32 { fail webp_err("Invalid Chunk header: [41, 4e, 4d, 46]") }
+    webp_need(d, start, 12)?
+    let x = le24(d, start).to_u64() * 2
+    let y = le24(d, start + 3).to_u64() * 2
+    let fw = le24(d, start + 6).to_u64() + 1
+    let fh = le24(d, start + 9).to_u64() + 1
+    if fw > 16384 || fh > 16384 { fail webp_err("Image too large") }
+    let w = n.w.to_u64()
+    if x + fw > w || y + fh > n.h.to_u64() { fail webp_err("Frame outside image") }
+    webp_need(d, start + 12, 4)?
+    let is_blended = d[start + 15] & 2 == 0
+    let at = start + 16
+    webp_need(d, at, 8)?
+    let len = le32(d, at + 4).to_u64()
+    let rounded = if len == 4294967295 { len } else { len + (len & 1) }
+    if rounded + 24 > size { fail webp_chunk_err(d, at) }
+    let has_alpha = true
+    let px: Vec<u8> = Vec.new()
+    if starts(d, at, b"VP8 ") {
+        px = webp_lossy(webp_clip(d, at + 8, at + 8 + len), fw, fh, true)?
+        has_alpha = false
+    } else if starts(d, at, b"VP8L") {
+        px = webp_lossless(webp_clip(d, at + 8, at + 8 + len), fw, fh)?
+    } else if starts(d, at, b"ALPH") {
+        if rounded + 32 > size { fail webp_chunk_err(d, at) }
+        let (filter, alpha) = webp_alpha(webp_clip(d, at + 8, at + 8 + len), fw, fh)?
+        let q = at + 8 + rounded
+        webp_need(d, q, 8)?
+        let len2 = le32(d, q + 4).to_u64()
+        if len + len2 + 32 > size { fail webp_chunk_err(d, q) }
+        px = webp_lossy(webp_clip(d, q + 8, q + 8 + len2), fw, fh, false)?
+        webp_apply_alpha(mut px, fw, fh, filter, alpha)
+    } else { fail webp_chunk_err(d, at) }
+    let is_full = fw == w && fh == n.h.to_u64()
+    if is_full && !(is_blended && has_alpha) { return px }
+    let out = Vec.zeroed_u8(w * n.h.to_u64() * 4)
+    for r in 0..fh {
+        for c in 0..fw {
+            let v = std.bytes.load_u32_le(px, (r * fw + c) * 4)
+            if is_blended && has_alpha { v = webp_over_nothing(v) }
+            std.bytes.store_u32_le_slice(mut out, ((y + r) * w + x + c) * 4, v)
+        }
+    }
+    out
+}
+
+/// WebPDecoder::read_image: RGBA pixels, whether or not the image has an alpha channel.
+fn decode_webp_slowly(d: [u8], n: WebpInfo) -> Vec<u8> fails { Error } {
+    if n.is_animated { return webp_first_frame(d, n)? }
+    let w = n.w.to_u64()
+    let h = n.h.to_u64()
+    if n.vp8l.is_set { return webp_lossless(webp_clip(d, n.vp8l.at, n.vp8l.end), w, h)? }
+    if !n.vp8.is_set { fail webp_err("An expected chunk was missing") }
+    let px = webp_lossy(webp_clip(d, n.vp8.at, n.vp8.end), w, h, !n.has_alpha)?
+    if n.has_alpha {
+        if !n.alph.is_set { fail webp_err("An expected chunk was missing") }
+        let (filter, alpha) = webp_alpha(webp_clip(d, n.alph.at, n.alph.end), w, h)?
+        webp_apply_alpha(mut px, w, h, filter, alpha)
+    }
+    px
+}

@@ -1,5 +1,6 @@
 //! `dump DIR`: one file per property, a byte (or LE u16) for every code point.
 //! `oracle CORPUS OUT`: reference results for a corpus of u32-length-prefixed strings.
+//! `idna HOSTS OUT`: host names and what idna makes of them.
 mod oracle;
 #[allow(warnings)]
 mod seg {
@@ -149,6 +150,51 @@ fn dump(dir: &Path) {
         if let Some(m) = unicode_bidi_mirroring::get_mirrored(c) { writeln!(s, "{:X} {:X}", c as u32, m as u32).unwrap(); }
     }
     std::fs::write(dir.join("mirror.txt"), s).unwrap();
+    idna(dir);
+}
+
+// The adapter that idna 1.0 uses. uts46.txt: characters that the mapping of UTS 46 changes, with their replacement.
+// `M`: other than nfkc(lowercase(nfkc(c))). uts46.bin: bit 0..2 bidi class (as in lib/uni/src/idna.blood), 3..5 joining
+// type, 6 mark, 7 virama.
+fn idna(dir: &Path) {
+    use idna_adapter::*;
+    use unicode_normalization::UnicodeNormalization;
+    let a = Adapter::new();
+    let nfd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd();
+    let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+    let mut s = String::new();
+    for c in (0..N).filter_map(char::from_u32) {
+        let v: String = a.map_normalize([c].into_iter()).collect();
+        // Characters that stay as they are are valid in punycode too, and no others.
+        assert_eq!(a.normalize_validate([c].into_iter()).eq([c]), v.chars().eq([c]));
+        let usual: String = [c].into_iter().nfkc().flat_map(char::to_lowercase).collect::<String>().nfkc().collect();
+        if !v.chars().eq([c]) || c == '\u{fffd}' || usual != v { writeln!(s, "{} {:X} {}", if usual == v { "U" } else { "M" }, c as u32, hex(v.chars())).unwrap(); }
+        // The mapped text can be normalized with the tables of unicode-normalization.
+        assert!(nfd.normalize_iter([c].into_iter()).eq([c].into_iter().nfd()));
+        assert!([c, '\u{338}', '\u{327}', '\u{301}'].into_iter().nfc().eq(nfc.normalize_iter([c, '\u{338}', '\u{327}', '\u{301}'].into_iter())) || a.is_mark(c));
+        // Uts46::is_bidi skips ranges without such characters.
+        let b = a.bidi_class(c).to_mask();
+        let skipped = c < '\u{590}' || ('\u{900}'..='\u{fb1c}').contains(&c) || ('\u{1f000}'..='\u{3ffff}').contains(&c)
+            || ('\u{ff00}'..='\u{107ff}').contains(&c) || ('\u{11000}'..='\u{1e7ff}').contains(&c);
+        assert!(!v.chars().eq([c]) || !skipped || !RTL_MASK.intersects(b));
+    }
+    std::fs::write(dir.join("uts46.txt"), s).unwrap();
+    bytes(dir, "uts46.bin", |c| {
+        let b = a.bidi_class(c);
+        let m = b.to_mask();
+        let bidi = if b.is_ltr() { 0u8 } else if b.is_nonspacing_mark() { 1 } else if b.is_european_number() { 2 } else if b.is_arabic_number() { 3 }
+            else if RTL_MASK.intersects(m) { 4 } else if MIDDLE_LTR_MASK.intersects(m) { 5 } else { 6 };
+        assert_eq!(MIDDLE_LTR_MASK.intersects(m), matches!(bidi, 0 | 1 | 2 | 5));
+        assert_eq!(MIDDLE_RTL_MASK.intersects(m), matches!(bidi, 1..=5));
+        assert_eq!(FIRST_BC_MASK.intersects(m), matches!(bidi, 0 | 4));
+        assert_eq!(LAST_LTR_MASK.intersects(m), matches!(bidi, 0 | 2));
+        assert_eq!(LAST_RTL_MASK.intersects(m), matches!(bidi, 2..=4));
+        let j = a.joining_type(c);
+        let (l, r) = (LEFT_OR_DUAL_JOINING_MASK.intersects(j.to_mask()), RIGHT_OR_DUAL_JOINING_MASK.intersects(j.to_mask()));
+        let join = if j.is_transparent() { 4 } else { l as u8 | (r as u8) << 1 };
+        assert!(!a.is_virama(c) || a.is_mark(c));
+        bidi | join << 3 | (a.is_mark(c) as u8) << 6 | (a.is_virama(c) as u8) << 7
+    });
 }
 
 fn main() {
@@ -156,6 +202,7 @@ fn main() {
     match a[1].as_str() {
         "dump" => dump(Path::new(&a[2])),
         "oracle" => oracle::run(&a[2], &a[3]),
-        _ => panic!("dump DIR | oracle CORPUS OUT"),
+        "idna" => oracle::idna(&a[2], &a[3]),
+        _ => panic!("dump DIR | oracle CORPUS OUT | idna HOSTS OUT"),
     }
 }
